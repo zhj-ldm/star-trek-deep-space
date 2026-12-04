@@ -1,0 +1,297 @@
+// 全局配置：所有可调参数集中在这里，禁止散落在业务代码中。
+// 注意：ship.scaleFactor / ship.noseAxis / ship.bboxModel 由加载器在运行期写入。
+
+export const CONFIG = {
+  ship: {
+    // 写死的模型路径（相对项目根目录；Electron 通过 app:// 协议读取）
+    modelPath: 'assets/enterprise_ncc_1701_d.glb',
+    realLength_m: 641,          // 银河级企业号 D 真实长度
+    lengthTolerance_m: 2,       // A1 允许误差 ±2 m
+    // 运行期由 loadShip 写入：
+    bboxModel: null,            // { min:[x,y,z], max:[x,y,z] }
+    bboxRaw_m: null,            // 原始单位下的尺寸
+    scaleFactor: null,          // 模型单位 -> 米
+    noseAxis: null,             // '+Z' | '-Z' | '+X' | '-X'（自动探测结果）
+    noseAxisOverride: null,     // 配置级覆盖，用于人工修正
+    noseConfidence: null,       // 探测置信度 0..1
+    debugNoseAxis: false,       // 调试开关：船头 200 m 红色轴线（默认关闭，N 键切换）
+    debugNoseAxisLength_m: 200,
+    // 碰撞近似体：5 个代理（不使用整船凸包），单位：米，
+    // 基于"居中 + 船头为 +Z + 上方为 +Y"的局部坐标系，数值由模型实测分块得到。
+    colliders: [
+      // 碟形主体（OBB）：z 20..321, x ±230, y 14..74
+      { type: 'obb', center: [0, 44, 169.5], halfExtents: [230, 30, 150] },
+      // 工程舱主体（OBB）：z -240..-60, x ±68, y -74..47
+      { type: 'obb', center: [0, -13, -150], halfExtents: [68, 59, 90] },
+      // 颈部 + 偏导仪（胶囊）：z 60..-80
+      { type: 'capsule', a: [0, 10, 55], b: [0, -20, -70], radius: 46, orientation: 'y' },
+      // 左短舱（胶囊）：x -130..-62, y -59..6, z -321..-90
+      { type: 'capsule', a: [-96, -26, -116], b: [-96, -26, -286], radius: 34 },
+      // 右短舱（胶囊）
+      { type: 'capsule', a: [96, -26, -116], b: [96, -26, -286], radius: 34 },
+    ],
+  },
+
+  camera: {
+    fovDeg: 60,
+    // 速度感：FOV 随速度从 fovDeg 线性扩张到 fovMaxDeg（高速时更"快"）
+    fovMaxDeg: 78,
+    fovSpeedRef_mps: 12000,
+    // 轻微抖动（推力变化时的镜头抖动，幅度极小）
+    shakeAmplitude_deg: 0.012,
+    shakeSpeedGain: 0,
+    near: 0.5,
+    // reversedDepthBuffer 下远平面可以开得很大且不损失精度：
+    // 这样任意缩放距离都还能渲染出星球（可以降 LOD，但不能消失）。
+    far: 1e9,
+    // 第三人称追尾：正后方 distance_m 米，朝向与船头一致
+    // 相机贴地保护 / 距离（不设最大距离上限，仅保留最小距离防止退化）
+    distance_m: 800,
+    minDistance_m: 5,
+    zoomExponentPerDelta: 0.0006,
+    maxWheelDeltaPerEvent: 240,
+    dragYawSensitivity_degPerPx: 0.35,
+    dragPitchSensitivity_degPerPx: 0.28,
+    maxOrbitYaw_deg: null,
+    minOrbitPitch_deg: null,
+    maxOrbitPitch_deg: null,
+  },
+
+  throttle: {
+    // 最高速度：12 km/s（≈ 逃逸速度量级；低轨速度 7.9 km/s 在 3/4 档 9 km/s 之上）
+    Vmax_mps: 12000,
+    // 推进器响应：一阶滞后时间常数（秒）。档位切换后速度按 (1-e^(-t/τ)) 逼近目标，
+    // 避免瞬时跳变（手感），同时给出"加速/减速"的推力感。
+    responseTime_s: 0.9,
+    // 推力加速度上限（m/s²），限制档位跳变时的瞬时加速度
+    maxAccel_mps2: 2500,
+    // 档位表：latch 索引 0..6，fraction 为 Vmax 的倍数
+    levels: [
+      { index: -2, label: '-2', fraction: -0.30 },
+      { index: -1, label: '-1', fraction: -0.10 },
+      { index: 0, label: '0', fraction: 0.0 },
+      { index: 1, label: '1/4', fraction: 0.25 },
+      { index: 2, label: '1/2', fraction: 0.50 },
+      { index: 3, label: '3/4', fraction: 0.75 },
+      { index: 4, label: '1', fraction: 1.00 },
+    ],
+    startIndex: 2,              // 0 档
+  },
+
+  // 星空背景（相机相对渲染：星点固定在相机周围的大球壳上，不随相机平移）
+  starfield: {
+    count: 9000,
+    radius_m: 2.9e6,            // 必须在相机 far 之内（3.2e6）
+    // 银河带：额外的一圈密集星点，沿一个倾斜大圆分布
+    bandCount: 4200,
+    bandTilt_deg: 62,
+    sizePx: 1.9,                // 屏幕空间像素尺寸（sizeAttenuation=false）
+    brightSizePx: 2.9,
+    color: 0xdfe9ff,
+  },
+
+  input: {
+    // O/L 档位连发
+    throttleRepeatDelay_s: 0.4, // 按住 0.4 s 后转连发
+    throttleRepeatInterval_s: 0.15,
+    // 姿态：按住加速、松开惯性滑行后停止（一阶平滑，无自动回正）
+    pitchRateDeg_s: 60,         // W/S
+    rollRateDeg_s: 75,          // A/D（原 120 太快）
+    yawRateDeg_s: 60,           // K/P
+    // 角速度惯性时间常数（秒）：按下时角速度按 (1-e^(-t/τ)) 建立，
+    // 松开后按 e^(-t/τ) 衰减（短暂滑行，不会一直转）
+    attitudeTauUp_s: 0.28,
+    attitudeTauDown_s: 0.16,
+  },
+
+  // ---------------- 曲速（Warp）
+  // 采用《星际迷航 TNG》技术手册公式：v = w^(10/3) × c
+  // 但按本项目的口径把"光速基准"换成"1 秒飞过一个地球直径"（12742 km），
+  // 即：曲速 1 = 12742 km/s。其余档位严格按 10/3 次方外推。
+  warp: {
+    presets: [1, 2, 3, 4, 5, 6, 7, 8, 9, 9.975, 9.995],
+    refSpeed_mps: 12742e3,     // 曲速 1 的速度 = 地球直径 / 秒
+    exponent: 10 / 3,          // TNG 曲速公式指数
+    defaultFactor: 1,
+    minFactor: 0.1,
+    maxFactor: 9.9999,
+    minAltitude_m: 300,        // 启动曲速的最低高度（贴地不能启动，避免镜头埋进地形）
+  },
+
+  // ---------------- 曲速表现层（纯视觉/听觉，不含任何玩法逻辑）
+  // 所有可调参数集中在此（等价 Unity Inspector）；运行中也可改 window.__warpFx.cfg 立即生效。
+  warpFx: {
+    // 启动段卡点：charge 0.35 + stretch 1.2 + launch 0.45 = 2.0 s，
+    // 飞船正好在按下 Z 后第 2 秒"嗖"地飞走消失（与进入音效卡点对齐）
+    charge_s: 0.35,
+    stretch_s: 1.2,
+    stretchScale: 8,                // 沿船头方向拉长倍率（宽度/高度不变，拉得很长）
+    stretchPivot_m: 320,            // 船尾锚点：只向船头方向拉长
+    pullForward_m: 45,              // 蓄力时轻微前拽的距离（米）
+    nacelleGlow: {
+      // 两个曲速引擎舱（船体系：x ±96，y -26，z ≈ -205，来自碰撞代理实测）
+      points: [[-96, -26, -205], [96, -26, -205]],
+      size_m: [300, 170],
+      growFrom: 0.55,               // 蓄力开始时相对尺寸（0.55 → 1 表示向外扩散）
+      peak: 1.0,
+    },
+    // 启动镜头：蓄力/拉长期间相机原地不动；飞船"嗖"地飞远后镜头再跟上
+    camera: {
+      freeze: true,                 // 启动时相机钉在原地（false = 一直追尾）
+      side_m: 0,                    // 启动机位侧移量（0 = 正后方；>0 会看到侧向漂移）
+      sideUp_m: 0,                  // 启动机位抬高量
+      launch_s: 0.45,               // "飞走"视觉时长（相机不动，飞船加速远离）
+      launchDist_m: 12000,          // 飞走段视觉位移（不改物理位置，足够远才像"消失"）
+      flashDelay_s: 0.2,            // 飞走后再等一小会才闪十字星芒
+      postFlash_s: 0.45,            // 闪光之后再等多久让镜头跟上
+    },
+    // 巡航段
+    cruiseFovDeg: 95,               // 视场角推到 95°
+    fovOut_s: 3.0,                  // 退出后回落到 60° 的时间
+    farSpeedFactor: 8,              // 远裁剪 = 曲速速率 × 该系数
+    farMin_m: 2e9,
+    farMax_m: 5e9,
+    farOut_s: 3.0,                  // 退出后远裁剪回落时间
+    streaks: {
+      count: 60,                    // 灰白色细长光条数量（稀疏）
+      color: 0xdfe3e8,              // 灰白色（不是蓝色）
+      refDist_m: 800,               // 基准相机距离：以下尺寸均按 dist/refDist 等比自适应
+      width_m: 2.4,
+      minLen_m: 26,
+      maxLen_m: 220,                // 每段不要太长（越靠近飞船越长）
+      zFront_m: 9000,               // 前后延伸非常长：船头前方 9 km 仍有条（正常视角能看到掠过）
+      zBack_m: -600,                // 回收面下限（实际取 -max(600, 相机距离×0.95)，不会跑到镜头后）
+      zBackK: 0.95,
+      spreadX_m: 900,               // 整片包住飞船：横向 ±900 m（基准距离下）
+      spreadY_m: 700,               // 纵向 ±700 m（基准距离下）
+      speed_mps: 2400,              // 相对飞船向后掠过（慢一点）
+      opacity: 0.15,
+      fadeIn_s: 0.25,
+    },
+    // 星芒：一次完整闪光（出现 → 峰值 → 整体往外放光并消散，约 1.4 s）
+    burst: {
+      refCamDist_m: 380,            // 基准：星芒距相机 380 m 时的尺寸
+      behind_m: 420,                // 退出时生成点：船尾后方（米）
+      yOffset_m: -70,               // 略微压低，落在引擎舱后方
+      length_m: 340,                // 竖梁全长（= 横刺 ×2）
+      width_m: 30,                  // 竖梁最大宽度（中间宽、两端收尖）
+      spike_m: 170,                 // 横向光刺全长（= 竖梁 / 2）
+      spikeW_m: 10,                 // 横向光刺宽度
+      halo_m: 190,                  // 圆形多层光晕直径（饱满圆形、层次分明）
+      needle_m: 300,                // 放射细针范围直径
+      core_m: 34,                   // 核心亮点尺寸
+      grow_s: 0.12,                 // 闪出时间
+      hold_s: 0.38,                 // 峰值保持时间（退出闪光）
+      expand: 0.55,                 // 消散时整体往外扩的比例（放光感）
+      needleSpin_deg: 9,            // 细针缓慢旋转（度/秒）
+      flyDur_s: 0.62,               // 启动闪光总时长：显示完后渐渐缩小消失
+      flyHold_s: 0.14,              // 启动闪光显示（峰值）时间，之后开始缩小
+      flyK: 0.3,                    // 远处星芒的角尺寸系数
+      flyScale: 2,                  // 启动闪光额外放大倍数（退出闪光不受影响）
+      exitDur_s: 1.4,               // 退出：完整走完出现 → 放光 → 消失
+    },
+    // 退出段：不做任何船体形变、不闪光，直接正常结束（拉丝缩短成点 → 淡出）
+    exit: {
+      // 与退出音效 tng_warp_exit.mp3 时长一致（6.96 s）：
+      // 从音效开始播放到结束，每条拉丝从正常长度慢慢缩成一个点，然后消失
+      streakShrink_s: 6.96,
+      streakFade_s: 0.3,            // 缩成点后再淡出
+    },
+  },
+
+  // ---------------- 音效（全部 2D）
+  audio: {
+    enabled: true,
+    masterVolume: 0.9,
+    sources: {
+      warpEngage: 'app://bundle/assets/audio/tng_warp_engage.mp3',
+      warpExit: 'app://bundle/assets/audio/tng_warp_exit.mp3',
+      engine: 'app://bundle/assets/audio/tng_engine.mp3',
+      rcs: 'app://bundle/assets/audio/RCS_Sustain.wav',
+    },
+    volume: { warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42 },
+    fade: { oneShotIn_s: 0.12, loopIn_s: 0.3, loopOut_s: 0.25 },
+  },
+
+  physics: {
+    // 第二阶段星球参数
+    planetRadius_m: 6371e3,
+    // 大气阻力（二次阻力系数，单位 m^-1）：a_d = k·ρ(h)·|v|·v，ρ 随高度指数衰减
+    // 海平面 3 km/s → ≈2.7 m/s²；12 km/s → ≈43 m/s²
+    dragCoefficient: 3e-7,
+    dragScaleHeight_m: 6000,
+    gravitySurface: 9.81,
+    keplerSwitchAltitude_m: 50e3,
+    keplerHandoffTolerance_mps: 1,
+    // 地面滚动上限（m/s）：贴地时切向速度不超过此值（像跑道滑跑）；
+    // 设为 0 表示完全锁死（必须抬头才能离地）。
+    groundRollMax_mps: 60,
+    // 地面滚动加速度上限（m/s²）：贴地时切向速度以此加速度缓慢建立，
+    // 避免"一给油就瞬间到上限"的无反馈感（真实感：起跑滑跑需要时间）。
+    groundRollAccel_mps2: 40,
+    // 贴地无推力时的滚动阻力减速度（m/s²）
+    groundRollDecel_mps2: 8,
+  },
+
+  planetLod: {
+    maxLevel: 13,
+    threshold: 0.7,     // 区块角尺寸阈值（越大区块越少）
+    maxChunks: 700,
+    grid: 32,           // 每区块网格段数（32 → 33×33 顶点 + 裙边）
+    workers: 4,
+    chunkBudgetPerFrame: 48,
+    cacheMax: 1800,
+    staleKeep_ms: 1200,   // 被替换的区块保留时间（填补 LOD 缺口；太短会出现云层透出的空洞感）
+    // 基础覆盖层：常驻的粗区块（内缩 baseDrop_m），保证任何 LOD 缺口都不会露出天空
+    baseLevel: 2,
+    baseGrid: 64,        // 基础层更密的网格 → 弦高误差更小，可以内缩更浅
+    baseDrop_m: 500,     // 内缩越浅，地平线处"黑色断崖"越不明显
+  },
+
+  planetScene: {
+    cameraDistance_m: 800,      // 侧后方水平 800 m（阶段 0 验收口径）
+    cameraHeight_m: 200,
+    timeAccel: 20,              // A7 使用的时间加速
+    sunIntensity: 3.0,
+  },
+
+  // 地表贴图：全球 8K 地图（宏观色）+ 4K 无缝细节（高频）+ 法线
+  planetTexture: {
+    globalPath: 'app://bundle/assets/textures/earth_day_8k.jpg',
+    diffusePath: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
+    normalPath: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
+    tilesPerFace: 2500,         // 每个立方体面平铺次数（面弧长约 10000 km → 每瓦片约 4 km）
+    globalUOffset: 0.1,         // 全球地图经度偏移：让着陆点（+X）落在陆地上而不是大洋
+    normalScale: 0.8,
+    detailContrast: 0.85,       // 细节亮度对宏观色的调制幅度
+    detailBase: 0.45,           // 细节亮度基准（避免大面积过暗）
+    tintWeight: 0.3,            // 高度分带顶点色对宏观色的影响权重
+  },
+
+  sim: {
+    fixedStep_s: 1 / 60,
+    assertVelocityAligned: true,
+  },
+
+  debug: {
+    logBBox: true,
+    logNoseAxis: true,
+  },
+};
+
+export function getLevel(index) {
+  const { levels } = CONFIG.throttle;
+  const i = Math.max(0, Math.min(levels.length - 1, index));
+  return levels[i];
+}
+
+export function levelIndexToFraction(i) {
+  return getLevel(i).fraction;
+}
+
+/** 曲速因子 → 速度 (m/s)：v = w^(10/3) × (地球直径/秒) */
+export function warpSpeed(factor) {
+  const w = Math.max(0, Number(factor) || 0);
+  const { refSpeed_mps, exponent } = CONFIG.warp;
+  return refSpeed_mps * Math.pow(w, exponent);
+}

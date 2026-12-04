@@ -1,0 +1,108 @@
+// 曲速音效层（纯 2D、不做距离衰减）：进入/退出一次性音 + 引擎巡航 / RCS 循环音
+// 淡入淡出全部用 GainNode 包络实现，避免爆音；循环音重复调用 setLoop(true) 不会重启。
+import { CONFIG } from '../../shared/config.js';
+
+export class ShipAudio {
+  constructor(cfg = CONFIG.audio) {
+    this.cfg = cfg;
+    this.ctx = null;
+    this.master = null;
+    this.buffers = new Map();
+    this.loops = new Map();      // name -> { src, gain, on }
+    this.ready = false;
+  }
+
+  async init() {
+    if (!this.cfg?.enabled) return;
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new Ctx({ latencyHint: 'interactive' });
+      this.master = this.ctx.createGain();
+      this.master.gain.value = this.cfg.masterVolume ?? 1;
+      this.master.connect(this.ctx.destination);
+    } catch (e) {
+      console.warn('AUDIO_CTX_FAIL ' + (e?.message || e));
+      return;
+    }
+    const entries = Object.entries(this.cfg.sources || {});
+    await Promise.all(entries.map(async ([name, url]) => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const buf = await this.ctx.decodeAudioData(await res.arrayBuffer());
+        this.buffers.set(name, buf);
+      } catch (e) {
+        console.warn('AUDIO_LOAD_FAIL ' + name + ' :: ' + (e?.message || e));
+      }
+    }));
+    this.ready = true;
+    console.log('AUDIO_READY ' + JSON.stringify([...this.buffers.keys()]));
+  }
+
+  /** 浏览器自动播放策略：首次用户按键/点击后恢复 AudioContext */
+  resume() {
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  }
+
+  /** 一次性音效（进入/退出）：淡入后自然播完，不截断 */
+  play(name) {
+    if (!this.ctx || !this.buffers.has(name)) return;
+    this.resume();
+    const buf = this.buffers.get(name);
+    const vol = this.cfg.volume?.[name] ?? 0.8;
+    const fade = this.cfg.fade?.oneShotIn_s ?? 0.12;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    const t0 = this.ctx.currentTime;
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + fade);
+    src.connect(g).connect(this.master);
+    src.start(t0);
+    src.onended = () => { try { g.disconnect(); } catch { /* 已断开 */ } };
+  }
+
+  /** 循环音（engine / rcs）：同一时刻只有一条，重复 on 不重启 */
+  setLoop(name, on) {
+    if (!this.ctx || !this.buffers.has(name)) return;
+    const cur = this.loops.get(name);
+    if (on) {
+      this.resume();
+      if (cur?.on) return;
+      if (cur) {                       // 正在淡出 → 取消停止并淡回
+        cur.on = true;
+        cur.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+        cur.gain.gain.setTargetAtTime(this.cfg.volume?.[name] ?? 0.4, this.ctx.currentTime, 0.12);
+        return;
+      }
+      const buf = this.buffers.get(name);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const g = this.ctx.createGain();
+      const t0 = this.ctx.currentTime;
+      const vol = this.cfg.volume?.[name] ?? 0.4;
+      g.gain.setValueAtTime(0, t0);
+      g.gain.linearRampToValueAtTime(vol, t0 + (this.cfg.fade?.loopIn_s ?? 0.3));
+      src.connect(g).connect(this.master);
+      src.start(t0);
+      this.loops.set(name, { src, gain: g, on: true });
+    } else if (cur?.on) {
+      cur.on = false;
+      const t0 = this.ctx.currentTime;
+      const fade = this.cfg.fade?.loopOut_s ?? 0.25;
+      cur.gain.gain.cancelScheduledValues(t0);
+      cur.gain.gain.setValueAtTime(cur.gain.gain.value, t0);
+      cur.gain.gain.linearRampToValueAtTime(0, t0 + fade);
+      cur.src.stop(t0 + fade + 0.02);
+      this.loops.delete(name);
+    }
+  }
+
+  stopAll() {
+    for (const [name, l] of this.loops) {
+      try { l.src.stop(); } catch { /* 已停止 */ }
+      this.loops.delete(name);
+    }
+  }
+}

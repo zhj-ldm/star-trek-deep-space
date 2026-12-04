@@ -1,0 +1,22 @@
+{
+  "name": "enterprise-d-flight",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:moon": "electron . --planet=moon",
+    "planet": "electron . --planet",
+    "test:phase1": "node tests/phase1_acceptance.mjs",
+    "inspect:glb": "node tools/inspect_glb.mjs",
+    "smoke": "electron . --smoke",
+    "selftest": "electron . --selftest",
+    "shots": "electron . --shots",
+    "test:phase2": "node tests/phase2_acceptance.mjs"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "three": "^0.187.0"
+  }
+}

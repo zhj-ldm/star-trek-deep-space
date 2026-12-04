@@ -1,0 +1,379 @@
+// 行星飞行环境：把 FlightController（姿态/档位）接到真实行星物理上。
+//
+// 物理模型（本轮"真实感"改造后的版本）：
+//   1. 姿态：完全由玩家控制（W/S 俯仰、A/D 滚转、K/P 偏航），无自动回正。
+//      所有姿态轴都是船体轴（相对飞船当前姿态），与当地竖直无关。
+//   2. 推力：严格沿船头（没有任何侧向推力分量）。档位给出"沿船头的目标速度"
+//      cmd = fraction × Vmax；实际沿船头速度按一阶滞后逼近 cmd
+//      （时间常数 responseTime_s，加速度受 maxAccel_mps2 限制）→ 档位切换不再瞬跳，
+//      有真实的"推力建立"过程。
+//   3. 重力：始终存在，a_g = -g(h)·up，g(h) = 9.81×(R/(R+h))²。
+//      因此：平飞会缓慢下沉、爬升会减速、俯冲会加速 —— 这是"真实感"的核心。
+//      重力不改变姿态（用户规则：太空可任意朝向）。
+//   4. 阻力：低空有稀薄大气阻力（随高度指数衰减），太空无阻力。
+//   5. 熄火（档位 0 = 熄火滑行，保留惯性）：
+//        h < 50 km → g(h) 数值积分；h ≥ 50 km → Kepler 解析推进（两体无摄动），
+//        交接处 |Δv| < 1 m/s。
+//   6. 地面：5 个碰撞代理的联合 AABB 最低点不得穿地。
+//
+// 说明：阶段 1 的硬规则"velocity = forward × throttleSpeed"在 FlightController
+// （纯逻辑层）保持不变；本层在其之上叠加真实外力（重力/阻力），总世界速度不再
+// 严格沿船头，这是刻意的真实感升级。
+import { Vector3 } from 'three';
+import { CONFIG, warpSpeed } from '../config.js';
+import {
+  R_PLANET, PAD, START_ALTITUDE_m, PROFILE, PLANET_KEY,
+} from './constants.js';
+import { PROFILES } from './profiles.js';
+import { terrainHeight } from './terrain.js';
+import {
+  altitudeOf, gravityAt, integrateGravity, keplerPropagate, keplerHandoff,
+  mag, normalize as n3, scale, add, dot, sub,
+} from './orbit.js';
+import { collidersLocalAABB } from '../colliders.js';
+import { selectChunks } from './lod.js';
+
+const UP = new Vector3(0, 1, 0);
+
+export class PlanetFlight {
+  constructor(controller, config = CONFIG) {
+    this.cfg = config;
+    this.controller = controller;
+    this.p = [0, 0, 0];   // 构造末尾按主天体中心 + 起始高度设置
+    this.v = [0, 0, 0];
+    this.mode = 'surface';
+    this.keplerHandoffDv = null;
+    this.orbit = null;
+    this.lastVerticalSpeed = 0;
+    this.timeScale = 1;
+    this.time = 0;
+    this.lodLevel = 0;
+    this.chunkCount = 0;
+    this.groundClampCount = 0;
+    this.groundContact = false;
+    this.thrustAccel = 0;        // 当前沿船头的推力加速度 (m/s²)
+    this.gLocal = gravityAt(0);  // 当前当地重力加速度 (m/s²)
+    this.dragAccel = 0;          // 当前阻力加速度大小 (m/s²)
+    this.vNose = 0;              // 速度在船头方向的分量
+    this.inKepler = false;
+    // 曲速状态：开启后速度严格沿船头，无惯性、不受重力/阻力
+    this.warpActive = false;
+    this.warpFactor = config.warp?.defaultFactor ?? 1;
+    this.warpSpeedNow = 0;
+    // 导航接近减速用：曲速实际速度不得高于此上限（Infinity = 不限制）
+    this.warpSpeedLimit = Infinity;
+    this.restHeight = -collidersLocalAABB(config.ship.colliders).min[1]; // 中心到最低点（米）
+
+    // 多天体：所有星球同时存在，p 是"星系世界坐标"（地球中心 = 原点）
+    this.bodies = Object.keys(PROFILES).map((key) => {
+      const prof = PROFILES[key];
+      return {
+        key, profile: prof, center: prof.orbitPos_m ?? [0, 0, 0],
+        R: prof.radius_m,
+        // μ 由"表面重力 × R²"导出，保证 g(h)=g0·(R/(R+h))² 与 HUD/验收完全一致
+        mu: (prof.gravity_surface ?? 9.81) * prof.radius_m * prof.radius_m,
+      };
+    });
+    this.primary = this.bodies.find((b) => b.key === PLANET_KEY) ?? this.bodies[0];
+    this.p = add(
+      scale(PAD.dir, this.primary.R + START_ALTITUDE_m),
+      this.primary.center,
+    );
+  }
+
+  /** 最近天体（用于 up / 高度 / 地面） */
+  nearestBody(p = this.p) {
+    let best = this.bodies[0], bestD = Infinity;
+    for (const b of this.bodies) {
+      const d = mag(sub(p, b.center));
+      if (d < bestD) { bestD = d; best = b; }
+    }
+    return { body: best, dist: bestD };
+  }
+
+  /** 表面半径（含地形） */
+  surfaceRadiusOf(body, dir) {
+    return body.R + terrainHeight(dir[0], dir[1], dir[2], body.profile, body.R);
+  }
+
+  get up() { const { body } = this.nearestBody(); return n3(sub(this.p, body.center)); }
+
+  /** 高度 h：船体最低点相对当地地表（停放时 = 0） */
+  get altitude() {
+    const { body, dist } = this.nearestBody();
+    return dist - body.R - this.restHeight;
+  }
+
+  get centerClearance() { const { body, dist } = this.nearestBody(); return dist - body.R; }
+
+  get camAltitude() { const { body, dist } = this.nearestBody(); return dist - body.R; }
+
+  /** 实际总速率 (m/s) */
+  get speed() { return mag(this.v); }
+
+  /** 初始姿态：船头沿东向水平，up=当地径向 */
+  initParked() {
+    const up = this.up;
+    // 选一条切向作为船头（东向）
+    let east = [up[1] * 0 - up[2] * 1, up[2] * 0 - up[0] * 0, up[0] * 1 - up[1] * 0];
+    east = n3(east);
+    if (!Number.isFinite(east[0]) || mag(east) < 0.5) east = n3([0, 0, 1]);
+    this.controller.setAttitude(new Vector3(...east), new Vector3(...up), 0);
+    this.initialEast = east.slice();
+    // 停放：船体最低点正好贴地（代理体联合 AABB 最低点 = restHeight）
+    const c = this.primary.center;
+    const surfR = this.surfaceRadiusOf(this.primary, up);
+    this.p = add(scale(up, surfR + this.restHeight), c);
+    this.v = [0, 0, 0];
+    this.controller.position.set(this.p[0], this.p[1], this.p[2]);
+  }
+
+  setPitchDeg(deg, headingEast = true) {
+    void headingEast;
+    const up = this.up;
+    const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
+    // 去掉竖直分量后作为水平基，再按俯仰角抬起
+    const horiz = n3(sub(f, scale(up, dot(f, up))));
+    const pitch = deg * Math.PI / 180;
+    const nf = n3(add(scale(horiz, Math.cos(pitch)), scale(up, Math.sin(pitch))));
+    this.controller.setAttitude(new Vector3(...nf), new Vector3(...up), this.controller.roll);
+  }
+
+  /**
+   * 单步物理（固定步长）。返回本步观测值。
+   */
+  step(dt, input = {}) {
+    const upArr = this.up;
+    const upVec = new Vector3(...upArr);
+    const hStart = this.altitude;
+
+    // 1. 姿态（按住生效、松开立即停止、无自动回正）；位置由本类积分
+    this.controller.update(dt, {
+      pitchDir: input.pitchDir || 0,
+      rollDir: input.rollDir || 0,
+      yawDir: input.yawDir || 0,
+      upRef: upVec,
+      integrate: false,
+    });
+
+    const cmd = this.controller.speed;            // 沿船头的目标速度（负数 = 倒车）
+    const fwd = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
+    const thrustOn = Math.abs(cmd) > 1e-9;
+    // 多体引力：对所有星球求和 a_i = μ_i · (c_i − p) / |c_i − p|³
+    // g（报告值）取主导天体，保证与 g(h)=9.81×(R/(R+h))² 一致（HUD/验收用）
+    const near = this.nearestBody();
+    const hPhys = Math.max(0, near.dist - near.body.R);
+    const g = (near.body.mu ?? 0) / (near.dist * near.dist);
+    this.gLocal = g;
+    let gAcc = [0, 0, 0];
+    for (const b of this.bodies) {
+      // 太阳：本作物理是「行星相对参考系」（地球 = 原点），太阳引力在日常飞行尺度下
+      // 会被行星公转的离心效应抵消，因此不计入；其余天体按真实 μ 求和。
+      if (b.key === 'sun') continue;
+      const d = sub(b.center, this.p);
+      const r = Math.max(1, mag(d));
+      const a = (b.mu ?? 0) / (r * r);
+      gAcc = add(gAcc, scale(d, a / r));
+    }
+
+    const wasKepler = this.inKepler;
+
+    if (this.warpActive) {
+      // 曲速：速度严格沿船头，直接位移（无惯性、不受重力/阻力影响）。
+      // 但必须防"穿透"：一步位移可能跨过整个星球体，所以这里做线段-球体求交，
+      // 命中地表就落回地面并自动退出曲速（否则会出现"飞到星球下面"）。
+      const ws = Math.min(warpSpeed(this.warpFactor), this.warpSpeedLimit);
+      this.warpSpeedNow = ws;
+      const prevR = near.dist;
+      this.p = add(this.p, scale(fwd, ws * dt));
+      const near2 = this.nearestBody();
+      const upW = n3(sub(this.p, near2.body.center));
+      const surfR = this.surfaceRadiusOf(near2.body, upW);
+      if (near2.dist <= surfR + this.restHeight && prevR > surfR) {
+        // 撞地：放到地表、清空速度、退出曲速
+        this.p = add(scale(upW, surfR + this.restHeight), near2.body.center);
+        this.v = [0, 0, 0];
+        this.warpActive = false;
+        this.warpSpeedNow = 0;
+        this.mode = 'surface';
+        this.landed = true;
+      }
+      this.thrustAccel = 0;
+      this.dragAccel = 0;
+      this.vNose = ws;
+      this.mode = this.warpActive ? 'warp' : 'surface';
+      this.inKepler = false;
+    } else if (!thrustOn && hStart >= this.cfg.physics.keplerSwitchAltitude_m) {
+      // 熄火 + 高空：Kepler 解析推进（两体无摄动，保留惯性）
+      const c = near.body.center;
+      const kep = keplerPropagate(sub(this.p, c), this.v, dt);
+      this.p = add(kep.p, c);
+      this.v = kep.v;
+      this.thrustAccel = 0;
+      this.dragAccel = 0;
+      this.vNose = 0;
+      this.mode = 'kepler';
+      this.inKepler = true;
+    } else {
+      // 推进段 / 近地熄火段：牛顿积分（推力沿船头 + 重力径向 + 大气阻力）
+      const vNose = dot(this.v, fwd);
+      let aMag = 0;
+      if (thrustOn) {
+        const tau = this.cfg.throttle.responseTime_s ?? 1.0;
+        const maxA = this.cfg.throttle.maxAccel_mps2 ?? 2000;
+        aMag = clamp((cmd - vNose) / tau, -maxA, maxA);
+      }
+      this.thrustAccel = aMag;
+
+      // 大气阻力（二次阻力）：a_d = -k · ρ(h) · |v| · v，ρ 随高度指数衰减
+      // k 单位 m^-1：海平面 v=3 km/s 时约 2.7 m/s²（可感知但不致命），
+      // v=12 km/s 时约 43 m/s²（顶速附近才开始明显拉低最高速度）。
+      const spd = mag(this.v);
+      let dragMag = 0;
+      const dragK = this.cfg.physics.dragCoefficient ?? 0;
+      if (dragK > 0 && spd > 1e-6) {
+        const H = this.cfg.physics.dragScaleHeight_m ?? 8500;
+        const rho = Math.exp(-Math.max(0, hPhys) / H);
+        const a = dragK * rho * spd * spd;
+        dragMag = a;
+        this.v = sub(this.v, scale(this.v, (a * dt) / spd));
+      }
+      this.dragAccel = dragMag;
+
+      const a = add(scale(fwd, aMag), gAcc);
+      this.v = add(this.v, scale(a, dt));
+      this.p = add(this.p, scale(this.v, dt));
+      this.vNose = dot(this.v, fwd);
+      this.mode = thrustOn ? 'thrust' : 'coast';
+      this.inKepler = false;
+    }
+
+    // 2. Kepler 交接检查：从数值段切入 Kepler 解析段时记录 |Δv|
+    if (!wasKepler && this.inKepler) {
+      const hd = keplerHandoff(sub(this.p, near.body.center), this.v, dt);
+      this.keplerHandoffDv = hd.dv;
+    }
+
+    // 3. 地面接触：代理体最低点不得穿地。
+    //    地面滚动模型（跑道滑跑）：
+    //      - 切向速度上限 groundRollMax_mps
+    //      - 切向加速度上限 groundRollAccel_mps2：滑跑速度缓慢建立（有推力反馈）
+    //      - 无推力时按滚动阻力衰减
+    //      - 垂直速度不得为负；离地必须靠抬头让推力产生向上分量
+    const groundBody = this.nearestBody();
+    const upNow = n3(sub(this.p, groundBody.body.center));
+    const surfaceR = this.surfaceRadiusOf(groundBody.body, upNow);
+    const centerR = groundBody.dist;
+    const minCenterR = surfaceR + this.restHeight;
+    this.groundContact = false;
+    if (!this.warpActive && centerR <= minCenterR + 1e-6) {
+      this.p = add(scale(upNow, minCenterR), groundBody.body.center);
+      const vUp = dot(this.v, upNow);
+      const vt = sub(this.v, scale(upNow, vUp));
+      const vtLen = mag(vt);
+      const rollMax = this.cfg.physics.groundRollMax_mps ?? 0;
+      const rollAcc = this.cfg.physics.groundRollAccel_mps2 ?? 0;
+      const rollDec = this.cfg.physics.groundRollDecel_mps2 ?? 0;
+
+      // 推力在切平面（地面）上的分量方向
+      const t = sub(fwd, scale(upNow, dot(fwd, upNow)));
+      const tLen = mag(t);
+      const thrustTangent = thrustOn && tLen > 1e-9;
+
+      let vtNew = vt;
+      if (rollMax <= 0) {
+        vtNew = scale(vt, 0);                 // 无滚动能力 → 完全锁死
+      } else if (thrustTangent && vtLen > 1e-6) {
+        // 有推力且已有切向速度：保持原方向，速度以 rollAcc 建立/收敛到 rollMax
+        const dir = scale(vt, 1 / vtLen);
+        let next = vtLen + rollAcc * dt;
+        if (next > rollMax) next = Math.max(rollMax, vtLen - rollDec * dt);
+        vtNew = scale(dir, Math.min(rollMax, next));
+      } else if (thrustTangent) {
+        // 有推力但无切向速度：从静止沿推力切向分量起步
+        const dir = scale(t, 1 / tLen);
+        vtNew = scale(dir, Math.min(rollMax, rollAcc * dt));
+      } else if (vtLen > 1e-6) {
+        // 滚动阻力：缓慢减速
+        const next = Math.max(0, vtLen - rollDec * dt);
+        vtNew = scale(vt, next / vtLen);
+      }
+      this.v = add(vtNew, scale(upNow, Math.max(0, vUp)));
+      this.groundClampCount++;
+      this.groundContact = true;
+      this.mode = 'ground';
+    }
+
+    this.controller.position.set(this.p[0], this.p[1], this.p[2]);
+    this.lastVerticalSpeed = dot(this.v, upNow);
+    this.time += dt;
+    return {
+      h: this.altitude,
+      r: groundBody.dist,              // 最近天体中心距（连续性判定用，不含地形起伏）
+      cmd,
+      speed: mag(this.v),
+      vNose: this.vNose,
+      vVert: this.lastVerticalSpeed,
+      g,
+      thrust: this.thrustAccel,
+      drag: this.dragAccel,
+      roll: this.controller.roll * 180 / Math.PI,
+      mode: this.mode,
+      contact: this.groundContact,
+      warp: this.warpActive,
+    };
+  }
+
+  /** 曲速开/关。关闭时把速度还原为当前档位速度（沿船头），不保留曲速惯性。 */
+  setWarp(active) {
+    if (this.warpActive === active) return;
+    this.warpActive = active;
+    this.warpSpeedLimit = Infinity;   // 每次开关曲速都重置接近减速上限
+    if (!active) {
+      const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
+      const cmd = this.controller.speed;
+      this.v = scale(f, cmd);
+      this.vNose = cmd;
+      this.inKepler = false;
+      this.thrustAccel = 0;
+      this.dragAccel = 0;
+      this.warpSpeedNow = 0;
+      this.mode = Math.abs(cmd) > 1e-9 ? 'thrust' : 'coast';
+    }
+  }
+
+  /** 时间加速：把 dt*timeScale 拆成固定子步，逐子步回调（用于 A7 记录） */
+  advance(dt, timeScale, input, onSubstep) {
+    const sim = dt * timeScale;
+    // 子步上限 600 个：低倍率保持 1/60 s 精度；高倍率放大子步，
+    // 否则 10 万倍会被固定子步数量截断成几百倍（时间倍率就"失效"了）。
+    // 子步最大 2.5 s，避免一步直接跨过地表。
+    const sub = Math.min(2.5, Math.max(1 / 60, sim / 600));
+    let remaining = sim;
+    const maxSteps = Math.ceil(sim / sub) + 1;
+    let n = 0;
+    while (remaining > 1e-9 && n < maxSteps) {
+      const stepDt = Math.min(sub, remaining);
+      const obs = this.step(stepDt, input);
+      remaining -= stepDt;
+      n++;
+      if (onSubstep) onSubstep(obs, this.time);
+    }
+  }
+
+  /** 当前 LOD（与渲染层同一函数）：返回 {maxLevel, count} */
+  updateLod(camPos, camForward) {
+    const r = selectChunks(camPos, camForward, {
+      maxLevel: this.cfg.planetLod?.maxLevel ?? 13,
+      threshold: this.cfg.planetLod?.threshold ?? 0.7,
+      maxChunks: this.cfg.planetLod?.maxChunks ?? 700,
+    });
+    this.lodLevel = r.maxLevel;
+    this.chunkCount = r.count;
+    return r;
+  }
+}
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+export { UP, gravityAt };

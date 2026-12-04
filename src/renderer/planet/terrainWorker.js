@@ -1,0 +1,92 @@
+// 地形区块生成 Worker：cube-sphere 区块 → 顶点/索引/法线/颜色（区块局部 f32，原点 f64 单独返回）
+import { terrainHeight, terrainNormal } from '../../shared/planet/terrain.js';
+import { faceDir } from '../../shared/planet/cubesphere.js';
+import { getProfile, paletteColor } from '../../shared/planet/profiles.js';
+
+self.onmessage = (e) => {
+  const { id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth' } = e.data;
+  const prof = getProfile(planet);
+  const R = prof.radius_m;
+  const n = 2 ** level;
+  const s0 = -1 + (2 * ix) / n;
+  const s1 = -1 + (2 * (ix + 1)) / n;
+  const t0 = -1 + (2 * iy) / n;
+  const t1 = -1 + (2 * (iy + 1)) / n;
+
+  // 区块原点：中心方向 * R（f64）
+  const cd = faceDir(face, (s0 + s1) / 2, (t0 + t1) / 2);
+  const origin = [cd[0] * R, cd[1] * R, cd[2] * R];
+  const sizeApprox = Math.abs(s1 - s0) * R;
+
+  const N = grid + 3; // 含 1 圈裙边
+  const positions = new Float32Array(N * N * 3);
+  const normals = new Float32Array(N * N * 3);
+  const uvs = new Float32Array(N * N * 2);
+  const uvGs = new Float32Array(N * N * 2);
+  const colors = new Float32Array(N * N * 3);
+  const heights = new Float32Array(N * N);
+
+  // 全球等距圆柱 UV 的 u 以区块中心为基准展开，避免块内跨越 ±180° 接缝时出现拉伸条纹
+  const centerU = Math.atan2(cd[2], cd[0]) / (2 * Math.PI) + 0.5;
+
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+  for (let j = 0; j < N; j++) {
+    const tv = clamp01((j - 1) / grid);
+    for (let i = 0; i < N; i++) {
+      const sv = clamp01((i - 1) / grid);
+      const s = s0 + (s1 - s0) * sv;
+      const t = t0 + (t1 - t0) * tv;
+      const d = faceDir(face, s, t);
+      let h = terrainHeight(d[0], d[1], d[2], prof, R);
+      const border = i === 0 || i === N - 1 || j === 0 || j === N - 1;
+      // 裙边固定深度（与区块尺寸无关）：大区块的裙边不能按比例放大
+      if (border) h -= Math.max(30, Math.min(sizeApprox * 0.02, 500));
+      // 基础覆盖层整体内缩，始终位于细节区块之下（只在缺口处露出来）
+      h -= baseDrop;
+      const r = R + h;
+      const idx = (j * N + i) * 3;
+      positions[idx] = d[0] * r - origin[0];
+      positions[idx + 1] = d[1] * r - origin[1];
+      positions[idx + 2] = d[2] * r - origin[2];
+      heights[j * N + i] = h;
+      // UV：面内全局 s/t 连续（相邻区块/相邻 LOD 无缝），按 tilesPerFace 平铺
+      uvs[(j * N + i) * 2] = ((s + 1) * 0.5) * uvTiles;
+      uvs[(j * N + i) * 2 + 1] = ((t + 1) * 0.5) * uvTiles;
+      // 全球贴图 UV（等距圆柱）：u 经度、v 纬度
+      let gu = Math.atan2(d[2], d[0]) / (2 * Math.PI) + 0.5;
+      if (gu - centerU > 0.5) gu -= 1;
+      else if (centerU - gu > 0.5) gu += 1;
+      uvGs[(j * N + i) * 2] = gu + uvOffsetU;
+      uvGs[(j * N + i) * 2 + 1] = Math.asin(Math.max(-1, Math.min(1, d[1]))) / Math.PI + 0.5;
+      // 解析法线：与区块绕序无关，保证相邻区块光照一致
+      const nn = terrainNormal(d[0], d[1], d[2], Math.max(1e-6, (s1 - s0) / grid), prof);
+      normals[idx] = nn[0]; normals[idx + 1] = nn[1]; normals[idx + 2] = nn[2];
+      // 颜色：高度分带（来自 profile 的调色板），作为贴图的色调乘子（沿用旧观感）
+      const slope = Math.min(1, sizeApprox / 12000);
+      const c = paletteColor(prof.palette, h);
+      colors[idx] = c[0] * (1 - slope * 0.1);
+      colors[idx + 1] = c[1] * (1 - slope * 0.1);
+      colors[idx + 2] = c[2] * (1 - slope * 0.1);
+    }
+  }
+
+  const quads = (N - 1) * (N - 1);
+  const indices = new Uint32Array(quads * 6);
+  let p = 0;
+  for (let j = 0; j < N - 1; j++) {
+    for (let i = 0; i < N - 1; i++) {
+      const a = j * N + i, b = a + 1, c = a + N, d = c + 1;
+      // 面基满足 r×u=n（外法向），故按 (a,b,c)/(b,d,c) 绕序即为外向
+      indices[p++] = a; indices[p++] = b; indices[p++] = c;
+      indices[p++] = b; indices[p++] = d; indices[p++] = c;
+    }
+  }
+
+  let minH = Infinity, maxH = -Infinity;
+  for (let i = 0; i < heights.length; i++) { minH = Math.min(minH, heights[i]); maxH = Math.max(maxH, heights[i]); }
+
+  self.postMessage({ id, key, positions, normals, uvs, uvGs, colors, indices, origin, minH, maxH }, [
+    positions.buffer, normals.buffer, uvs.buffer, uvGs.buffer, colors.buffer, indices.buffer,
+  ]);
+};

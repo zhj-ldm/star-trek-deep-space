@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>Enterprise-D Flight</title>
+<style>
+  :root {
+    --bg: #05070d;
+    --panel: rgba(10, 16, 28, 0.72);
+    --line: rgba(120, 170, 220, 0.18);
+    --fg: #cfe3f5;
+    --dim: #7c93aa;
+    --accent: #7fc4ff;
+    --warn: #ffb86b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  body { font: 12px/1.45 ui-sans-serif, -apple-system, "SF Pro Text", "PingFang SC", sans-serif; color: var(--fg); }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #hud {
+    position: fixed; top: 18px; left: 18px; width: 300px; padding: 12px 14px 11px; z-index: 2;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    pointer-events: auto; user-select: none;
+  }
+  #hud h1 { margin: 0 0 8px; font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin-bottom: 10px; padding-bottom: 9px; border-bottom: 1px solid var(--line); }
+  .keys b { font-weight: 600; color: var(--accent); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; }
+  .keys span { color: var(--dim); font-size: 11px; }
+  .rows { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  .rows .k { color: var(--dim); }
+  .rows .v { text-align: right; font-variant-numeric: tabular-nums; }
+  .rows .v.hi { color: var(--accent); }
+  #status { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 10.5px; white-space: pre-line; }
+
+  /* 曲速控制面板 */
+  .warp { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); }
+  .warp .wtitle { display: flex; justify-content: space-between; align-items: center;
+    font-size: 10.5px; letter-spacing: .12em; color: var(--dim); font-weight: 600; margin-bottom: 7px; }
+  .warp .wtitle .state { color: var(--dim); font-family: ui-monospace, Menlo, monospace; letter-spacing: 0; }
+  .warp .wtitle .state.on { color: var(--warn); }
+  .presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 6px; }
+  .presets button {
+    padding: 4px 0; font: 11px ui-monospace, Menlo, monospace; color: var(--fg);
+    background: rgba(120, 170, 220, 0.08); border: 1px solid var(--line); border-radius: 7px; cursor: pointer;
+  }
+  .presets button:hover { background: rgba(120, 170, 220, 0.18); }
+  .presets button.on { color: #06111d; background: var(--warn); border-color: var(--warn); font-weight: 700; }
+  .wrow { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
+  .wrow input {
+    width: 100%; padding: 4px 8px; font: 11px ui-monospace, Menlo, monospace; color: var(--fg);
+    background: rgba(120, 170, 220, 0.08); border: 1px solid var(--line); border-radius: 7px; outline: none;
+  }
+  .wrow input:focus { border-color: var(--accent); }
+  .wrow button {
+    padding: 4px 14px; font: 11px ui-monospace, Menlo, monospace; color: #06111d;
+    background: var(--accent); border: 1px solid var(--accent); border-radius: 7px; cursor: pointer; font-weight: 700;
+  }
+  .wrow button.on { background: var(--warn); border-color: var(--warn); }
+  .wread { margin-top: 6px; font: 10.5px ui-monospace, Menlo, monospace; color: var(--dim); }
+  .wread b { color: var(--accent); font-weight: 600; }
+  #banner { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); text-align: center; color: var(--dim); font-size: 13px; letter-spacing: .08em; }
+
+  /* 星图 */
+  #starmap-btn {
+    position: fixed; top: 18px; right: 18px; z-index: 3; padding: 7px 16px; cursor: pointer;
+    font: 11px ui-monospace, Menlo, monospace; letter-spacing: .16em; color: var(--fg);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  }
+  #starmap-btn:hover { border-color: var(--accent); color: var(--accent); }
+  #starmap {
+    position: fixed; top: 58px; right: 18px; width: 520px; z-index: 3; padding: 12px 14px 12px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  }
+  #starmap.hidden { display: none; }
+  #starmap.big {
+    width: min(92vw, 1280px); top: 50%; left: 50%; right: auto;
+    transform: translate(-50%, -50%);
+  }
+  #starmap-canvas { display: block; width: 100%; height: auto; border-radius: 9px;
+    background: radial-gradient(circle at 50% 50%, #0a1020 0%, #04070f 75%);
+    cursor: grab; touch-action: none; }
+  #starmap-canvas.dragging { cursor: grabbing; }
+  .sm-head { display: flex; justify-content: space-between; align-items: center;
+    font: 10.5px ui-monospace, Menlo, monospace; letter-spacing: .18em; color: var(--dim); margin-bottom: 9px; }
+  .sm-head .sm-tools { display: flex; gap: 6px; }
+  .sm-head button { background: none; border: none; color: var(--dim); font-size: 15px; cursor: pointer; padding: 0 2px; }
+  .sm-head button:hover { color: var(--fg); }
+  .sm-search { margin-bottom: 8px; }
+  .sm-search input {
+    width: 100%; box-sizing: border-box; padding: 6px 9px; outline: none;
+    background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--fg); font: 11px ui-monospace, Menlo, monospace;
+  }
+  .sm-search input:focus { border-color: var(--accent); }
+  .sm-results {
+    position: absolute; left: 14px; right: 14px; top: 78px; z-index: 6; max-height: 220px; overflow: auto;
+    background: #0a1526; border: 1px solid var(--line); border-radius: 9px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+  }
+  .sm-results.hidden { display: none; }
+  .sm-results div { padding: 7px 10px; cursor: pointer; color: var(--fg);
+    font: 11px ui-monospace, Menlo, monospace; border-bottom: 1px solid rgba(90, 150, 210, 0.12); }
+  .sm-results div:last-child { border-bottom: none; }
+  .sm-results div:hover { background: rgba(90, 160, 230, 0.18); color: var(--accent); }
+  #starmap-status { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--dim); font: 10.5px ui-monospace, Menlo, monospace; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "app://bundle/node_modules/three/build/three.webgpu.js",
+    "three/webgpu": "app://bundle/node_modules/three/build/three.webgpu.js",
+    "three/addons/": "app://bundle/node_modules/three/examples/jsm/",
+    "three/tsl": "app://bundle/node_modules/three/build/three.tsl.js"
+  }
+}
+</script>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div id="hud">
+    <h1>Enterprise NCC-1701-D · Flight</h1>
+    <div class="rows">
+      <div class="k">档位</div><div class="v hi" id="hud-throttle">0</div>
+      <div class="k">速度</div><div class="v" id="hud-speed">0 m/s</div>
+      <div class="k">对地垂直</div><div class="v" id="hud-vspeed">0.0 m/s</div>
+      <div class="k">高度</div><div class="v" id="hud-alt">0 m</div>
+      <div class="k">重力</div><div class="v" id="hud-g">9.81 m/s²</div>
+      <div class="k">推力</div><div class="v" id="hud-thrust">0 m/s²</div>
+      <div class="k">俯仰</div><div class="v" id="hud-pitch">0.0°</div>
+      <div class="k">横滚</div><div class="v" id="hud-roll">0.0°</div>
+      <div class="k">曲速</div><div class="v hi" id="hud-warp">关闭</div>
+      <div class="k">时间</div><div class="v" id="hud-time">1×</div>
+    </div>
+    <div class="warp">
+      <div class="wtitle"><span>WARP 曲速</span><span class="state" id="warp-state">STANDBY</span></div>
+      <div class="presets" id="warp-presets"></div>
+      <div class="wrow">
+        <input id="warp-input" type="number" step="0.001" min="0.1" max="9.9999" value="1" />
+        <button id="warp-engage">曲速</button>
+      </div>
+      <div class="wread" id="warp-readout">曲速 1 · <b>12 742 km/s</b>（1 秒 1 个地球直径）</div>
+    </div>
+    <div id="status">加载模型…</div>
+  </div>
+  <div id="banner">LOADING ENTERPRISE-D…</div>
+
+  <!-- 右上角星图 -->
+  <button id="starmap-btn">星图</button>
+  <div id="starmap" class="hidden">
+    <div class="sm-head">
+      <span>STELLAR MAP · 星图</span>
+      <span class="sm-tools">
+        <button id="starmap-size" title="放大 / 还原">⛶</button>
+        <button id="starmap-close">×</button>
+      </span>
+    </div>
+    <div class="sm-search">
+      <input id="starmap-search" type="text" placeholder="搜索天体名称（如 火星 / Mars）" autocomplete="off" />
+    </div>
+    <div id="starmap-results" class="sm-results hidden"></div>
+    <canvas id="starmap-canvas" width="840" height="640"></canvas>
+    <div id="starmap-status">未选择目标</div>
+  </div>
+  <script type="module" src="app://bundle/src/renderer/main.js"></script>
+</body>
+</html>

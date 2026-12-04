@@ -1,0 +1,218 @@
+// 行星配置表：新增一颗星球 = 在 PROFILES 里加一段（可选贴图），渲染/物理代码不用改。
+// 取数口径：半径、重力、引力常数用真实值；大气是视觉可调参数。
+//
+// palette：从低到高排列，命中规则为 h < entry.h → 使用该颜色（最后一个必须覆盖全部）。
+// terrain：高度场振幅（米）。craterAmp > 0 时叠加碗状撞击坑。
+// atmo.top_m = 0 表示无大气（天空纯黑、不做空气透视）。
+import { SOLAR_BODIES, SOLAR_BY_KEY } from '../solar/solarBodies.js';
+
+export const PROFILES = {
+  earth: {
+    name: '地球 Earth',
+    radius_m: 6371e3,
+    gravity_surface: 9.81,
+    mu: 3.986004418e14,
+    startAltitude_m: 0,
+    atmo: {
+      top_m: 150e3,
+      hR_m: 8e3,
+      hM_m: 1.2e3,
+      betaR: [5.8e-6, 13.5e-6, 33.1e-6],
+      betaM: 14e-6,
+      mieG: 0.76,
+      sunIntensity: 22.0,
+      steps: 12,
+    },
+    sunDir: [0.62, 0.32, 0.72],
+    orbitPos_m: [0, 0, 0],
+    // 明确太阳方向 + 低环境光 → 昼夜分界（terminator）清晰，夜侧接近全黑
+    lighting: { sun: 3.6, hemi: 0.16, ambient: 0.10, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
+    // 云层（程序化云图 + 球壳；受同一太阳光，昼夜与地表一致）
+    // 云层：NASA 卫星云图（SSC 8K，CC BY 4.0），白=云、黑=晴
+    clouds: {
+      altitude_m: 11000,
+      texture: 'app://bundle/assets/textures/earth_clouds_8k.jpg',
+      opacity: 0.95,
+      alphaMin: 0.05,
+      alphaMax: 0.55,
+      speed_rad_s: 0.0008,
+    },
+    terrain: {
+      // 地球保持原始地形公式（不改贴图/云层观感）
+      continentAmp: 1600, ridgeBias: 0.28, mountainAmp: 7200,
+      detailAmp: 90, seed: 0, craterAmp: 0,
+    },
+    palette: [
+      { h: -200, rgb: [0.42, 0.60, 0.92] },   // 深水
+      { h: 20, rgb: [0.88, 0.86, 0.70] },     // 浅滩 / 平台
+      { h: 900, rgb: [0.80, 0.90, 0.62] },    // 低地
+      { h: 2600, rgb: [0.92, 0.86, 0.74] },   // 岩石
+      { h: 1e9, rgb: [1.0, 1.0, 1.0] },       // 雪线以上
+    ],
+    textures: {
+      global: 'app://bundle/assets/textures/earth_day_8k.jpg',
+      detail: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
+      normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
+      tilesPerFace: 2500,
+      globalUOffset: 0,            // 全球贴图不做经度偏移（保证大陆落在真实经纬度上）
+      detailContrast: 0.45,
+      detailBase: 0.78,
+      tintWeight: 0.12,
+      normalScale: 0.6,
+    },
+  },
+
+  moon: {
+    name: '月球 Moon',
+    radius_m: 1737.4e3,
+    gravity_surface: 1.62,
+    mu: 4.9048695e12,
+    startAltitude_m: 0,
+    // 无大气：不生成天穹、不做空气透视、天空直接是星空
+    atmo: {
+      top_m: 0,
+      hR_m: 8e3,
+      hM_m: 1.2e3,
+      betaR: [0, 0, 0],
+      betaM: 0,
+      mieG: 0.76,
+      sunIntensity: 22.0,
+      steps: 12,
+    },
+    // 没有大气就没有天空补光：太阳要给得足，环境光给一点点
+    lighting: { sun: 4.0, hemi: 0.28, ambient: 0.30, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x2a2a2a },
+    // 太阳更靠近着陆点天顶：无大气的月面没有天空补光，光斜了会一片死黑
+    sunDir: [0.88, 0.42, 0.22],
+    // 世界坐标位置（地月平均距离 384 400 km）
+    orbitPos_m: [3.19e8, 0.88e8, 1.96e8],
+    terrain: {
+      // 月球沿用原始公式（避免与地球云层/贴图观感一起变化）
+      continentAmp: 350,
+      ridgeBias: 0.34,
+      mountainAmp: 900,
+      detailAmp: 28,
+      seed: 17,
+      craterAmp: 160,
+    },
+    palette: [
+      { h: -200, rgb: [0.44, 0.44, 0.46] },   // 月海（较暗的玄武岩）
+      { h: 150, rgb: [0.52, 0.52, 0.53] },
+      { h: 700, rgb: [0.58, 0.578, 0.565] },
+      { h: 1600, rgb: [0.66, 0.655, 0.64] },
+      { h: 1e9, rgb: [0.76, 0.755, 0.74] },
+    ],
+    // 月面：8K 实拍反照率（SSC 等距圆柱）+ 程序化撞击坑细节 + 岩石法线
+    textures: {
+      global: 'app://bundle/assets/textures/moon_day_8k.jpg',
+      detail: null,
+      normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
+      procedural: 'craters',
+      tilesPerFace: 700,
+      detailContrast: 0.4,
+      detailBase: 0.8,
+      tintWeight: 0.85,
+      normalScale: 1.15,
+    },
+  },
+};
+
+// ---------------- 太阳系其余天体：由真实数据表生成 profile（物理 / 导航 / 星图共用）
+const GAS_KEYS = new Set(['jupiter', 'saturn', 'uranus', 'neptune']);
+
+/** 由贴图主色生成明暗分带调色板（顶点色 = 高度分带，与贴图相乘） */
+function paletteFromColor(rgb) {
+  const c = (rgb ?? [0.6, 0.6, 0.6]).map((v) => Math.max(0, Math.min(1, v)));
+  const mul = (k) => c.map((v) => Math.min(1, v * k));
+  return [
+    { h: -300, rgb: mul(0.72) },
+    { h: 250, rgb: mul(0.88) },
+    { h: 1200, rgb: c },
+    { h: 3200, rgb: mul(1.10) },
+    { h: 1e9, rgb: mul(1.18) },
+  ];
+}
+
+function makeBodyProfile(b) {
+  const isGas = GAS_KEYS.has(b.key);
+  const isIcy = b.type === 'dwarf' && b.radius_m < 1.5e6;
+  const airlessRocky = b.key === 'mercury' || b.key === 'ceres'
+    || b.key === 'haumea' || b.key === 'makemake' || b.key === 'eris';
+  const terrain = isGas
+    ? { continentAmp: 0, ridgeBias: 0.30, mountainAmp: 0, detailAmp: 0, seed: 0, craterAmp: 0 }
+    : isIcy
+      ? { continentAmp: 420, ridgeBias: 0.30, mountainAmp: 1200, detailAmp: 18, seed: 31, craterAmp: 160 }
+      : { continentAmp: 1800, ridgeBias: 0.30, mountainAmp: 5200, detailAmp: 40, seed: 7, craterAmp: 140 };
+  return {
+    name: b.name,
+    radius_m: b.radius_m,
+    gravity_surface: b.gravity_surface,
+    mu: b.gravity_surface * b.radius_m * b.radius_m,
+    startAltitude_m: 0,
+    // 太空尺度球体：大气只做占位（top=0 → 无天穹），地形走 cube-sphere LOD
+    atmo: {
+      top_m: 0, hR_m: 8e3, hM_m: 1.2e3,
+      betaR: [0, 0, 0], betaM: 0, mieG: 0.76, sunIntensity: 22.0, steps: 12,
+    },
+    lighting: { sun: 3.6, hemi: 0.16, ambient: 0.10, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
+    sunDir: [0.62, 0.32, 0.72],
+    orbitPos_m: b.orbitPos_m,
+    terrain,
+    palette: paletteFromColor(b.mapColor),
+    // 贴图：全球图（与 SolarView 共享）+ 4K 细节/法线（与地球共享，全局只加载一次）
+    textures: b.texture ? {
+      global: b.texture,
+      detail: isGas ? null : 'app://bundle/assets/textures/terrain_diff_4k.jpg',
+      normal: isGas ? null : 'app://bundle/assets/textures/terrain_nor_4k.jpg',
+      procedural: airlessRocky ? 'craters' : null,
+      tilesPerFace: 900,
+      globalUOffset: 0,
+      detailContrast: 0.52,
+      detailBase: 0.76,
+      tintWeight: isGas ? 0 : 0.35,
+      normalScale: 0.75,
+    } : undefined,
+    // 远景天体按需初始化：基础覆盖层 1 级（24 块，缺口有球体兜底）→ 省内存
+    lod: { baseLevel: 1, baseGrid: 64, maxLevel: 12, maxChunks: 480, cacheMax: 700 },
+    mapColor: b.mapColor,
+    solar: b,
+    detailed: false,
+  };
+}
+
+// 地球/月球：换成真实日心位置，并挂上太阳系元数据（渲染仍是精细地形）
+for (const key of ['earth', 'moon']) {
+  const b = SOLAR_BY_KEY[key];
+  if (!b) continue;
+  PROFILES[key].orbitPos_m = b.orbitPos_m.slice();
+  PROFILES[key].mapColor = b.mapColor;
+  PROFILES[key].solar = b;
+  PROFILES[key].detailed = true;
+}
+for (const b of SOLAR_BODIES) {
+  if (PROFILES[b.key]) continue;
+  PROFILES[b.key] = makeBodyProfile(b);
+}
+
+export function getProfile(name) {
+  return PROFILES[name] || PROFILES.earth;
+}/** 渲染层读 ?planet=xxx；Node 侧读 PLANET=moon 环境变量；默认地球 */
+export function resolveProfileName() {
+  try {
+    if (typeof location !== 'undefined' && location?.search) {
+      const p = new URLSearchParams(location.search).get('planet');
+      if (p) return p;
+    }
+  } catch { /* 忽略 */ }
+  try {
+    if (typeof process !== 'undefined' && process?.env?.PLANET) return process.env.PLANET;
+  } catch { /* 忽略 */ }
+  return 'earth';
+}
+
+/** 按高度取调色带颜色 */
+export function paletteColor(palette, h) {
+  for (const entry of palette) {
+    if (h < entry.h) return entry.rgb;
+  }
+  return palette[palette.length - 1].rgb;
+}
