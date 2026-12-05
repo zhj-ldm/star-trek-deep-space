@@ -17,10 +17,11 @@ const PI2 = 6.2831853;
 const hash1 = Fn(([n]) => fract(sin(n).mul(43758.5453)));
 
 /** 放射星芒：中心亮核 + 一圈向外散的光刺，全部程序化、逐帧抖动 */
-function rayMaterial() {
+function rayMaterial(tint) {
   const uTime = uniform(0);
   const uSeed = uniform(0);
   const uIntensity = uniform(1);
+  const uTint = uniform(tint.clone());
 
   const material = new NodeMaterial();
   material.colorNode = Fn(() => {
@@ -55,14 +56,14 @@ function rayMaterial() {
     const a = core.mul(0.62).add(glow).add(petals.mul(1.05));
     // 整体红，只有最中心偏一点橙白
     const white = clamp(core.mul(0.55).add(petals.mul(0.06)), 0, 1);
-    const col = mix(vec3(1.0, 0.10, 0.03), vec3(1.0, 0.48, 0.30), white);
+    const col = mix(vec3(1.0, 0.10, 0.03), vec3(1.0, 0.48, 0.30), white).mul(uTint);
     return vec4(col.mul(a).mul(uIntensity), 1);
   })();
   material.transparent = true;
   material.blending = AdditiveBlending;
   material.depthWrite = false;
   material.depthTest = false;
-  return { material, u: { uTime, uSeed, uIntensity } };
+  return { material, u: { uTime, uSeed, uIntensity, uTint } };
 }
 
 /** 爆炸冲击波壳：菲涅尔边缘发光 */
@@ -84,7 +85,7 @@ export class PhotonTorpedo extends Group {
    * @param {number} o.bend   路径横向偏移比例（0 = 纯直线）
    * @param {number} o.size   整体尺寸倍数
    */
-  constructor({ speed = 6.5, bend = 0.06, size = 1 } = {}) {
+  constructor({ speed = 6.5, bend = 0.06, size = 1, color = '#ff5a3c' } = {}) {
     super();
     this.speed = speed;
     this.bend = bend;
@@ -103,6 +104,19 @@ export class PhotonTorpedo extends Group {
     this.startTime = 0;
     this.burstAt = -1;
 
+    // 颜色：默认红色；相对默认色做比值传给星芒着色器
+    const base = new Color('#ff5a3c');
+    const tintCol = new Color(color);
+    const tint = new Color(
+      tintCol.r / Math.max(1e-4, base.r),
+      tintCol.g / Math.max(1e-4, base.g),
+      tintCol.b / Math.max(1e-4, base.b),
+    );
+    this.tint = tint;
+    const rgb = [
+      Math.round(tintCol.r * 255), Math.round(tintCol.g * 255), Math.round(tintCol.b * 255),
+    ].join(',');
+
     // ---- 弹体（挂在 head 上，head 随位置移动）----
     this.head = new Group();
     this.add(this.head);
@@ -110,15 +124,15 @@ export class PhotonTorpedo extends Group {
     // 白热核心
     this.core = new Mesh(
       new SphereGeometry(0.055 * size, 16, 12),
-      new MeshBasicMaterial({ color: new Color(3.2, 1.55, 1.05) }),
+      new MeshBasicMaterial({ color: new Color(3.2, 1.55, 1.05).multiply(tint) }),
     );
     this.head.add(this.core);
 
-    // 红色外壳（半透明，制造"里面有余量在烧"的体积感）
+    // 外壳（半透明，制造"里面有余量在烧"的体积感）
     this.shell = new Mesh(
       new SphereGeometry(0.115 * size, 18, 14),
       new MeshBasicMaterial({
-        color: new Color(2.6, 0.28, 0.12),
+        color: new Color(2.6, 0.28, 0.12).multiply(tint),
         transparent: true, opacity: 0.55,
         blending: AdditiveBlending, depthWrite: false,
       }),
@@ -126,7 +140,7 @@ export class PhotonTorpedo extends Group {
     this.head.add(this.shell);
 
     // 放射星芒（billboard，始终面向相机）
-    const ray = rayMaterial();
+    const ray = rayMaterial(tint);
     this.rayMat = ray.material;
     this.rayU = ray.u;
     this.rays = new Mesh(new PlaneGeometry(2, 2), this.rayMat);
@@ -134,15 +148,15 @@ export class PhotonTorpedo extends Group {
     this.rays.frustumCulled = false;
     this.head.add(this.rays);
 
-    // 外层柔和光晕
+    // 外层柔和光晕（用配置颜色重新生成渐变，换色才自然）
     this.glow = new Sprite(new SpriteMaterial({
       map: radialTexture([
-        [0.0, 'rgba(255,220,200,0.95)'],
-        [0.25, 'rgba(255,90,60,0.55)'],
-        [0.55, 'rgba(230,20,18,0.20)'],
-        [1.0, 'rgba(150,0,0,0)'],
+        [0.0, 'rgba(255,240,225,0.95)'],
+        [0.25, `rgba(${rgb},0.55)`],
+        [0.55, `rgba(${rgb},0.20)`],
+        [1.0, `rgba(${rgb},0)`],
       ]),
-      color: new Color(1.7, 0.22, 0.12),
+      color: new Color(1.7, 1.7, 1.7),
       blending: AdditiveBlending,
       transparent: true, depthWrite: false, depthTest: false,
     }));
@@ -310,11 +324,11 @@ export class PhotonTorpedo extends Group {
 
 /** 鱼雷池（同时多枚在飞） */
 export class TorpedoPool extends Group {
-  constructor(count = 10, size = 1) {
+  constructor(count = 10, size = 1, color = '#ff5a3c') {
     super();
     this.units = [];
     for (let i = 0; i < count; i++) {
-      const u = new PhotonTorpedo({ size });
+      const u = new PhotonTorpedo({ size, color });
       this.add(u);
       this.units.push(u);
     }

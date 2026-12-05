@@ -13,6 +13,7 @@ export class ShipAudio {
     this._urlCache = new Map();  // url -> AudioBuffer
     this.phaserSrc = null;
     this.torpedoSrc = null;
+    this.pulseSrc = null;
     this.ready = false;
     this._warned = new Set();
   }
@@ -135,10 +136,10 @@ export class ShipAudio {
     return buf;
   }
 
-  /** 按飞船配置预载三处武器音效；失败/为空时静默回退，但只提示一次 */
+  /** 按飞船配置预载武器音效；失败/为空时静默回退，但只提示一次 */
   async prepareCombat(def, resolveUrl) {
     if (!this.ctx) return;
-    const keys = ['phaser', 'torpedoLaunch', 'torpedoHit'];
+    const keys = ['phaser', 'torpedoLaunch', 'torpedoHit', 'pulse'];
     await Promise.all(keys.map(async (key) => {
       const url = resolveUrl(def, key, (msg) => this._warnOnce(key, msg));
       try {
@@ -185,6 +186,42 @@ export class ShipAudio {
       gain.gain.setValueAtTime(gain.gain.value, t0);
       gain.gain.linearRampToValueAtTime(0, t0 + 0.02);
       src.stop(t0 + 0.03);
+    } catch { /* 已停止 */ }
+  }
+
+  /** 脉冲炮一轮时长 = 音效长度；没有音效返回 0（由调用方用配置兜底） */
+  pulseDuration() {
+    return this.combat.get('pulse')?.duration ?? 0;
+  }
+
+  /** 开始脉冲炮音效（整轮播放，返回音效时长；无音效返回 0） */
+  startPulse() {
+    const buf = this.combat.get('pulse');
+    if (!this.ctx || !buf) return 0;
+    this.resume();
+    this.stopPulse();
+    const t0 = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(0.55, t0 + 0.02);
+    src.connect(g).connect(this.master);
+    src.start(t0);
+    this.pulseSrc = { src, gain: g };
+    return buf.duration;
+  }
+
+  stopPulse() {
+    if (!this.ctx || !this.pulseSrc) return;
+    const { src, gain } = this.pulseSrc;
+    this.pulseSrc = null;
+    const t0 = this.ctx.currentTime;
+    try {
+      gain.gain.cancelScheduledValues(t0);
+      gain.gain.setValueAtTime(gain.gain.value, t0);
+      gain.gain.linearRampToValueAtTime(0, t0 + 0.08);
+      src.stop(t0 + 0.1);
     } catch { /* 已停止 */ }
   }
 

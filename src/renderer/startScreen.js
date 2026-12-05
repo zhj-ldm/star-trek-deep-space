@@ -1,7 +1,6 @@
 // 开始界面：读取 ships/ 目录中的飞船，选择一艘进入游戏
 import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
 
-const ROLE_LABEL = { player: '旗舰', friendly: '友舰', enemy: '敌舰' };
 const FACTION_LABEL = { federation: '星际联邦', klingon: '克林贡帝国', romulan: '罗穆兰星际帝国' };
 
 /** 读取飞船列表：Electron 下走 IPC（能扫描目录），浏览器下走 manifest */
@@ -51,7 +50,7 @@ function cardHtml(def) {
     <div class="ss-meta">
       <span>${def.class}</span>
       <span>${FACTION_LABEL[def.faction] ?? def.faction}</span>
-      <span class="ss-role ${def.role}">${ROLE_LABEL[def.role] ?? def.role}</span>
+      <span class="ss-role">可驾驶</span>
     </div>
     <div class="ss-markers">${markers.map((m) => `<i>${m}</i>`).join('')}</div>
     <div class="ss-id">ships/${def.classId} · ${def.id}</div>
@@ -63,8 +62,7 @@ function cardHtml(def) {
  * auto：测试/命令行跳过的自动选择（传 id 或 true）。
  */
 export function presentStartScreen(defs, { auto = null } = {}) {
-  // 只有 player 舰可驾驶；同级的友舰/敌舰不进入可选列表
-  defs = defs.filter((d) => d.role === 'player');
+  // 不再按“角色”筛选：每一艘飞船都可以驾驶，也不再限定为友军/敌军
   return new Promise((resolve) => {
     const root = document.getElementById('start-screen');
     const list = document.getElementById('ss-list');
@@ -89,7 +87,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       return;
     }
 
-    let selected = defs.find((d) => d.role === 'player' && d.playable) ?? defs[0] ?? null;
+    let selected = defs.find((d) => d.playable) ?? defs[0] ?? null;
     let cards = [];
 
     const syncButtons = () => {
@@ -143,7 +141,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
 
     async function refresh() {
       if (!root || root.style.display === 'none') return;
-      defs = (await loadShipCatalog()).filter((d) => d.role === 'player');
+      defs = await loadShipCatalog();
       if (!defs.some((d) => d.id === selected?.id)) selected = defs[0] ?? null;
       render();
     }

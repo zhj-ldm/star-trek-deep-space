@@ -114,7 +114,8 @@ function writeManifest(instances) {
     seen.add(id);
     const classId = String(s.classId ?? id);
     if (!SAFE_ID.test(classId)) continue;
-    out.push({ ...s, id, classId });
+    const { _dup, ...rest } = s;   // 忽略历史巡检标记
+    out.push({ ...rest, id, classId });
   }
   fs.writeFileSync(MANIFEST, JSON.stringify({ schemaVersion: 1, ships: out }, null, 2));
 }
@@ -1073,6 +1074,34 @@ async function runCombatTest(win, logs) {
     await sleep(420);
     await shot('combat_torpedo_hit');
     console.log('COMBAT_STATE ' + JSON.stringify(await state()));
+
+    // ---- 脉冲炮：N 一轮点射（成对平行、提前量、能量、冷却） ----
+    const pulseFire = await js(`(() => {
+      const c = window.__combat;
+      c.pulseState = 'idle';
+      c.pulseCd = 0;
+      c.pulseEnergy = c.def.pulse.energyMax;
+      const ok = c.firePulse();
+      return { ok, bolts: c.pulseBolts.flying.length };
+    })()`);
+    await sleep(140);
+    const pulseEarly = await js('window.__combat.pulseBolts.flying.length');
+    await shot('combat_pulse_launch');
+    await sleep(900);
+    await shot('combat_pulse');
+    const pulseMid = await js(`(() => {
+      const c = window.__combat;
+      return { state: c.pulseState, energy: +c.pulseEnergy.toFixed(1), cd: +c.pulseCd.toFixed(2) };
+    })()`);
+    await sleep(2400);
+    const pulseCd = await js(`(() => {
+      const c = window.__combat;
+      return { state: c.pulseState, cd: +c.pulseCd.toFixed(2), energy: +c.pulseEnergy.toFixed(1) };
+    })()`);
+    const pulseRetry = await js('window.__combat.firePulse()');
+    console.log('COMBAT_PULSE ' + JSON.stringify({
+      fire: pulseFire, boltsEarly: pulseEarly, mid: pulseMid, cd: pulseCd, fireDuringCd: pulseRetry,
+    }));
     fs.writeFileSync(path.join(outDir(), 'combat_log.txt'), logs.join('\n'));
     console.log('COMBATTEST_OK');
   } catch (err) {
@@ -2212,6 +2241,38 @@ app.whenReady().then(async () => {
 
         nav('ship'); await sleep(120);
         out.backToShip = { pagesOn: pagesOn(), sel: selVisible() };
+
+        // 新页面：脉冲炮发射口对 / 相位发射点
+        nav('pulseParams'); await sleep(150);
+        const pc0 = cnt('pulse-count');
+        document.getElementById('pulse-add').click();
+        await sleep(150);
+        const pc1 = cnt('pulse-count');
+        const sp = document.getElementById('pulse-spacing');
+        sp.value = '2.5';
+        sp.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(120);
+        out.pulse = {
+          pagesOn: pagesOn(), added: pc1 - pc0,
+          spacing: window.__shipEditor.def.pulse.spacing_m,
+          selectedTitle: propTitle(), sel: selVisible(),
+        };
+
+        nav('ring'); await sleep(150);
+        const em0 = cnt('emitter-count-label');
+        const pm = document.getElementById('phaser-mode');
+        pm.value = 'points';
+        pm.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(100);
+        document.getElementById('emitter-count').value = '3';
+        document.getElementById('emitter-gen').click();
+        await sleep(150);
+        out.emitter = {
+          added: cnt('emitter-count-label') - em0,
+          mode: window.__shipEditor.def.phaser.emitter_mode,
+          toolsShown: !document.getElementById('emitter-tools').classList.contains('hidden'),
+          pagesOn: pagesOn(),
+        };
         return out;
       })()`);
       console.log('EDITOR_UI ' + JSON.stringify(ui));

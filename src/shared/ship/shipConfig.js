@@ -17,12 +17,14 @@ export const DEFAULT_AUDIO_URLS = {
   phaser: 'app://bundle/assets/audio/PhaserFire.mp3',
   torpedoLaunch: 'app://bundle/assets/audio/TorpedoLaunch.mp3',
   torpedoHit: 'app://bundle/assets/audio/TorpedoHit.mp3',
+  pulse: 'app://bundle/assets/audio/PulseCannon.wav',
 };
 
 export const DEFAULT_AUDIO_VOLUMES = {
   phaser: 0.4,
   torpedoLaunch: 2.4,
   torpedoHit: 0.5,
+  pulse: 0.55,
 };
 
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -113,13 +115,20 @@ export function normalizeShipDef(raw = {}) {
       })),
     },
     phaser: {
+      // 发射方式：ring = 圆环阵列（旧）；points = 自由发射点/阵列（emitters 列表）
+      emitter_mode: phaser.emitter_mode === 'points' ? 'points' : 'ring',
+      // 发射点（本地坐标）：有些船是向外发射阵列，有些只是几个点
+      emitters: (Array.isArray(phaser.emitters) ? phaser.emitters : [])
+        .map((p) => vec3(p, [0, 0, 0])),
+      // 武器颜色（光束 / 汇聚球），默认黄色
+      color: String(phaser.color ?? phaser.ring?.color ?? '#ffd66b'),
       // 发射阵列：一个完整的环面网格，躺在自己的本地 XY 平面，法线是本地 Z 轴
       ring: {
         center: vec3(phaser.ring?.center, [0, 0, 0]),
         rotation_deg: vec3(phaser.ring?.rotation_deg, [-90, 0, 0]),
         radius_m: ringRadii(phaser.ring?.radius_m),
         tube_m: Math.max(0.2, num(phaser.ring?.tube_m, 2.4)),
-        color: String(phaser.ring?.color ?? '#ffd66b'),
+        color: String(phaser.ring?.color ?? phaser.color ?? '#ffd66b'),
       },
       reload_s: Math.max(0.05, num(phaser.reload_s, 2.0)),
     },
@@ -128,6 +137,7 @@ export function normalizeShipDef(raw = {}) {
         position: vec3(l?.position, [0, 0, 100]),
         direction: vec3(l?.direction, [0, 0, 1]),
       })),
+      color: String(torpedo.color ?? '#ff5a3c'),
       reload_s: Math.max(0.1, num(torpedo.reload_s, 8.0)),
       magazine: Math.max(1, Math.round(num(torpedo.magazine, 5))),
       burstInterval_s: Math.max(0.05, num(torpedo.burstInterval_s, 1.0)),
@@ -139,10 +149,30 @@ export function normalizeShipDef(raw = {}) {
       radius: vec3(shield.radius, [255, 105, 348]).map((v) => Math.max(1, v)),
       color: String(shield.color ?? '#4d8dff'),
     },
+    // 脉冲炮（N）：一轮点射，每 interval_s 发射一对并排平行光弹；
+    // 一轮持续时间 = 音效长度（无音效用 duration_s 兜底），结束后整轮冷却。
+    pulse: {
+      pairs: (Array.isArray(def.pulse?.pairs) ? def.pulse.pairs : []).map((p) => ({
+        position: vec3(p?.position, [0, 0, 0]),
+      })),
+      spacing_m: Math.max(0.02, num(def.pulse?.spacing_m, 0.8)),
+      color: String(def.pulse?.color ?? '#ffd66b'),
+      size_m: Math.max(0.1, num(def.pulse?.size_m, 3)),
+      speed_mps: Math.max(10, num(def.pulse?.speed_mps, 1500)),
+      damage: Math.max(0, num(def.pulse?.damage, 0.05)),
+      interval_s: Math.max(0.05, num(def.pulse?.interval_s, 0.2)),
+      cooldown_s: Math.max(0, num(def.pulse?.cooldown_s, 4)),
+      hitRadius_m: Math.max(1, num(def.pulse?.hitRadius_m, 60)),
+      energyPerShot: Math.max(0.1, num(def.pulse?.energyPerShot, 1)),
+      energyMax: Math.max(10, num(def.pulse?.energyMax, 100)),
+      energyRegen: Math.max(0, num(def.pulse?.energyRegen, 5)),
+      duration_s: Math.max(0.2, num(def.pulse?.duration_s, 1.28)),
+    },
     audio: {
       phaser: String(def.audio?.phaser ?? ''),
       torpedoLaunch: String(def.audio?.torpedoLaunch ?? ''),
       torpedoHit: String(def.audio?.torpedoHit ?? ''),
+      pulse: String(def.audio?.pulse ?? ''),
     },
     colliders: Array.isArray(def.colliders) ? def.colliders : [],
   };
@@ -182,6 +212,11 @@ export function mergeShipInstance(classDef = {}, instance = {}) {
       ...classDef.audio,
       ...(instance.audio ?? {}),
       ...(o.audio ?? {}),
+    },
+    pulse: {
+      ...classDef.pulse,
+      ...(instance.pulse ?? {}),
+      ...(o.pulse ?? {}),
     },
   };
   return normalizeShipDef(merged);

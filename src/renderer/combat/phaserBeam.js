@@ -48,6 +48,8 @@ const fbm = Fn(([p]) => {
   return s;
 });
 
+const DEFAULT_TINT = new Color('#ffd66b');
+
 /** 一层光柱的材质（顶点扰动 + 噪声条带），返回材质与可写 uniform */
 function beamMaterial(cfg) {
   const uTime = uniform(0);
@@ -61,6 +63,8 @@ function beamMaterial(cfg) {
   const uBandMix = uniform(cfg.bandMix);
   const uColorA = uniform(new Color(cfg.a));
   const uColorB = uniform(new Color(cfg.b));
+  // 舰船配置里的武器颜色：相对默认黄色做比值，默认时保持不变
+  const uTint = uniform(new Color(1, 1, 1));
 
   const material = new NodeMaterial();
   // 沿轴向的高频扰动：让柱体轮廓像流动的火焰，而不是一根塑料管
@@ -97,12 +101,12 @@ function beamMaterial(cfg) {
     .mul(float(0.75).add(n.mul(0.95)))
     .mul(float(1).add(uFlicker.mul(0.25)));
 
-  material.colorNode = vec4(col.mul(a).mul(uIntensity), 1);
+  material.colorNode = vec4(col.mul(uTint).mul(a).mul(uIntensity), 1);
   material.transparent = true;
   material.blending = AdditiveBlending;
   material.depthWrite = false;
 
-  return { material, u: { uTime, uIntensity, uHead, uFlicker, uWobble } };
+  return { material, u: { uTime, uIntensity, uHead, uFlicker, uWobble, uTint } };
 }
 
 // 每层半径 = width * k；强度刻意压低，靠 bloom 出光，而不是自己糊成一片白
@@ -180,6 +184,19 @@ export class PhaserBeam extends Group {
     this.add(this.sparks);
 
     this.visible = false;
+    this._tint = new Color(1, 1, 1);
+  }
+
+  /** 舰船配置的光束颜色（默认黄色不加偏移） */
+  setColor(hex) {
+    const c = new Color(hex || '#ffd66b');
+    this._tint.setRGB(
+      c.r / Math.max(1e-4, DEFAULT_TINT.r),
+      c.g / Math.max(1e-4, DEFAULT_TINT.g),
+      c.b / Math.max(1e-4, DEFAULT_TINT.b),
+    );
+    for (const l of this._layers) l.u.uTint.value.copy(this._tint);
+    for (const f of this._filaments) f.u.uTint.value.copy(this._tint);
   }
 
   /** 发射。from / to 为场景坐标。 */

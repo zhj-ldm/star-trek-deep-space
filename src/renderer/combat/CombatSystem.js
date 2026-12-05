@@ -3,6 +3,7 @@ import { Vector3, Quaternion, Matrix4 } from 'three';
 import { PhaserBeam } from './phaserBeam.js';
 import { TorpedoPool } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
+import { PulseBolts } from './pulseBolts.js';
 import {
   createPhaserRing, targetAngleOnRing, ringRadiusAt, halfSpreadAngle, slideAngle,
 } from './phaserRing.js';
@@ -69,15 +70,27 @@ export class CombatSystem {
     this.halfSpread = halfSpreadAngle(this.hullWidth_m, Math.max(...ring.radii));
 
     this.beam = new PhaserBeam({ width: 8, duration: 1.15 });
+    this.beam.setColor(this.def.phaser.color);
     this.fx.scene.add(this.beam);
-    this.torpedoes = new TorpedoPool(10, Math.max(20, this.def.length_m / 6));
+    this.torpedoes = new TorpedoPool(10, Math.max(20, this.def.length_m / 6), this.def.torpedo.color);
     this.fx.scene.add(this.torpedoes);
     // 两颗汇聚球：直径 = 舰长 × 1.5%
     this.balls = new PhaserBalls({
       diameter: this.def.length_m * 0.015,
-      color: this.def.phaser.ring.color,
+      color: this.def.phaser.color,
     });
     this.fx.scene.add(this.balls);
+    // 脉冲炮光弹（成对平行、不追踪）
+    this.pulseBolts = new PulseBolts({
+      count: 24,
+      color: this.def.pulse.color,
+      size_m: this.def.pulse.size_m,
+    });
+    this.fx.scene.add(this.pulseBolts);
+    // 非圆环发射（发射点/阵列）：有点位时不再用环
+    this.phaserEmitters = this.def.phaser.emitters ?? [];
+    this.emitterMode = this.def.phaser.emitter_mode === 'points' && this.phaserEmitters.length > 0;
+    this.emitterPick = 0;
     // 曲速启动闪光：位置由 ship.json 里手工标的引擎点给出
     this.warpFlash = new WarpFlash(this.def.warp.nacelles);
     this.fx.scene.add(this.warpFlash);
@@ -92,6 +105,16 @@ export class CombatSystem {
     this.chargeStart = [0, 0];
     this.beamPulseT = 0;
     this._audioStopped = false;
+
+    // 脉冲炮：N 触发一轮点射；能量低于 10 不能起手，每发扣能量
+    this.pulseState = 'idle';      // idle | burst | cooldown
+    this.pulseT = 0;
+    this.pulseNext = 0;
+    this.pulseCd = 0;
+    this.pulsePairIdx = 0;
+    this.pulseDuration = 0;
+    this.pulseTarget = null;
+    this.pulseEnergy = this.def.pulse?.energyMax ?? 100;
 
     // 鱼雷：开局满弹匣
     const t = this.def.torpedo;
@@ -142,6 +165,7 @@ export class CombatSystem {
       tpDist: document.getElementById('tp-dist'),
       tpShield: document.getElementById('tp-shield'),
       tpHull: document.getElementById('tp-hull'),
+      pulse: document.getElementById('hud-pulse'),
     };
     this._pips = [];
     if (this.el.pips) {
@@ -172,6 +196,8 @@ export class CombatSystem {
     this.fx.scene.remove(this.beam);
     this.fx.scene.remove(this.torpedoes);
     this.fx.scene.remove(this.balls);
+    this.fx.scene.remove(this.pulseBolts);
+    this.pulseBolts.clear();
     this.fx.scene.remove(this.warpFlash);
     for (const [s, sh] of this.aiShields) s.group.remove(sh);
     this.aiShields.clear();
@@ -289,6 +315,7 @@ export class CombatSystem {
     if (!this.canFire()) return;
     if (this.phase !== 'idle') return;
     if (!this.lock) { this.onBanner?.('未锁定目标 · 鼠标悬停飞船后点击锁定'); return; }
+    if (this.emitterMode) { this._fireEmitterPhaser(); return; }
 
     // 每轮射击按目标方位选一条环；两颗球在目标角两侧各偏移半个张角
     this.chargeSide = this._pickSide(this.lock.group.position);
@@ -300,6 +327,44 @@ export class CombatSystem {
     this.phase = 'charging';
     this.phaseT = 0;
     this.onBanner?.('相位阵列汇聚…');
+    this._refreshHud();
+  }
+
+  /** 发射点/阵列模式：从最朝向目标的发射点直接开光束（无环上汇聚） */
+  _emitterScenePoint(i, out) {
+    const p = this.phaserEmitters[i] ?? [0, 0, 0];
+    return out.set(p[0], p[1], p[2]).applyMatrix4(this.shipRoot.matrixWorld);
+  }
+
+  _pickEmitter() {
+    const t = this.lock.group.position;
+    const fwd = _local.set(0, 0, 1).applyQuaternion(this.shipRoot.quaternion);
+    let best = 0, bestDot = -Infinity;
+    const p = new Vector3();
+    const dir = new Vector3();
+    for (let i = 0; i < this.phaserEmitters.length; i++) {
+      this._emitterScenePoint(i, p);
+      dir.copy(t).sub(p).normalize();
+      const d = dir.dot(fwd);
+      if (d > bestDot) { bestDot = d; best = i; }
+    }
+    return best;
+  }
+
+  _fireEmitterPhaser() {
+    this.emitterPick = this._pickEmitter();
+    this._emitterScenePoint(this.emitterPick, this.beamOrigin);
+    this.fireTarget.copy(this.lock.group.position);
+    const dist = this.beamOrigin.distanceTo(this.fireTarget);
+    this.beam.width = Math.max(this.def.length_m * 0.014, dist * 0.0012, 2.5);
+    const duration = this.audio ? this.audio.startPhaser() : 6;
+    this.beam.fire(this.beamOrigin, this.fireTarget, duration);
+    this.beamDuration = duration;
+    this._audioStopped = false;
+    this.balls.visible = false;
+    this.phase = 'firing';
+    this.phaseT = 0;
+    this.beamPulseT = 0;
     this._refreshHud();
   }
 
@@ -431,12 +496,108 @@ export class CombatSystem {
     }
   }
 
+  // ---------------------------------------------------------------- 脉冲炮（N）
+  /** 按一下 N：立刻打一轮点射（不是按住连发） */
+  firePulse() {
+    if (!this.canFire()) return false;
+    if (this.pulseState !== 'idle') return false;
+    if (!this.lock) { this.onBanner?.('未锁定目标 · 无法发射脉冲炮'); return false; }
+    if (this.pulseEnergy < 10) { this.onBanner?.('能量不足 · 无法发射脉冲炮'); return false; }
+    const c = this.def.pulse;
+    const soundDur = this.audio?.startPulse?.() ?? 0;
+    this.pulseState = 'burst';
+    this.pulseT = 0;
+    this.pulseNext = c.interval_s;     // 首发立刻（下面直接打），之后每 interval 一组
+    this.pulsePairIdx = 0;
+    this.pulseDuration = soundDur > 0.05 ? soundDur : c.duration_s;
+    this.pulseTarget = this.lock;
+    this.onBanner?.(`脉冲炮点射 · ${this.pulseDuration.toFixed(1)}s`);
+    this._firePulsePair();
+    this._refreshHud();
+    return true;
+  }
+
+  _firePulsePair() {
+    const c = this.def.pulse;
+    const target = this.pulseTarget;
+    if (!target?.pos) { this._endPulse(); return; }
+    const cost = c.energyPerShot * 2;
+    if (this.pulseEnergy < cost) {
+      this.onBanner?.('能量不足 · 点射提前结束');
+      this._endPulse();
+      return;
+    }
+    const pairs = c.pairs.length ? c.pairs : [{ position: [0, 0, 0] }];
+    const pair = pairs[this.pulsePairIdx++ % pairs.length];
+    const cam = this.getCamWorld();
+    const q = this.shipRoot.quaternion;
+    const pairScene = new Vector3(...pair.position).applyQuaternion(q).add(this.shipRoot.position);
+    const pairWorld = new Vector3(pairScene.x + cam.x, pairScene.y + cam.y, pairScene.z + cam.z);
+    const tgtWorld = new Vector3(target.pos[0], target.pos[1], target.pos[2]);
+    const tvel = new Vector3(target.vel?.[0] ?? 0, target.vel?.[1] ?? 0, target.vel?.[2] ?? 0);
+    // 开火瞬间按目标当前速度算提前量；飞出去之后不再追踪
+    const flight = pairWorld.distanceTo(tgtWorld) / Math.max(1, c.speed_mps);
+    const aim = tgtWorld.clone().addScaledVector(tvel, flight);
+    const dir = aim.sub(pairWorld).normalize();
+    const right = new Vector3(1, 0, 0).applyQuaternion(q);
+    const half = c.spacing_m / 2;
+    for (const s of [-1, 1]) {
+      const spawn = pairWorld.clone().addScaledVector(right, s * half);
+      this.pulseBolts.fire(spawn, dir, c.speed_mps, 6);
+    }
+    this.pulseEnergy = Math.max(0, this.pulseEnergy - cost);
+  }
+
+  _endPulse() {
+    this.pulseState = 'cooldown';
+    this.pulseCd = this.def.pulse.cooldown_s;
+    this.pulseT = 0;
+    this.pulseNext = 0;
+    this.audio?.stopPulse?.();
+  }
+
+  _updatePulse(dt) {
+    const c = this.def.pulse;
+    this.pulseEnergy = Math.min(c.energyMax, this.pulseEnergy + c.energyRegen * dt);
+    if (this.pulseState === 'burst') {
+      this.pulseT += dt;
+      while (this.pulseState === 'burst' && this.pulseT >= this.pulseNext) {
+        this._firePulsePair();
+        this.pulseNext += c.interval_s;
+        if (this.pulseNext > 120) break;   // 防御：配置异常时不无限循环
+      }
+      if (this.pulseState === 'burst' && this.pulseT >= this.pulseDuration) this._endPulse();
+    } else if (this.pulseState === 'cooldown') {
+      this.pulseCd -= dt;
+      if (this.pulseCd <= 0) { this.pulseState = 'idle'; this.pulseT = 0; }
+    }
+
+    const cam = this.getCamWorld();
+    this.pulseBolts.update(dt, cam);
+    const tg = this.pulseTarget;
+    if (!tg?.pos) return;
+    for (const b of this.pulseBolts.flying) {
+      const d = Math.hypot(
+        b.worldPos.x - tg.pos[0], b.worldPos.y - tg.pos[1], b.worldPos.z - tg.pos[2]);
+      if (d > c.hitRadius_m) continue;
+      b.kill();
+      const sceneHit = new Vector3(
+        b.worldPos.x - cam.x, b.worldPos.y - cam.y, b.worldPos.z - cam.z);
+      this.pulseBolts.explode(sceneHit);
+      this.aiShields.get(tg)?.impact(sceneHit, 0.85);
+      this.impacts.push({ t: 0 });
+      if (this.impacts.length > 8) this.impacts.shift();
+      this._damage(tg, c.damage, c.damage);
+    }
+  }
+
   // ---------------------------------------------------------------- 主循环
   update(dt) {
     this.time += dt;
     this.shipRoot.updateMatrixWorld(true);
     this.beam.update(dt);
     this.torpedoes.update(dt, this.camera);
+    this._updatePulse(dt);
     this.warpFlash.update(dt, this.shipRoot);
     if (this.playerShield) this.playerShield.update(dt);
     for (const sh of this.aiShields.values()) sh.update(dt);
@@ -463,9 +624,10 @@ export class CombatSystem {
         this.audio?.stopPhaser();
       }
       if (this.beam.active > 0) {
-        // 发射点固定在舰体表面（随舰体一起动），每帧只从该点重新指向目标
+        // 发射点固定在舰体（或环上贴合表面），每帧只从该点重新指向目标
         if (this.lock) this.fireTarget.copy(this.lock.group.position);
-        this._ringPointOn(this.chargeSide, this.fireAngle, _origin);
+        if (this.emitterMode) this._emitterScenePoint(this.emitterPick, _origin);
+        else this._ringPointOn(this.chargeSide, this.fireAngle, _origin);
         this.beam.setEndpoints(_origin, this.fireTarget);
         // 命中处持续触发护盾闪光
         this.beamPulseT += dt;
@@ -549,6 +711,17 @@ export class CombatSystem {
     for (let i = 0; i < this._pips.length; i++) {
       this._pips[i].classList.toggle('on', i < this.torp.loaded);
       this._pips[i].classList.toggle('empty', i >= this.torp.loaded);
+    }
+    if (el.pulse) {
+      let txt;
+      if (this.pulseState === 'burst') {
+        txt = `点射 ${Math.max(0, this.pulseDuration - this.pulseT).toFixed(1)}s`;
+      } else if (this.pulseState === 'cooldown') {
+        txt = `冷却 ${Math.max(0, this.pulseCd).toFixed(1)}s`;
+      } else {
+        txt = this.pulseEnergy < 10 ? '能量不足' : `就绪 · 能量 ${Math.round(this.pulseEnergy)}`;
+      }
+      el.pulse.textContent = txt;
     }
     this._refreshTargetPanel();
   }

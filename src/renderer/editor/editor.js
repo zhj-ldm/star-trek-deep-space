@@ -429,6 +429,46 @@ function buildMarkers() {
     g.add(proxy);
     state.markerProxies.push({ kind: 'dock', index: i, proxy });
   });
+  // 相位发射点（非圆环）：小而亮的青色点，点击选中后可用手柄移动
+  (state.def.phaser.emitters ?? []).forEach((p, i) => {
+    const proxy = new THREE.Group();
+    proxy.position.fromArray(p);
+    const dot = markerMesh({ kind: 'emitter', index: i },
+      new THREE.SphereGeometry(Math.max(2, state.def.length_m * 0.008), 12, 10),
+      new THREE.MeshBasicMaterial({ color: 0x6fe0ff, depthTest: false }),
+      new THREE.Vector3());
+    const halo = markerMesh({ kind: 'emitter', index: i },
+      new THREE.SphereGeometry(Math.max(3, state.def.length_m * 0.014), 13, 11),
+      new THREE.MeshBasicMaterial({ color: 0x3fc8ff, transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false }),
+      new THREE.Vector3());
+    proxy.add(dot, halo);
+    g.add(proxy);
+    state.markerProxies.push({ kind: 'emitter', index: i, proxy });
+  });
+
+  // 脉冲炮发射口对：左右两个光点 + 连接线，整体作为一个可拖动的标记
+  const spacing = state.def.pulse?.spacing_m ?? 0.8;
+  const pr = Math.max(1.2, state.def.length_m * 0.006);
+  (state.def.pulse?.pairs ?? []).forEach((p, i) => {
+    const proxy = new THREE.Group();
+    proxy.position.fromArray(p.position);
+    for (const s of [-1, 1]) {
+      const dot = markerMesh({ kind: 'pulse', index: i },
+        new THREE.SphereGeometry(pr, 12, 10),
+        new THREE.MeshBasicMaterial({ color: 0xffe08a, depthTest: false }),
+        new THREE.Vector3(s * spacing / 2, 0, 0));
+      proxy.add(dot);
+    }
+    const bar = markerMesh({ kind: 'pulse', index: i },
+      new THREE.CylinderGeometry(pr * 0.35, pr * 0.35, Math.max(0.1, spacing), 8),
+      new THREE.MeshBasicMaterial({ color: 0xffc861, transparent: true, opacity: 0.75, depthTest: false }),
+      new THREE.Vector3());
+    bar.rotation.z = Math.PI / 2;
+    proxy.add(bar);
+    g.add(proxy);
+    state.markerProxies.push({ kind: 'pulse', index: i, proxy });
+  });
+
   refreshSelectables();
   applyPageVisibility();
 }
@@ -892,7 +932,7 @@ function configureTC() {
   if (!state.selected) return;
   const kind = state.selected.kind;
   let mode = state.gizmo;
-  if (kind === 'warp' || kind === 'torpedo' || (kind === 'dock' && mode === 'scale')) mode = 'translate';
+  if (kind === 'warp' || kind === 'torpedo' || kind === 'emitter' || kind === 'pulse' || (kind === 'dock' && mode === 'scale')) mode = 'translate';
   if (kind === 'shield' && mode === 'rotate') mode = 'translate';
   tc.setMode(mode);
   tc.setRotationSnap(null);
@@ -938,6 +978,18 @@ function applyGizmo() {
     p.position = [round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2)];
     const dir = new THREE.Vector3(0, 0, 1).applyQuaternion(mp.proxy.quaternion).normalize();
     p.direction = [round(dir.x, 3), round(dir.y, 3), round(dir.z, 3)];
+  } else if (sel.kind === 'emitter') {
+    const mp = state.markerProxies.find((m) => m.kind === 'emitter' && m.index === sel.index);
+    if (!mp) return;
+    state.def.phaser.emitters[sel.index] = [
+      round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2),
+    ];
+  } else if (sel.kind === 'pulse') {
+    const mp = state.markerProxies.find((m) => m.kind === 'pulse' && m.index === sel.index);
+    if (!mp) return;
+    state.def.pulse.pairs[sel.index].position = [
+      round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2),
+    ];
   } else {
     const mp = state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index);
     if (!mp) return;
@@ -954,22 +1006,24 @@ const PAGES = {
   ship: { title: '飞船类与舰体', sub: '导入自己的模型制作新飞船；选择已有类只是复查/修改参数。', mode: 'view' },
   instance: { title: '同级舰实例', sub: '同一类下的每一艘：名字、角色、轨道、单舰武器覆盖。', mode: 'view' },
   warp: { title: '曲速灯', sub: '曲速开始那一下闪的发光点，位置手动标。', mode: 'warp', kind: 'warp' },
-  ring: { title: '相位环', sub: '相位炮的发射阵列：摆好水平范围，程序把它竖直投射到舰体上/下表面。', mode: 'ring', kind: 'ring' },
+  ring: { title: '相位发射', sub: '相位炮发射方式：圆环阵列，或逐点/阵列发射点。两种都可在下面切换。', mode: 'ring', kind: 'ring' },
   torpedo: { title: '鱼雷点', sub: '光子鱼雷的发射点。', mode: 'torpedo', kind: 'torpedo' },
   shield: { title: '护盾', sub: '护盾椭球的大小与位置。', mode: 'shield', kind: 'shield' },
   dock: { title: '对接口', sub: '可停靠的接口位置与朝外方向。编辑器里两个短圆柱：粗=舰体侧，细=对接面；游戏中不可见。', mode: 'dock', kind: 'dock' },
-  phaser: { title: '相位炮', sub: '相位炮的类级参数。', mode: 'view' },
-  torpedoParams: { title: '鱼雷', sub: '鱼雷的类级参数。', mode: 'view' },
+  phaser: { title: '相位炮', sub: '相位炮的类级参数与颜色。', mode: 'view' },
+  torpedoParams: { title: '鱼雷', sub: '鱼雷的类级参数与颜色。', mode: 'view' },
+  pulseParams: { title: '脉冲炮', sub: 'N 键一轮点射：成对发射口、颜色与命中参数。', mode: 'pulse', kind: 'pulse' },
   audio: { title: '音频', sub: '这一类飞船用的音效。', mode: 'view' },
 };
 
 /** 3D 视口只显示当前这一页要编辑的辅助物体，其余的收起来，避免全叠在舰体上 */
 function applyPageVisibility() {
   const page = state.page;
-  const show = { warp: page === 'warp', torpedo: page === 'torpedo', ring: page === 'ring', shield: page === 'shield', dock: page === 'dock' };
+  const show = { warp: page === 'warp', torpedo: page === 'torpedo', ring: page === 'ring', emitter: page === 'ring', shield: page === 'shield', dock: page === 'dock', pulse: page === 'pulseParams' };
   for (const mp of state.markerProxies ?? []) mp.proxy.visible = !!show[mp.kind];
-  if (state.ringProxy) state.ringProxy.visible = show.ring;
-  if (state.ringPreviewGroup) state.ringPreviewGroup.visible = show.ring;
+  const ringMode = state.def?.phaser?.emitter_mode !== 'points';
+  if (state.ringProxy) state.ringProxy.visible = show.ring && ringMode;
+  if (state.ringPreviewGroup) state.ringPreviewGroup.visible = show.ring && ringMode;
   if (state.shieldProxy) state.shieldProxy.visible = show.shield;
   if (state.bowGroup) state.bowGroup.visible = page === 'ship';
 }
@@ -1006,9 +1060,13 @@ function renderMarkerLists() {
   const warp = state.def?.warp.nacelles ?? [];
   const torp = state.def?.torpedo.launchers ?? [];
   const dock = state.def?.dockingPorts ?? [];
+  const emit = state.def?.phaser.emitters ?? [];
+  const pairs = state.def?.pulse?.pairs ?? [];
   $('warp-count').textContent = String(warp.length);
   $('torp-count').textContent = String(torp.length);
   if ($('dock-count')) $('dock-count').textContent = String(dock.length);
+  if ($('emitter-count-label')) $('emitter-count-label').textContent = String(emit.length);
+  if ($('pulse-count')) $('pulse-count').textContent = String(pairs.length);
   const fill = (boxId, kind, n, label = (i) => `#${i + 1}`) => {
     const box = $(boxId);
     if (!box) return;
@@ -1028,6 +1086,8 @@ function renderMarkerLists() {
   fill('warp-list', 'warp', warp.length);
   fill('torp-list', 'torpedo', torp.length);
   fill('dock-list', 'dock', dock.length, (i) => `${i + 1}号口`);
+  fill('emitter-list', 'emitter', emit.length, (i) => `发射点 ${i + 1}`);
+  fill('pulse-list', 'pulse', pairs.length, (i) => `第 ${i + 1} 对`);
 }
 
 /* ---------------------------------------------------------------- 属性面板 */
@@ -1095,12 +1155,44 @@ function updateProperties() {
   const sec = $('sel-section');
   const title = $('prop-title');
   const body = $('prop-body');
-  const show = !!sel && sel.kind === meta.kind;
+  const kinds = meta.kind === 'ring' ? ['ring', 'emitter'] : [meta.kind];
+  const show = !!sel && kinds.includes(sel.kind);
   sec.classList.toggle('hidden', !show);
   body.innerHTML = '';
   if (!show) return;
-  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', shield: '护盾椭球', dock: '对接口' }[sel.kind] ?? sel.kind;
-  if (sel.kind === 'ring') {
+  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对' }[sel.kind] ?? sel.kind;
+  if (sel.kind === 'emitter') {
+    const mp = state.markerProxies.find((m) => m.kind === 'emitter' && m.index === sel.index);
+    addVecRow(body, '位置', state.def.phaser.emitters[sel.index], () => mp && mp.proxy.position.fromArray(state.def.phaser.emitters[sel.index]));
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = `第 ${sel.index + 1} 号发射点 · 相位光束会从最朝向目标的发射点射出；发射方式需为“发射点 / 阵列”。`;
+    addBtnRow(body, [['删除', () => {
+      state.def.phaser.emitters.splice(sel.index, 1);
+      selectSel(null);
+      buildMarkers();
+      updateProperties();
+      markDirty();
+    }, 'danger']]);
+  } else if (sel.kind === 'pulse') {
+    const mp = state.markerProxies.find((m) => m.kind === 'pulse' && m.index === sel.index);
+    const pair = state.def.pulse.pairs[sel.index];
+    addVecRow(body, '位置', pair.position, () => mp && mp.proxy.position.fromArray(pair.position));
+    addRow(body, '左右间距 m', state.def.pulse.spacing_m, (v) => {
+      state.def.pulse.spacing_m = Math.max(0.02, v);
+      syncPulseFields();
+      buildMarkers();
+      selectSel({ kind: 'pulse', index: sel.index });
+    }, 0.1);
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = `第 ${sel.index + 1} 对发射口：左右对称。间距滑条在页面上方，改后两口水同时向内/外移动。`;
+    addBtnRow(body, [['删除', () => {
+      state.def.pulse.pairs.splice(sel.index, 1);
+      selectSel(null);
+      buildMarkers();
+      updateProperties();
+      markDirty();
+    }, 'danger']]);
+  } else if (sel.kind === 'ring') {
     const r = state.def.phaser.ring;
     const [rx, ry] = ringRadii(r.radius_m);
     addVecRow(body, '中心', r.center, () => syncRingProxy());
@@ -1278,12 +1370,28 @@ function placeAt(hit) {
     markDirty();
     setStatus(`已放置对接口（${state.def.dockingPorts.length}号口），方向沿表面法线`);
   } else if (state.mode === 'ring') {
-    const r = state.def.phaser.ring;
-    r.center = [round(point.x, 1), round(point.y, 1), round(point.z, 1)];
-    buildRing();
-    selectSel({ kind: 'ring', index: 0 });
+    if (state.def.phaser.emitter_mode === 'points') {
+      state.def.phaser.emitters.push([round(point.x, 1), round(point.y, 1), round(point.z, 1)]);
+      buildMarkers();
+      selectSel({ kind: 'emitter', index: state.def.phaser.emitters.length - 1 });
+      markDirty();
+      setStatus('已放置相位发射点（发射方式：发射点/阵列）');
+    } else {
+      const r = state.def.phaser.ring;
+      r.center = [round(point.x, 1), round(point.y, 1), round(point.z, 1)];
+      buildRing();
+      selectSel({ kind: 'ring', index: 0 });
+      markDirty();
+      setStatus('相位环中心已移到该处；用旋转/缩放手柄调整朝向与半径');
+    }
+  } else if (state.mode === 'pulse') {
+    state.def.pulse.pairs.push({
+      position: [round(point.x, 1), round(point.y, 1), round(point.z, 1)],
+    });
+    buildMarkers();
+    selectSel({ kind: 'pulse', index: state.def.pulse.pairs.length - 1 });
     markDirty();
-    setStatus('相位环中心已移到该处；用旋转/缩放手柄调整朝向与半径');
+    setStatus(`已放置第 ${state.def.pulse.pairs.length} 对脉冲发射口（左右对称）`);
   }
 }
 
@@ -1294,7 +1402,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
     renderer.domElement.style.cursor = 'default';
     return;
   }
-  if (state.mode === 'warp' || state.mode === 'torpedo' || state.mode === 'ring' || state.mode === 'dock') {
+  if (state.mode === 'warp' || state.mode === 'torpedo' || state.mode === 'ring' || state.mode === 'dock' || state.mode === 'pulse') {
     const hit = pickModel(e);
     if (hit) {
       ghost.visible = true;
@@ -1336,6 +1444,20 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
       return;
     }
   }
+  if (state.mode === 'pulse' || (state.mode === 'ring' && state.def.phaser.emitter_mode === 'points')) {
+    // 先选已有标记；点空处再新增
+    const kind = state.mode === 'pulse' ? 'pulse' : 'emitter';
+    updateNdc(e);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObjects(
+      state.selectables.filter((o) => o.userData.sel?.kind === kind), false,
+    );
+    if (hits.length) {
+      e.stopPropagation();
+      selectSel({ kind, index: hits[0].object.userData.sel.index });
+      return;
+    }
+  }
   if (!state.surfacePick) return;   // 关闭表面取点：只转视角，不往舰体上打点
   const hit = pickModel(e);
   if (hit) {
@@ -1353,6 +1475,33 @@ async function loadStationDefense() {
   } catch { /* 用内置兜底 */ }
 }
 
+function syncEmitterFields() {
+  if (!state.def) return;
+  const mode = state.def.phaser.emitter_mode === 'points' ? 'points' : 'ring';
+  if ($('phaser-mode')) $('phaser-mode').value = mode;
+  $('emitter-tools')?.classList.toggle('hidden', mode !== 'points');
+  for (const id of ['phaser-color', 'phaser-color2']) {
+    if ($(id)) $(id).value = state.def.phaser.color || '#ffd66b';
+  }
+  applyPageVisibility();
+}
+
+function syncPulseFields() {
+  if (!state.def.pulse) return;
+  const p = state.def.pulse;
+  const setV = (id, v) => { if ($(id)) $(id).value = String(round(v)); };
+  if ($('pulse-spacing')) $('pulse-spacing').value = String(p.spacing_m);
+  if ($('pulse-spacing-val')) $('pulse-spacing-val').textContent = String(round(p.spacing_m));
+  if ($('pulse-color')) $('pulse-color').value = p.color;
+  setV('pulse-size', p.size_m);
+  setV('pulse-speed', p.speed_mps);
+  setV('pulse-damage', p.damage);
+  setV('pulse-interval', p.interval_s);
+  setV('pulse-cooldown', p.cooldown_s);
+  setV('pulse-hit', p.hitRadius_m);
+  setV('pulse-energy', p.energyPerShot);
+}
+
 function syncClassFields() {
   if (!state.def) return;
   if ($('ship-kind')) $('ship-kind').value = state.def.kind === 'station' ? 'station' : 'ship';
@@ -1363,6 +1512,9 @@ function syncClassFields() {
   $('torp-mag').value = String(state.def.torpedo.magazine);
   $('torp-interval').value = String(state.def.torpedo.burstInterval_s);
   $('torp-reserve').value = String(state.def.torpedo.reserve);
+  if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || '#ff5a3c';
+  syncEmitterFields();
+  syncPulseFields();
 }
 
 function bindClassFields() {
@@ -1401,6 +1553,95 @@ function bindClassFields() {
   $('torp-mag').addEventListener('change', () => { state.def.torpedo.magazine = Math.max(1, Math.round(Number($('torp-mag').value) || 5)); markDirty(); });
   $('torp-interval').addEventListener('change', () => { state.def.torpedo.burstInterval_s = Math.max(0.05, Number($('torp-interval').value) || 1); markDirty(); });
   $('torp-reserve').addEventListener('change', () => { state.def.torpedo.reserve = Math.max(0, Math.round(Number($('torp-reserve').value) || 0)); markDirty(); });
+  $('torp-color')?.addEventListener('change', () => {
+    state.def.torpedo.color = $('torp-color').value || '#ff5a3c';
+    markDirty();
+  });
+
+  // 相位发射方式 / 颜色 / 阵列生成
+  $('phaser-mode')?.addEventListener('change', () => {
+    state.def.phaser.emitter_mode = $('phaser-mode').value === 'points' ? 'points' : 'ring';
+    state.def.phaser.emitters ??= [];
+    buildMarkers();
+    syncEmitterFields();
+    updateProperties();
+    markDirty();
+    setStatus(state.def.phaser.emitter_mode === 'points'
+      ? '发射方式：发射点/阵列——点击舰体逐个放置，或用“生成一排”'
+      : '发射方式：圆环——点击舰体移动环中心');
+  });
+  for (const id of ['phaser-color', 'phaser-color2']) {
+    $(id)?.addEventListener('change', () => {
+      const v = $(id).value || '#ffd66b';
+      state.def.phaser.color = v;
+      state.def.phaser.ring.color = v;
+      syncEmitterFields();
+      markDirty();
+    });
+  }
+  $('emitter-gen')?.addEventListener('click', () => {
+    const n = Math.max(1, Math.round(Number($('emitter-count').value) || 5));
+    const gap = Math.max(0.1, Number($('emitter-gap').value) || 20);
+    const c = state.def.phaser.ring.center;
+    const out = state.def.phaser.emitters;
+    for (let i = 0; i < n; i++) {
+      const x = (i - (n - 1) / 2) * gap;
+      out.push([round(c[0] + x, 1), round(c[1], 1), round(c[2], 1)]);
+    }
+    state.def.phaser.emitter_mode = 'points';
+    buildMarkers();
+    renderMarkerLists();
+    syncEmitterFields();
+    markDirty();
+    setStatus(`已生成一排 ${n} 个相位发射点（沿本地 X，间距 ${gap} m）`);
+  });
+  $('emitter-clear')?.addEventListener('click', () => {
+    state.def.phaser.emitters = [];
+    selectSel(null);
+    buildMarkers();
+    updateProperties();
+    markDirty();
+    setStatus('已清空相位发射点');
+  });
+
+  // 脉冲炮
+  $('pulse-add')?.addEventListener('click', () => {
+    state.def.pulse.pairs.push({ position: [...state.def.phaser.ring.center] });
+    buildMarkers();
+    selectSel({ kind: 'pulse', index: state.def.pulse.pairs.length - 1 });
+    markDirty();
+    setStatus(`已添加第 ${state.def.pulse.pairs.length} 对发射口（左右各一个，默认间距 ${state.def.pulse.spacing_m} m）`);
+  });
+  $('pulse-spacing')?.addEventListener('input', () => {
+    const v = Math.max(0.02, Number($('pulse-spacing').value) || 0.8);
+    state.def.pulse.spacing_m = v;
+    $('pulse-spacing-val').textContent = String(round(v));
+    const keep = state.selected?.kind === 'pulse' ? state.selected.index : null;
+    buildMarkers();
+    if (keep != null) selectSel({ kind: 'pulse', index: keep });
+    markDirty();
+  });
+  $('pulse-color')?.addEventListener('change', () => {
+    state.def.pulse.color = $('pulse-color').value || '#ffd66b';
+    markDirty();
+  });
+  const bindNum = (id, key, min, integer = false) => {
+    $(id)?.addEventListener('change', () => {
+      let v = Number($(id).value);
+      if (!Number.isFinite(v)) return;
+      if (integer) v = Math.round(v);
+      state.def.pulse[key] = Math.max(min, v);
+      syncPulseFields();
+      markDirty();
+    });
+  };
+  bindNum('pulse-size', 'size_m', 0.1);
+  bindNum('pulse-speed', 'speed_mps', 10);
+  bindNum('pulse-damage', 'damage', 0);
+  bindNum('pulse-interval', 'interval_s', 0.05);
+  bindNum('pulse-cooldown', 'cooldown_s', 0);
+  bindNum('pulse-hit', 'hitRadius_m', 1);
+  bindNum('pulse-energy', 'energyPerShot', 0.1);
 }
 
 /* ---------------------------------------------------------------- 音频 */
@@ -1408,6 +1649,7 @@ const AUDIO_KEYS = [
   ['phaser', '相位炮开火'],
   ['torpedoLaunch', '鱼雷发射'],
   ['torpedoHit', '鱼雷命中'],
+  ['pulse', '脉冲炮开火（一轮时长）'],
 ];
 
 function renderAudioFields() {
@@ -1479,13 +1721,6 @@ function renderInstanceFields() {
   box.className = '';
   box.innerHTML = `
     <div class="prop-row"><label>舰名</label><input id="ie-name" value="${String(eff.name).replace(/"/g, '&quot;')}" /></div>
-    <div class="prop-row"><label>角色</label>
-      <select id="ie-role">
-        <option value="friendly"${eff.role === 'friendly' ? ' selected' : ''}>友舰</option>
-        <option value="enemy"${eff.role === 'enemy' ? ' selected' : ''}>敌舰</option>
-        <option value="player"${eff.role === 'player' ? ' selected' : ''}>玩家</option>
-      </select>
-    </div>
     <div class="prop-row"><label>轨道高度</label><input id="ie-alt" type="number" step="1000" value="${round(orbit.alt_m, 0)}" /></div>
     <div class="prop-row"><label>倾角°</label><input id="ie-inc" type="number" step="1" value="${round(orbit.inc_deg)}" /></div>
     <div class="prop-row"><label>升交点°</label><input id="ie-node" type="number" step="1" value="${round(orbit.node_deg)}" /></div>
@@ -1506,12 +1741,10 @@ async function saveCurrentInstance() {
   if (!inst) { setStatus('没有选中的实例', false); return; }
   if (!API?.saveInstance) { setStatus('浏览器模式无法保存实例，请在 Electron 里打开编辑器', false); return; }
   const name = $('ie-name')?.value?.trim() || inst.name;
-  const role = $('ie-role')?.value ?? inst.role ?? 'friendly';
   const next = {
     ...inst,
     name,
     shortName: name.replace(/^.*?·\s*/, ''),
-    role,
     playable: inst.playable !== false,
     orbit: {
       ...(inst.orbit ?? {}),
@@ -1549,12 +1782,11 @@ async function createInstance() {
   if (!API?.saveInstance) { setStatus('浏览器模式无法新建实例', false); return; }
   const id = $('ni-id').value.trim();
   const name = $('ni-name').value.trim();
-  const role = $('ni-role').value;
   if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus('实例 id 只能包含字母/数字/-/_', false); return; }
   if (!name) { setStatus('请填写舰名', false); return; }
   const inst = {
     id, classId: state.classId, name, shortName: name.replace(/^.*?·\s*/, ''),
-    role, playable: true,
+    playable: true,
     orbit: { alt_m: 1200000 + state.rawInstances.length * 700000, inc_deg: 28, node_deg: 20, phase: 0.6 },
   };
   const r = await API.saveInstance(inst);
@@ -1682,7 +1914,6 @@ function beginNewShip() {
   $('new-class-form').classList.remove('hidden');
   $('nc-id').value = '';
   $('nc-name').value = '';
-  $('nc-role').value = 'player';
   $('nc-kind').value = 'ship';
   $('nc-length').value = '641';
   $('nc-model').textContent = '未选择模型';
@@ -1710,7 +1941,6 @@ function bindNewClass() {
   $('nc-create').addEventListener('click', async () => {
     const id = $('nc-id').value.trim();
     const name = $('nc-name').value.trim() || id;
-    const role = $('nc-role').value;
     const kind = $('nc-kind')?.value === 'station' ? 'station' : 'ship';
     const length_m = Math.max(1, Number($('nc-length').value) || 641);
     if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus('类 id 只能包含字母/数字/-/_，且不能以符号开头', false); return; }
@@ -1719,7 +1949,7 @@ function bindNewClass() {
     if (!API?.saveClass) { setStatus('浏览器模式无法创建类文件夹', false); return; }
     const def = normalizeShipDef({
       schemaVersion: 1, classId: id, id, name, shortName: name, class: name,
-      faction: 'federation', role, playable: role === 'player',
+      faction: 'federation', role: 'friendly', playable: true,
       kind,
       defense: kind === 'station' ? { ...state.stationDefense } : undefined,
       dockingPorts: [],

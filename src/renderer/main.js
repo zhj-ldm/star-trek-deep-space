@@ -1672,6 +1672,7 @@ opsMenu = new OpsMenu({
     warpFactor: (v) => setWarpFactor(v),
     warpToggle: () => toggleWarp(),
     phaser: () => combat?.firePhaser(),
+    pulse: () => combat?.firePulse(),
     torpedo: () => { combat?.onTorpedoDown(); combat?.onTorpedoUp(); },
     clearLock: () => combat?.clearLock(true),
     orbitStart: () => startOrbitAtKm(orbitSetKm),
@@ -1724,6 +1725,9 @@ opsMenu = new OpsMenu({
       impulseActive: env.impulseActive,
       braking: env.impulseBraking,
       rcsGear,
+      pulseState: combat?.pulseState ?? 'idle',
+      pulseEnergy: combat ? Math.round(combat.pulseEnergy) : 0,
+      pulseCd: combat ? Math.max(0, combat.pulseCd) : 0,
       warpActive: env.warpActive,
       warpPending,
       warpFactor: env.warpFactor,
@@ -1841,7 +1845,8 @@ window.addEventListener('keydown', (e) => {
   else if (k === '[' || e.code === 'BracketLeft') { e.preventDefault(); keys.rcsFwd = true; }
   else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
   else if (k === '/' || e.code === 'Slash') rig.reset();
-  else if (k === 'n' && axisLine) axisLine.visible = !axisLine.visible;
+  else if (k === 'n') combat?.firePulse();
+  else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'c') {
     // 曲速中按 C 直接停止（非曲速时保留碰撞代理显示开关）
     if (env.warpActive || warpPending) toggleWarp();

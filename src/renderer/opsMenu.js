@@ -201,11 +201,13 @@ export class OpsMenu {
       },
       weapons: {
         title: '武器',
-        note: s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（鼠标悬停飞船后点击锁定）',
+        note: `${s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（鼠标悬停飞船后点击锁定）'}`
+          + ` · 脉冲${s.pulseState === 'burst' ? '点射中' : (s.pulseState === 'cooldown' ? `冷却 ${s.pulseCd.toFixed(1)}s` : `能量 ${s.pulseEnergy}`)}`,
         items: [
           { k: '1', label: '相位炮（Space）', run: () => this.actions.phaser() },
           { k: '2', label: '鱼雷（M）', run: () => this.actions.torpedo() },
-          { k: '3', label: '解除锁定（`）', run: () => this.actions.clearLock() },
+          { k: '3', label: '脉冲炮（N）· 一轮点射', run: () => this.actions.pulse() },
+          { k: '4', label: '解除锁定（`）', run: () => this.actions.clearLock() },
         ],
       },
       nav: {
