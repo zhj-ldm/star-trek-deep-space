@@ -1,9 +1,10 @@
 // 飞船模型加载：自动缩放 / 自动识别船头 / 居中 / 调试轴线 / 碰撞代理可视化
 import {
   Group, Box3, Vector3, BufferGeometry, LineSegments, LineBasicMaterial, EdgesGeometry,
-  Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry,
+  Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler,
 } from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
 import { CONFIG } from '../../shared/config.js';
 import { detectNoseAxis, noseAxisToYaw } from '../../shared/noseDetect.js';
 import { colliderLocalAABB } from '../../shared/colliders.js';
@@ -35,7 +36,7 @@ function samplePoints(root) {
 }
 
 export async function loadShip(url, onProgress, def = {}, options = {}) {
-  const loader = new GLTFLoader();
+  const loader = registerGltfCompat(new GLTFLoader());
   const gltf = await loader.loadAsync(url, (e) => {
     if (onProgress && e.total) onProgress(e.loaded / e.total);
   });
@@ -73,9 +74,17 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   const ship = new Group();
   ship.name = 'shipLocal';
 
+  // 编辑器“全选整船”写入的朝向修正：在船头归一化之后再整体旋转模型
+  const modelRot = new Group();
+  modelRot.name = 'modelRot';
+  const mr = Array.isArray(def.model_rotation_deg) ? def.model_rotation_deg : [0, 0, 0];
+  const D2R = Math.PI / 180;
+  modelRot.rotation.set((Number(mr[0]) || 0) * D2R, (Number(mr[1]) || 0) * D2R, (Number(mr[2]) || 0) * D2R);
+  ship.add(modelRot);
+
   const yawGroup = new Group();
   yawGroup.rotation.y = noseAxisToYaw(nose.axis);
-  ship.add(yawGroup);
+  modelRot.add(yawGroup);
 
   model.position.sub(center); // 先居中（原始单位）
   const scaleGroup = new Group();
@@ -92,6 +101,21 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   ship.updateMatrixWorld(true);
   const hullBox = new Box3().setFromObject(ship);
   const hullWidth = hullBox.max.x - hullBox.min.x;
+
+  // 内部灯光：把贴图同时当自发光贴图，背光/夜面也能看见站体亮窗
+  if (def.interior_lights) {
+    ship.traverse((o) => {
+      if (!o.isMesh) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m?.isMeshStandardMaterial || !m.map) continue;
+        m.emissive.setHex(0xffffff);
+        m.emissiveMap = m.map;
+        m.emissiveIntensity = 0.55;
+        m.needsUpdate = true;
+      }
+    });
+  }
 
   // --- 4. 船头调试轴线（200 m 红线；AI/编辑器可关） ---
   let axisLine = null;

@@ -24,6 +24,8 @@ import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { CombatSystem } from './combat/CombatSystem.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
+import { OpsMenu } from './opsMenu.js';
+import { DockingSystem, dockingPose } from './docking.js';
 
 const canvas = document.getElementById('view');
 const el = {
@@ -31,26 +33,56 @@ const el = {
   speed: document.getElementById('hud-speed'),
   vspeed: document.getElementById('hud-vspeed'),
   alt: document.getElementById('hud-alt'),
-  g: document.getElementById('hud-g'),
-  thrust: document.getElementById('hud-thrust'),
-  pitch: document.getElementById('hud-pitch'),
-  roll: document.getElementById('hud-roll'),
   warp: document.getElementById('hud-warp'),
-  warpState: document.getElementById('warp-state'),
-  warpReadout: document.getElementById('warp-readout'),
-  warpInput: document.getElementById('warp-input'),
-  warpEngage: document.getElementById('warp-engage'),
-  warpPresets: document.getElementById('warp-presets'),
-  status: document.getElementById('status'),
   time: document.getElementById('hud-time'),
   banner: document.getElementById('hud-msg'),
-  orbitPanel: document.getElementById('orbit-panel'),
-  orbitState: document.getElementById('orbit-state'),
-  orbitInput: document.getElementById('orbit-input'),
-  orbitGo: document.getElementById('orbit-go'),
-  orbitReadout: document.getElementById('orbit-readout'),
-  impState: document.getElementById('imp-state'),
-  impReadout: document.getElementById('imp-readout'),
+};
+let opsMenu = null;
+
+// ---------------- 性能采样（仅 ?perf=1 开启，不影响正常游戏）
+const PERF = new URLSearchParams(location.search).has('perf');
+const perfRec = PERF ? { acc: null, frames: 0, sum: {}, log: [] } : null;
+function perfMark() {
+  if (!PERF) return null;
+  if (!perfRec.acc) {
+    const t0 = performance.now();
+    perfRec.acc = { t0, _mark: t0, physics: 0, aiCam: 0, world: 0, fxHud: 0, render: 0 };
+  }
+  return perfRec.acc;
+}
+function perfAccum(acc, key) {
+  if (!PERF || !acc) return;
+  const t = performance.now();
+  acc[key] = t - (acc._mark ?? acc.t0);
+  acc._mark = t;
+}
+function perfFinish(acc) {
+  if (!PERF || !acc) return;
+  perfRec.frames++;
+  for (const k of ['physics', 'aiCam', 'world', 'fxHud', 'render']) {
+    perfRec.sum[k] = (perfRec.sum[k] ?? 0) + (acc[k] ?? 0);
+  }
+  perfRec.sum.total = (perfRec.sum.total ?? 0) + (performance.now() - acc.t0);
+  perfRec.acc = null;
+  if (perfRec.frames >= 60) {
+    const n = perfRec.frames;
+    const rep = { fps: +(1000 * n / perfRec.sum.total).toFixed(1), ms: {} };
+    for (const k of ['physics', 'aiCam', 'world', 'fxHud', 'render']) rep.ms[k] = +(perfRec.sum[k] / n).toFixed(2);
+    rep.ms.total = +(perfRec.sum.total / n).toFixed(2);
+    perfRec.log.push(rep);
+    if (perfRec.log.length > 20) perfRec.log.shift();
+    console.log('PERF_REPORT ' + JSON.stringify(rep));
+    perfRec.frames = 0;
+    perfRec.sum = {};
+  }
+}
+window.__perf = {
+  enabled: PERF,
+  log: () => perfRec?.log ?? [],
+  reset: () => {
+    if (!perfRec) return;
+    perfRec.acc = null; perfRec.frames = 0; perfRec.sum = {}; perfRec.log = [];
+  },
 };
 
 const scene = new Scene();
@@ -157,6 +189,7 @@ warpFx.onEngaged = () => {
 // ---------------- AI 舰船（同级舰共享一个类文件夹，实例来自 ships/index.json）
 const aiShips = [];
 let playerDef = null;
+let playerGroup = null;
 let combat = null;
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
@@ -175,6 +208,7 @@ async function buildAiShips(otherDefs, playerModelGroup) {
   let idx = 0;
   for (const def of otherDefs) {
     let g;
+    let metrics = null;
     if (resolveShipModelUrl(def) === resolveShipModelUrl(playerDef)) {
       // 同级舰：直接克隆玩家模型（几何/材质共享，省内存）
       g = playerModelGroup.clone(true);
@@ -186,6 +220,7 @@ async function buildAiShips(otherDefs, playerModelGroup) {
     } else {
       const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
       g = r.group;
+      metrics = r.metrics;
     }
     scene.add(g);
     const orbit = def.orbit ?? DEFAULT_AI_ORBITS[idx % DEFAULT_AI_ORBITS.length];
@@ -202,23 +237,77 @@ async function buildAiShips(otherDefs, playerModelGroup) {
       n[0] * e1[1] - n[1] * e1[0],
     ];
     const R = earth.R + orbit.alt_m;
-    aiShips.push({
-      def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
-      group: g, bodyKey: 'earth',
+    const isStation = def.kind === 'station';
+    const ent = {
+      id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
+      group: g, metrics, bodyKey: 'earth',
       center: earth.center.slice(), R, e1, e2,
       omega: Math.sqrt(EARTH_MU / (R * R * R)),
       phase: orbit.phase,
       pos: [0, 0, 0], vel: [0, 0, 0],
-    });
+      quat: new Quaternion(),
+      static: isStation,          // 空间站固定在轨道上的一个位置，不随时间绕圈
+      dockedTo: def.dockedTo ?? null,
+    };
+    if (isStation) {
+      // 站体姿态：+Y 朝当地竖直，+Z 沿轨道切向（法线方向朝外）
+      let radial;
+      let tangent;
+      let pos;
+      if (orbit.aboveStart) {
+        const up = new Vector3(...env.up);
+        tangent = new Vector3(...env.initialEast).normalize();
+        if (Math.abs(tangent.dot(up)) > 0.999) tangent.set(1, 0, 0);
+        radial = up;
+        const lateral = (orbit.lateral_m ?? 0);
+        const base = new Vector3(...env.p).sub(new Vector3(...earth.center)).normalize()
+          .multiplyScalar(R).add(new Vector3(...earth.center));
+        pos = base.addScaledVector(tangent, lateral);
+      } else {
+        const th = orbit.phase;
+        const c = Math.cos(th), sn = Math.sin(th);
+        const rel = [
+          (e1[0] * c + e2[0] * sn) * R,
+          (e1[1] * c + e2[1] * sn) * R,
+          (e1[2] * c + e2[2] * sn) * R,
+        ];
+        pos = new Vector3(earth.center[0] + rel[0], earth.center[1] + rel[1], earth.center[2] + rel[2]);
+        radial = new Vector3(...rel).normalize();
+        tangent = new Vector3(-e1[0] * sn + e2[0] * c, -e1[1] * sn + e2[1] * c, -e1[2] * sn + e2[2] * c).normalize();
+      }
+      const x = new Vector3().crossVectors(radial, tangent).normalize();
+      const y = new Vector3().crossVectors(tangent, x).normalize();
+      ent.quat.setFromRotationMatrix(_aiM.makeBasis(x, y, tangent));
+      ent.pos = [pos.x, pos.y, pos.z];
+      ent.vel = [0, 0, 0];
+      ent.staticPos = ent.pos.slice();
+      ent.staticQuat = ent.quat.clone();
+    }
+    aiShips.push(ent);
+  }
+  // 初始停靠在某个对接口上的舰（例如奥德赛号停在 DS9）：先算好位姿
+  resolveDockedPoses();
+  for (const s of aiShips) {
+    s.group.position.set(s.pos[0], s.pos[1], s.pos[2]);
+    s.group.quaternion.copy(s.quat);
   }
   refreshSmFocusUi();
   console.log('AI_SHIPS ' + JSON.stringify(aiShips.map((s) => ({
-    name: s.name, cls: s.def.classId, altKm: Math.round((s.R - 6371e3) / 1000),
+    name: s.name, cls: s.def.classId, kind: s.def.kind, altKm: Math.round((s.R - 6371e3) / 1000),
+    dockedTo: s.dockedTo?.targetId ?? null,
   }))));
 }
 
-function updateAiShips(camWorld, t) {
+/** 轨道/固定位姿（不含停靠舰） */
+function updateAiPoses(t) {
   for (const s of aiShips) {
+    if (s.dockedTo) continue;
+    if (s.static) {
+      s.pos = s.staticPos.slice();
+      s.quat.copy(s.staticQuat);
+      s.vel = [0, 0, 0];
+      continue;
+    }
     const th = s.phase + s.omega * t;
     const c = Math.cos(th), sn = Math.sin(th);
     const rel = [
@@ -226,23 +315,48 @@ function updateAiShips(camWorld, t) {
       (s.e1[1] * c + s.e2[1] * sn) * s.R,
       (s.e1[2] * c + s.e2[2] * sn) * s.R,
     ];
-    const pos = [s.center[0] + rel[0], s.center[1] + rel[1], s.center[2] + rel[2]];
-    const vel = [
+    s.pos = [s.center[0] + rel[0], s.center[1] + rel[1], s.center[2] + rel[2]];
+    s.vel = [
       (-s.e1[0] * sn + s.e2[0] * c) * s.R * s.omega,
       (-s.e1[1] * sn + s.e2[1] * c) * s.R * s.omega,
       (-s.e1[2] * sn + s.e2[2] * c) * s.R * s.omega,
     ];
-    s.pos = pos;
-    s.vel = vel;
-    s.group.position.set(pos[0] - camWorld.x, pos[1] - camWorld.y, pos[2] - camWorld.z);
     // 船头沿轨道切向，机腹朝地
-    _aiZ.set(vel[0], vel[1], vel[2]).normalize();
+    _aiZ.set(s.vel[0], s.vel[1], s.vel[2]).normalize();
     _aiY.set(rel[0], rel[1], rel[2]).normalize();
     _aiX.crossVectors(_aiY, _aiZ).normalize();
     _aiY.crossVectors(_aiZ, _aiX).normalize();
     _aiM.makeBasis(_aiX, _aiY, _aiZ);
-    _aiQ.setFromRotationMatrix(_aiM);
-    s.group.quaternion.copy(_aiQ);
+    s.quat.setFromRotationMatrix(_aiM);
+  }
+}
+
+/** 把停靠在某艘船/空间站上的 AI 舰钉到对接口（每帧，支持多层） */
+function resolveDockedPoses() {
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
+    for (const s of aiShips) {
+      if (!s.dockedTo) continue;
+      const parent = s.dockedTo.targetId === playerDef.id
+        ? { id: playerDef.id, def: playerDef, pos: env.p, vel: env.v, quat: controller.quaternion }
+        : aiShips.find((x) => x.id === s.dockedTo.targetId);
+      if (!parent?.def) continue;
+      const pose = dockingPose(parent, s.dockedTo.port ?? 0, s.def);
+      if (!pose) continue;
+      s.pos = [pose.pos.x, pose.pos.y, pose.pos.z];
+      s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
+      s.quat.copy(pose.quat);
+      changed = true;
+    }
+    if (!changed) break;
+  }
+}
+
+/** 相机相对渲染：AI 舰组位置从世界位姿换算 */
+function updateAiShips(camWorld) {
+  for (const s of aiShips) {
+    s.group.position.set(s.pos[0] - camWorld.x, s.pos[1] - camWorld.y, s.pos[2] - camWorld.z);
+    s.group.quaternion.copy(s.quat);
   }
 }
 
@@ -259,8 +373,241 @@ const autopilot = new Autopilot({
   },
   onStatus: (msg) => flashBanner(msg),
   onFinish: (msg) => flashBanner(msg),
+  onMatchVel: (t) => engageVelHold(t, '速度同步完成 · 随动保持'),
 });
 window.__autopilot = autopilot;
+
+// ---------------- 对接（5000 m 探测 + 自动贴靠 + 停靠后切换飞船）
+const docking = new DockingSystem({
+  env,
+  controller,
+  getPlayerDef: () => playerDef,
+  getEntities: () => aiShips,
+  onBanner: (msg) => flashBanner(msg),
+  onBeforeDock: () => {
+    autopilot.cancel();
+    autopilot.stopOrbit();
+    if (env.orbitHold) env.stopOrbitHold();
+    if (env.warpActive || warpPending) toggleWarp();
+    env.setImpulse(false, 0);
+    env.setImpulseMode('normal');
+    setRcsGear(0, true);
+    Object.assign(keys, {
+      pitchDown: false, pitchUp: false, rollLeft: false, rollRight: false,
+      yawLeft: false, yawRight: false, rcsUp: false, rcsDown: false, rcsLeft: false, rcsRight: false, rcsFwd: false, rcsBack: false,
+    });
+  },
+  onDocked: () => { opsMenu?.render(); },
+});
+window.__dock = docking;
+
+// ---------------- 随动保持（解除对接 / 速度同步后不漂移）
+// 目标舰是运动学位姿（不受重力），玩家舰是牛顿力学；一次性对齐速度后几秒内
+// 会被重力拉开。这里在没有任何手动推进时把 env.autoVel 持续锁到目标速度
+// （autoVel 分支本身跳过重力），等于"忽略一点物理"的编队飞行。
+let velHold = null;            // { id, name, offset }
+function engageVelHold(ent, msg) {
+  if (!ent?.id || !ent.pos) return;
+  velHold = {
+    id: ent.id,
+    name: ent.short ?? ent.name ?? ent.id,
+    offset: [env.p[0] - ent.pos[0], env.p[1] - ent.pos[1], env.p[2] - ent.pos[2]],
+  };
+  if (msg) flashBanner(msg);
+}
+function releaseVelHold(msg) {
+  if (!velHold) return;
+  velHold = null;
+  env.autoVel = null;
+  if (msg) flashBanner(msg);
+}
+
+// ---------------- 低速度档位（O/L 脉冲）：前进 6 档 + 后退 6 档，锁存
+let rcsGear = 0;
+function setRcsGear(g, silent = false) {
+  const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 280, 380, 480];
+  const next = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
+  if (next === rcsGear) return;
+  releaseVelHold();
+  rcsGear = next;
+  if (!silent) {
+    flashBanner(next === 0
+      ? '脉冲 0 档 · 平滑刹停'
+      : `脉冲 ${next > 0 ? '前进' : '后退'} ${Math.abs(next)} 档 · ${speeds[Math.abs(next) - 1]} m/s`);
+  }
+}
+/** 每帧：仍无手动输入就续锁目标速度；有任何推进/自动驾驶/停靠动作即解除 */
+function updateVelHold() {
+  if (!velHold) return;
+  const manual = rcsGear !== 0
+    || env.thrustInput !== 0
+    || env.rcsInput[0] !== 0 || env.rcsInput[1] !== 0
+    || env.impulseActive || env.impulseBraking
+    || env.warpActive || warpPending
+    || env.orbitHold
+    || env.groundContact
+    || docking.busy
+    || autopilot.mode !== 'none';
+  const ent = velHold.id === playerDef.id ? null : aiShips.find((s) => s.id === velHold.id);
+  if (manual || !ent) {
+    // 自动驾驶/对接刚写过 autoVel 时不要清，避免抢掉它们本帧的目标速度
+    const ours = autopilot.mode === 'none' && !docking.busy;
+    velHold = null;
+    if (ours) env.autoVel = null;
+    if (manual) flashBanner('随动保持已解除');
+    return;
+  }
+  // 目标速度 + 位置误差修正：纯速度锁会因跟踪滞后缓慢漂移，这里把相对位姿钉住
+  const k = 1.25;               // 1/s；误差 → 速度修正的增益
+  const maxC = 3000;            // m/s；修正速度上限
+  const ex = (ent.pos[0] + velHold.offset[0]) - env.p[0];
+  const ey = (ent.pos[1] + velHold.offset[1]) - env.p[1];
+  const ez = (ent.pos[2] + velHold.offset[2]) - env.p[2];
+  const em = Math.hypot(ex, ey, ez);
+  const s = em > 1e-6 ? Math.min(k, maxC / em) : 0;
+  env.autoVel = [ent.vel[0] + ex * s, ent.vel[1] + ey * s, ent.vel[2] + ez * s];
+}
+
+function parkedEntity(def, group, pos, quat) {
+  return {
+    id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
+    group, metrics: null, bodyKey: 'earth', R: 0, e1: [1, 0, 0], e2: [0, 0, 1], omega: 0, phase: 0,
+    pos: pos.slice(), vel: [0, 0, 0], quat: quat.clone(),
+    static: true, staticPos: pos.slice(), staticQuat: quat.clone(),
+    dockedTo: null,
+  };
+}
+
+const _pf = new Vector3();
+const _pu = new Vector3();
+function setPlayerPose(ent) {
+  env.p = ent.pos.slice();
+  env.v = ent.vel.slice();
+  _pf.set(0, 0, 1).applyQuaternion(ent.quat);
+  _pu.set(0, 1, 0).applyQuaternion(ent.quat);
+  controller.setAttitude(_pf, _pu, 0);
+  controller.position.set(env.p[0], env.p[1], env.p[2]);
+}
+
+function rebuildCombat() {
+  combat?.dispose();
+  fxLayer?.clearHullProxies();
+  fxLayer?.addHullProxy(playerGroup);
+  combat = new CombatSystem({
+    scene, camera, shipRoot,
+    fx: fxLayer,
+    hullWidth_m: shipMetrics?.hullWidth_m ?? playerDef.length_m * 0.7,
+    def: playerDef,
+    getCamWorld: () => camWorld,
+    getShipQuat: () => controller.quaternion,
+    aiShips,
+    audio: shipAudio,
+    onBanner: (msg) => flashBanner(msg),
+    canFire: () => !env.warpActive && !warpPending,
+  });
+  window.__combat = combat;
+  combat.prepareAudio().catch(() => {});
+}
+
+/**
+ * 沿停靠关系切换玩家舰：停靠中只能回到母船；控制母船时只能换到停靠其上的子船。
+ * 旧玩家舰留在原位成为 AI（停靠关系保留），新玩家舰的模型组移入 shipRoot。
+ */
+function switchPlayerTo(id) {
+  if (!playerDef || !playerGroup) return false;
+  if (docking.isApproaching) docking.cancelApproach();
+  const opt = docking.switchOptions(playerDef.id).find((o) => o.id === id);
+  if (!opt) { flashBanner('无法切换 · 只能沿停靠关系切换'); return false; }
+  const target = aiShips.find((s) => s.id === id);
+  if (!target) return false;
+
+  autopilot.cancel();
+  autopilot.stopOrbit();
+  if (env.orbitHold) env.stopOrbitHold();
+  if (env.warpActive || warpPending) toggleWarp();
+  env.setImpulse(false, 0);
+  releaseVelHold();
+  setRcsGear(0, true);
+  Object.assign(keys, {
+    pitchDown: false, pitchUp: false, rollLeft: false, rollRight: false,
+    yawLeft: false, yawRight: false, rcsUp: false, rcsDown: false, rcsLeft: false, rcsRight: false, rcsFwd: false, rcsBack: false,
+  });
+
+  const oldDef = playerDef;
+  const oldGroup = playerGroup;
+  const oldPos = env.p.slice();
+  const oldQuat = controller.quaternion.clone();
+  const oldEnt = parkedEntity(oldDef, oldGroup, oldPos, oldQuat);
+
+  if (opt.role === 'parent') {
+    // 我停靠在 target 上 → 换成控制 target；旧舰钉在原对接口
+    oldEnt.dockedTo = { targetId: target.id, port: docking.docked?.portIndex ?? 0 };
+    docking.setPlayerDocked(null);
+  } else {
+    // target 停靠在我上面 → 换成控制 target；我留在原位当母舰
+    const rel = target.dockedTo ?? { port: 0 };
+    docking.setPlayerDocked({ targetId: oldDef.id, portIndex: rel.port ?? 0 });
+  }
+
+  shipRoot.remove(oldGroup);
+  scene.add(oldGroup);
+  aiShips.splice(aiShips.indexOf(target), 1);
+  scene.remove(target.group);
+  target.group.position.set(0, 0, 0);
+  target.group.quaternion.identity();
+  shipRoot.add(target.group);
+  aiShips.push(oldEnt);
+
+  playerDef = target.def;
+  playerGroup = target.group;
+  if (target.metrics) shipMetrics = target.metrics;
+  env.applyColliders(playerDef.colliders);
+  setPlayerPose(target);
+  docking.selectTarget(null);
+  axisLine = null;
+  colliderGroup = null;
+  rebuildCombat();
+  if (window.__flight) {
+    window.__flight.playerDef = playerDef;
+    window.__flight.combat = combat;
+  }
+  opsMenu.render();
+  flashBanner(`已切换 · ${playerDef.shortName ?? playerDef.name}`);
+  return true;
+}
+window.__switchShip = switchPlayerTo;
+
+window.__dockInfo = () => ({
+  playerId: playerDef?.id ?? null,
+  mode: docking.mode,
+  docked: docking.docked ? { ...docking.docked } : null,
+  options: docking.switchOptions(playerDef?.id),
+  targetId: docking.targetId,
+  ap: docking.ap ? { leg: docking.ap.leg, n: docking.ap.waypoints.length, t: +docking.ap.t.toFixed(1) } : null,
+  last: docking.last ?? null,
+  ship: { p: env.p.map((v) => Math.round(v)), speed: +(env.speed ?? 0).toFixed(1) },
+  menu: docking.menuState(),
+  ai: aiShips.map((s) => ({
+    id: s.id, kind: s.def?.kind ?? 'ship', dockedTo: s.dockedTo?.targetId ?? null, port: s.dockedTo?.port ?? null,
+  })),
+});
+
+// 测试/演示：把自己直接放到某目标对接口前方（不做动画）
+window.__dockTest = {
+  goto(id, dist = 3000, port = 0) {
+    const t = aiShips.find((s) => s.id === id);
+    if (!t || !playerDef) return false;
+    const pose = dockingPose(t, port, playerDef);
+    if (!pose) return false;
+    const p = pose.portPos.clone().addScaledVector(pose.portDir, dist);
+    env.p = [p.x, p.y, p.z];
+    env.v = [t.vel[0], t.vel[1], t.vel[2]];
+    env.autoVel = null;
+    controller.setAttitude(pose.forward, pose.up, 0);
+    controller.position.copy(p);
+    return true;
+  },
+};
 
 // 每个天体一个 PlanetSystem（近看都有自己的 cube-sphere 地形 LOD）；
 // 远景天体按需初始化（靠近才启动 worker/区块），远离时挂起释放内存
@@ -307,6 +654,7 @@ const nav = {
   turnRateDeg_s: 22,   // 船头自动转向角速度
 };
 let warpPending = false;   // 蓄力/拉长/飞走中（2 s 后飞走完成才真正进入曲速）
+let orbitSetKm = CONFIG.orbit.defaultAlt_km;   // 导航菜单里设定的目标轨道高度
 const smPanel = document.getElementById('starmap');
 const smCanvas = document.getElementById('starmap-canvas');
 const smStatus = document.getElementById('starmap-status');
@@ -315,6 +663,7 @@ const smResults = document.getElementById('starmap-results');
 let smHits = [];   // 命中测试：{kind, key|idx, x, y, r}
 let smFocus = null;    // 聚焦的星球 key（null = 星系视图）
 let smShipSel = -1;    // 聚焦视图里选中的舰船（aiShips 下标）
+let smDockExpanded = null;   // 星图上展开对接子舰的母舰/空间站 id
 
 // 星图视图：拖动平移 + 滚轮缩放（zoom = 相对 30 AU 全图的倍率）
 const SM_FIT_AU = 30.1;
@@ -495,14 +844,15 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
   const s = smFitScale();
   const [px, py] = smProj(pos);
   const ships = shipsAround(smFocus);
+  const roots = ships.filter(({ s }) => !dockParentOf(s));   // 只画母舰/空间站，对接子舰折叠
   const pr_m = p.radius_m ?? 6e6;
   let outerR = pr_m;
-  for (const { s: sh } of ships) outerR = Math.max(outerR, sh.R);
+  for (const { s: sh } of roots) outerR = Math.max(outerR, sh.R);
   // 真实轨道只比球面高一两千公里（贴着脸），星图上示意图放大到球面的 2.55 倍，便于分辨
   const kR = Math.max(1, (2.55 * pr_m) / outerR);
 
   // 轨道图（舰船/空间站的绕行轨道，俯视投影）
-  for (const { s: sh } of ships) {
+  for (const { s: sh } of roots) {
     ctx.setLineDash([3, 5]);
     ctx.strokeStyle = 'rgba(120,180,240,0.35)';
     ctx.lineWidth = 1;
@@ -552,10 +902,10 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
   ctx.fillText(p.name.split(' ')[0], px + pr + 12, py + 5);
   ctx.fillStyle = 'rgba(140,170,200,0.75)';
   ctx.font = '11px ui-monospace, Menlo, monospace';
-  ctx.fillText(`轨道 ${ships.length} 艘`, px + pr + 12, py + 21);
+  ctx.fillText(`轨道 ${roots.length} 艘`, px + pr + 12, py + 21);
 
-  // 轨道上的舰船（与轨道线同一放大系数）
-  for (const { s: sh, i } of ships) {
+  // 轨道上的舰船（与轨道线同一放大系数）；对接子舰收在母舰名下，展开时才列出
+  for (const { s: sh, i } of roots) {
     const relX = (sh.pos[0] - sh.center[0]) * kR;
     const relZ = (sh.pos[2] - sh.center[2]) * kR;
     const [x, y] = smProj([
@@ -574,8 +924,40 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
     ctx.fill();
     ctx.fillStyle = on ? '#ffd9a8' : 'rgba(200,225,255,0.85)';
     ctx.font = '11px ui-monospace, Menlo, monospace';
-    ctx.fillText(sh.short, x + 9, y + 4);
+    const kids = dockDescendants(sh.id);
+    const expanded = kids.length > 0 && smDockExpanded === sh.id;
+    const label = sh.short + (kids.length ? (expanded ? ' ▾' : ' ▸') : '');
+    ctx.fillText(label, x + 9, y + 4);
     smHits.push({ kind: 'ship', idx: i, x, y, r: 11 });
+    const lw = ctx.measureText(label).width;
+    smHits.push({
+      kind: 'ship', idx: i, x: x + 9 + lw / 2, y: y - 4,
+      rx: lw / 2 + 5, ry: 11, label: true,
+    });
+
+    if (expanded) {
+      let ty = y + 19;
+      for (const { s: ch, i: ci, depth } of kids) {
+        const lx = x + 13 + depth * 10;
+        ctx.strokeStyle = 'rgba(140,200,255,0.25)';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x + 5, y + 6); ctx.lineTo(lx - 4, ty - 3); ctx.stroke();
+        const con = ci === smShipSel;
+        ctx.beginPath(); ctx.arc(lx, ty - 3, 2, 0, Math.PI * 2);
+        ctx.fillStyle = con ? '#ffb86b' : 'rgba(150,205,255,0.75)';
+        ctx.fill();
+        ctx.font = '10px ui-monospace, Menlo, monospace';
+        ctx.fillStyle = con ? '#ffd9a8' : 'rgba(190,220,255,0.8)';
+        ctx.fillText(ch.short, lx + 6, ty);
+        const cw = ctx.measureText(ch.short).width;
+        smHits.push({ kind: 'ship', idx: ci, x: lx + 8, y: ty - 3, r: 12 });
+        smHits.push({
+          kind: 'ship', idx: ci, x: lx + 6 + cw / 2, y: ty - 4,
+          rx: cw / 2 + 5, ry: 10, label: true,
+        });
+        ty += 15;
+      }
+    }
   }
 }
 
@@ -603,23 +985,51 @@ function drawSmScaleBar(ctx, W, H) {
   ctx.fillText(label, 16, H - 22);
 }
 
+/** 命中测试：标记点优先，文字标签其次（点名字也能选中/展开） */
+function smHitTest(x, y) {
+  let labelHit = null;
+  for (const h of smHits) {
+    const inside = h.rx != null
+      ? Math.abs(x - h.x) <= h.rx && Math.abs(y - h.y) <= h.ry
+      : Math.hypot(x - h.x, y - h.y) <= h.r;
+    if (!inside) continue;
+    if (h.label) { if (!labelHit) labelHit = h; continue; }
+    return h;
+  }
+  return labelHit;
+}
+
 function onStarMapClick(ev) {
   const rect = smCanvas.getBoundingClientRect();
   const x = (ev.clientX - rect.left) * (smCanvas.width / rect.width);
   const y = (ev.clientY - rect.top) * (smCanvas.height / rect.height);
-  for (const h of smHits) {
-    if (Math.hypot(x - h.x, y - h.y) <= h.r) {
-      if (h.kind === 'ship') {
-        smShipSel = h.idx;
-        refreshSmFocusUi();
-        drawStarMap();
-      } else if (h.key === 'sun') {
-        resetSystemView();
-      } else {
-        focusPlanet(h.key);
+  const h = smHitTest(x, y);
+  if (h) {
+    if (h.kind === 'ship') {
+      const s = aiShips[h.idx];
+      const parent = s ? dockParentOf(s) : null;
+      if (s && !parent) {
+        // 点母舰/空间站：展开/收起它名下对接的舰船
+        const kids = dockDescendants(s.id);
+        smDockExpanded = kids.length
+          ? (smDockExpanded === s.id ? null : s.id)
+          : null;
+        if (!smDockExpanded) {
+          const cur = aiShips[smShipSel];
+          if (cur && dockRootOf(cur) === s) smShipSel = h.idx;
+        }
+      } else if (s) {
+        smDockExpanded = dockRootOf(s)?.id ?? smDockExpanded;
       }
-      return;
+      smShipSel = h.idx;
+      refreshSmFocusUi();
+      drawStarMap();
+    } else if (h.key === 'sun') {
+      resetSystemView();
+    } else {
+      focusPlanet(h.key);
     }
+    return;
   }
   // 点空白处：取消舰船选择
   if (smFocus && smShipSel >= 0) { smShipSel = -1; refreshSmFocusUi(); drawStarMap(); }
@@ -680,6 +1090,7 @@ function focusPlanet(key) {
   if (!p || !pos || key === 'sun') return;
   smFocus = key;
   smShipSel = -1;
+  smDockExpanded = null;
   smView.cx = pos[0];
   smView.cz = pos[2];
   // 视野半径 = 3 个行星半径：星球放大后占屏幕约 1/3，外围留给轨道图
@@ -693,6 +1104,7 @@ function focusShip(idx) {
   const s = aiShips[idx];
   if (!s) return;
   if (s.bodyKey) focusPlanet(s.bodyKey);
+  smDockExpanded = dockParentOf(s) ? dockRootOf(s)?.id ?? null : null;
   smShipSel = idx;
   refreshSmFocusUi();
   drawStarMap();
@@ -903,10 +1315,9 @@ window.addEventListener('resize', () => {
   if (!smPanel.classList.contains('hidden')) smResize();
 });
 
-// ---------------- 曲速控制面板
-const warpBtns = [];
+// ---------------- 曲速控制（菜单驱动）
 let bannerTimer = 0;
-/** 短暂提示：只显示在 HUD 面板内，不覆盖游戏画面 */
+/** 短暂提示：只显示在菜单面板内，不覆盖游戏画面 */
 function flashBanner(text) {
   el.banner.textContent = text;
   el.banner.style.display = 'block';
@@ -914,22 +1325,14 @@ function flashBanner(text) {
   bannerTimer = setTimeout(() => { el.banner.style.display = 'none'; }, 2200);
 }
 function fmtWarpSpeed(ws) {
+  const C = 299792458;
   const km = ws / 1000;
   const txt = km >= 1e4 ? km.toLocaleString('en-US', { maximumFractionDigits: 0 }) : km.toFixed(0);
-  const diam = ws / 12742000;
-  const dTxt = diam >= 100 ? Math.round(diam).toLocaleString('en-US') : diam.toFixed(2);
-  return `${txt} km/s · 每秒 ${dTxt} 个地球直径`;
+  const c = ws / C;
+  const cTxt = c >= 100 ? Math.round(c).toLocaleString('en-US') : c.toFixed(2);
+  return `${txt} km/s · ${cTxt} c`;
 }
-function refreshWarpUi() {
-  const f = env.warpFactor;
-  if (document.activeElement !== el.warpInput) el.warpInput.value = String(f);
-  for (const b of warpBtns) b.classList.toggle('on', Number(b.dataset.f) === f);
-  el.warpEngage.classList.toggle('on', env.warpActive || warpPending);
-  el.warpEngage.textContent = (env.warpActive || warpPending) ? '退出曲速' : '曲速';
-  el.warpState.textContent = env.warpActive ? `WARP ${f}` : (warpPending ? '蓄力…' : 'STANDBY');
-  el.warpState.classList.toggle('on', env.warpActive || warpPending);
-  el.warpReadout.innerHTML = `曲速 ${f} · <b>${fmtWarpSpeed(warpSpeed(f))}</b>`;
-}
+function refreshWarpUi() { opsMenu?.render(); }
 function setWarpFactor(f) {
   const { minFactor, maxFactor } = CONFIG.warp;
   const v = Math.max(minFactor, Math.min(maxFactor, Number(f) || minFactor));
@@ -974,58 +1377,12 @@ function toggleWarp() {
   shipAudio.play('warpEngage');
   refreshWarpUi();
 }
-for (const f of CONFIG.warp.presets) {
-  const b = document.createElement('button');
-  b.textContent = String(f);
-  b.dataset.f = String(f);
-  b.addEventListener('click', () => setWarpFactor(f));
-  el.warpPresets.appendChild(b);
-  warpBtns.push(b);
-}
-el.warpEngage.addEventListener('click', toggleWarp);
-el.warpInput.addEventListener('change', () => setWarpFactor(el.warpInput.value));
-el.warpInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { setWarpFactor(el.warpInput.value); el.warpInput.blur(); }
-});
-// 面板内的鼠标/滚轮事件不传给相机拖拽
-for (const ev of ['mousedown', 'mouseup', 'mousemove', 'wheel', 'click']) {
-  document.getElementById('hud').addEventListener(ev, (e) => e.stopPropagation());
-}
-refreshWarpUi();
 
-// ---------------- 高速脉冲 / 地球轨道 / 拦截 面板
+// ---------------- 高速脉冲 / 地球轨道 / 拦截
 function impulseSpeedOf(lv) {
   const maxLv = CONFIG.impulse.levels;
   const f = lv < 0 ? -CONFIG.impulse.reverseFraction : lv / maxLv;
   return Math.abs(f) * CONFIG.impulse.Vmax_mps;
-}
-function refreshImpulseUi() {
-  const high = env.impulseMode === 'high';
-  const lv = env.impulseLevel;
-  const rev = lv < 0;
-  if (high) {
-    if (lv === 0) {
-      el.impState.textContent = '停档';
-      el.impState.classList.toggle('on', env.impulseBraking);
-      el.impReadout.innerHTML = env.impulseBraking
-        ? '停档 · <b>制动中</b>'
-        : '<b>O</b> 加档 / <b>L</b> 减档';
-    } else {
-      el.impState.textContent = !env.impulseActive ? '高速待机' : (rev ? '倒档' : `高速 ${lv}`);
-      el.impState.classList.toggle('on', env.impulseActive);
-      if (env.impulseActive) {
-        const v = impulseSpeedOf(lv);
-        el.impReadout.innerHTML =
-          `${rev ? '倒档' : `第 ${lv} 档`} · <b>${(v / 1000).toLocaleString('en-US', { maximumFractionDigits: 0 })} km/s</b>`;
-      } else {
-        el.impReadout.innerHTML = '<b>O</b> 加档 / <b>L</b> 减档';
-      }
-    }
-  } else {
-    el.impState.textContent = env.thrustInput > 0 ? '正推' : (env.thrustInput < 0 ? '反推' : '常规');
-    el.impState.classList.toggle('on', env.thrustInput !== 0);
-    el.impReadout.innerHTML = '常规脉冲 · <b>O</b> 正推 / <b>L</b> 反推 · <b>B</b> 高速';
-  }
 }
 function setImpulseLevel(level) {
   const maxLv = CONFIG.impulse.levels;
@@ -1043,8 +1400,7 @@ function setImpulseLevel(level) {
     if (env.warpActive || warpPending) toggleWarp();
     env.setImpulse(true, l);
   }
-  refreshImpulseUi();
-  refreshOrbitUi();
+  opsMenu?.render();
 }
 /** 高速脉冲档位阶梯：6…1 → 停档 → 倒档，O 加 / L 减 */
 function stepImpulse(d) {
@@ -1052,69 +1408,62 @@ function stepImpulse(d) {
   const lv = env.impulseMode === 'high' ? env.impulseLevel : 0;
   setImpulseLevel(Math.max(-1, Math.min(maxLv, lv + d)));
 }
-/** B：常规脉冲（O/L 全推力）↔ 高速脉冲（1–6 档）；默认常规 */
+/** B / 菜单：常规脉冲（O/L 全推力）↔ 高速脉冲（1–6 档）；默认常规 */
 function setImpulseMode(mode) {
   autopilot.abort();
   if (env.orbitHold) env.stopOrbitHold();
   if (env.warpActive || warpPending) toggleWarp();
   env.setImpulseMode(mode);
-  // 旧档位推进已彻底弃用：控制器恒为 0 档，常规模式完全靠 O/L 推力输入
+  // 旧档位推进已彻底弃用：控制器恒为 0 档，常规模式完全靠 O/L 脉冲档位推进
   controller.setThrottleLevel(2);
-  keys.fwdThrust = keys.revThrust = false;
-  refreshImpulseUi();
-  flashBanner(mode === 'high'
-    ? '高速脉冲 · O 加档 / L 减档（最低停档、倒档）'
-    : '常规脉冲 · 按住 O 正推 / L 反推（松手滑行）');
+  setRcsGear(0, true);
+  opsMenu?.render();
 }
-refreshImpulseUi();
 
-function refreshOrbitUi() {
-  const hold = !!env.orbitHold;
-  const transferring = autopilot.mode === 'orbit-transfer';
-  const altKm = hold ? (env.orbitHold.R - R_PLANET) / 1000 : (Number(el.orbitInput.value) || CONFIG.orbit.defaultAlt_km);
-  el.orbitState.textContent = hold ? `ORBIT ${altKm.toFixed(0)} km` : (transferring ? '转移中' : 'STANDBY');
-  el.orbitState.classList.toggle('on', hold || transferring);
-  el.orbitGo.textContent = (hold || transferring) ? '脱离轨道' : '进入轨道';
-  el.orbitReadout.textContent = hold
-    ? `圆轨道 · ${(env.speed / 1000).toFixed(2)} km/s`
-    : (transferring ? '自动飞往目标轨道…' : `高度 ${altKm.toFixed(0)} km · 圆轨道`);
-}
-function startOrbitFromInput() {
+/** 导航菜单：进入指定高度（km）的地球圆轨道 */
+function startOrbitAtKm(km) {
   const o = CONFIG.orbit;
-  const km = Math.max(o.minAlt_km, Math.min(o.maxAlt_km, Number(el.orbitInput.value) || o.defaultAlt_km));
-  el.orbitInput.value = String(Math.round(km));
-  if (!autopilot.startOrbit(km * 1000)) flashBanner('无法进入轨道：请靠近地球');
-  refreshOrbitUi();
+  const k = Math.max(o.minAlt_km, Math.min(o.maxAlt_km, Number(km) || o.defaultAlt_km));
+  if (!autopilot.startOrbit(k * 1000)) flashBanner('无法进入轨道：请靠近地球');
+  opsMenu?.render();
 }
-function toggleOrbitPanel(force) {
-  const show = force ?? (el.orbitPanel.style.display === 'none');
-  el.orbitPanel.style.display = show ? '' : 'none';
-  if (show) {
-    if (document.activeElement !== el.orbitInput) {
-      el.orbitInput.value = String(Math.round(
-        env.orbitHold ? (env.orbitHold.R - R_PLANET) / 1000 : Math.max(200, env.altitude / 1000),
-      ));
-    }
-    el.orbitInput.focus();
-    el.orbitInput.select();
-  }
-}
-el.orbitGo.addEventListener('click', () => {
-  if (env.orbitHold || autopilot.mode === 'orbit-transfer') {
-    autopilot.stopOrbit();
-    refreshOrbitUi();
-    return;
-  }
-  startOrbitFromInput();
-});
-el.orbitInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { startOrbitFromInput(); el.orbitInput.blur(); }
-  else if (e.key === 'Escape') el.orbitInput.blur();
-});
 
 // ---------------- 星图聚焦：轨道图 + 舰船列表 + 拦截 / 曲速导航
 function shipsAround(key) {
   return aiShips.map((s, i) => ({ s, i })).filter(({ s }) => s.bodyKey === key);
+}
+
+// 停靠关系：对接子舰在星图上折叠到母舰/空间站名下，只显示母舰名
+function dockParentOf(s) {
+  const id = s?.dockedTo?.targetId;
+  return id ? (aiShips.find((x) => x.id === id) ?? null) : null;
+}
+function dockRootOf(s) {
+  let cur = s, guard = 0;
+  while (guard++ < 8) {
+    const p = dockParentOf(cur);
+    if (!p) break;
+    cur = p;
+  }
+  return cur;
+}
+function dockChildrenOf(id) {
+  return aiShips.map((s, i) => ({ s, i })).filter(({ s }) => s.dockedTo?.targetId === id);
+}
+/** 所有对接后代（扁平、带层级深度，供星图下拉） */
+function dockDescendants(id) {
+  const out = [];
+  const seen = new Set([id]);
+  const walk = (pid, depth) => {
+    for (const { s, i } of dockChildrenOf(pid)) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      out.push({ s, i, depth });
+      walk(s.id, depth + 1);
+    }
+  };
+  walk(id, 0);
+  return out;
 }
 
 function refreshSmFocusUi() {
@@ -1128,39 +1477,70 @@ function refreshSmFocusUi() {
   if (nameEl) nameEl.textContent = p?.name ?? smFocus;
 
   const list = shipsAround(smFocus);
+  const roots = list.filter(({ s }) => !dockParentOf(s));   // 对接子舰折叠在母舰名下
   const countEl = document.getElementById('sm-ships-count');
-  if (countEl) countEl.textContent = String(list.length);
+  if (countEl) countEl.textContent = String(roots.length);
 
   const sel = aiShips[smShipSel];
   const ic = document.getElementById('sm-focus-intercept');
   if (ic) ic.disabled = !(sel && sel.bodyKey === smFocus);
 
+  const makeRow = (s, i, { child = false, depth = 0, caret = '' } = {}) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.i = String(i);
+    b.className = 'sm-ship-row' + (child ? ' sm-ship-child' : '') + (i === smShipSel ? ' on' : '');
+    if (child) b.style.paddingLeft = `${8 + depth * 12}px`;
+    const nm = document.createElement('b');
+    nm.textContent = caret + s.short;
+    const ds = document.createElement('span');
+    const d = Math.hypot(s.pos[0] - env.p[0], s.pos[1] - env.p[1], s.pos[2] - env.p[2]);
+    ds.textContent = fmtDist(d);
+    b.append(nm, ds);
+    return b;
+  };
+
   const wrap = document.getElementById('sm-ships');
   if (wrap) {
-    const sig = `${smFocus}|${smShipSel}|${list.map(({ i }) => i).join(',')}`;
+    const sig = `${smFocus}|${smShipSel}|${smDockExpanded}|${list.map(({ i }) => i).join(',')}`;
     if (wrap.dataset.sig !== sig) {
       // 成员或选中变化才重建（避免定时刷新把正在点击的按钮换掉）
       wrap.dataset.sig = sig;
       wrap.innerHTML = '';
-      if (!list.length) {
+      if (!roots.length) {
         const d = document.createElement('div');
         d.className = 'sm-empty';
         d.textContent = '该星球轨道上暂无舰船';
         wrap.appendChild(d);
       }
-      for (const { s, i } of list) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.dataset.i = String(i);
-        b.className = 'sm-ship-row' + (i === smShipSel ? ' on' : '');
-        const nm = document.createElement('b');
-        nm.textContent = s.short;
-        const ds = document.createElement('span');
-        const d = Math.hypot(s.pos[0] - env.p[0], s.pos[1] - env.p[1], s.pos[2] - env.p[2]);
-        ds.textContent = fmtDist(d);
-        b.append(nm, ds);
-        b.addEventListener('click', () => { smShipSel = i; refreshSmFocusUi(); drawStarMap(); });
+      for (const { s, i } of roots) {
+        const kids = dockDescendants(s.id);
+        const expanded = kids.length > 0 && smDockExpanded === s.id;
+        const b = makeRow(s, i, { caret: kids.length ? (expanded ? '▾ ' : '▸ ') : '' });
+        b.addEventListener('click', () => {
+          smDockExpanded = kids.length
+            ? (smDockExpanded === s.id ? null : s.id)
+            : null;
+          if (!smDockExpanded) {
+            const cur = aiShips[smShipSel];
+            if (cur && dockRootOf(cur) === s) smShipSel = i;
+          }
+          smShipSel = i;
+          refreshSmFocusUi();
+          drawStarMap();
+        });
         wrap.appendChild(b);
+        if (expanded) {
+          for (const { s: ch, i: ci, depth } of kids) {
+            const cb = makeRow(ch, ci, { child: true, depth });
+            cb.addEventListener('click', () => {
+              smShipSel = ci;
+              refreshSmFocusUi();
+              drawStarMap();
+            });
+            wrap.appendChild(cb);
+          }
+        }
       }
     } else {
       for (const { s, i } of list) {
@@ -1177,6 +1557,7 @@ function refreshSmFocusUi() {
 function resetSystemView() {
   smFocus = null;
   smShipSel = -1;
+  smDockExpanded = null;
   smView.cx = 0;
   smView.cz = 0;
   smView.zoom = 1;
@@ -1202,84 +1583,192 @@ document.getElementById('sm-ships-toggle').addEventListener('click', () => {
   wrap.classList.toggle('hidden');
   document.getElementById('sm-ships-toggle').classList.toggle('open', !wrap.classList.contains('hidden'));
 });
-refreshImpulseUi();
-refreshOrbitUi();
 
 // 测试钩子（星图聚焦 / 截图自检）
-window.__starmap = { focusPlanet, focusShip, selectTarget, resetSystemView, drawStarMap };
+window.__starmap = {
+  focusPlanet, focusShip, selectTarget, resetSystemView, drawStarMap,
+  hits: () => smHits,
+  state: () => ({ focus: smFocus, sel: smShipSel, expanded: smDockExpanded }),
+};
 
-// ---------------- 输入（W/S 俯仰、A/D 滚转、K/P 偏航、O/L 档位）
+// ---------------- 输入
 const keys = {
   pitchDown: false, pitchUp: false,
   rollLeft: false, rollRight: false,
   yawLeft: false, yawRight: false,
-  fwdThrust: false, revThrust: false,   // 常规脉冲：O 正推 / L 反推（按住生效）
+  // RCS 平移：↑↓ 上下 / ←→ 左右 / [ ] 前后
+  rcsUp: false, rcsDown: false, rcsLeft: false, rcsRight: false,
+  rcsFwd: false, rcsBack: false,
 };
-// 时间倍率阶梯：= 加速，- 减速（默认 1×）
-const TIME_SCALES = [0.1, 1, 10, 100, 300, 600, 1000, 10000, 100000];
-let timeScaleIdx = 1;                 // 默认 1×
-let timeAccel = TIME_SCALES[timeScaleIdx];
 
+let timeAccel = 1;
+// 时间倍率阶梯：= 加速，- 减速（菜单里也可直接输入任意值）
+const TIME_SCALES = [0.1, 1, 10, 100, 300, 600, 1000, 10000, 100000];
 function fmtTimeScale(v) {
   return (v < 1 ? v.toFixed(1) : v.toLocaleString('en-US')) + '×';
 }
-function stepTimeScale(dir) {
-  const i = Math.max(0, Math.min(TIME_SCALES.length - 1, timeScaleIdx + dir));
-  if (i === timeScaleIdx) return;
-  timeScaleIdx = i;
-  timeAccel = TIME_SCALES[i];
+function setTimeScale(v) {
+  timeAccel = Math.max(0.1, Math.min(100000, Number(v) || 1));
   el.time.textContent = fmtTimeScale(timeAccel);
+  opsMenu?.render();
+}
+function stepTimeScale(dir) {
+  const next = dir > 0
+    ? TIME_SCALES.find((v) => v > timeAccel + 1e-9)
+    : [...TIME_SCALES].reverse().find((v) => v < timeAccel - 1e-9);
+  if (next != null) setTimeScale(next);
 }
 el.time.textContent = fmtTimeScale(timeAccel);
 
 const rig = new OrbitCameraRig(CONFIG.camera);
 
+// ---------------- 数字键多级菜单（长期规范见 docs/ui-design.md）
+let opsSoundOn = true;
+function playOpsKey() {
+  if (opsSoundOn) shipAudio.play('opsButton');
+}
+opsMenu = new OpsMenu({
+  root: document.getElementById('ops-menu'),
+  actions: {
+    stop: () => { setRcsGear(0); setImpulseLevel(0); },
+    mode: (m) => setImpulseMode(m),
+    gear: (n) => setImpulseLevel(n),
+    warpFactor: (v) => setWarpFactor(v),
+    warpToggle: () => toggleWarp(),
+    phaser: () => combat?.firePhaser(),
+    torpedo: () => { combat?.onTorpedoDown(); combat?.onTorpedoUp(); },
+    clearLock: () => combat?.clearLock(true),
+    orbitStart: () => startOrbitAtKm(orbitSetKm),
+    orbitAlt: (km) => {
+      const o = CONFIG.orbit;
+      orbitSetKm = Math.round(Math.max(o.minAlt_km, Math.min(o.maxAlt_km, Number(km) || o.defaultAlt_km)));
+      opsMenu.render();
+    },
+    orbitStop: () => { autopilot.stopOrbit(); opsMenu.render(); },
+    intercept: () => {
+      const t = combat?.lock;
+      if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
+      else autopilot.startIntercept(t);
+      opsMenu.render();
+    },
+    matchVel: () => {
+      const t = combat?.lock;
+      if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
+      else if (env.groundContact) flashBanner('离地后才能速度同步');
+      else autopilot.startVelocityMatch(t);
+      opsMenu.render();
+    },
+    dockSelect: (id) => { docking.selectTarget(id); opsMenu.render(); },
+    dockStart: (port) => {
+      const ok = docking.start(docking.menuTargetId, port);
+      opsMenu.stack = ['main', 'dock'];
+      opsMenu.render();
+      return ok;
+    },
+    dockCancel: () => { docking.cancelApproach(); opsMenu.render(); },
+    undock: () => {
+      const t = docking.docked ? aiShips.find((s) => s.id === docking.docked.targetId) : null;
+      if (docking.undock() && t) engageVelHold(t, '已解除对接 · 随动保持');
+      opsMenu.render();
+    },
+    switchTo: (id) => { switchPlayerTo(id); },
+    time: (v) => setTimeScale(v),
+    camReset: () => rig.reset(),
+    colliders: () => { if (colliderGroup) colliderGroup.visible = !colliderGroup.visible; },
+    noseAxis: () => { if (axisLine) axisLine.visible = !axisLine.visible; },
+    sound: () => { opsSoundOn = !opsSoundOn; },
+  },
+  state: () => {
+    const t = combat?.lock;
+    // shipRoot 是相机相对坐标，与目标同一坐标系，距离等价于世界距离
+    const d = t?.group ? shipRoot.position.distanceTo(t.group.position) : 0;
+    return {
+      impulseMode: env.impulseMode,
+      impulseLevel: env.impulseLevel,
+      impulseActive: env.impulseActive,
+      braking: env.impulseBraking,
+      rcsGear,
+      warpActive: env.warpActive,
+      warpPending,
+      warpFactor: env.warpFactor,
+      timeAccel,
+      lock: t ?? null,
+      lockName: t?.name,
+      lockDist: d,
+      orbitHold: !!env.orbitHold,
+      orbitAltKm: env.orbitHold ? (env.orbitHold.R - R_PLANET) / 1000 : 0,
+      orbitSetKm,
+      autoText: autopilot.statusText,
+      dock: docking.menuState(),
+      switchOptions: docking.switchOptions(playerDef?.id),
+      soundOn: opsSoundOn,
+      colliders: !!colliderGroup?.visible,
+      noseAxis: !!axisLine?.visible,
+    };
+  },
+});
+
+window.__opsMenu = opsMenu;
 const NO_INPUT = location.search.includes('noinput');
 window.addEventListener('keydown', (e) => {
   if (NO_INPUT || e.repeat) return;
-  // 输入框内不拦截按键（曲速手输）
+  // 输入框内不拦截按键（星图搜索）
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA') return;
   shipAudio.resume();                 // 浏览器自动播放策略：首次按键后才允许出声
   const k = e.key.toLowerCase();
-  // 手动姿态/推力输入 = 取消拦截自动驾驶（交给玩家）；高速模式下 O/L 是档位键，不算手动
-  const manualKey = 'wsadkp'.includes(k)
-    || ((k === 'o' || k === 'l') && env.impulseMode !== 'high');
+  // 按键音效只在数字键上播放（其余快捷键不出声）
+  if (k.length === 1 && k >= '0' && k <= '9') playOpsKey();
+  // 数字键多级菜单优先（数字进入 / 0 返回 / 录入退格 / Z 确认 / Esc 取消）
+  if (opsMenu.handleKey(k)) return;
+  // 手动姿态/推力输入 = 取消拦截自动驾驶（交给玩家）；高速模式下 O/L 是档位键
+  const rcsKey = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
+    || k === '[' || k === ']';
+  const thrustManual = rcsKey || ((k === 'o' || k === 'l') && env.impulseMode !== 'high');
+  const manualKey = 'wsadkp'.includes(k) || thrustManual;
+  if (manualKey) {
+    // 自动对接中按飞行键 = 中止对接；已停靠时锁住飞行键
+    if (docking.isApproaching) {
+      docking.cancelApproach();
+      opsMenu.render();
+    } else if (docking.isDocked) {
+      flashBanner('已停靠 · 菜单 5 → 1 解除对接');
+      return;
+    }
+  }
   if (manualKey && autopilot.mode.startsWith('intercept')) {
     autopilot.cancel();
     refreshSmFocusUi();
   }
   // 手动推力 = 脱离自动驾驶轨道转移 / 圆轨道保持
-  if ((k === 'o' || k === 'l') && env.impulseMode !== 'high' && autopilot.mode === 'orbit-transfer') {
+  if (thrustManual && autopilot.mode === 'orbit-transfer') {
     autopilot.abort();
-    refreshOrbitUi();
+    opsMenu.render();
   }
-  if ((k === 'o' || k === 'l') && env.impulseMode !== 'high' && env.orbitHold) {
+  if (thrustManual && env.orbitHold) {
     env.stopOrbitHold();
-    refreshOrbitUi();
+    opsMenu.render();
   }
   if (k === 'z') {
     if (autopilot.active) {
       autopilot.cancel();
       autopilot.stopOrbit();
       refreshSmFocusUi();
-      refreshOrbitUi();
     }
     toggleWarp();
   }
-  else if (k === 'i') toggleOrbitPanel();
   else if (k === 'b') setImpulseMode(env.impulseMode === 'high' ? 'normal' : 'high');
   else if (k === 'e') {
     // 锁定后：与目标舰同步速度（保持当前相对位置，2 秒内完成）
     const t = combat?.lock;
     if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
     else if (env.groundContact) flashBanner('离地后才能速度同步');
-    else autopilot.startVelocityMatch(t);
+    else {
+      setRcsGear(0, true);
+      autopilot.startVelocityMatch(t);
+    }
   }
   else if (k === 'v') setImpulseLevel(env.impulseActive || env.impulseBraking ? 0 : (env.impulseLevel > 0 ? env.impulseLevel : 1));
-  else if (k >= '0' && k <= '6' && !e.metaKey && !e.ctrlKey && k.length === 1) {
-    setImpulseLevel(Number(k));
-  }
   else if (e.code === 'Space' || k === ' ') {
     e.preventDefault();
     combat?.firePhaser();
@@ -1293,11 +1782,11 @@ window.addEventListener('keydown', (e) => {
   }
   else if (k === 'o') {
     if (env.impulseMode === 'high') stepImpulse(+1);
-    else keys.fwdThrust = true;
+    else setRcsGear(rcsGear + 1);
   }
   else if (k === 'l') {
     if (env.impulseMode === 'high') stepImpulse(-1);
-    else keys.revThrust = true;
+    else setRcsGear(rcsGear - 1);
   }
   else if (k === 'w') keys.pitchDown = true;
   else if (k === 's') keys.pitchUp = true;
@@ -1305,6 +1794,16 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'd') keys.rollRight = true;
   else if (k === 'k') keys.yawLeft = true;
   else if (k === 'p') keys.yawRight = true;
+  else if (k === 'q') {
+    const on = combat?.toggleTargeting();
+    flashBanner(`锁定标识 · ${on ? '开' : '关'}`);
+  }
+  else if (k === 'arrowup') { e.preventDefault(); keys.rcsUp = true; }
+  else if (k === 'arrowdown') { e.preventDefault(); keys.rcsDown = true; }
+  else if (k === 'arrowleft') { e.preventDefault(); keys.rcsLeft = true; }
+  else if (k === 'arrowright') { e.preventDefault(); keys.rcsRight = true; }
+  else if (k === '[' || e.code === 'BracketLeft') { e.preventDefault(); keys.rcsFwd = true; }
+  else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
   else if (k === '/' || e.code === 'Slash') rig.reset();
   else if (k === 'n' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'c') {
@@ -1319,25 +1818,30 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   const k = e.key.toLowerCase();
   if (k === 'm') combat?.onTorpedoUp();
-  else if (k === 'o') keys.fwdThrust = false;
-  else if (k === 'l') keys.revThrust = false;
   else if (k === 'w') keys.pitchDown = false;
   else if (k === 's') keys.pitchUp = false;
   else if (k === 'a') keys.rollLeft = false;
   else if (k === 'd') keys.rollRight = false;
   else if (k === 'k') keys.yawLeft = false;
   else if (k === 'p') keys.yawRight = false;
+  else if (k === 'arrowup') keys.rcsUp = false;
+  else if (k === 'arrowdown') keys.rcsDown = false;
+  else if (k === 'arrowleft') keys.rcsLeft = false;
+  else if (k === 'arrowright') keys.rcsRight = false;
+  else if (k === '[' || e.code === 'BracketLeft') keys.rcsFwd = false;
+  else if (k === ']' || e.code === 'BracketRight') keys.rcsBack = false;
 });
 
 window.addEventListener('blur', () => {
   keys.pitchDown = keys.pitchUp = keys.rollLeft = keys.rollRight = keys.yawLeft = keys.yawRight = false;
-  keys.fwdThrust = keys.revThrust = false;
+  keys.rcsUp = keys.rcsDown = keys.rcsLeft = keys.rcsRight = false;
+  keys.rcsFwd = keys.rcsBack = false;
   combat?.onTorpedoUp();
 });
 
 // 左键拖动 = 环绕相机（不影响飞船）；滚轮 = 调距
 // 星图 / HUD 面板上的鼠标操作不传给 3D 相机（拖动星图时飞船视角保持不动）
-const isUiEvent = (e) => !!(e.target && e.target.closest && e.target.closest('#starmap, #hud, #starmap-btn, #start-screen'));
+const isUiEvent = (e) => !!(e.target && e.target.closest && e.target.closest('#starmap, #ops-menu, #ops-col, #start-screen'));
 let dragging = false;
 let pressAt = null;
 let sawPressed = false;
@@ -1396,6 +1900,8 @@ const camUpW = new Vector3();
 const shakeQ = new Quaternion();
 const shakeAxis = new Vector3();
 let camFovDeg = CONFIG.camera.fovDeg;
+let camGroundT = 1;                 // 贴地时相机沿视线段的可用比例（平滑，避免来回闪）
+const guardP = new Vector3();
 
 function placeCamera(dt = 0) {
   const shipPos = new Vector3(...env.p);
@@ -1413,24 +1919,42 @@ function placeCamera(dt = 0) {
   build();
 
   // 贴地保护按“相机所在方向”的实际地形高度算（写死船下地形会让相机钻山）
+  const MARGIN = 5;
   const groundRAt = (p) => {
     const cr = [p.x - bc[0], p.y - bc[1], p.z - bc[2]];
     const r = Math.hypot(cr[0], cr[1], cr[2]) || 1;
     const d = [cr[0] / r, cr[1] / r, cr[2] / r];
-    return nb.body.R + terrainHeight(d[0], d[1], d[2], nb.body.profile, nb.body.R) + 60;
+    return nb.body.R + terrainHeight(d[0], d[1], d[2], nb.body.profile, nb.body.R) + MARGIN;
   };
-  // 相机贴地保护：最多抬高 12 步（每步 1.1°），其余用径向兜底 ——
-  // 每一步都要算地形高度（fbm 较贵），迭代太多会让缩放/低空移动卡顿。
-  const savedPitch = rig.pitch;
-  let guard = 0;
-  while (guard++ < 12) {
-    const cr = [camWorld.x - bc[0], camWorld.y - bc[1], camWorld.z - bc[2]];
-    if (Math.hypot(cr[0], cr[1], cr[2]) >= groundRAt(camWorld)) break;
-    rig.pitch += 0.02;
-    build();
+  // 贴地保护：沿"船 → 期望机位"的视线段找最远不穿地的位置（二分）。
+  // 位置随几何连续变化，不再做"抬高俯仰 + 径向硬抬"那种每帧跳变；
+  // 相机只会稳定地停在贴地位置，不会反复前后缩放/闪。
+  const groundBelow = (p) => {
+    const cr = [p.x - bc[0], p.y - bc[1], p.z - bc[2]];
+    return Math.hypot(cr[0], cr[1], cr[2]) < groundRAt(p);
+  };
+  const segX = camWorld.x - shipPos.x;
+  const segY = camWorld.y - shipPos.y;
+  const segZ = camWorld.z - shipPos.z;
+  let tTarget = 1;
+  if (groundBelow(camWorld)) {
+    let lo = 0.04, hi = 1;
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo + hi) * 0.5;
+      guardP.set(shipPos.x + segX * mid, shipPos.y + segY * mid, shipPos.z + segZ * mid);
+      if (groundBelow(guardP)) hi = mid; else lo = mid;
+    }
+    tTarget = lo;
   }
-  rig.pitch = savedPitch;
-  // 兜底：抬高俯仰仍不够（陡坡/高地）时沿径向硬抬到地表上方，绝不穿地（否则会持续闪）
+  // 收紧立即生效（几何连续，不会跳）；放松缓慢过渡（离开地面时不弹）
+  if (tTarget < camGroundT) camGroundT = tTarget;
+  else if (dt > 0) camGroundT += (tTarget - camGroundT) * Math.min(1, dt * 2.2);
+  else camGroundT = tTarget;
+  if (tTarget >= 1 && camGroundT > 0.999) camGroundT = 1;
+  if (camGroundT !== 1) {
+    camWorld.set(shipPos.x + segX * camGroundT, shipPos.y + segY * camGroundT, shipPos.z + segZ * camGroundT);
+  }
+  // 兜底：船贴地时视线段本身可能略低于地表，沿径向最小抬起（连续，不会闪）
   {
     const cr = [camWorld.x - bc[0], camWorld.y - bc[1], camWorld.z - bc[2]];
     const crl = Math.hypot(cr[0], cr[1], cr[2]) || 1;
@@ -1493,37 +2017,35 @@ function fmtSpeed(v) {
   if (a >= 1000) return `${(a / 1000).toFixed(2)} km/s`;
   return `${a.toFixed(0)} m/s`;
 }
-function updateHud(fps) {
-  const att = controller.getAttitude(new Vector3(...env.up));
-  el.throttle.textContent = env.impulseMode === 'high'
-    ? (env.impulseActive ? `脉冲 ${env.impulseLevel}` : '高速待机')
-    : (env.thrustInput > 0 ? '正推' : (env.thrustInput < 0 ? '反推' : '滑行'));
-  el.speed.textContent = fmtSpeed(env.speed);
-  el.vspeed.textContent = `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`;
-  el.alt.textContent = fmtAlt(env.altitude);
-  el.g.textContent = `${env.gLocal.toFixed(2)} m/s²`;
-  el.thrust.textContent = `${env.thrustAccel.toFixed(0)} m/s²`;
-  el.pitch.textContent = `${att.pitch.toFixed(1)}°`;
-  el.roll.textContent = `${att.rollDeg.toFixed(1)}°`;
+// 文本没变就不写 DOM，避免每帧触发样式/布局计算
+function setText(node, text) {
+  if (node._t === text) return;
+  node._t = text;
+  node.textContent = text;
+}
+function updateHud() {
+  const rcsOn = env.rcsInput && env.rcsInput[0] !== 0;
+  setText(el.throttle, rcsOn
+    ? 'RCS 平移'
+    : velHold
+      ? `随动 · ${velHold.name}`
+      : (env.impulseMode === 'high'
+      ? (env.impulseActive ? `脉冲 ${env.impulseLevel}` : '高速待机')
+      : (rcsGear > 0 ? `脉冲 前进 ${rcsGear}` : (rcsGear < 0 ? `脉冲 后退 ${-rcsGear}` : '脉冲 0 · 保持'))));
+  setText(el.speed, fmtSpeed(env.speed));
+  setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
+  setText(el.alt, fmtAlt(env.altitude));
   if (el.warp) {
     const decel = env.warpActive && env.warpSpeedLimit < warpSpeed(env.warpFactor);
-    el.warp.textContent = env.warpActive ? `WARP ${env.warpFactor}${decel ? ' · 减速' : ''}` : '关闭';
+    setText(el.warp, env.warpActive ? `WARP ${env.warpFactor}${decel ? ' · 减速' : ''}` : '关闭');
   }
   if (hudTick++ % 15 === 0) {
-    refreshImpulseUi();
-    refreshOrbitUi();
+    opsMenu?.render();
     refreshSmFocusUi();
     if (!smPanel.classList.contains('hidden')) {
       drawStarMap();
       updateStarStatus();
     }
-    el.status.textContent =
-      `${backendName} · ${fps.toFixed(0)} fps · ${timeAccel}×\n` +
-      `nose ${shipMetrics?.noseAxis ?? CONFIG.ship.noseAxis} · scale ${shipMetrics?.scaleFactor?.toFixed(6) ?? '—'}\n` +
-      `LOD ${planet.maxLevel} · ${planet.chunkCount} chunks · ${env.mode}\n` +
-      `vert ${env.lastVerticalSpeed.toFixed(1)} m/s · g ${env.gLocal.toFixed(2)} m/s²\n` +
-      `cam yaw ${rig.state.yawDeg.toFixed(0)}° pitch ${rig.state.pitchDeg.toFixed(0)}° dist ${rig.state.distance.toFixed(0)} m · fov ${camFovDeg.toFixed(0)}°\n` +
-      `bbox ${shipMetrics ? shipMetrics.scaledSize.map(v => v.toFixed(0)).join(' × ') + ' m' : '—'}`;
   }
 }
 
@@ -1536,6 +2058,7 @@ let frames = 0;
 let fpsT = 0;
 
 function frame(now) {
+  const pAcc = perfMark();
   const raw = Math.min((now - last) / 1000, 0.1);
   last = now;
   acc += raw;
@@ -1546,32 +2069,49 @@ function frame(now) {
 
   // 导航/自动驾驶在物理步进之前设定本帧的曲速限速与转向（避免首帧全速冲过头）
   updateNav(raw);
+  docking.updateApproach(raw);
   autopilot.update(raw);
 
-  // 常规脉冲：O/L 按住 = 发动机正向/反向全推力；松手 = 纯惯性滑行
-  env.thrustInput = keys.fwdThrust ? 1 : (keys.revThrust ? -1 : 0);
+  // 常规低速推进 = O/L 脉冲档位；RCS 平移 = ↑↓ / ←→ / [ ]
+  env.thrustInput = 0;
+  env.rcsInput = [
+    keys.rcsRight ? 1 : (keys.rcsLeft ? -1 : 0),
+    keys.rcsUp ? 1 : (keys.rcsDown ? -1 : 0),
+    keys.rcsFwd ? 1 : (keys.rcsBack ? -1 : 0),
+  ];
+  const gearAllowed = env.impulseMode !== 'high' && !env.warpActive && !warpPending
+    && !env.impulseActive && !env.impulseBraking && !env.orbitHold
+    && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked;
+  env.rcsGear = gearAllowed ? rcsGear : null;
+  updateVelHold();
 
   let steps = 0;
   while (acc >= DT && steps < 8) {
-    env.advance(DT, timeAccel, { pitchDir, rollDir, yawDir });
+    env.advance(DT, timeAccel, { pitchDir, rollDir, yawDir, rcs: env.rcsInput });
     acc -= DT;
     steps++;
   }
+  perfAccum(pAcc, 'physics');
 
-  // 相机相对渲染
+  // AI 世界位姿 → 停靠跟随（玩家）→ 停靠链（AI）→ 相机
+  updateAiPoses(env.time);
+  docking.syncDocked();
+  resolveDockedPoses();
   placeCamera(raw);
   // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）
   warpFx.holdCamera(camWorld, camera);
   shipRoot.position.set(env.p[0] - camWorld.x, env.p[1] - camWorld.y, env.p[2] - camWorld.z);
   shipRoot.quaternion.copy(controller.quaternion);
-  // AI 银河级（相机相对渲染）
-  updateAiShips(camWorld, env.time);
+  // AI 舰（相机相对渲染）
+  updateAiShips(camWorld);
+  perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
   combat?.update(raw);
   for (const p of planets.values()) p.update(camWorld, [camForward.x, camForward.y, camForward.z]);
   updatePlanetStreaming(camWorld);
   solarView.update(camWorld, env.time, env.up, env.altitude);
   updateStarVisibility();
+  perfAccum(pAcc, 'world');
 
   // 曲速表现层 + 音效（只读 env.warpActive 等状态，不参与任何玩法判定）
   if (warpFx.state === 'cruising' && !env.warpActive) {
@@ -1581,14 +2121,18 @@ function frame(now) {
   warpFx.update(raw, warpSpeed(env.warpActive ? env.warpFactor : 0), camWorld);
   shipAudio.setLoop('engine', warpFx.warpVisual);
   shipAudio.setLoop('rcs', !env.warpActive
-    && (pitchDir !== 0 || rollDir !== 0 || yawDir !== 0));
+    && (pitchDir !== 0 || rollDir !== 0 || yawDir !== 0
+      || env.rcsInput[0] !== 0 || env.rcsInput[1] !== 0));
 
   frames++;
   fpsT += raw;
   if (fpsT >= 0.5) { fps = frames / fpsT; frames = 0; fpsT = 0; }
   updateHud(fps);
+  perfAccum(pAcc, 'fxHud');
   renderer.render(scene, camera);
-  fxLayer?.render();
+  if (fxLayer && fxLayer.hasActiveContent()) fxLayer.render();
+  perfAccum(pAcc, 'render');
+  perfFinish(pAcc);
 }
 
 // ---------------- 启动
@@ -1600,10 +2144,12 @@ async function boot() {
   const selected = await presentStartScreen(defs, { auto: autoShip });
   if (!selected) throw new Error('ships/ 中没有可用飞船，请用飞船编辑器新建');
   playerDef = selected;
-  const title = document.getElementById('hud-title');
-  if (title) title.textContent = `${selected.name} · FLIGHT`;
   env.applyColliders(selected.colliders);
   env.initParked();
+  // 进入游戏默认推进：常规（低速）脉冲，O/L 正/反推力；不是高速档
+  env.setImpulseMode('normal');
+  env.setImpulse(false, 0);
+  controller.setThrottleLevel(2);
   el.banner.style.display = 'block';
   el.banner.textContent = `LOADING ${selected.shortName}…`;
 
@@ -1618,6 +2164,7 @@ async function boot() {
     selected,
   );
   shipRoot.add(group);
+  playerGroup = group;
   // 同级舰共享模型；其它 AI 舰按各自 class 文件夹加载（或克隆玩家模型）
   const others = defs.filter((d) => d.id !== selected.id);
   await buildAiShips(others, group);
@@ -1636,6 +2183,7 @@ async function boot() {
     canFire: () => !env.warpActive && !warpPending,
   });
   window.__combat = combat;
+  window.__fxLayer = fxLayer;
   await combat.prepareAudio();
 
   axisLine = ax;
@@ -1676,7 +2224,13 @@ async function boot() {
     phaserReload: selected.phaser.reload_s,
   }));
 
-  window.__flight = { controller, env, planet, rig, CONFIG, keys, camera, scene, renderer, aiShips, autopilot, combat, playerDef };
+  window.__flight = {
+    controller, env, planet, rig, CONFIG, keys, camera, scene, renderer, aiShips,
+    autopilot, combat, playerDef, shipRoot, docking, setTimeScale,
+    setRcsGear,
+    getRcsGear: () => rcsGear,
+    getVelHold: () => velHold,
+  };
   window.__warpToggle = toggleWarp;      // 调试/巡检入口（--warpdemo）
   window.__warpState = () => ({ state: warpFx.state, fov: camera.fov, far: camera.far, scaleZ: +shipRoot.scale.z.toFixed(3) });
 }

@@ -1,0 +1,403 @@
+// 对接系统：5000 m 球形探测 + 船头朝前的平滑接近 + 贴靠后把飞船锁定在目标对接口上。
+// 只接管 env.autoVel 与 controller 姿态；不改变飞行物理本身。
+import { Vector3, Quaternion, Matrix4 } from 'three';
+
+const DETECT_R_m = 5000;
+const DOCK_GAP_m = 0.6;
+const TURN_DEG_S = 35;
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/** 目标实体当前世界位姿（实体 pos/vel 为 f64 世界坐标，quat 为姿态） */
+function poseOf(ent) {
+  return {
+    pos: new Vector3(ent.pos[0], ent.pos[1], ent.pos[2]),
+    vel: new Vector3(ent.vel[0], ent.vel[1], ent.vel[2]),
+    quat: ent.quat,
+  };
+}
+
+/** 对接口世界位置 / 朝外方向 / 目标上方向 */
+export function portWorld(target, portIndex) {
+  const ports = target.def?.dockingPorts ?? [];
+  const port = ports[clamp(portIndex, 0, Math.max(0, ports.length - 1))];
+  if (!port) return null;
+  const pos = new Vector3(...target.pos);
+  const quat = target.quat;
+  const Pw = new Vector3(...port.position).applyQuaternion(quat).add(pos);
+  const Dw = new Vector3(...port.direction).applyQuaternion(quat).normalize();
+  const axes = {
+    x: new Vector3(1, 0, 0).applyQuaternion(quat),
+    y: new Vector3(0, 1, 0).applyQuaternion(quat),
+    z: new Vector3(0, 0, 1).applyQuaternion(quat),
+  };
+  const Uw = axes.y;
+  return { Pw, Dw, Uw, axes, port };
+}
+
+/** v 去掉沿 n 的分量 */
+function perp(v, n) {
+  return v.clone().addScaledVector(n, -v.dot(n));
+}
+
+/**
+ * 目标口“上方向”在停靠平面内的参考。
+ * 顶部/底部对接口时 Uw 与停靠轴平行（投影≈0），改用目标本体的侧向轴，
+ * 否则零向量会让姿态基退化、每帧随机翻转（视觉上一直闪）。
+ */
+function rollRefWorld(pw, F) {
+  const ut = perp(pw.Uw, F);
+  if (ut.lengthSq() > 1e-6) return ut.normalize();
+  for (const c of [pw.axes.x, pw.axes.z, pw.axes.y]) {
+    const p = perp(c, F);
+    if (p.lengthSq() > 1e-6) return p.normalize();
+  }
+  return null;
+}
+
+/** 子船本地轴里挑一个与停靠轴不平行的，投影到停靠平面作为滚转参考 */
+function localRollRef(quat, F) {
+  for (const l of [new Vector3(0, 1, 0), new Vector3(0, 0, 1), new Vector3(1, 0, 0)]) {
+    const p = perp(l.applyQuaternion(quat), F);
+    if (p.lengthSq() > 1e-4) return p.normalize();
+  }
+  return null;
+}
+
+/** a→b 的旋转；反向平行时 setFromUnitVectors 的转轴不确定，用固定 180° 代替 */
+function quatFromVectors(a, b) {
+  if (a.dot(b) > -0.99999) return new Quaternion().setFromUnitVectors(a, b);
+  let axis = new Vector3().crossVectors(a, new Vector3(0, 1, 0));
+  if (axis.lengthSq() < 1e-8) axis.crossVectors(a, new Vector3(1, 0, 0));
+  return new Quaternion().setFromAxisAngle(axis.normalize(), Math.PI);
+}
+
+/**
+ * 在本船应该停成的姿态：本船对接口（优先船头方向的口）贴合目标口，
+ * 本船 +Z（船头）朝向目标口内侧。没有对接口的船用船头直接贴靠。
+ */
+export function dockingPose(target, portIndex, shipDef) {
+  const pw = portWorld(target, portIndex);
+  if (!pw) return null;
+  const F = pw.Dw.clone().multiplyScalar(-1);   // 停靠后船头方向
+  const ports = shipDef?.dockingPorts ?? [];
+  let myPort = null;
+  if (ports.length) {
+    myPort = ports.reduce((best, p) => {
+      const d = p.direction[2];                  // 与本地 +Z（船头）的夹角余弦
+      return d > best.d ? { p, d } : best;
+    }, { p: ports[0], d: -Infinity }).p;
+  }
+  const up = new Vector3(0, 1, 0);
+  let quat;
+  let pos;
+  if (myPort) {
+    const dL = new Vector3(...myPort.direction).normalize();
+    quat = quatFromVectors(dL, F);
+    // 绕停靠轴把舰体上方滚到与目标上方一致
+    const up0 = localRollRef(quat, F);
+    const ut = rollRefWorld(pw, F);
+    if (up0 && ut) {
+      const ang = Math.atan2(up0.clone().cross(ut).dot(F), up0.dot(ut));
+      quat = new Quaternion().setFromAxisAngle(F, ang).multiply(quat);
+    }
+    pos = pw.Pw.clone().sub(new Vector3(...myPort.position).applyQuaternion(quat));
+    pos.addScaledVector(pw.Dw, DOCK_GAP_m);
+  } else {
+    const y = rollRefWorld(pw, F);
+    if (y) {
+      const x = new Vector3().crossVectors(y, F).normalize();
+      const y2 = new Vector3().crossVectors(F, x).normalize();
+      quat = new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(x, y2, F));
+    } else {
+      quat = new Quaternion();
+    }
+    pos = pw.Pw.clone().addScaledVector(pw.Dw, (shipDef?.length_m ?? 100) * 0.5 + DOCK_GAP_m);
+  }
+  const upV = up.applyQuaternion(quat);
+  return { pos, quat, forward: F, up: upV, portPos: pw.Pw, portDir: pw.Dw };
+}
+
+export class DockingSystem {
+  constructor({ env, controller, getPlayerDef, getEntities, onBanner, onBeforeDock, onDocked }) {
+    this.env = env;
+    this.controller = controller;
+    this.getPlayerDef = getPlayerDef;
+    this.getEntities = getEntities;
+    this.onBanner = onBanner || (() => {});
+    this.onBeforeDock = onBeforeDock || (() => {});
+    this.onDocked = onDocked || (() => {});
+    this.mode = 'idle';        // idle | approach | docked
+    this.docked = null;        // { targetId, portIndex }
+    this.targetId = null;
+    this.portIndex = 0;
+    this.ap = null;
+    this.menuTargetId = null;
+  }
+
+  get isDocked() { return this.mode === 'docked' && !!this.docked; }
+  get isApproaching() { return this.mode === 'approach'; }
+  get busy() { return this.mode !== 'idle'; }
+
+  entityById(id) {
+    return this.getEntities().find((s) => s.id === id) ?? null;
+  }
+
+  playerId() {
+    return this.getPlayerDef()?.id ?? null;
+  }
+
+  /** 由切换飞船流程直接设置停靠关系（不做动画） */
+  setPlayerDocked(rel) {
+    this.docked = rel ? { targetId: rel.targetId, portIndex: rel.portIndex ?? 0 } : null;
+    if (this.docked) {
+      this.mode = 'docked';
+      this.env.autoVel = null;
+    } else {
+      this.mode = 'idle';
+      this.env.autoVel = null;
+    }
+    this.ap = null;
+    this.targetId = null;
+  }
+
+  // ---------------------------------------------------------------- 菜单数据
+  /** 5000 m 内的可对接目标（按距离排序），以及最近目标（超出范围也给出提示） */
+  menuState() {
+    const me = this.playerId();
+    const list = this.getEntities()
+      .filter((e) => e.id !== me && (e.def?.dockingPorts?.length ?? 0) > 0)
+      .map((e) => {
+        const d = Math.hypot(e.pos[0] - this.env.p[0], e.pos[1] - this.env.p[1], e.pos[2] - this.env.p[2]);
+        return {
+          id: e.id,
+          name: e.short ?? e.name ?? e.id,
+          fullName: e.name ?? e.id,
+          dist: d,
+          ports: e.def.dockingPorts.length,
+          kind: e.def.kind ?? 'ship',
+        };
+      })
+      .sort((a, b) => a.dist - b.dist);
+    const inRange = list.filter((t) => t.dist <= DETECT_R_m);
+    const sel = this.menuTargetId ? list.find((t) => t.id === this.menuTargetId) : null;
+    const dockedEnt = this.docked ? this.entityById(this.docked.targetId) : null;
+    return {
+      docked: this.docked
+        ? {
+          targetId: this.docked.targetId,
+          portIndex: this.docked.portIndex,
+          name: dockedEnt?.short ?? dockedEnt?.name ?? this.docked.targetId,
+        }
+        : null,
+      approaching: this.isApproaching,
+      targets: inRange,
+      nearest: inRange[0] ?? list[0] ?? null,
+      selected: sel ? { ...sel, ports: this.portOptions(sel.id) } : null,
+    };
+  }
+
+  selectTarget(id) {
+    this.menuTargetId = id ?? null;
+  }
+
+  portOptions(targetId) {
+    const t = this.entityById(targetId);
+    if (!t) return [];
+    return (t.def?.dockingPorts ?? []).map((p, i) => ({
+      index: i,
+      name: `${i + 1}号口`,
+      radius_m: p.radius_m,
+    }));
+  }
+
+  // ---------------------------------------------------------------- 对接动作
+  start(targetId, portIndex = 0) {
+    const t = this.entityById(targetId);
+    if (!t || !(t.def?.dockingPorts?.length)) {
+      this.onBanner?.('目标没有可用的对接口');
+      return false;
+    }
+    if (this.isDocked) this.onBanner?.('已停靠，请先解除对接');
+    this.onBeforeDock?.();
+    const idx = clamp(portIndex, 0, t.def.dockingPorts.length - 1);
+    const def = this.getPlayerDef();
+    const pose = dockingPose(t, idx, def);
+    if (!pose) return false;
+
+    const p = new Vector3(...this.env.p);
+    const stagingDist = Math.max(500, (def?.length_m ?? 100) * 0.8, (t.def.length_m ?? 100) * 0.45 + 250);
+    const staging = pose.portPos.clone().addScaledVector(pose.portDir, stagingDist);
+    const toP = p.clone().sub(pose.portPos);
+    const behind = toP.dot(pose.portDir) < stagingDist * 0.2;
+    const waypoints = [];
+    if (behind) {
+      const perp = toP.clone().addScaledVector(pose.portDir, -toP.dot(pose.portDir));
+      if (perp.lengthSq() < 1) perp.copy(pose.up);
+      waypoints.push(pose.portPos.clone().addScaledVector(perp.normalize(), stagingDist));
+    }
+    waypoints.push(staging);
+
+    this.mode = 'approach';
+    this.docked = null;
+    this.targetId = targetId;
+    this.portIndex = idx;
+    this.ap = { waypoints, leg: 0, t: 0 };
+    this.env.autoVel = [0, 0, 0];
+    this.env.setImpulse(false, 0);
+    this.env.setImpulseMode('normal');
+    this.onBanner?.(`对接 ${t.short ?? t.name} · ${idx + 1}号口`);
+    return true;
+  }
+
+  cancelApproach() {
+    if (this.mode !== 'approach') return false;
+    this.env.autoVel = null;
+    this.mode = 'idle';
+    this.ap = null;
+    this.targetId = null;
+    this.onBanner?.('已中止对接');
+    return true;
+  }
+
+  undock() {
+    if (!this.isDocked) return false;
+    const t = this.entityById(this.docked.targetId);
+    const pose = t ? dockingPose(t, this.docked.portIndex, this.getPlayerDef()) : null;
+    // 解除对接 = 平移让开 60 m，但速度仍与母船/空间站完全同步（不额外加减速）
+    this.env.autoVel = null;
+    this.env.impulseActive = false;
+    this.env.impulseBraking = false;
+    this.env.orbitHold = null;
+    if (pose && t) {
+      const p = pose.pos.clone().addScaledVector(pose.portDir, 60);
+      this.env.p = [p.x, p.y, p.z];
+      this.env.v = [t.vel[0], t.vel[1], t.vel[2]];
+      this.controller.position.set(p.x, p.y, p.z);
+    }
+    this.docked = null;
+    this.mode = 'idle';
+    this.onBanner?.('已解除对接');
+    return true;
+  }
+
+  // ---------------------------------------------------------------- 每帧
+  /** 接近段：航点 → 对正 → 低速贴靠 */
+  updateApproach(dt) {
+    if (this.mode !== 'approach') return;
+    const t = this.entityById(this.targetId);
+    const def = this.getPlayerDef();
+    const pose = t ? dockingPose(t, this.portIndex, def) : null;
+    if (!t || !pose) { this.cancelApproach(); return; }
+    const ap = this.ap;
+    ap.t += dt;
+    if (ap.t > 120) {
+      this.env.autoVel = null;
+      this.mode = 'idle';
+      this.ap = null;
+      this.targetId = null;
+      this.onBanner?.('对接超时：已恢复手动控制');
+      return;
+    }
+
+    const p = new Vector3(...this.env.p);
+    const fwd = this.controller.forward;
+    const turn = TURN_DEG_S * Math.PI / 180 * dt;
+
+    // 航点段：船头指向航点；最终段：船头固定朝对接姿态（不再追着“指向对接口”转，
+    // 否则越过接口附近时目标方向会瞬间翻转，飞船原地绕圈）。
+    const wp = ap.waypoints[ap.leg];
+    let aim;
+    let velDir;
+    let speed;
+    if (wp) {
+      const toWp = wp.clone().sub(p);
+      const dWp = toWp.length();
+      aim = dWp > 1e-3 ? toWp.multiplyScalar(1 / dWp) : pose.forward.clone();
+      velDir = aim;
+      const g = clamp((fwd.dot(aim) - 0.1) / 0.5, 0, 1);
+      speed = clamp(dWp / 4, 2, 600) * g;
+      if (dWp < 45) ap.leg++;
+    } else {
+      const toDock = pose.pos.clone().sub(p);
+      const d = toDock.length();
+      aim = pose.forward.clone();
+      const g = clamp((fwd.dot(aim) - 0.15) / 0.6, 0, 1);
+      // 指数收敛：速度 ≈ 0.9 × 剩余距离，越近越慢，避免贴到口上又弹开
+      speed = Math.min(150, d * 0.9) * (0.25 + 0.75 * g);
+      velDir = d > 1e-6 ? toDock.multiplyScalar(1 / d) : aim;
+    }
+
+    // 全程按"目标上方"为基准对齐姿态（含滚转），平着飞进口，不在贴口瞬间掰正
+    this.controller.aimAttitude(aim, pose.up, turn, pose.forward);
+    const tvel = t.vel;
+    this.env.autoVel = [
+      tvel[0] + velDir.x * speed,
+      tvel[1] + velDir.y * speed,
+      tvel[2] + velDir.z * speed,
+    ];
+
+    // 最终贴靠判定：位置、姿态、相对速度都到位才吸合
+    const dockDist = pose.pos.distanceTo(p);
+    const dv = Math.hypot(
+      this.env.v[0] - tvel[0], this.env.v[1] - tvel[1], this.env.v[2] - tvel[2],
+    );
+    const noseDot = this.controller.forward.dot(pose.forward);
+    const upDot = this.controller.up.dot(pose.up);
+    this.last = {
+      leg: ap.leg, dockDist: +dockDist.toFixed(1),
+      align: +noseDot.toFixed(3), upAlign: +upDot.toFixed(3),
+      dv: +dv.toFixed(2), speed: +speed.toFixed(1),
+    };
+    if (ap.leg >= ap.waypoints.length && dockDist < 1.6
+      && noseDot > Math.cos(5 * Math.PI / 180)
+      && upDot > Math.cos(12 * Math.PI / 180)
+      && dv < 3) {
+      this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
+      this.env.v = [tvel[0], tvel[1], tvel[2]];
+      this.controller.setAttitude(pose.forward, pose.up, 0);
+      this.controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+      this.env.autoVel = [tvel[0], tvel[1], tvel[2]];
+      this.docked = { targetId: this.targetId, portIndex: this.portIndex };
+      this.mode = 'docked';
+      this.ap = null;
+      this.targetId = null;
+      this.onDocked?.(t, this.docked.portIndex);
+      this.onBanner?.(`已对接 ${t.short ?? t.name} · ${this.docked.portIndex + 1}号口`);
+    }
+  }
+
+  /** 已停靠：每帧把本船钉在目标对接口上（目标移动也跟随） */
+  syncDocked() {
+    if (!this.isDocked) return;
+    const t = this.entityById(this.docked.targetId);
+    if (!t) {
+      this.docked = null;
+      this.mode = 'idle';
+      this.env.autoVel = null;
+      return;
+    }
+    const pose = dockingPose(t, this.docked.portIndex, this.getPlayerDef());
+    if (!pose) return;
+    this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
+    this.env.v = [t.vel[0], t.vel[1], t.vel[2]];
+    this.env.autoVel = [t.vel[0], t.vel[1], t.vel[2]];
+    this.controller.setAttitude(pose.forward, pose.up, 0);
+    this.controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+  }
+
+  // ---------------------------------------------------------------- 切换飞船
+  /**
+   * 切换关系：停靠时只能切到母船；控制母船时只能切到停靠在它上面的子船。
+   * 这样 Exocet → 空间站 → Odyssey 可行，Exocet → Odyssey 不可行。
+   */
+  switchOptions(playerId = this.playerId()) {
+    if (this.docked) {
+      const p = this.entityById(this.docked.targetId);
+      return p ? [{ id: p.id, name: p.short ?? p.name, role: 'parent' }] : [];
+    }
+    return this.getEntities()
+      .filter((e) => e.id !== playerId && e.dockedTo?.targetId === playerId)
+      .map((e) => ({ id: e.id, name: e.short ?? e.name, role: 'child' }));
+  }
+}

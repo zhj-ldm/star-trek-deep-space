@@ -98,7 +98,9 @@
 <canvas id="ed-view"></canvas>
 
 <div id="ed-top">
-  <button id="btn-save" class="primary">保存类文件夹</button>
+  <button id="btn-new-ship" class="primary">＋ 新建飞船（导入模型）</button>
+  <button id="btn-whole-ship" title="全选整船：拖动圆环旋转，90° 自动吸附，模型和全部标记一起转">全选整船</button>
+  <button id="btn-save">保存类文件夹</button>
   <button id="btn-open-folder">打开 ships/</button>
   <button id="btn-cam-reset">复位视角</button>
   <button id="btn-close">返回游戏</button>
@@ -115,11 +117,17 @@
     <button data-page="instance">同级舰实例</button>
   </div>
   <div class="nav-group">
+    <div class="sec-title">辅助</div>
+    <button id="ed-toggle-pick" class="on">表面取点：开</button>
+    <button id="ed-toggle-light">内部灯光：关</button>
+  </div>
+  <div class="nav-group">
     <div class="sec-title">标记点</div>
     <button data-page="warp">曲速灯</button>
     <button data-page="ring">相位环</button>
     <button data-page="torpedo">鱼雷点</button>
     <button data-page="shield">护盾</button>
+    <button data-page="dock">对接口</button>
   </div>
   <div class="nav-group">
     <div class="sec-title">武器</div>
@@ -140,26 +148,50 @@
   <!-- 飞船类与舰体 -->
   <section class="page on" data-page="ship">
     <div class="section">
-      <div class="sec-title">飞船类</div>
-      <select id="class-select"></select>
-      <div class="row" style="margin-top:6px">
-        <button id="btn-new-class">新建类</button>
-        <button id="btn-refresh">刷新</button>
-        <button id="btn-del-class" class="danger">删除类</button>
-      </div>
-      <div id="new-class-form" class="hidden" style="margin-top:8px">
-        <div class="prop-row"><label>类 id</label><input id="nc-id" placeholder="galaxy" /></div>
-        <div class="prop-row"><label>名称</label><input id="nc-name" placeholder="银河级 Galaxy" /></div>
-        <div class="row"><button id="nc-pick">选择模型 GLB</button></div>
+      <div class="sec-title">导入模型 · 制作新飞船</div>
+      <div id="new-class-form" style="margin-top:2px">
+        <div class="prop-row"><label>类 id</label><input id="nc-id" placeholder="my-ship（字母/数字/-/_）" /></div>
+        <div class="prop-row"><label>名称</label><input id="nc-name" placeholder="我的星舰 My Ship" /></div>
+        <div class="prop-row"><label>角色</label>
+          <select id="nc-role">
+            <option value="player">玩家（可选进游戏）</option>
+            <option value="friendly">友舰</option>
+            <option value="enemy">敌舰</option>
+          </select>
+        </div>
+        <div class="prop-row"><label>类型</label>
+          <select id="nc-kind">
+            <option value="ship">飞船</option>
+            <option value="station">空间站</option>
+          </select>
+        </div>
+        <div class="prop-row"><label>长度（米）</label><input id="nc-length" type="number" step="1" min="1" value="641" /></div>
+        <div class="row"><button id="nc-pick" class="primary">选择模型文件…</button></div>
         <div class="path" id="nc-model" style="font-size:9.5px;color:var(--dim);margin-top:4px">未选择模型</div>
+        <div class="hint">支持 GLB / GLTF / FBX / OBJ / STL。FBX/OBJ/STL 会先转成 GLB 再保存；各格式的贴图需要一起打包或内嵌。</div>
         <div class="row" style="margin-top:6px">
-          <button id="nc-create" class="primary">创建</button>
+          <button id="nc-create" class="primary">创建并开始标点</button>
           <button id="nc-cancel">取消</button>
         </div>
       </div>
     </div>
     <div class="section">
+      <div class="sec-title">已有飞船类</div>
+      <select id="class-select"></select>
+      <div class="row" style="margin-top:6px">
+        <button id="btn-refresh">刷新</button>
+        <button id="btn-del-class" class="danger">删除类</button>
+      </div>
+      <div class="hint">选择已有类只是复查/修改它的参数；新建飞船请用上面的导入流程。</div>
+    </div>
+    <div class="section" id="hull-section">
       <div class="sec-title">舰体</div>
+      <div class="prop-row"><label>类型</label>
+        <select id="ship-kind">
+          <option value="ship">飞船</option>
+          <option value="station">空间站</option>
+        </select>
+      </div>
       <div class="prop-row"><label>长度（米）</label><input id="ship-length" type="number" step="1" min="1" /></div>
       <div class="prop-row"><label>船头</label>
         <div class="modes" id="nose-btns">
@@ -169,7 +201,10 @@
           <button data-nose="-X">-X</button>
         </div>
       </div>
-      <div class="hint">标准坐标系：+Z 船头 / +Y 舰体上方 / 原点在包围盒中心。改长度或船头会重新缩放模型，标记点需要复查。</div>
+      <div class="hint">标准坐标系：+Z 船头 / +Y 舰体上方 / 原点在包围盒中心。地面绿色箭头 = 船头，蓝色箭头 = 上方。<br/>
+      <b>长度</b> = 把模型包围盒的<b>最长边</b>缩放到的米数（不一定沿船头方向）；空间站取“总高 / 最大直径”里较大的那个数。<br/>
+      船头方向不对时，点顶部 <b>全选整船</b>，拖动圆环旋转（90° 吸附）：模型和已经标好的相位环、鱼雷点、曲速灯、护盾会一起转，不会白标；保存后进游戏即按新朝向飞。<br/>
+      这里改长度或 +Z/-Z/+X/-X 只会转模型本身，标记点需要复查。</div>
     </div>
   </section>
 
@@ -232,6 +267,17 @@
   <section class="page" data-page="shield">
     <div class="section">
       <div class="hint tight">护盾在编辑器里显示为半透明椭球；游戏中平时不可见，只有被命中时闪六边形能量膜。</div>
+    </div>
+  </section>
+
+  <!-- 对接口 -->
+  <section class="page" data-page="dock">
+    <div class="section">
+      <div class="hint tight">点击舰体表面放置对接口，方向沿该处表面法线。粗圆柱 = 接在飞船上的那一侧；细圆柱 = 对外的对接面。游戏中完全不可见，只在编辑器里显示。多个接口按 1号、2号、3号自动编号。</div>
+    </div>
+    <div class="section">
+      <div class="sec-title">已放置 <span id="dock-count">0</span></div>
+      <div id="dock-list" class="chips"></div>
     </div>
   </section>
 

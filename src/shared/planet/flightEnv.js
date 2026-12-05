@@ -28,7 +28,7 @@ import { PROFILES } from './profiles.js';
 import { terrainHeight } from './terrain.js';
 import {
   altitudeOf, gravityAt, integrateGravity, keplerPropagate, keplerHandoff,
-  mag, normalize as n3, scale, add, dot, sub,
+  mag, normalize as n3, scale, add, dot, sub, cross,
 } from './orbit.js';
 import { collidersLocalAABB } from '../colliders.js';
 import { selectChunks } from './lod.js';
@@ -67,9 +67,12 @@ export class PlanetFlight {
     this.impulseLevel = 0;
     // 停档制动：高速模式下把速度在极短时间内刹到 0
     this.impulseBraking = false;
-    // 脉冲引擎模式：high = 高速 6 档；normal = 常规脉冲（O/L 正向/反向全推力，松手滑行）
+    // 脉冲引擎模式：high = 高速 6 档；normal = 低速 RCS 档位推进（↑/↓ 锁存档）
     this.impulseMode = 'normal';
-    this.thrustInput = 0;       // +1 正推 / -1 反推（按住生效）
+    this.thrustInput = 0;       // 保留字段：历史 O/L 按住推力（现已由 rcsGear 接管）
+    this.rcsInput = [0, 0, 0];  // [右, 上, 前] RCS 平移（-1..1，按住生效）
+    // 低速档位（RCS 家族）：null = 不接管；整数 -4..4 = 后退/前进档
+    this.rcsGear = null;
     // 自动驾驶速度指令（世界系，m/s）：非 null 时接管推进（轨道转移 / 拦截接近）
     this.autoVel = null;
     // 圆轨道运动学保持（自动驾驶进入轨道后）
@@ -184,6 +187,8 @@ export class PlanetFlight {
 
     const cmd = this.controller.speed;            // 沿船头的目标速度（负数 = 倒车）
     const fwd = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
+    const rcs = input.rcs ?? this.rcsInput ?? [0, 0, 0];
+    const rcsOn = Math.abs(rcs[0]) > 1e-9 || Math.abs(rcs[1]) > 1e-9 || Math.abs(rcs[2] || 0) > 1e-9;
     const thrustOn = Math.abs(cmd) > 1e-9;
     // 多体引力：对所有星球求和 a_i = μ_i · (c_i − p) / |c_i − p|³
     // g（报告值）取主导天体，保证与 g(h)=9.81×(R/(R+h))² 一致（HUD/验收用）
@@ -230,19 +235,17 @@ export class PlanetFlight {
       this.mode = this.warpActive ? 'warp' : 'surface';
       this.inKepler = false;
     } else if (this.orbitHold) {
-      // 圆轨道运动学保持：严格沿轨道面匀速盘旋，船头沿切向、机腹朝地
+      // 圆轨道运动学保持：位置/速度严格沿轨道面匀速盘旋；
+      // 姿态不再强制对齐，玩家可在轨道上自由调整（W/S/A/D/K/P）
       const oh = this.orbitHold;
       oh.angle += oh.omega * dt;
       const c = Math.cos(oh.angle), sn = Math.sin(oh.angle);
       const rel = add(scale(oh.e1, oh.R * c), scale(oh.e2, oh.R * sn));
       this.p = add(oh.center, rel);
       this.v = add(scale(oh.e1, -oh.R * oh.omega * sn), scale(oh.e2, oh.R * oh.omega * c));
-      const radial = n3(rel);
-      const tang = n3(this.v);
-      this.controller.setAttitude(new Vector3(...tang), new Vector3(...radial), 0);
       this.thrustAccel = 0;
       this.dragAccel = 0;
-      this.vNose = dot(this.v, tang);
+      this.vNose = dot(this.v, fwd);
       this.mode = 'orbit';
       this.inKepler = false;
     } else if (this.autoVel) {
@@ -259,6 +262,44 @@ export class PlanetFlight {
       this.dragAccel = 0;
       this.vNose = dot(this.v, fwd);
       this.mode = 'auto';
+      this.inKepler = false;
+    } else if (this.rcsGear !== null) {
+      // 低速档位推进（RCS 家族）：目标速度 = 船头 × 档位速度。
+      // 加/减速都受加速度上限约束（刹停需要几秒，不会瞬停）；本分支跳过重力，
+      // 档位 0 时速度收敛到 0 并保持，因此不会"自己往下漂"。
+      const rg = this.cfg.rcsGear ?? {};
+      const speeds = rg.speeds_mps ?? [80, 120, 180, 280];
+      const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear)));
+      const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
+      const cur = dot(this.v, fwd);
+      const speeding = target !== 0
+        && (Math.abs(cur) < 1e-9 || (Math.sign(cur) === Math.sign(target) && Math.abs(target) > Math.abs(cur)));
+      // 常规加减速有固定加速度上限；速度差很大时（如刚脱离速度同步）按
+      // slewTime_s 秒（指数收敛，时间常数为 T/4）快速归拢，避免几十秒缓慢漂移。
+      const dvN = target - cur;
+      const aN = Math.max(Math.abs(dvN) / Math.max((rg.slewTime_s ?? 3) / 4, 0.1),
+        speeding ? (rg.accel_mps2 ?? 150) : (rg.brake_mps2 ?? 100));
+      const stepN = Math.sign(dvN) * Math.min(Math.abs(dvN), aN * dt);
+      // RCS 微调：↑↓ 上下 / ←→ 左右 / [ ] 前后（按住生效，松开回归档位目标）
+      const upC = [this.controller.up.x, this.controller.up.y, this.controller.up.z];
+      const right = n3(cross(fwd, upC));   // 屏幕右侧（追尾视角的“右”）
+      const rcsA = rg.lateralAccel_mps2 ?? 40;
+      const rcsFwd = rcs[2] || 0;
+      let vPerp = sub(this.v, scale(fwd, cur));
+      if (!rcsFwd) {
+        if (rcs[0] !== 0) vPerp = add(vPerp, scale(right, rcs[0] * rcsA * dt));
+        if (rcs[1] !== 0) vPerp = add(vPerp, scale(upC, rcs[1] * rcsA * dt));
+      }
+      // 侧向/纵向分量：朝船头方向快速收敛（飞行方向以船头为准）
+      vPerp = scale(vPerp, Math.exp(-dt / Math.max(rg.lateralTau_s ?? 0.6, 1e-4)));
+      // [ ] 前后微调时直接沿船头加减速，不跟档位目标；松开后回到档位速度
+      const curNext = rcsFwd ? cur + rcsFwd * rcsA * dt : cur + stepN;
+      this.v = add(scale(fwd, curNext), vPerp);
+      this.p = add(this.p, scale(this.v, dt));
+      this.thrustAccel = (curNext - cur) / Math.max(dt, 1e-6);
+      this.dragAccel = 0;
+      this.vNose = dot(this.v, fwd);
+      this.mode = 'rcs';
       this.inKepler = false;
     } else if (this.impulseBraking) {
       // 停档：以恒定强减速在极短时间内把速度刹到 0（几十毫秒到零点几秒）
@@ -286,8 +327,17 @@ export class PlanetFlight {
       const tau = ip.responseTime_s ?? 0.4;
       const maxA = ip.maxAccel_mps2 ?? 4e6;
       const aMag = clamp((cmdI - vNose) / Math.max(tau, 1e-4), -maxA, maxA);
+      // RCS 平移（上下左右）：持续推力、带惯性；按住时暂缓侧向速度衰减
+      if (rcsOn) {
+        const upC = [this.controller.up.x, this.controller.up.y, this.controller.up.z];
+        const right = n3(cross(fwd, upC));   // 屏幕右侧
+        const rcsA = ip.manualThrustAccel_mps2 ?? 40;
+        this.v = add(this.v, scale(
+          add(scale(right, rcs[0]), scale(upC, rcs[1])), rcsA * dt,
+        ));
+      }
       const vPerp = sub(this.v, scale(fwd, vNose));
-      const latK = 1 - Math.exp(-dt / Math.max(ip.lateralTau_s ?? 0.35, 1e-4));
+      const latK = rcsOn ? 0 : 1 - Math.exp(-dt / Math.max(ip.lateralTau_s ?? 0.35, 1e-4));
       this.v = add(add(this.v, scale(fwd, aMag * dt)), scale(vPerp, -latK));
       this.p = add(this.p, scale(this.v, dt));
       this.thrustAccel = aMag;
@@ -295,7 +345,7 @@ export class PlanetFlight {
       this.vNose = dot(this.v, fwd);
       this.mode = 'impulse';
       this.inKepler = false;
-    } else if (!thrustOn && this.thrustInput === 0 && hStart >= this.cfg.physics.keplerSwitchAltitude_m) {
+    } else if (!thrustOn && this.thrustInput === 0 && !rcsOn && hStart >= this.cfg.physics.keplerSwitchAltitude_m) {
       // 熄火 + 高空：Kepler 解析推进（两体无摄动，保留惯性）
       const c = near.body.center;
       const kep = keplerPropagate(sub(this.p, c), this.v, dt);
@@ -321,6 +371,15 @@ export class PlanetFlight {
       }
       this.thrustAccel = aMag;
 
+      // RCS 平移（上下左右）：与本船轴向对齐的持续推力，带惯性、松手保留速度
+      let rcsAccel = [0, 0, 0];
+      if (rcsOn) {
+        const upC = [this.controller.up.x, this.controller.up.y, this.controller.up.z];
+        const right = n3(cross(upC, fwd));
+        const rcsA = this.cfg.impulse?.manualThrustAccel_mps2 ?? 40;
+        rcsAccel = add(scale(right, rcs[0] * rcsA), scale(upC, rcs[1] * rcsA));
+      }
+
       // 大气阻力（二次阻力）：a_d = -k · ρ(h) · |v| · v，ρ 随高度指数衰减
       // k 单位 m^-1：海平面 v=3 km/s 时约 2.7 m/s²（可感知但不致命），
       // v=12 km/s 时约 43 m/s²（顶速附近才开始明显拉低最高速度）。
@@ -336,11 +395,11 @@ export class PlanetFlight {
       }
       this.dragAccel = dragMag;
 
-      const a = add(scale(fwd, aMag), gAcc);
+      const a = add(add(scale(fwd, aMag), gAcc), rcsAccel);
       this.v = add(this.v, scale(a, dt));
       this.p = add(this.p, scale(this.v, dt));
       this.vNose = dot(this.v, fwd);
-      this.mode = (thrustOn || this.thrustInput !== 0) ? 'thrust' : 'coast';
+      this.mode = (thrustOn || this.thrustInput !== 0 || rcsOn) ? 'thrust' : 'coast';
       this.inKepler = false;
     }
 
@@ -432,6 +491,7 @@ export class PlanetFlight {
       this.impulseBraking = false;
       this.autoVel = null;
       this.orbitHold = null;
+      this.rcsGear = null;
     }
     if (!active) {
       const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
@@ -455,6 +515,7 @@ export class PlanetFlight {
     if (this.impulseActive) {
       this.autoVel = null;
       this.orbitHold = null;
+      this.rcsGear = null;
     }
   }
 
@@ -488,6 +549,16 @@ export class PlanetFlight {
     this.autoVel = null;
     this.impulseActive = false;
     this.impulseBraking = false;
+    this.rcsGear = null;
+    // 入轨时船头对齐切向、机腹朝地（只对齐一次；之后姿态交给玩家自由调整）
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const rel = add(scale(e1, R * c), scale(e2, R * s));
+    const tang = add(scale(e1, -s), scale(e2, c));
+    this.controller.setAttitude(
+      new Vector3(...n3(tang)),
+      new Vector3(...n3(rel)),
+      0,
+    );
   }
 
   stopOrbitHold() {

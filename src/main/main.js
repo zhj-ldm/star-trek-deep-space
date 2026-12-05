@@ -17,11 +17,17 @@ const FLY = process.argv.includes('--fly');
 const EDITOR_SHOT = process.argv.includes('--editor-shot');
 const EDITOR = process.argv.includes('--editor') || EDITOR_SHOT;
 const COMBATTEST = process.argv.includes('--combattest');
+const DOCKTEST = process.argv.includes('--docktest');
+const INTERCEPTTEST = process.argv.includes('--intercepttest');
 const CAMTEST = process.argv.includes('--camtest');
+const PERFTEST = process.argv.includes('--perftest');
+const FLICKERTEST = process.argv.includes('--dockflicker');
+const NODRIFTTEST = process.argv.includes('--nodrifttest');
 const STARTCLICK = process.argv.includes('--startclick');
 const START_SHOT = process.argv.includes('--start-shot');
 const SMAPSHOT = process.argv.includes('--smapshot');
 const EDITOR_TEST = process.argv.includes('--editor-test');
+const EDITOR_CLASS_ARG = (process.argv.find((a) => a.startsWith('--editor-class=')) || '').split('=')[1] || null;
 const EDITOR_MODE = EDITOR || EDITOR_TEST;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -57,9 +63,37 @@ function readManifest() {
   try {
     const j = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
     const list = Array.isArray(j.ships) ? j.ships : [];
-    return list.map((s) => (typeof s === 'string'
+    const out = list.map((s) => (typeof s === 'string'
       ? { id: s, classId: s }
       : s)).filter((s) => s && SAFE_ID.test(String(s.id)) && SAFE_ID.test(String(s.classId ?? s.id)));
+    // 巡检专用：临时放一艘飞艇停在银河级上（不写回 index.json）
+    if (FLICKERTEST && fs.existsSync(path.join(SHIPS_DIR, 'danube', 'ship.json'))
+      && !out.some((s) => s.id === 'flk-danube-p')) {
+      out.push({
+        id: 'flk-danube-p', classId: 'danube', name: '飞艇测试P', shortName: '飞艇P',
+        role: 'friendly', playable: true, dockedTo: { targetId: 'enterprise-d', port: 1 },
+      });
+      out.push({
+        id: 'flk-danube-y', classId: 'danube', name: '飞艇测试Y', shortName: '飞艇Y',
+        role: 'friendly', playable: true, dockedTo: { targetId: 'yamato', port: 1 },
+      });
+    }
+    // 巡检专用：存档里没有空间站时临时补一个 DS9（不写回 index.json）；已有空间站就用存档里的
+    if (DOCKTEST) {
+      const hasStation = out.some((s) => {
+        try { return readClassRaw(String(s.classId ?? s.id)).kind === 'station'; } catch { return false; }
+      });
+      if (!hasStation && fs.existsSync(path.join(SHIPS_DIR, 'ds9', 'ship.json'))) {
+        out.push({
+          id: 'ds9', classId: 'ds9', name: '深空九号空间站 DS9', shortName: 'DS9',
+          role: 'friendly', playable: true, kind: 'station',
+          orbit: { alt_m: 400000, aboveStart: true, lateral_m: 3000 },
+        });
+        const od = out.find((s) => s.id === 'odyssey');
+        if (od && !od.dockedTo) od.dockedTo = { targetId: 'ds9', port: 0 };
+      }
+    }
+    return out;
   } catch {
     try {
       return fs.readdirSync(SHIPS_DIR, { withFileTypes: true })
@@ -119,6 +153,8 @@ function listShips() {
     try {
       if (!cache.has(classId)) cache.set(classId, readClassRaw(classId));
       const cls = cache.get(classId);
+      // 空间站只有显式写进 index.json（带轨道）才进游戏，避免编辑器里新建的站自动刷到轨道上
+      if (String(cls.kind ?? 'ship') === 'station') continue;
       out.push(mergeShipInstance(cls, {
         id: classId, classId, name: cls.name ?? classId,
         shortName: cls.shortName ?? cls.name ?? classId,
@@ -187,6 +223,12 @@ ipcMain.handle('ships:save-class', (_e, payload = {}) => {
       fs.copyFileSync(payload.modelSourcePath, path.join(dir, name));
       classDef.model = name;
     }
+    // 其它格式（FBX/OBJ/STL）已在编辑器里转成 GLB 二进制
+    if (!payload.modelSourcePath && payload.modelBinary) {
+      const name = safeName(payload.modelName, 'model.glb');
+      fs.writeFileSync(path.join(dir, name), Buffer.from(new Uint8Array(payload.modelBinary)));
+      classDef.model = name;
+    }
     if (!classDef.model) throw new Error('缺少模型文件');
 
     const audioSources = payload.audioSources || {};
@@ -242,6 +284,35 @@ ipcMain.handle('ships:delete-instance', (_e, id) => {
   }
 });
 
+/** 删除一艘飞船：只删这条记录；若是该类的最后一艘，整类文件夹一起删除 */
+ipcMain.handle('ships:delete-ship', async (e, payload = {}) => {
+  try {
+    const id = String(payload.id ?? '');
+    const classId = String(payload.classId ?? id);
+    if (!SAFE_ID.test(id) || !SAFE_ID.test(classId)) throw new Error('非法飞船 id');
+    const list = readManifest();
+    const inst = list.find((s) => s.id === id);
+    const classInstances = list.filter((s) => String(s.classId ?? s.id) === classId);
+    const classDir = path.join(SHIPS_DIR, classId);
+    const removeClass = fs.existsSync(classDir) && classInstances.length <= 1;
+    const name = String(payload.name ?? inst?.name ?? id);
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const r = await dialog.showMessageBox(win, {
+      type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
+      message: `删除飞船 "${name}"？`,
+      detail: removeClass
+        ? `这是 ${classId} 类的最后一艘，ships/${classId}/ 整个文件夹（模型与贴图）也会删除，不可恢复。`
+        : '只删除这条飞船记录；同类的其它舰船和模型保留。',
+    });
+    if (r.response !== 0) return { ok: false, canceled: true };
+    if (inst) writeManifest(list.filter((s) => s.id !== id));
+    if (removeClass) fs.rmSync(classDir, { recursive: true, force: true });
+    return { ok: true, removedClass: removeClass };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
 ipcMain.handle('ships:delete-class', async (e, classId) => {
   try {
     if (!SAFE_ID.test(String(classId))) throw new Error('非法 classId');
@@ -255,6 +326,15 @@ ipcMain.handle('ships:delete-class', async (e, classId) => {
     fs.rmSync(path.join(SHIPS_DIR, String(classId)), { recursive: true, force: true });
     writeManifest(readManifest().filter((s) => String(s.classId ?? s.id) !== String(classId)));
     return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('file:read', (_e, filePath) => {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) throw new Error('文件不存在');
+    return { ok: true, data: fs.readFileSync(filePath) };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   }
@@ -276,8 +356,17 @@ ipcMain.handle('dialog:pick-file', async (e, options = {}) => {
 ipcMain.handle('ships:open-folder', () => { ensureShipsDir(); shell.openPath(SHIPS_DIR); return { ok: true }; });
 
 let editorWin = null;
-async function createEditorWindow() {
-  if (editorWin && !editorWin.isDestroyed()) { raiseWindow(editorWin); return editorWin; }
+async function createEditorWindow(classId = null) {
+  // classId：从开始界面“编辑飞船”进入；否则默认“制作新飞船”
+  const query = classId
+    ? `?class=${encodeURIComponent(classId)}`
+    : (EDITOR_TEST ? '' : '?new=1');
+  const url = 'app://bundle/src/renderer/editor/index.html' + query;
+  if (editorWin && !editorWin.isDestroyed()) {
+    raiseWindow(editorWin);
+    await editorWin.loadURL(url);
+    return editorWin;
+  }
   editorWin = new BrowserWindow({
     width: 1280, height: 820, backgroundColor: '#05070d',
     acceptFirstMouse: true,
@@ -290,13 +379,13 @@ async function createEditorWindow() {
   editorWin.webContents.on('console-message', (_e, level, message) => {
     console.log(`[editor] ${message}`);
   });
-  await editorWin.loadURL('app://bundle/src/renderer/editor/index.html');
+  await editorWin.loadURL(url);
   editorWin.on('closed', () => { editorWin = null; });
   return editorWin;
 }
 
-ipcMain.handle('editor:open', async () => {
-  await createEditorWindow();
+ipcMain.handle('editor:open', async (_e, classId = null) => {
+  await createEditorWindow(classId ? String(classId) : null);
   return { ok: true };
 });
 
@@ -776,6 +865,7 @@ async function runCombatTest(win, logs) {
         from: b.from ? r3(b.from) : null, to: b.to ? r3(b.to) : null,
         inFx: b.parent === c.fx.scene,
       },
+      fxActive: window.__fxLayer ? window.__fxLayer.hasActiveContent() : null,
     };
   })()`);
   const wrapPi = (a) => {
@@ -859,7 +949,13 @@ async function runCombatTest(win, logs) {
 
     // ---- 第一次开火：真实 1.5 秒汇聚，逐帧核对几何 ----
     await js('window.__combat.firePhaser()');
-    await sleep(5900);
+    await sleep(700);
+    const chargeFx = await js('({ fxActive: window.__fxLayer.hasActiveContent(), balls: window.__combat.balls.visible, phase: window.__combat.phase })');
+    console.log('PHASER_FX ' + JSON.stringify(chargeFx));
+    await shot('combat_charge_first');
+    await sleep(1000);
+    await shot('combat_beam_first');
+    await sleep(4200);
     const probe = await js('window.__probe');
     // 探针在环本地坐标里看角度/平面半径；高度方向由舰体表面高度场给出，不再是平面
     const c = await js('({ half: window.__combat.halfSpread, dur: window.__combat.chargeDuration, side: window.__combat.activeSide })');
@@ -981,6 +1077,723 @@ async function runCombatTest(win, logs) {
     console.log('COMBATTEST_OK');
   } catch (err) {
     console.error('COMBATTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 对接/切换巡检：贴到存档空间站的对接口 → 自动对接 → 沿停靠关系切换（Exocet→空间站→Odyssey 规则）
+async function runDockTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(1500);
+    const info = () => js('window.__dockInfo()');
+    await js(`(() => {
+      const s = window.__dockInfo().ai.find((x) => x.kind === 'station');
+      if (s) window.__dockTest.goto(s.id, 9000, 0);
+    })()`);
+    await sleep(900);
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/dock_station_view.png'), img.toPNG());
+    } catch { /* ignore */ }
+    const begin = await js(`(() => {
+      const ai = window.__dockInfo().ai;
+      const station = ai.find((s) => s.kind === 'station');
+      if (!station) return { ok: false, started: false, targets: [], error: '没有空间站' };
+      const od = ai.find((s) => s.id === 'odyssey');
+      const stEnt = window.__flight.aiShips.find((s) => s.id === station.id);
+      const ok = window.__dockTest.goto(station.id, 900, 1);
+      window.__dock.selectTarget(station.id);
+      const started = window.__dock.start(station.id, 1);
+      const m = window.__dock.menuState();
+      return {
+        ok, started, station: station.id,
+        odysseyDocked: od ? { targetId: od.dockedTo, port: od.port } : null,
+        stationModel: stEnt ? { children: stEnt.group.children.length, visible: stEnt.group.visible } : null,
+        targets: m.targets.map((t) => ({ id: t.id, ports: t.ports, dist: Math.round(t.dist) })),
+      };
+    })()`);
+    console.log('DOCK_START ' + JSON.stringify(begin));
+    await sleep(600);
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/dock_station_view.png'), img.toPNG());
+    } catch { /* ignore */ }
+    if (!begin.station) throw new Error('没有可对接的空间站');
+    let st = null;
+    for (let i = 0; i < 480; i++) {
+      await sleep(250);
+      st = await info();
+      if (i % 20 === 0) {
+        console.log('DOCK_PROGRESS ' + JSON.stringify({
+          i, mode: st.mode, ap: st.ap, last: st.last, targetId: st.targetId, ship: st.ship,
+        }));
+      }
+      if (st.mode === 'docked') break;
+    }
+    console.log('DOCK_AFTER_APPROACH ' + JSON.stringify({
+      mode: st?.mode, playerId: st?.playerId, docked: st?.docked, last: st?.last,
+    }));
+    if (st?.mode !== 'docked') throw new Error('自动对接未完成');
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/dock_at_station.png'), img.toPNG());
+    } catch { /* ignore */ }
+
+    const seq = [];
+    const step = async (id, label) => {
+      const ok = await js(`window.__switchShip(${JSON.stringify(id)})`);
+      await sleep(500);
+      const s = await info();
+      seq.push({
+        label, id, ok, playerId: s.playerId, mode: s.mode, docked: s.docked,
+        options: s.options.map((o) => `${o.role}:${o.id}`),
+      });
+    };
+    const sid = begin.station;
+    await step(sid, 'enterprise -> station');
+    await step('odyssey', 'station -> odyssey');
+    const deny = await js(`window.__switchShip('enterprise-d')`);
+    await sleep(300);
+    const denied = await info();
+    seq.push({ label: 'odyssey -> enterprise (direct)', ok: deny, playerId: denied.playerId, mode: denied.mode });
+    await step(sid, 'odyssey -> station');
+    await step('enterprise-d', 'station -> enterprise');
+    console.log('DOCK_SWITCH ' + JSON.stringify(seq));
+    fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(ROOT, 'tests/output/dock_switch.png'), img.toPNG());
+    const okChain = begin.started
+      && seq[0].ok && seq[0].mode === 'idle'
+      && seq[1].ok && seq[1].mode === 'docked'
+      && seq[2].ok === false
+      && seq[3].ok && seq[3].mode === 'idle'
+      && seq[4].ok && seq[4].mode === 'docked';
+    console.log(okChain ? 'DOCKTEST_OK' : 'DOCKTEST_FAIL chain');
+  } catch (err) {
+    console.error('DOCKTEST_FAIL', err?.stack || err);
+    try {
+      const img = await win.webContents.capturePage();
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/dock_fail.png'), img.toPNG());
+    } catch { /* ignore */ }
+  }
+  app.exit(0);
+}
+
+// 拦截航线巡检：空间站（固定）/ 停靠舰（固定）/ 在轨舰（追轨道）三条路径都要真正飞到
+async function runInterceptTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const snap = (id) => js(`(() => {
+    const f = window.__flight;
+    const ap = f.autopilot;
+    const t = f.aiShips.find((s) => s.id === ${JSON.stringify(id)});
+    const dist = t ? Math.hypot(t.pos[0] - f.env.p[0], t.pos[1] - f.env.p[1], t.pos[2] - f.env.p[2]) : null;
+    return {
+      active: ap.active, mode: ap.mode, status: ap.statusText,
+      altKm: +(f.env.altitude / 1000).toFixed(1),
+      speed: Math.round(Math.hypot(f.env.v[0], f.env.v[1], f.env.v[2])),
+      ground: f.env.groundContact,
+      dist: dist === null ? null : Math.round(dist),
+    };
+  })()`);
+
+  const run = async (id, label, setup, timeoutMs, limit) => {
+    if (setup) await js(`(() => { const f = window.__flight; ${setup} })()`);
+    await sleep(300);
+    await js(`(() => {
+      const f = window.__flight;
+      const t = f.aiShips.find((s) => s.id === ${JSON.stringify(id)});
+      f.autopilot.startIntercept(t);
+    })()`);
+    const t0 = Date.now();
+    let s = await snap(id);
+    let lastLog = -1500;
+    while (Date.now() - t0 < timeoutMs) {
+      await sleep(300);
+      s = await snap(id);
+      if (!s.active) break;
+      if (Date.now() - t0 - lastLog > 1500) {
+        lastLog = Date.now() - t0;
+        console.log('INTERCEPT_PROGRESS ' + JSON.stringify({ label, t: lastLog, ...s }));
+      }
+    }
+    const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+    const ok = !s.active && s.dist != null && s.dist <= limit;
+    console.log('INTERCEPT_RESULT ' + JSON.stringify({ label, ok, elapsed_s: +elapsed, limit, ...s }));
+    return ok;
+  };
+
+  try {
+    await sleep(1500);
+    // 1) 从出生点直接拦截空间站（固定目标，直线接近）
+    const okStation = await run('earth-space-dock', 'station', '', 90000, 5600);
+    // 2) 距离已停靠的奥德赛号 20 km，拦截（固定目标，保持距离 2.2 km）
+    const okDocked = await run('odyssey', 'docked-ship', `
+      const t = f.aiShips.find((s) => s.id === 'odyssey');
+      f.env.p = [t.pos[0], t.pos[1] + 20000, t.pos[2]];
+      f.env.v = [0, 0, 0];
+      f.env.autoVel = null;
+    `, 60000, 3200);
+    // 3) 在轨自由飞行舰：沿其轨道追赶
+    const okOrbit = await run('yamato', 'orbiting-ship', `
+      const t = f.aiShips.find((s) => s.id === 'yamato');
+      const d = Math.hypot(t.pos[0], t.pos[1], t.pos[2]) || 1;
+      const u = [t.pos[0] / d, t.pos[1] / d, t.pos[2] / d];
+      f.env.p = [t.pos[0] + u[0] * 60000, t.pos[1] + u[1] * 60000, t.pos[2] + u[2] * 60000];
+      f.env.v = t.vel.slice();
+      f.env.autoVel = null;
+    `, 120000, 5600);
+
+    // 3b) O/L 低速脉冲档位：逐档 80/120/180/280/380/480 m/s（沿船头），0 档平滑刹停并保持；
+    //     反档 -80；RCS：[ ] 前后微调、←→ 侧移（松开后归零，不残留漂移）。
+    const rcs = await js(`(async () => {
+      const f = window.__flight;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      f.setRcsGear(1); f.setRcsGear(0);   // 先释放上一步拦截至留的随动保持
+      f.env.p = [2e9, 0, 0];
+      f.env.v = [0, 0, 0];
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.env.setImpulse(false, 0);
+      f.env.setImpulseMode('normal');
+      f.setRcsGear(0);
+      await sleep(150);
+      const up = [f.controller.up.x, f.controller.up.y, f.controller.up.z];
+      const fwd = [f.controller.forward.x, f.controller.forward.y, f.controller.forward.z];
+      const right = [fwd[1] * up[2] - fwd[2] * up[1], fwd[2] * up[0] - fwd[0] * up[2], fwd[0] * up[1] - fwd[1] * up[0]];
+      const nose = () => dot(f.env.v, fwd);
+      f.setRcsGear(1); await sleep(1200); const g1 = nose();
+      f.setRcsGear(2); await sleep(900); const g2 = nose();
+      f.setRcsGear(4); await sleep(1800); const g4 = nose();
+      f.setRcsGear(6); await sleep(2200); const g6 = nose();
+      f.setRcsGear(0); await sleep(3400); const brake = nose();
+      const p0 = f.env.p.slice();
+      await sleep(2000);
+      const staying = Math.hypot(f.env.p[0] - p0[0], f.env.p[1] - p0[1], f.env.p[2] - p0[2]);
+      f.setRcsGear(-1); await sleep(1200); const rev = nose();
+      f.setRcsGear(0); await sleep(3000);
+      // RCS 前后微调（[）后松开应回到 0
+      f.keys.rcsFwd = true;
+      await sleep(500);
+      f.keys.rcsFwd = false;
+      const rcsFwdDv = nose();
+      await sleep(2000);
+      const rcsFwdSettle = nose();
+      const vr0 = f.env.v.slice();
+      f.keys.rcsRight = true;
+      await sleep(500);
+      f.keys.rcsRight = false;
+      await sleep(120);
+      const vr1 = f.env.v.slice();
+      const dvr = [vr1[0] - vr0[0], vr1[1] - vr0[1], vr1[2] - vr0[2]];
+      const dvRight = dot(dvr, right);
+      await sleep(3200);
+      const lateralRetained = Math.hypot(
+        f.env.v[0] - vr0[0], f.env.v[1] - vr0[1], f.env.v[2] - vr0[2]);
+      return {
+        g1: +g1.toFixed(1), g2: +g2.toFixed(1), g4: +g4.toFixed(1), g6: +g6.toFixed(1),
+        brake: +brake.toFixed(1), staying: +staying.toFixed(2),
+        rev: +rev.toFixed(1), rcsFwdDv: +rcsFwdDv.toFixed(1),
+        rcsFwdSettle: +rcsFwdSettle.toFixed(1),
+        dvRight: +dvRight.toFixed(1),
+        lateralRetained: +lateralRetained.toFixed(1),
+        gear: f.getRcsGear(),
+        rcsZero: f.env.rcsInput.every((v) => v === 0),
+      };
+    })()`);
+    const rcsOk = rcs.g1 > 60 && rcs.g2 > 100 && rcs.g4 > 240 && rcs.g6 > 430
+      && Math.abs(rcs.brake) < 6 && rcs.staying < 2 && rcs.rev < -60
+      && rcs.rcsFwdDv > 10 && Math.abs(rcs.rcsFwdSettle) < 5
+      && rcs.dvRight > 8 && rcs.lateralRetained < 6 && rcs.rcsZero;
+    console.log('RCS_TEST ' + JSON.stringify({ ok: rcsOk, ...rcs }));
+
+    // 3c) Q 锁定标识开关：关掉后清空锁定/悬停，准星不显示；再按恢复
+    const targeting = await js(`(() => {
+      const c = window.__flight.combat;
+      const t = window.__flight.aiShips.find((s) => s.id === 'yamato');
+      c.lock = t;
+      c.hover = t;
+      const off = c.toggleTargeting();
+      const cleared = !c.lock && !c.hover;
+      c._updateReticle();
+      const retract = !document.getElementById('lock-reticle').classList.contains('show');
+      const on = c.toggleTargeting();
+      return { off: off === false, cleared, retract, on: on === true, enabled: c.targetingEnabled };
+    })()`);
+    const targetingOk = targeting.off && targeting.cleared && targeting.retract && targeting.on && targeting.enabled;
+    console.log('TARGETING_TEST ' + JSON.stringify({ ok: targetingOk, ...targeting }));
+
+    // 4) 星图：对接子舰折叠在母站名下；点母站名字展开，点子舰名字选中，再点母站收起
+    const map = await js(`(() => {
+      const ai = window.__flight.aiShips;
+      const canvas = document.getElementById('starmap-canvas');
+      window.__starmap.focusPlanet('earth');
+      const rows = () => [...document.querySelectorAll('#sm-ships .sm-ship-row')].map((b) => ({
+        t: b.querySelector('b')?.textContent ?? '', child: b.classList.contains('sm-ship-child'),
+      }));
+      const hitIds = () => window.__starmap.hits()
+        .map((h) => ({ id: h.kind === 'ship' ? ai[h.idx]?.id : h.key, label: !!h.label }));
+      const labelHit = (id) => window.__starmap.hits()
+        .find((h) => h.label && h.kind === 'ship' && ai[h.idx]?.id === id);
+      const clickLabel = (id) => {
+        const h = labelHit(id);
+        if (!h) return false;
+        const r = canvas.getBoundingClientRect();
+        const cx = r.left + (h.x * r.width) / canvas.width;
+        const cy = r.top + (h.y * r.height) / canvas.height;
+        for (const type of ['pointerdown', 'pointerup']) {
+          canvas.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, clientX: cx, clientY: cy,
+            pointerId: 1, pointerType: 'mouse', button: 0,
+          }));
+        }
+        return true;
+      };
+      const stIdx = ai.findIndex((s) => s.id === 'earth-space-dock');
+      const odIdx = ai.findIndex((s) => s.id === 'odyssey');
+      const before = {
+        rows: rows(), hits: hitIds(), state: window.__starmap.state(),
+        stationLabel: !!labelHit('earth-space-dock'), odysseyLabel: !!labelHit('odyssey'),
+      };
+      const clickedStation = clickLabel('earth-space-dock');
+      const expanded = {
+        rows: rows(), hits: hitIds(), state: window.__starmap.state(),
+        odysseyLabel: !!labelHit('odyssey'),
+      };
+      const clickedOdyssey = clickLabel('odyssey');
+      const childSel = window.__starmap.state();
+      const clickedStationAgain = clickLabel('earth-space-dock');
+      const collapsedAgain = { rows: rows(), hits: hitIds(), state: window.__starmap.state() };
+      return {
+        stIdx, odIdx, clickedStation, clickedOdyssey, clickedStationAgain,
+        before, expanded, childSel, collapsedAgain,
+      };
+    })()`);
+    const collapsed = map.before.stationLabel && !map.before.odysseyLabel
+      && map.before.state.expanded === null
+      && !map.before.rows.some((r) => r.child)
+      && map.before.hits.some((h) => h.id === 'earth-space-dock' && !h.label)
+      && !map.before.hits.some((h) => h.id === 'odyssey');
+    const expanded = map.clickedStation
+      && map.expanded.state.expanded === 'earth-space-dock'
+      && map.expanded.odysseyLabel
+      && map.expanded.rows.some((r) => r.child)
+      && map.expanded.hits.some((h) => h.id === 'odyssey');
+    const childSel = map.clickedOdyssey && map.childSel.sel === map.odIdx;
+    const collapsedAgain = map.clickedStationAgain
+      && map.collapsedAgain.state.expanded === null
+      && map.collapsedAgain.state.sel === map.stIdx
+      && !map.collapsedAgain.hits.some((h) => h.id === 'odyssey');
+    console.log('STARMAP_DOCK ' + JSON.stringify({
+      collapsed, expanded, childSel, collapsedAgain,
+      before: map.before, expandedState: map.expanded, childSelState: map.childSel,
+      collapsedState: map.collapsedAgain.state,
+    }));
+    console.log((okStation && okDocked && okOrbit && rcsOk && targetingOk
+      && collapsed && expanded && childSel && collapsedAgain)
+      ? 'INTERCEPTTEST_OK' : 'INTERCEPTTEST_FAIL');
+  } catch (err) {
+    console.error('INTERCEPTTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 性能巡检：基线 vs 拖动视角，分段帧耗时（physics / aiCam / world / fxHud / render）
+async function runPerfTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const phase = (drag, prelude = '') => js(`(async () => {
+    ${prelude}
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    window.__perf.reset();
+    let raf = 0;
+    if (${drag}) {
+      const tick = (t) => {
+        window.__flight.rig.drag(6 * Math.sin(t * 0.002), 3 * Math.cos(t * 0.0013));
+        raf = requestAnimationFrame(tick);
+      };
+      tick(performance.now());
+    }
+    await sleep(6000);
+    if (raf) cancelAnimationFrame(raf);
+    return { enabled: window.__perf.enabled, log: window.__perf.log() };
+  })()`);
+  try {
+    await new Promise((r) => setTimeout(r, 6000));   // 等行星地形首批区块就绪
+    const base = await phase(false);
+    const drag = await phase(true);
+    const dpr15 = await phase(true, 'window.__flight.renderer.setPixelRatio(1.5); window.__flight.renderer.setSize(window.innerWidth, window.innerHeight);');
+    const dpr1 = await phase(true, 'window.__flight.renderer.setPixelRatio(1); window.__flight.renderer.setSize(window.innerWidth, window.innerHeight);');
+    console.log('PERF_BASE ' + JSON.stringify(base));
+    console.log('PERF_DRAG ' + JSON.stringify(drag));
+    console.log('PERF_DPR15 ' + JSON.stringify(dpr15));
+    console.log('PERF_DPR10 ' + JSON.stringify(dpr1));
+    console.log('PERFTEST_DONE');
+  } catch (err) {
+    console.error('PERFTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 停靠闪烁巡检：飞艇停靠在银河级上，母舰加速/转向时逐帧采样相对位姿。
+// 相对位姿应恒定（否则就是"一直闪"）；同时截图看是否叠面闪烁。
+const FLICKER_HELPERS = `
+  const qc = (q) => ({ x: -q.x, y: -q.y, z: -q.z, w: q.w });
+  const qmul = (a, b) => ({
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+  });
+  const qang = (a, b) => {
+    const d = Math.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+    return 2 * Math.acos(Math.min(1, d)) * 180 / Math.PI;
+  };
+  const rot = (q, v) => {
+    const ix = q.w * v.x + q.y * v.z - q.z * v.y;
+    const iy = q.w * v.y + q.z * v.x - q.x * v.z;
+    const iz = q.w * v.z + q.x * v.y - q.y * v.x;
+    const iw = -q.x * v.x - q.y * v.y - q.z * v.z;
+    return {
+      x: ix * q.w + iw * -q.x + iy * -q.z - iz * -q.y,
+      y: iy * q.w + iw * -q.y + iz * -q.x - ix * -q.z,
+      z: iz * q.w + iw * -q.z + ix * -q.y - iy * -q.x,
+    };
+  };
+`;
+async function runFlickerTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const shot = async (name) => {
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/' + name + '.png'), img.toPNG());
+    } catch { /* ignore */ }
+  };
+  try {
+    await sleep(4500);
+    const aiInfo = await js(`window.__flight.aiShips.map((s) => ({
+      id: s.id, cls: s.def.classId, docked: s.dockedTo?.targetId ?? null,
+      port: s.dockedTo?.port ?? null, children: s.group.children.length,
+      pos: s.pos.map((v) => Math.round(v)),
+    }))`);
+    console.log('FLICKER_AI ' + JSON.stringify(aiInfo));
+
+    // A. 玩家银河级飞行/转向，停靠其上的飞艇（AI 子舰）相对位姿必须恒定
+    const sampleP = js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const f = window.__flight;
+      ${FLICKER_HELPERS}
+      const child = f.aiShips.find((s) => s.id === 'flk-danube-p');
+      if (!child) return { error: 'no flk-danube-p' };
+      let n = 0, sumStep = 0, maxStep = 0, maxQuat = 0, hidden = 0;
+      let prev = null, prevQ = null;
+      const k = f.keys;
+      const a = setTimeout(() => { f.setRcsGear(1); }, 200);
+      const b = setTimeout(() => { k.rollRight = true; k.pitchDown = true; }, 1500);
+      const c = setTimeout(() => {
+        f.setRcsGear(0); k.rollRight = false; k.pitchDown = false;
+      }, 2800);
+      const t0 = performance.now();
+      await new Promise((res) => {
+        const tick = () => {
+          const q = f.controller.quaternion;
+          const d = {
+            x: child.pos[0] - f.env.p[0], y: child.pos[1] - f.env.p[1], z: child.pos[2] - f.env.p[2],
+          };
+          const l = rot(qc(q), d);
+          if (prev) {
+            const st = Math.hypot(l.x - prev.x, l.y - prev.y, l.z - prev.z);
+            sumStep += st;
+            if (st > maxStep) maxStep = st;
+          }
+          prev = l;
+          const rel = qmul(qc(q), child.group.quaternion);
+          if (prevQ) {
+            const ang = qang(prevQ, rel);
+            if (ang > maxQuat) maxQuat = ang;
+          }
+          prevQ = rel;
+          if (!child.group.visible) hidden++;
+          n++;
+          if (performance.now() - t0 > 4000) return res();
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      clearTimeout(a); clearTimeout(b); clearTimeout(c);
+      k.rollRight = false; k.pitchDown = false;
+      return {
+        n, maxStep_m: +maxStep.toFixed(3), avgStep_m: +(sumStep / Math.max(1, n - 1)).toFixed(4),
+        maxQuatStep_deg: +maxQuat.toFixed(3), hiddenFrames: hidden,
+        speed_mps: +Math.hypot(f.env.v[0], f.env.v[1], f.env.v[2]).toFixed(1),
+        offset_m: prev ? +Math.hypot(prev.x, prev.y, prev.z).toFixed(1) : null,
+      };
+    })()`);
+    await sleep(1100);
+    await shot('flicker_player_flight');
+    await sleep(1600);
+    await shot('flicker_player_flight2');
+    const resP = await sampleP;
+    console.log('FLICKER_PLAYER ' + JSON.stringify(resP));
+
+    // B. AI 银河级沿轨道飞行（含时间倍率）时，停靠飞艇相对母舰位姿必须恒定
+    const resY = await js(`(async () => {
+      const f = window.__flight;
+      ${FLICKER_HELPERS}
+      const child = f.aiShips.find((s) => s.id === 'flk-danube-y');
+      const parent = f.aiShips.find((s) => s.id === 'yamato');
+      if (!child || !parent) return { error: 'no flk-danube-y/yamato' };
+      let n = 0, sumStep = 0, maxStep = 0, maxQuat = 0, hidden = 0;
+      let prev = null, prevQ = null;
+      const t0 = performance.now();
+      await new Promise((res) => {
+        const tick = () => {
+          const d = {
+            x: child.pos[0] - parent.pos[0], y: child.pos[1] - parent.pos[1], z: child.pos[2] - parent.pos[2],
+          };
+          const l = rot(qc(parent.quat), d);
+          if (prev) {
+            const st = Math.hypot(l.x - prev.x, l.y - prev.y, l.z - prev.z);
+            sumStep += st;
+            if (st > maxStep) maxStep = st;
+          }
+          prev = l;
+          const rel = qmul(qc(parent.quat), child.group.quaternion);
+          if (prevQ) {
+            const ang = qang(prevQ, rel);
+            if (ang > maxQuat) maxQuat = ang;
+          }
+          prevQ = rel;
+          if (!child.group.visible) hidden++;
+          n++;
+          if (performance.now() - t0 > 1500 && f.setTimeScale) f.setTimeScale(100);
+          if (performance.now() - t0 > 3000) return res();
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      f.setTimeScale?.(1);
+      return {
+        n, maxStep_m: +maxStep.toFixed(3), avgStep_m: +(sumStep / Math.max(1, n - 1)).toFixed(4),
+        maxQuatStep_deg: +maxQuat.toFixed(3), hiddenFrames: hidden,
+        parentSpeed_mps: +Math.hypot(parent.vel[0], parent.vel[1], parent.vel[2]).toFixed(1),
+        offset_m: prev ? +Math.hypot(prev.x, prev.y, prev.z).toFixed(1) : null,
+      };
+    })()`);
+    console.log('FLICKER_AI_PARENT ' + JSON.stringify(resY));
+
+    // B2. 带对接口标记的飞艇：换三种常见口朝向，母舰快速旋转时停靠姿态必须连续
+    const resPorts = await js(`(async () => {
+      const f = window.__flight;
+      ${FLICKER_HELPERS}
+      const child = f.aiShips.find((s) => s.id === 'flk-danube-y');
+      const parent = f.aiShips.find((s) => s.id === 'yamato');
+      if (!child || !parent) return { error: 'missing' };
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const probes = [
+        { name: 'nose+Z', ports: [{ position: [0, 0, 11.5], direction: [0, 0, 1], radius_m: 3 }] },
+        { name: 'tail-Z', ports: [{ position: [0, 0, -11.5], direction: [0, 0, -1], radius_m: 3 }] },
+        { name: 'top+Y', ports: [{ position: [0, 2, 0], direction: [0, 1, 0], radius_m: 3 }] },
+      ];
+      const out = [];
+      f.setTimeScale?.(300);
+      for (const probe of probes) {
+        child.def.dockingPorts = probe.ports;
+        await sleep(120);
+        let prevRel = null, maxQ = 0, maxP = 0, prevP = null, n = 0;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 900) {
+          await new Promise((r) => requestAnimationFrame(r));
+          const rel = qmul(qc(parent.quat), child.group.quaternion);
+          if (prevRel) maxQ = Math.max(maxQ, qang(prevRel, rel));
+          prevRel = rel;
+          const l = rot(qc(parent.quat), {
+            x: child.pos[0] - parent.pos[0],
+            y: child.pos[1] - parent.pos[1],
+            z: child.pos[2] - parent.pos[2],
+          });
+          if (prevP) maxP = Math.max(maxP, Math.hypot(l.x - prevP.x, l.y - prevP.y, l.z - prevP.z));
+          prevP = l;
+          n++;
+        }
+        out.push({
+          name: probe.name, n,
+          maxQuatStep_deg: +maxQ.toFixed(3), maxPosStep_m: +maxP.toFixed(3),
+          quat: child.quat ? [child.quat.x, child.quat.y, child.quat.z, child.quat.w].map((v) => +v.toFixed(3)) : null,
+        });
+      }
+      child.def.dockingPorts = [];
+      f.setTimeScale?.(1);
+      return { out };
+    })()`);
+    console.log('FLICKER_PORTS ' + JSON.stringify(resPorts));
+
+    // C. 玩家飞艇停靠在 AI 银河级上（用户的实际场景）：贴近连续截图 + 相对位姿
+    const switchC = await js(`(() => {
+      const f = window.__flight;
+      const ok = window.__switchShip('flk-danube-p');
+      return { ok, player: f.playerDef?.id ?? null };
+    })()`);
+    console.log('FLICKER_SWITCH ' + JSON.stringify(switchC));
+    await sleep(600);
+    await js(`(() => {
+      const f = window.__flight;
+      f.docking.setPlayerDocked({ targetId: 'yamato', portIndex: 1 });
+      f.rig.distance = 45;
+    })()`);
+    await sleep(1600);
+    await shot('flicker_caseC_1');
+    await sleep(220);
+    await shot('flicker_caseC_2');
+    await sleep(220);
+    await shot('flicker_caseC_3');
+    const resC = await js(`(async () => {
+      const f = window.__flight;
+      ${FLICKER_HELPERS}
+      const y = f.aiShips.find((s) => s.id === 'yamato');
+      if (!y) return { error: 'no yamato' };
+      let n = 0, maxStep = 0, maxQuat = 0, hidden = 0;
+      let prev = null, prevQ = null;
+      const t0 = performance.now();
+      await new Promise((res) => {
+        const tick = () => {
+          const d = {
+            x: f.env.p[0] - y.pos[0], y: f.env.p[1] - y.pos[1], z: f.env.p[2] - y.pos[2],
+          };
+          const l = rot(qc(y.quat), d);
+          if (prev) {
+            const st = Math.hypot(l.x - prev.x, l.y - prev.y, l.z - prev.z);
+            if (st > maxStep) maxStep = st;
+          }
+          prev = l;
+          const rel = qmul(qc(y.quat), f.controller.quaternion);
+          if (prevQ) {
+            const ang = qang(prevQ, rel);
+            if (ang > maxQuat) maxQuat = ang;
+          }
+          prevQ = rel;
+          if (!f.shipRoot.visible) hidden++;
+          n++;
+          if (performance.now() - t0 > 1200 && f.setTimeScale) f.setTimeScale(100);
+          if (performance.now() - t0 > 2400) return res();
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      f.setTimeScale?.(1);
+      f.rig.reset();
+      return {
+        n, maxStep_m: +maxStep.toFixed(4), maxQuatStep_deg: +maxQuat.toFixed(3),
+        offset_m: prev ? +Math.hypot(prev.x, prev.y, prev.z).toFixed(1) : null,
+        parentSpeed_mps: +Math.hypot(y.vel[0], y.vel[1], y.vel[2]).toFixed(1),
+      };
+    })()`);
+    console.log('FLICKER_PLAYER_DOCKED ' + JSON.stringify(resC));
+
+    const ok = resP && !resP.error && resP.maxStep_m < 0.05 && resP.maxQuatStep_deg < 0.05
+      && resY && !resY.error && resY.maxStep_m < 0.05 && resY.maxQuatStep_deg < 0.05
+      && resC && !resC.error && resC.maxStep_m < 0.05 && resC.maxQuatStep_deg < 0.05;
+    console.log(ok ? 'FLICKERTEST_OK' : 'FLICKERTEST_FAIL');
+  } catch (err) {
+    console.error('FLICKERTEST_FAIL', err?.stack || err);
+    await shot('flicker_fail');
+  }
+  app.exit(0);
+}
+
+// 随动保持巡检：速度同步（E）/解除对接后，相对母舰位置 8 秒内不得漂移；
+// 手动推力必须立刻解除保持。
+async function runNoDriftTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(4000);
+    const drive = await js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const f = window.__flight;
+      const y = f.aiShips.find((s) => s.id === 'yamato');
+      if (!y) return { error: 'no yamato' };
+      f.env.p = [y.pos[0] + 320, y.pos[1] + 60, y.pos[2] + 430];
+      f.env.v = [0, 0, 0];
+      f.controller.position.set(f.env.p[0], f.env.p[1], f.env.p[2]);
+      const rel = () => Math.hypot(f.env.p[0] - y.pos[0], f.env.p[1] - y.pos[1], f.env.p[2] - y.pos[2]);
+      const relVec = () => [f.env.p[0] - y.pos[0], f.env.p[1] - y.pos[1], f.env.p[2] - y.pos[2]];
+      const drift = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+      const sample = async (ms) => {
+        const a = relVec();
+        let maxD = 0;
+        const t0 = performance.now();
+        while (performance.now() - t0 < ms) {
+          await sleep(250);
+          maxD = Math.max(maxD, drift(relVec(), a));
+        }
+        return { drift_m: +drift(relVec(), a).toFixed(2), maxDrift_m: +maxD.toFixed(2) };
+      };
+
+      // 1) E 速度同步（真实自动驾驶流程 → 完成回调 → 随动保持）
+      f.autopilot.startVelocityMatch(y);
+      await sleep(3200);
+      const holdE = f.getVelHold();
+      const sync = await sample(8000);
+      const speedE = Math.hypot(f.env.v[0], f.env.v[1], f.env.v[2]);
+
+      // 2) 解除对接（真实菜单动作）
+      f.docking.setPlayerDocked({ targetId: 'yamato', portIndex: 0 });
+      await sleep(400);
+      window.__opsMenu.actions.undock();
+      await sleep(100);
+      const holdU = f.getVelHold();
+      const undock = await sample(8000);
+      const distU = rel();
+
+      // 3) 档位推进必须解除随动保持；回 0 档平滑刹停后不再下漂
+      const fwd = [f.controller.forward.x, f.controller.forward.y, f.controller.forward.z];
+      const dotv = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      f.setRcsGear(1);
+      const cleared = f.getVelHold() === null;
+      let gearSpeed = -999;
+      const tG = performance.now();
+      while (performance.now() - tG < 12000) {
+        await sleep(200);
+        gearSpeed = dotv([...f.env.v], fwd);
+        if (Math.abs(gearSpeed - 80) < 10) break;
+      }
+      const converge_s = (performance.now() - tG) / 1000;
+      f.setRcsGear(0);
+      const tStop0 = performance.now();
+      while (Math.hypot(f.env.v[0], f.env.v[1], f.env.v[2]) > 1
+        && performance.now() - tStop0 < 8000) await sleep(150);
+      const brake_s = (performance.now() - tStop0) / 1000;
+      const bp = f.env.p.slice();
+      let stopMax = 0;
+      const t0 = performance.now();
+      while (performance.now() - t0 < 6000) {
+        await sleep(250);
+        stopMax = Math.max(stopMax, Math.hypot(
+          f.env.p[0] - bp[0], f.env.p[1] - bp[1], f.env.p[2] - bp[2]));
+      }
+      const stopV = Math.hypot(f.env.v[0], f.env.v[1], f.env.v[2]);
+
+      return {
+        engagedE: !!holdE, holdNameE: holdE?.name ?? null, sync, speedE: +speedE.toFixed(1),
+        engagedU: !!holdU, holdNameU: holdU?.name ?? null, undock, distU: +distU.toFixed(1),
+        clearedOnThrust: cleared, gearSpeed: +gearSpeed.toFixed(1), converge_s: +converge_s.toFixed(1),
+        brake_s: +brake_s.toFixed(1), stopDrift: +stopMax.toFixed(2), stopSpeed: +stopV.toFixed(2),
+      };
+    })()`);
+    console.log('NODRIFT ' + JSON.stringify(drive));
+    const ok = drive && !drive.error
+      && drive.engagedE && drive.sync.maxDrift_m < 30
+      && drive.engagedU && drive.undock.maxDrift_m < 30
+      && drive.clearedOnThrust
+      && drive.gearSpeed > 60 && drive.stopDrift < 2 && drive.stopSpeed < 1;
+    console.log(ok ? 'NODRIFTTEST_OK' : 'NODRIFTTEST_FAIL');
+  } catch (err) {
+    console.error('NODRIFTTEST_FAIL', err?.stack || err);
   }
   app.exit(0);
 }
@@ -1218,7 +2031,7 @@ async function createWindow() {
   win.on('hide', () => console.log('WIN_HIDE'));
   win.on('minimize', () => console.log('WIN_MINIMIZE'));
   // 自检期间屏蔽物理鼠标（真实拖动/滚轮会污染相机指标）；webContents.sendInputEvent 注入的事件仍生效。
-  if (SELFTEST || SHOTS || FLY || CAMTEST || SMAPSHOT) win.setIgnoreMouseEvents(true);
+  if (SELFTEST || SHOTS || FLY || CAMTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST) win.setIgnoreMouseEvents(true);
   win.webContents.on('console-message', (_e, level, message) => {
     logs.push(message);
     console.log(`[renderer] ${message}`);
@@ -1230,6 +2043,11 @@ async function createWindow() {
       else if (VIEW) runPlanetView(win);
       else if (FLY) runFly(win);
       else if (COMBATTEST) runCombatTest(win, logs);
+      else if (DOCKTEST) runDockTest(win);
+      else if (INTERCEPTTEST) runInterceptTest(win);
+      else if (PERFTEST) runPerfTest(win);
+      else if (FLICKERTEST) runFlickerTest(win);
+      else if (NODRIFTTEST) runNoDriftTest(win);
       else if (CAMTEST) runCamTest(win);
       else if (STARTCLICK) runStartClick(win);
       else if (SMAPSHOT) runStarMapShot(win);
@@ -1244,13 +2062,17 @@ async function createWindow() {
 
   // --planet=moon 选择星球（默认地球）
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
+  const shipArg = (process.argv.find((a) => a.startsWith('--ship=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST) q.push('noinput=1');
   if (COMBATTEST) q.push('combattest=1');
+  if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST) q.push('ship=enterprise-d');
   if (CAMTEST) q.push('ship=enterprise-d');   // 跳过开始界面，但保留真实鼠标输入
   if (process.argv.includes('--nocloud')) q.push('nocloud=1');
-  if (process.argv.includes('--starmap') || SMAPSHOT) q.push('starmap=1');
+  if (process.argv.includes('--starmap') || SMAPSHOT || INTERCEPTTEST) q.push('starmap=1');
+  if (PERFTEST) q.push('perf=1');
   if (planetArg) q.push('planet=' + encodeURIComponent(planetArg));
+  if (shipArg) q.push('ship=' + encodeURIComponent(shipArg));
   await win.loadURL('app://bundle/src/renderer/index.html' + (q.length ? '?' + q.join('&') : ''));
   if (SMOKE) {
     // 兜底：20 s 未就绪则失败退出
@@ -1267,7 +2089,7 @@ async function createWindow() {
 app.whenReady().then(async () => {
   serveAppProtocol();
   if (EDITOR_MODE) {
-    const win = await createEditorWindow();
+    const win = await createEditorWindow(EDITOR_CLASS_ARG);
     // 自动截图/自检期间屏蔽物理鼠标，避免真实点击污染页面状态；sendInputEvent 注入仍生效
     if (EDITOR_TEST || EDITOR_SHOT) win.setIgnoreMouseEvents(true);
     if (EDITOR_TEST) {
@@ -1317,6 +2139,38 @@ app.whenReady().then(async () => {
         nav('phaser'); await sleep(120);
         out.phaser = { pagesOn: pagesOn(), sel: selVisible() };
 
+        nav('dock'); await sleep(120);
+        out.dock = { pagesOn: pagesOn(), sel: selVisible() };
+        const d0 = cnt('dock-count');
+        window.__shipEditor.addDockPort([0, 0, 260], [0, 0, 1], 8);
+        await sleep(150);
+        out.dockPlaced = {
+          added: cnt('dock-count') - d0,
+          list: document.querySelectorAll('#dock-list button').length,
+          pagesOn: pagesOn(), sel: selVisible(),
+        };
+        document.querySelector('#dock-list button')?.click();
+        await sleep(150);
+        out.dockSelected = { sel: selVisible(), title: propTitle(), pagesOn: pagesOn() };
+
+        const dBefore = cnt('dock-count');
+        document.getElementById('ed-toggle-pick').click();
+        await sleep(80);
+        click(); await sleep(150);
+        const dAfter = cnt('dock-count');
+        out.helpers = {
+          pickBlocked: dAfter === dBefore,
+          pickText: document.getElementById('ed-toggle-pick').textContent,
+        };
+        document.getElementById('ed-toggle-pick').click();
+        await sleep(80);
+        document.getElementById('ed-toggle-light').click();
+        await sleep(80);
+        out.helpers.lightText = document.getElementById('ed-toggle-light').textContent;
+        out.helpers.lightOn = document.getElementById('ed-toggle-light').classList.contains('on');
+        document.getElementById('ed-toggle-light').click();
+        await sleep(80);
+
         nav('torpedoParams'); await sleep(120);
         out.torpedoParams = { pagesOn: pagesOn(), sel: selVisible() };
 
@@ -1348,6 +2202,11 @@ app.whenReady().then(async () => {
         await api.saveInstance(revert);
         const cls = await api.readClass('galaxy');
         const clsSave = await api.saveClass({ classId: 'galaxy', classDef: cls.classDef });
+        // 二进制模型导入（FBX/OBJ/STL 在编辑器里转成 GLB 后走这条通道）
+        const binIn = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'galaxy', 'enterprise.glb'))});
+        const binDef = { ...cls.classDef, classId: 'zz-import-test', id: 'zz-import-test', name: 'Import Test', model: 'model.glb' };
+        const binSave = await api.saveClass({ classId: 'zz-import-test', classDef: binDef, modelBinary: binIn.data, modelName: 'model.glb' });
+        const binOut = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'zz-import-test', 'model.glb'))});
         return {
           saveOk: save.ok,
           enterpriseBefore: e0.phaser.reload_s,
@@ -1359,9 +2218,16 @@ app.whenReady().then(async () => {
           classRingRadius: clsSave.classDef?.phaser?.ring?.radius_m,
           classNacelles: clsSave.classDef?.warp?.nacelles?.length,
           classModel: clsSave.classDef?.model,
+          importBinary: {
+            readBytes: binIn.data?.byteLength ?? binIn.data?.length ?? 0,
+            save: binSave.ok,
+            writeBytes: binOut.data?.byteLength ?? binOut.data?.length ?? 0,
+            model: binSave.classDef?.model,
+          },
         };
       })()`);
       console.log('EDITOR_TEST ' + JSON.stringify(out));
+      try { fs.rmSync(path.join(SHIPS_DIR, 'zz-import-test'), { recursive: true, force: true }); } catch { /* ignore */ }
       app.exit(0);
       return;
     }
@@ -1374,7 +2240,7 @@ app.whenReady().then(async () => {
         fs.writeFileSync(path.join(out, `${name}.png`), img.toPNG());
       };
       await grab('editor');
-      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio']) {
+      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio', 'dock']) {
         await win.webContents.executeJavaScript(
           `document.querySelector('#ed-nav button[data-page="${page}"]').click()`,
         );

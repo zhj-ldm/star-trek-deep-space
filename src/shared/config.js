@@ -95,9 +95,9 @@ export const CONFIG = {
     throttleRepeatDelay_s: 0.4, // 按住 0.4 s 后转连发
     throttleRepeatInterval_s: 0.15,
     // 姿态：按住加速、松开惯性滑行后停止（一阶平滑，无自动回正）
-    pitchRateDeg_s: 60,         // W/S
-    rollRateDeg_s: 75,          // A/D（原 120 太快）
-    yawRateDeg_s: 60,           // K/P
+    pitchRateDeg_s: 40,         // W/S（原 60，缩到 2/3）
+    rollRateDeg_s: 50,          // A/D（原 75，缩到 2/3）
+    yawRateDeg_s: 40,           // K/P（原 60，缩到 2/3）
     // 角速度惯性时间常数（秒）：按下时角速度按 (1-e^(-t/τ)) 建立，
     // 松开后按 e^(-t/τ) 衰减（短暂滑行，不会一直转）
     attitudeTauUp_s: 0.28,
@@ -105,11 +105,11 @@ export const CONFIG = {
   },
 
   // ---------------- 高速脉冲（非曲速推进）
-  // 6 档线性：第 6 档 = 1/4 个地球直径/秒（1 592.75 km/s），其余档位按比例递减。
+  // 6 档线性：第 6 档 = 1/8 个地球直径/秒，其余档位按比例递减。
   // 有惯性，但侧向速度会快速衰减、沿船头方向推进（不是曲速，不是无惯性）。
   impulse: {
     levels: 6,
-    Vmax_mps: 1592.75e3,
+    Vmax_mps: 796.375e3,
     reverseFraction: 0.5,       // 倒档速度 = 第 6 档的一半（反方向）
     responseTime_s: 0.4,        // 沿船头速度建立时间常数
     maxAccel_mps2: 4e6,         // 推力加速度上限
@@ -119,6 +119,19 @@ export const CONFIG = {
     autoMaxAccel_mps2: 6e6,     // 自动驾驶加速度上限
     // 常规脉冲（默认推进）：按住 O 正向全推力 / L 反向全推力，松手滑行（Orbiter 式微调）
     manualThrustAccel_mps2: 40,
+  },
+
+  // ---------------- 低速档位推进（O/L 脉冲档位）
+  // O/L 锁存：前进 6 档 + 后退 6 档，目标速度沿船头。
+  // 加速/刹车都有加速度上限（不会瞬间停住），目标 0 档时几秒内平滑刹停并保持；
+  // 该分支不受重力影响，避免速度同步/解除对接后自己往下漂。
+  rcsGear: {
+    speeds_mps: [80, 120, 180, 280, 380, 480],
+    accel_mps2: 150,          // 建立速度的加速度上限
+    brake_mps2: 100,          // 常规刹车减速度上限
+    slewTime_s: 3,            // 速度差较大时的收敛时间（几秒内刹停）
+    lateralAccel_mps2: 40,    // ←/→ RCS 平移加速度
+    lateralTau_s: 0.6,        // 侧向速度朝船头收敛的时间常数
   },
 
   // ---------------- 地球轨道自动盘旋
@@ -155,6 +168,12 @@ export const CONFIG = {
     arriveDist_m: 5e3,          // 距轨道插入点该值以内即转入轨道追赶
     catchTime_s: 2.5,           // 沿轨道相位追赶时间常数
     catchRamp_s: 1.5,           // 追赶速度从轨道速度平滑建立的时间
+    // 固定目标（空间站 / 停靠舰）直线接近：不追轨道，沿视线直接飞过去停住
+    directCloseRate: 0.55,      // 接近速度 = 剩余距离 × 该系数（指数收敛）
+    directMax_mps: 300e3,       // 接近速度上限
+    directTurnRateDeg_s: 32,    // 直线接近时机头转向速率
+    directHoldMin_m: 2200,      // 最小保持距离
+    directHoldMargin: 0.8,      // 保持距离 ≥ 目标长度 × 该系数（空间站用）
   },
 
   // 锁定后速度同步（E）：保持相对位置，限时把相对速度降为 0
@@ -163,14 +182,13 @@ export const CONFIG = {
   },
 
   // ---------------- 曲速（Warp）
-  // 采用《星际迷航 TNG》技术手册公式：v = w^(10/3) × c
-  // 但按本项目的口径把"光速基准"换成"1 秒飞过一个地球直径"（12742 km），
-  // 即：曲速 1 = 12742 km/s。其余档位严格按 10/3 次方外推。
+  // 《星际迷航 TNG》技术手册标准曲速公式：v = w^(10/3) × c
+  // 曲速 1 = 光速 c（299 792 458 m/s），其后每级严格按 10/3 次方外推。
   warp: {
     presets: [1, 2, 3, 4, 5, 6, 7, 8, 9, 9.975, 9.995],
-    refSpeed_mps: 12742e3,     // 曲速 1 的速度 = 地球直径 / 秒
+    refSpeed_mps: 299792458,   // 曲速 1 的速度 = 光速
     exponent: 10 / 3,          // TNG 曲速公式指数
-    defaultFactor: 1,
+    defaultFactor: 0.5,         // 默认慢速曲速（小于 1 档）
     minFactor: 0.1,
     maxFactor: 9.9999,
     minAltitude_m: 300,        // 启动曲速的最低高度（贴地不能启动，避免镜头埋进地形）
@@ -259,8 +277,9 @@ export const CONFIG = {
       warpExit: 'app://bundle/assets/audio/tng_warp_exit.mp3',
       engine: 'app://bundle/assets/audio/tng_engine.mp3',
       rcs: 'app://bundle/assets/audio/RCS_Sustain.wav',
+      opsButton: 'app://bundle/assets/audio/ds9_ops_button_1.mp3',
     },
-    volume: { warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42 },
+    volume: { warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42, opsButton: 0.55 },
     fade: { oneShotIn_s: 0.12, loopIn_s: 0.3, loopOut_s: 0.25 },
   },
 
@@ -340,7 +359,7 @@ export function levelIndexToFraction(i) {
   return getLevel(i).fraction;
 }
 
-/** 曲速因子 → 速度 (m/s)：v = w^(10/3) × (地球直径/秒) */
+/** 曲速因子 → 速度 (m/s)：v = w^(10/3) × c */
 export function warpSpeed(factor) {
   const w = Math.max(0, Number(factor) || 0);
   const { refSpeed_mps, exponent } = CONFIG.warp;

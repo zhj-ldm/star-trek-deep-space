@@ -25,13 +25,14 @@ function fmtDist(m) {
 }
 
 export class Autopilot {
-  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish }) {
+  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish, onMatchVel }) {
     this.env = env;
     this.controller = controller;
     this.onWarpStart = onWarpStart;
     this.onWarpStop = onWarpStop;
     this.onStatus = onStatus;
     this.onFinish = onFinish;
+    this.onMatchVel = onMatchVel;
     this.mode = 'none';   // none | orbit-transfer | orbit-hold | intercept-* | match-vel
     this.orbit = null;
     this.ic = null;
@@ -44,6 +45,10 @@ export class Autopilot {
     if (this.mode === 'orbit-transfer') return '轨道转移中';
     if (this.mode === 'orbit-hold') return '圆轨道盘旋';
     if (this.mode === 'match-vel') return '速度同步';
+    if (this.mode === 'intercept-direct' && this.ic?.target) {
+      const d = mag(sub(this.ic.target.pos, this.env.p));
+      return `直线接近 · ${fmtDist(d)}`;
+    }
     if (this.mode.startsWith('intercept') && this.ic?.target) {
       const d = mag(sub(this.ic.target.pos, this.env.p));
       const ph = this.mode === 'intercept-hold'
@@ -56,9 +61,10 @@ export class Autopilot {
   }
 
   cancel() {
-    // 拦截是高速脉冲推进：取消时退回停档，避免保留最高档速度冲出去
-    if (this.mode.startsWith('intercept') && this.env.impulseMode === 'high') {
-      this.env.setImpulse(false, 0);
+    // 拦截是高速脉冲推进：取消时退回停档并恢复到常规脉冲，避免之后 O/L 变成高速档
+    if (this.mode.startsWith('intercept')) {
+      if (this.env.impulseMode === 'high') this.env.setImpulse(false, 0);
+      this.env.setImpulseMode('normal');
     }
     if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
     this.env.autoVel = null;
@@ -129,6 +135,21 @@ export class Autopilot {
     this.env.setImpulseMode('high');
     this.env.setImpulse(true, maxGear);     // 追赶段默认最高档
     const cfg = CONFIG.intercept ?? {};
+
+    // 空间站是固定位姿、停靠舰被钉在母舰对接口上：它们并不沿自己的 e1/e2 轨道绕飞，
+    // 再走"插入圆轨道 → 相位追赶"永远追不上。直接按视线直线接近并停住。
+    if (target.static || target.dockedTo) {
+      const tlen = Number(target.def?.length_m) || 0;
+      this.ic = {
+        target,
+        direct: true,
+        hold: Math.max(cfg.directHoldMin_m ?? 2200, tlen * (cfg.directHoldMargin ?? 0.8)),
+      };
+      this.mode = 'intercept-direct';
+      this.onStatus?.(`拦截 ${target.name} · 直线接近`);
+      return true;
+    }
+
     const center = target.center ?? this.env.nearestBody().body.center;
     const relT = sub(target.pos, center);
     const Rt = mag(relT);
@@ -231,6 +252,7 @@ export class Autopilot {
       env.v = T.vel.slice();       // 2 秒内必然完成：直接对齐，相对速度归零
       this.mode = 'none';
       this.mv = null;
+      this.onMatchVel?.(T);        // 交给随动保持，避免松开后受重力漂走
       this.onFinish?.('已与目标同速');
     }
   }
@@ -238,10 +260,46 @@ export class Autopilot {
   _updateIntercept(dt) {
     const T = this.ic?.target;
     if (!T || !T.pos) { this.cancel(); return; }
+    if (this.mode === 'intercept-direct') { this._updateInterceptDirect(dt); return; }
     if (this.mode === 'intercept-ascent') { this._updateInterceptAscent(dt); return; }
     if (this.mode === 'intercept-capture') { this._updateInterceptCapture(dt); return; }
     if (this.mode === 'intercept-chase') { this._updateInterceptChase(dt); return; }
     this._updateInterceptHold(dt);
+  }
+
+  /** 固定目标（空间站 / 停靠舰）：视线直线接近，速度按剩余距离指数收敛，近处停住 */
+  _updateInterceptDirect(dt) {
+    const env = this.env;
+    const ic = this.ic;
+    const T = ic?.target;
+    const cfg = CONFIG.intercept ?? {};
+    const hold = ic.hold ?? (cfg.directHoldMin_m ?? 2200);
+    const turn = (cfg.directTurnRateDeg_s ?? 32) * DEG;
+
+    const rel = sub(T.pos, env.p);
+    const dist = mag(rel) || 1;
+    const los = n3(rel);
+
+    const closing = clamp(
+      (dist - hold) * (cfg.directCloseRate ?? 0.55),
+      0,
+      cfg.directMax_mps ?? 300e3,
+    );
+    this.controller.aimAt(los, turn * dt);
+    env.autoVel = this._noseVel(los, closing, 0.35);
+
+    const speed = mag(env.v);
+    const settled = dist < hold + 500 && speed < 150;
+    ic.settleT = settled ? (ic.settleT ?? 0) + dt : 0;
+    if (ic.settleT >= 0.4) {
+      env.autoVel = null;
+      env.v = (T.vel ?? [0, 0, 0]).slice();
+      env.setImpulse(false, 0);
+      env.setImpulseMode('normal');
+      this.mode = 'none';
+      this.ic = null;
+      this.onFinish?.('已抵达目标附近 · 交还手动控制');
+    }
   }
 
   /** 只沿船头正方向给速度：机头还没对准就先压住速度，绝不让船侧飞/倒飞 */
@@ -389,8 +447,10 @@ export class Autopilot {
       env.autoVel = null;
       env.v = T.vel.slice();
       env.setImpulse(false, 0);            // 停在停档，交还手动
+      env.setImpulseMode('normal');        // 交还后 O/L 回到常规（低速）脉冲
       this.mode = 'none';
       this.ic = null;
+      this.onMatchVel?.(T);
       this.onFinish?.('已与目标同速 · 交还手动控制');
     }
   }

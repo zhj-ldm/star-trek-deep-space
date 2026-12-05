@@ -57,6 +57,31 @@ export class FxLayer {
     walk(root);
   }
 
+  /** 切换玩家舰船时丢弃旧的舰体深度代理 */
+  clearHullProxies() {
+    for (const p of this._proxies) this.scene.remove(p.proxy);
+    this._proxies.length = 0;
+  }
+
+  /** 特效场景里是否有任何可见内容（深度代理不算）；没有就整帧跳过 bloom 合成 */
+  hasActiveContent() {
+    const proxySet = this._proxySet ?? (this._proxySet = new Set());
+    if (proxySet.size !== this._proxies.length) {
+      proxySet.clear();
+      for (const p of this._proxies) proxySet.add(p.proxy);
+    }
+    const visit = (o) => {
+      if (!o.visible) return false;
+      if ((o.isMesh || o.isSprite || o.isPoints || o.isLine) && !proxySet.has(o)) return true;
+      for (const c of o.children) if (visit(c)) return true;
+      return false;
+    };
+    for (const c of this.scene.children) {
+      if (!proxySet.has(c) && visit(c)) return true;
+    }
+    return false;
+  }
+
   /** 主画面渲染之后调用 */
   render() {
     const r = this.renderer;

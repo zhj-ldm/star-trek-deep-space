@@ -152,6 +152,35 @@ export class FlightController {
     return this;
   }
 
+  /**
+   * 自动转到完整姿态（forward + 上方向），总转角受限。
+   * rollHint：forward 与 upRef 接近平行时（如垂直爬升），用它决定机翼朝向，避免姿态翻转。
+   * 对接用它保持"上方朝上"地飞进去，而不是贴口时再突然掰正。
+   */
+  aimAttitude(forward, upRef, maxAngleRad, rollHint = null) {
+    const f = new Vector3(forward[0] ?? forward.x, forward[1] ?? forward.y, forward[2] ?? forward.z).normalize();
+    const u = new Vector3(upRef[0] ?? upRef.x, upRef[1] ?? upRef.y, upRef[2] ?? upRef.z);
+    u.addScaledVector(f, -u.dot(f));
+    if (u.lengthSq() < 1e-4 && rollHint) {
+      u.set(rollHint[0] ?? rollHint.x, rollHint[1] ?? rollHint.y, rollHint[2] ?? rollHint.z);
+      u.addScaledVector(f, -u.dot(f));
+    }
+    if (u.lengthSq() < 1e-4) {
+      const ref = Math.abs(f.y) > 0.98 ? new Vector3(0, 0, 1) : new Vector3(0, 1, 0);
+      u.copy(ref).addScaledVector(f, -ref.dot(f));
+      if (u.lengthSq() < 1e-4) u.set(0, 0, 1);
+    }
+    u.normalize();
+    const x = new Vector3().crossVectors(u, f);
+    if (x.lengthSq() < 1e-12) x.set(1, 0, 0); else x.normalize();
+    const y = new Vector3().crossVectors(f, x).normalize();
+    const m = new Matrix4().makeBasis(x, y, f);
+    _tmpQ.setFromRotationMatrix(m);
+    this.quaternion.rotateTowards(_tmpQ, Math.max(0, maxAngleRad));
+    this._recomputeBasis();
+    this.roll = 0;
+  }
+
   /** 自动转向（星图导航）：把船头以受限角速度转向世界方向 dir */
   aimAt(dir, maxAngleRad) {
     const f = new Vector3(dir[0] ?? dir.x, dir[1] ?? dir.y, dir[2] ?? dir.z).normalize();

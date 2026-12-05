@@ -29,6 +29,22 @@ const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const vec3 = (v, d) => (Array.isArray(v) && v.length === 3
   ? v.map((x, i) => num(x, d[i]))
   : d.slice());
+const dir3 = (v, d) => {
+  const a = vec3(v, d);
+  const l = Math.hypot(a[0], a[1], a[2]);
+  return l > 1e-9 ? [a[0] / l, a[1] / l, a[2] / l] : d.slice();
+};
+
+/** 安防参数只认 JSON 里写的内容；缺省不编造数值（空间站模板见 ships/station-defense.json） */
+function normalizeDefense(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    armed: raw.armed !== false,
+    range_m: Math.max(100, num(raw.range_m, 5000)),
+    phaserDamage: Math.max(0, num(raw.phaserDamage, 0)),
+    torpedoDamage: Math.max(0, num(raw.torpedoDamage, 0)),
+  };
+}
 
 /** 环半径：本地 X / Y 两个半径。旧配置的单个数按正圆处理，输出统一为 [rx, ry] */
 export function ringRadii(v) {
@@ -59,17 +75,35 @@ export function normalizeShipDef(raw = {}) {
     faction: String(def.faction ?? 'federation'),
     role: String(def.role ?? 'friendly'),        // player | friendly | enemy
     playable: def.playable !== false,
+    kind: def.kind === 'station' ? 'station' : 'ship',   // ship | station
+    interior_lights: def.interior_lights === true,        // 编辑器里打开内部补光（随配置保存）
     model: String(def.model ?? ''),
     length_m: num(def.length_m, 641),
     orientation: {
       nose: ['+Z', '-Z', '+X', '-X'].includes(def.orientation?.nose) ? def.orientation.nose : '+Z',
       up: ['+Y', '-Y'].includes(def.orientation?.up) ? def.orientation.up : '+Y',
     },
+    // 整船朝向修正（度）：在船头归一化之后额外施加，编辑器“全选整船”旋转时写入
+    model_rotation_deg: vec3(def.model_rotation_deg, [0, 0, 0]),
+    // 对接口（游戏里没有实体，只在编辑器显示并可被对接逻辑使用）
+    dockingPorts: (Array.isArray(def.dockingPorts) ? def.dockingPorts : []).map((p) => ({
+      position: vec3(p?.position, [0, 0, 0]),
+      direction: dir3(p?.direction, [0, 0, 1]),   // 朝舰体外侧的对接口面
+      radius_m: Math.max(0.5, num(p?.radius_m, 5)),
+    })),
+    defense: normalizeDefense(def.defense),        // 空间站安防（JSON 配置，可空）
+    // 单舰实例可声明初始停靠在某艘船/空间站的某个口（切换飞船沿这条关系走）
+    dockedTo: def.dockedTo?.targetId
+      ? { targetId: String(def.dockedTo.targetId), port: Math.max(0, Math.round(num(def.dockedTo.port, 0))) }
+      : null,
     orbit: def.orbit ? {
       alt_m: num(def.orbit.alt_m, 1200e3),
       inc_deg: num(def.orbit.inc_deg, 28),
       node_deg: num(def.orbit.node_deg, 20),
       phase: num(def.orbit.phase, 0),
+      // 仅空间站：在玩家起始点正上方（偏东 lateral_m 米）固定停靠，便于对接测试
+      aboveStart: def.orbit.aboveStart === true,
+      lateral_m: num(def.orbit.lateral_m, 0),
     } : null,
     warp: {
       nacelles: (Array.isArray(def.warp?.nacelles) ? def.warp.nacelles : []).map((n) => ({

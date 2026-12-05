@@ -6,6 +6,11 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { loadShip } from '../ship/shipModel.js';
 import { buildHullSurface, ringHullPoint } from '../ship/hullSurface.js';
 import { normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii } from '../../shared/ship/shipConfig.js';
@@ -39,13 +44,19 @@ controls.maxDistance = 9000;
 controls.maxPolarAngle = Math.PI * 0.98;
 controls.update();
 
-scene.add(new THREE.AmbientLight(0x33465e, 0.8));
+const ambient = new THREE.AmbientLight(0x33465e, 0.8);
+scene.add(ambient);
 const key = new THREE.DirectionalLight(0xa9c2e2, 1.7);
 key.position.set(-600, 900, 500);
 scene.add(key);
 const rim = new THREE.DirectionalLight(0x3a5a8a, 0.75);
 rim.position.set(500, 220, -700);
 scene.add(rim);
+
+// 内部灯光：跟着相机的补光，进封闭舰体/空间站内部时能看清（左侧开关控制）
+const interiorLight = new THREE.PointLight(0xdfe9ff, 0, 0, 0);
+camera.add(interiorLight);
+scene.add(camera);
 
 const grid = new THREE.GridHelper(4000, 40, 0x1c2836, 0x0f151d);
 grid.position.y = -260;
@@ -64,9 +75,17 @@ tc.setSize(0.85);
 scene.add(tc.getHelper());
 tc.addEventListener('dragging-changed', (e) => {
   controls.enabled = !e.value;
-  if (!e.value) updateProperties();
+  if (e.value) return;
+  if (state.wholeShip) commitWholeShip();
+  else updateProperties();
 });
-tc.addEventListener('objectChange', () => applyGizmo());
+tc.addEventListener('objectChange', () => {
+  if (state.wholeShip) {
+    state.shipRoot.quaternion.copy(state.pivot.quaternion);
+    return;
+  }
+  applyGizmo();
+});
 
 /* ---------------------------------------------------------------- 状态 */
 const state = {
@@ -94,8 +113,26 @@ const state = {
   gizmo: 'translate',
   newClassModelPath: null,
   modelSourcePath: null,
+  newModelBinary: null,
   audioSources: {},
+  stationDefense: { armed: true, range_m: 5000, phaserDamage: 12, torpedoDamage: 45 },
+  shipRoot: null,             // 整船预览根节点（整船旋转时临时转动）
+  pivot: null,                // 整船旋转手柄的枢轴
+  wholeShip: false,           // 是否处于“全选整船”旋转模式
+  surfacePick: true,          // 鼠标在舰体表面悬停/点击是否直接标点（左侧开关）
+  interiorLights: false,      // 内部补光（左侧开关）
+  navGroup: null,             // 地面船头/上方标注
 };
+const URL_PARAMS = new URLSearchParams(location.search);
+const NEW_MODE = URL_PARAMS.get('new') === '1';
+const EDIT_CLASS = URL_PARAMS.get('class');
+
+state.shipRoot = new THREE.Group();
+state.shipRoot.name = 'shipRoot';
+scene.add(state.shipRoot);
+state.pivot = new THREE.Object3D();
+state.pivot.name = 'wholeShipPivot';
+scene.add(state.pivot);
 
 /* ---------------------------------------------------------------- 工具 */
 function setStatus(html, ok = true) {
@@ -124,7 +161,11 @@ function disposeObject(obj) {
 function clearSceneObjects() {
   tc.detach();
   state.selected = null;
-  if (state.markerGroup) { scene.remove(state.markerGroup); disposeObject(state.markerGroup); state.markerGroup = null; }
+  state.wholeShip = false;
+  state.pivot?.quaternion.identity();
+  state.shipRoot?.quaternion.identity();
+  $('btn-whole-ship')?.classList.remove('on');
+  if (state.markerGroup) { state.shipRoot?.remove(state.markerGroup); disposeObject(state.markerGroup); state.markerGroup = null; }
   if (state.ringProxy) { state.ringProxy.parent?.remove(state.ringProxy); disposeObject(state.ringProxy); state.ringProxy = null; }
   state.ringPreviewGroup = null;
   state.ringPreviewUpper = null;
@@ -135,11 +176,12 @@ function clearSceneObjects() {
   state.markerProxies = [];
   state.selectables = [];
   if (state.modelGroup) {
-    scene.remove(state.modelGroup);
+    state.modelGroup.parent?.remove(state.modelGroup);
     disposeObject(state.modelGroup);
     state.modelGroup = null;
   }
   state.pickMeshes = [];
+  if (state.navGroup) { scene.remove(state.navGroup); disposeObject(state.navGroup); state.navGroup = null; }
 }
 
 function markDirty() {
@@ -192,6 +234,10 @@ async function refreshClassList(openFirst = false) {
     state.classes = await fetchClassList();
     const sel = $('class-select');
     sel.innerHTML = '';
+    const ph = document.createElement('option');
+    ph.value = '';
+    ph.textContent = '（新建飞船 / 选择已有类）';
+    sel.appendChild(ph);
     for (const c of state.classes) {
       const opt = document.createElement('option');
       opt.value = c.classId;
@@ -199,11 +245,11 @@ async function refreshClassList(openFirst = false) {
       sel.appendChild(opt);
     }
     if (!state.classes.length) {
-      setStatus('ships/ 里还没有飞船类，点击“新建类”', false);
+      setStatus('ships/ 里还没有飞船：用顶部“新建飞船”导入一个模型', false);
       return;
     }
-    if (openFirst || !state.classId) await openClass(state.classes[0].classId);
-    else sel.value = state.classId;
+    if (openFirst) await openClass(state.classes[0].classId);
+    else if (state.classId) sel.value = state.classId;
     setStatus(`已读取 ${state.classes.length} 个飞船类`);
   } catch (e) {
     setStatus('读取飞船类失败：' + (e?.message || e), false);
@@ -221,6 +267,7 @@ async function openClass(classId) {
     state.selected = null;
     state.audioSources = {};
     state.newClassModelPath = null;
+    state.newModelBinary = null;
     state.modelSourcePath = null;
     clearSceneObjects();
     await loadModel();
@@ -228,12 +275,15 @@ async function openClass(classId) {
     buildRing();
     buildShield();
     buildBow();
+    $('new-class-form').classList.add('hidden');
+    $('hull-section').classList.remove('hidden');
     syncClassFields();
     renderAudioFields();
     renderInstanceSelect();
     renderInstanceFields();
     setGizmo('translate');
     setPage(state.page);
+    setInteriorLights(state.def.interior_lights === true);
     cleanMark();
     $('class-select').value = classId;
     setStatus(`<b>${state.def.name}</b> · ${classId} · 标记点单位米`);
@@ -264,10 +314,11 @@ async function loadModel() {
     }
   });
   state.modelGroup = group;
-  scene.add(group);
+  state.shipRoot.add(group);
   state.pickMeshes = [];
   group.traverse((o) => { if (o.isMesh) state.pickMeshes.push(o); });
   state.bbox.setFromObject(group);
+  buildNavLabels();
   resetCamera();
 }
 
@@ -307,11 +358,11 @@ function markerMesh(sel, geometry, material, position) {
 }
 
 function buildMarkers() {
-  if (state.markerGroup) { scene.remove(state.markerGroup); disposeObject(state.markerGroup); }
+  if (state.markerGroup) { state.markerGroup.parent?.remove(state.markerGroup); disposeObject(state.markerGroup); }
   const g = new THREE.Group();
   state.markerGroup = g;
   state.markerProxies = [];
-  scene.add(g);
+  state.shipRoot.add(g);
 
   const nSel = state.def.warp.nacelles;
   nSel.forEach((n, i) => {
@@ -351,6 +402,33 @@ function buildMarkers() {
     g.add(proxy);
     state.markerProxies.push({ kind: 'torpedo', index: i, proxy });
   });
+  (state.def.dockingPorts ?? []).forEach((p, i) => {
+    const proxy = new THREE.Group();
+    proxy.position.fromArray(p.position);
+    const dir = new THREE.Vector3(...p.direction).normalize();
+    proxy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+    const r = Math.max(0.8, p.radius_m ?? 8);
+    const hBulk = Math.max(2, r * 1.6);       // 粗：贴在舰体上的底座
+    const hFace = Math.max(1.2, r * 0.7);     // 细：对外对接面
+    const bulk = markerMesh({ kind: 'dock', index: i },
+      new THREE.CylinderGeometry(r, r, hBulk, 24),
+      new THREE.MeshBasicMaterial({ color: 0xffb86b, transparent: true, opacity: 0.55, depthTest: false }),
+      new THREE.Vector3(0, 0, -hBulk / 2));
+    bulk.rotation.x = Math.PI / 2;
+    const face = markerMesh({ kind: 'dock', index: i },
+      new THREE.CylinderGeometry(r * 0.45, r * 0.45, hFace, 20),
+      new THREE.MeshBasicMaterial({ color: 0x5fe08a, transparent: true, opacity: 0.9, depthTest: false }),
+      new THREE.Vector3(0, 0, hFace / 2));
+    face.rotation.x = Math.PI / 2;
+    const tip = markerMesh({ kind: 'dock', index: i },
+      new THREE.ConeGeometry(r * 0.28, r * 0.9, 12),
+      new THREE.MeshBasicMaterial({ color: 0x5fe08a, transparent: true, opacity: 0.8, depthTest: false }),
+      new THREE.Vector3(0, 0, hFace + r * 0.45));
+    tip.rotation.x = Math.PI / 2;
+    proxy.add(bulk, face, tip);
+    g.add(proxy);
+    state.markerProxies.push({ kind: 'dock', index: i, proxy });
+  });
   refreshSelectables();
   applyPageVisibility();
 }
@@ -372,6 +450,199 @@ function buildBow() {
   g.add(stern);
   scene.add(g);
   applyPageVisibility();
+}
+
+/* ---------------------------------------------------------------- 地面朝向标注：哪边是船头 / 哪边是上 */
+function makeLabelSprite(text, color, worldHeight) {
+  const font = '700 44px ui-monospace, Menlo, monospace';
+  const probe = document.createElement('canvas').getContext('2d');
+  probe.font = font;
+  const w = Math.ceil(probe.measureText(text).width) + 52;
+  const h = 76;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d');
+  g.font = font;
+  g.textBaseline = 'middle';
+  g.fillStyle = 'rgba(3,5,10,0.78)';
+  g.strokeStyle = color;
+  g.lineWidth = 3;
+  g.beginPath();
+  g.roundRect(2, 2, w - 4, h - 4, 14);
+  g.fill();
+  g.stroke();
+  g.fillStyle = color;
+  g.fillText(text, 26, h / 2);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, depthTest: false }));
+  sp.scale.set((w / h) * worldHeight, worldHeight, 1);
+  sp.renderOrder = 60;
+  return sp;
+}
+
+function buildNavLabels() {
+  if (state.navGroup) { scene.remove(state.navGroup); disposeObject(state.navGroup); state.navGroup = null; }
+  if (!state.def) return;
+  const L = Math.max(80, state.def.length_m || 641);
+  const gy = grid.position.y;
+  const g = new THREE.Group();
+  g.name = 'navLabels';
+  state.navGroup = g;
+
+  // 船头方向：地面上的绿色条带 + 箭头
+  const stripW = Math.max(4, L * 0.022);
+  const stripLen = L * 0.42;
+  const strip = new THREE.Mesh(
+    new THREE.PlaneGeometry(stripW, stripLen),
+    new THREE.MeshBasicMaterial({ color: 0x35d07f, transparent: true, opacity: 0.3, depthWrite: false }),
+  );
+  strip.rotation.x = -Math.PI / 2;
+  strip.position.set(0, gy + 0.6, L * 0.12 + stripLen / 2);
+  g.add(strip);
+  const tip = new THREE.Mesh(
+    new THREE.ConeGeometry(stripW * 1.7, L * 0.09, 4),
+    new THREE.MeshBasicMaterial({ color: 0x35d07f, transparent: true, opacity: 0.5, depthWrite: false }),
+  );
+  tip.rotation.x = Math.PI / 2;
+  tip.position.set(0, gy + 0.6, L * 0.12 + stripLen + L * 0.045);
+  g.add(tip);
+
+  const headLabel = makeLabelSprite('船头 +Z', '#5fe08a', L * 0.055);
+  headLabel.position.set(0, gy + L * 0.075, L * 0.12 + stripLen + L * 0.16);
+  g.add(headLabel);
+  const sternLabel = makeLabelSprite('船尾 −Z', '#7c93aa', L * 0.04);
+  sternLabel.position.set(0, gy + L * 0.05, -L * 0.66);
+  g.add(sternLabel);
+  const portLabel = makeLabelSprite('+X 右舷', '#7c93aa', L * 0.04);
+  portLabel.position.set(L * 0.7, gy + L * 0.05, 0);
+  g.add(portLabel);
+
+  // 上方 +Y：竖直箭头放在舰体左后方，避开舰体
+  const upLen = Math.max(80, L * 0.38);
+  const upX = -L * 0.52;
+  const upZ = -L * 0.44;
+  const upArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(upX, gy, upZ), upLen, 0x6fb6ff, upLen * 0.12, upLen * 0.07);
+  g.add(upArrow);
+  const upLabel = makeLabelSprite('上方 +Y', '#6fb6ff', L * 0.045);
+  upLabel.position.set(upX, gy + upLen + L * 0.055, upZ);
+  g.add(upLabel);
+
+  scene.add(g);
+}
+
+/* ---------------------------------------------------------------- 整船旋转（全选飞船，90° 吸附） */
+function snapQuat90(q) {
+  const H = Math.PI / 2;
+  const e = new THREE.Euler().setFromQuaternion(q, 'XYZ');
+  return new THREE.Quaternion().setFromEuler(new THREE.Euler(
+    Math.round(e.x / H) * H,
+    Math.round(e.y / H) * H,
+    Math.round(e.z / H) * H,
+    'XYZ',
+  ));
+}
+
+/** 把整船旋转烘焙进 ship.json：模型朝向累积，所有标记坐标一起转 */
+function rotateShipDef(q) {
+  const d = state.def;
+  const v = new THREE.Vector3();
+  const rotPos = (arr, digits = 1) => {
+    v.fromArray(arr).applyQuaternion(q);
+    arr[0] = round(v.x, digits); arr[1] = round(v.y, digits); arr[2] = round(v.z, digits);
+  };
+  const qOld = new THREE.Quaternion().setFromEuler(new THREE.Euler(...d.model_rotation_deg.map((x) => x * D2R), 'XYZ'));
+  const qNew = q.clone().multiply(qOld);
+  const em = new THREE.Euler().setFromQuaternion(qNew, 'XYZ');
+  d.model_rotation_deg = [round(em.x * R2D, 2), round(em.y * R2D, 2), round(em.z * R2D, 2)];
+
+  for (const n of d.warp.nacelles) rotPos(n.position);
+  for (const l of d.torpedo.launchers) {
+    rotPos(l.position);
+    v.fromArray(l.direction).applyQuaternion(q).normalize();
+    l.direction = [round(v.x, 3), round(v.y, 3), round(v.z, 3)];
+  }
+  for (const p of d.dockingPorts ?? []) {
+    rotPos(p.position);
+    v.fromArray(p.direction).applyQuaternion(q).normalize();
+    p.direction = [round(v.x, 3), round(v.y, 3), round(v.z, 3)];
+  }
+
+  const ring = d.phaser.ring;
+  rotPos(ring.center);
+  const qr = new THREE.Quaternion().setFromEuler(new THREE.Euler(...ring.rotation_deg.map((x) => x * D2R), 'XYZ'));
+  const er = new THREE.Euler().setFromQuaternion(q.clone().multiply(qr), 'XYZ');
+  ring.rotation_deg = [round(er.x * R2D, 2), round(er.y * R2D, 2), round(er.z * R2D, 2)];
+
+  const sh = d.shield;
+  rotPos(sh.center);
+  const m = new THREE.Matrix4().makeRotationFromQuaternion(q);
+  const permute = (r) => [0, 1, 2].map((i) => Math.max(1, round(
+    Math.abs(m.elements[i]) * r[0] + Math.abs(m.elements[4 + i]) * r[1] + Math.abs(m.elements[8 + i]) * r[2], 1,
+  )));
+  sh.radius = permute(sh.radius);
+
+  for (const c of d.colliders ?? []) {
+    if (c.type === 'obb') {
+      rotPos(c.center);
+      if (Array.isArray(c.halfExtents)) c.halfExtents = permute(c.halfExtents);
+    } else {
+      if (Array.isArray(c.a)) rotPos(c.a);
+      if (Array.isArray(c.b)) rotPos(c.b);
+    }
+  }
+}
+
+function rebuildBBox() {
+  if (!state.modelGroup) return;
+  state.modelGroup.updateMatrixWorld(true);
+  const b = new THREE.Box3();
+  for (const m of state.pickMeshes) b.expandByObject(m);
+  if (!b.isEmpty()) state.bbox.copy(b);
+}
+
+function commitWholeShip(qOverride = null) {
+  const q = snapQuat90(qOverride ?? state.pivot.quaternion);
+  state.pivot.quaternion.identity();
+  state.shipRoot.quaternion.identity();
+  if (Math.abs(q.w) > 0.999999 || !state.def) { updateProperties(); return; }
+  rotateShipDef(q);
+  const rot = state.modelGroup?.getObjectByName('modelRot');
+  if (rot) {
+    const mr = state.def.model_rotation_deg;
+    rot.quaternion.setFromEuler(new THREE.Euler(mr[0] * D2R, mr[1] * D2R, mr[2] * D2R, 'XYZ'));
+  }
+  state.hullField = undefined;   // 舰体已转，表面高度场要重建
+  rebuildBBox();
+  buildMarkers();
+  buildRing();
+  buildShield();
+  buildBow();
+  updateProperties();
+  markDirty();
+  setStatus('整船已旋转（90° 吸附）：模型与相位环/鱼雷点/曲速灯/护盾一起转，保存类文件夹后生效');
+}
+
+function setWholeShipMode(on) {
+  if (on && !state.def) { setStatus('先选择或创建一艘飞船，再进行整船旋转', false); return; }
+  state.wholeShip = !!on;
+  $('btn-whole-ship')?.classList.toggle('on', state.wholeShip);
+  if (state.wholeShip) {
+    selectSel(null);
+    tc.attach(state.pivot);
+    tc.setMode('rotate');
+    tc.setRotationSnap(Math.PI / 2);
+    tc.setSpace('world');
+    tc.showX = true;
+    tc.showY = true;
+    tc.showZ = true;
+    setStatus('整船旋转：拖动圆环（自动吸附 90°）；松手后模型和全部已标好的东西一起转');
+  } else {
+    commitWholeShip();
+    tc.detach();
+    setStatus('已退出整船旋转');
+  }
 }
 
 /* ---------------------------------------------------------------- 相位环（单个连续环面物体） */
@@ -607,6 +878,7 @@ function proxyForSel(sel) {
 }
 
 function selectSel(sel) {
+  if (state.wholeShip && sel) setWholeShipMode(false);
   state.selected = sel ? { ...sel } : null;
   const proxy = proxyForSel(sel);
   if (!proxy) { tc.detach(); updateProperties(); return; }
@@ -616,14 +888,15 @@ function selectSel(sel) {
 }
 
 function configureTC() {
+  if (state.wholeShip) return;
   if (!state.selected) return;
   const kind = state.selected.kind;
   let mode = state.gizmo;
-  if (kind === 'warp' || kind === 'torpedo') mode = 'translate';
+  if (kind === 'warp' || kind === 'torpedo' || (kind === 'dock' && mode === 'scale')) mode = 'translate';
   if (kind === 'shield' && mode === 'rotate') mode = 'translate';
   tc.setMode(mode);
   tc.setRotationSnap(null);
-  tc.setSpace(kind === 'ring' && mode === 'rotate' ? 'local' : 'world');
+  tc.setSpace((kind === 'ring' || kind === 'dock') && mode === 'rotate' ? 'local' : 'world');
   tc.showX = true;
   tc.showY = true;
   tc.showZ = true;
@@ -658,6 +931,13 @@ function applyGizmo() {
       clamp(Math.abs(state.shieldProxy.scale.y), 1, 20000),
       clamp(Math.abs(state.shieldProxy.scale.z), 1, 20000),
     ];
+  } else if (sel.kind === 'dock') {
+    const p = state.def.dockingPorts?.[sel.index];
+    const mp = state.markerProxies.find((m) => m.kind === 'dock' && m.index === sel.index);
+    if (!p || !mp) return;
+    p.position = [round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2)];
+    const dir = new THREE.Vector3(0, 0, 1).applyQuaternion(mp.proxy.quaternion).normalize();
+    p.direction = [round(dir.x, 3), round(dir.y, 3), round(dir.z, 3)];
   } else {
     const mp = state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index);
     if (!mp) return;
@@ -671,12 +951,13 @@ function applyGizmo() {
 /* ---------------------------------------------------------------- 目录页 */
 /** 每一页只管一件事；mode 决定 3D 视口里能做什么，kind 是这一页能选中的对象类型 */
 const PAGES = {
-  ship: { title: '飞船类与舰体', sub: '选一个类，改模型长度与船头朝向。', mode: 'view' },
+  ship: { title: '飞船类与舰体', sub: '导入自己的模型制作新飞船；选择已有类只是复查/修改参数。', mode: 'view' },
   instance: { title: '同级舰实例', sub: '同一类下的每一艘：名字、角色、轨道、单舰武器覆盖。', mode: 'view' },
   warp: { title: '曲速灯', sub: '曲速开始那一下闪的发光点，位置手动标。', mode: 'warp', kind: 'warp' },
   ring: { title: '相位环', sub: '相位炮的发射阵列：摆好水平范围，程序把它竖直投射到舰体上/下表面。', mode: 'ring', kind: 'ring' },
   torpedo: { title: '鱼雷点', sub: '光子鱼雷的发射点。', mode: 'torpedo', kind: 'torpedo' },
   shield: { title: '护盾', sub: '护盾椭球的大小与位置。', mode: 'shield', kind: 'shield' },
+  dock: { title: '对接口', sub: '可停靠的接口位置与朝外方向。编辑器里两个短圆柱：粗=舰体侧，细=对接面；游戏中不可见。', mode: 'dock', kind: 'dock' },
   phaser: { title: '相位炮', sub: '相位炮的类级参数。', mode: 'view' },
   torpedoParams: { title: '鱼雷', sub: '鱼雷的类级参数。', mode: 'view' },
   audio: { title: '音频', sub: '这一类飞船用的音效。', mode: 'view' },
@@ -685,7 +966,7 @@ const PAGES = {
 /** 3D 视口只显示当前这一页要编辑的辅助物体，其余的收起来，避免全叠在舰体上 */
 function applyPageVisibility() {
   const page = state.page;
-  const show = { warp: page === 'warp', torpedo: page === 'torpedo', ring: page === 'ring', shield: page === 'shield' };
+  const show = { warp: page === 'warp', torpedo: page === 'torpedo', ring: page === 'ring', shield: page === 'shield', dock: page === 'dock' };
   for (const mp of state.markerProxies ?? []) mp.proxy.visible = !!show[mp.kind];
   if (state.ringProxy) state.ringProxy.visible = show.ring;
   if (state.ringPreviewGroup) state.ringPreviewGroup.visible = show.ring;
@@ -695,6 +976,11 @@ function applyPageVisibility() {
 
 function setPage(page) {
   if (!PAGES[page]) page = 'ship';
+  if (state.wholeShip) setWholeShipMode(false);
+  if (!state.def && page !== 'ship') {
+    setStatus('先创建或选择一艘飞船，再进入这些页面', false);
+    page = 'ship';
+  }
   state.page = page;
   const meta = PAGES[page];
   for (const b of $('ed-nav').querySelectorAll('button[data-page]')) {
@@ -719,9 +1005,11 @@ function setPage(page) {
 function renderMarkerLists() {
   const warp = state.def?.warp.nacelles ?? [];
   const torp = state.def?.torpedo.launchers ?? [];
+  const dock = state.def?.dockingPorts ?? [];
   $('warp-count').textContent = String(warp.length);
   $('torp-count').textContent = String(torp.length);
-  const fill = (boxId, kind, n) => {
+  if ($('dock-count')) $('dock-count').textContent = String(dock.length);
+  const fill = (boxId, kind, n, label = (i) => `#${i + 1}`) => {
     const box = $(boxId);
     if (!box) return;
     box.innerHTML = '';
@@ -731,7 +1019,7 @@ function renderMarkerLists() {
     }
     for (let i = 0; i < n; i++) {
       const b = document.createElement('button');
-      b.textContent = `#${i + 1}`;
+      b.textContent = label(i);
       b.classList.toggle('on', state.selected?.kind === kind && state.selected.index === i);
       b.addEventListener('click', () => selectSel({ kind, index: i }));
       box.appendChild(b);
@@ -739,6 +1027,7 @@ function renderMarkerLists() {
   };
   fill('warp-list', 'warp', warp.length);
   fill('torp-list', 'torpedo', torp.length);
+  fill('dock-list', 'dock', dock.length, (i) => `${i + 1}号口`);
 }
 
 /* ---------------------------------------------------------------- 属性面板 */
@@ -810,7 +1099,7 @@ function updateProperties() {
   sec.classList.toggle('hidden', !show);
   body.innerHTML = '';
   if (!show) return;
-  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', shield: '护盾椭球' }[sel.kind] ?? sel.kind;
+  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', shield: '护盾椭球', dock: '对接口' }[sel.kind] ?? sel.kind;
   if (sel.kind === 'ring') {
     const r = state.def.phaser.ring;
     const [rx, ry] = ringRadii(r.radius_m);
@@ -846,6 +1135,29 @@ function updateProperties() {
       markDirty();
       setStatus('护盾已按舰体包围盒自动生成椭球');
     }, 'primary']]);
+  } else if (sel.kind === 'dock') {
+    const p = state.def.dockingPorts[sel.index];
+    const mp = state.markerProxies.find((m) => m.kind === 'dock' && m.index === sel.index);
+    addVecRow(body, '位置', p.position, () => mp && mp.proxy.position.fromArray(p.position));
+    addVecRow(body, '朝外方向', p.direction, () => {
+      if (!mp) return;
+      const dir = new THREE.Vector3(...p.direction).normalize();
+      mp.proxy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+    }, 0.1);
+    addRow(body, '半径 m', p.radius_m ?? 8, (v) => {
+      p.radius_m = Math.max(1, v);
+      buildMarkers();
+      selectSel({ kind: 'dock', index: sel.index });
+    });
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = `第 ${sel.index + 1} 号口 · 运行时不可见。粗圆柱朝向舰体（向内），细圆柱和绿锥朝向外面（对接面）。游戏中按 1号口、2号口… 自动编号。`;
+    addBtnRow(body, [['删除', () => {
+      state.def.dockingPorts.splice(sel.index, 1);
+      selectSel(null);
+      buildMarkers();
+      updateProperties();
+      markDirty();
+    }, 'danger']]);
   } else if (sel.kind === 'warp') {
     const n = state.def.warp.nacelles[sel.index];
     const mp = state.markerProxies.find((m) => m.kind === 'warp' && m.index === sel.index);
@@ -899,6 +1211,34 @@ function setGizmo(mode) {
   configureTC();
 }
 
+function setSurfacePick(on) {
+  state.surfacePick = on;
+  const b = $('ed-toggle-pick');
+  if (b) {
+    b.textContent = `表面取点：${on ? '开' : '关'}`;
+    b.classList.toggle('on', on);
+  }
+  if (!on && ghost) {
+    ghost.visible = false;
+    renderer.domElement.style.cursor = 'default';
+  }
+  setStatus(on
+    ? '表面取点已开启：鼠标指到舰体会出点，点击即放置'
+    : '表面取点已关闭：拖动只转视角，不会误放标记点');
+}
+
+function setInteriorLights(on) {
+  state.interiorLights = on;
+  interiorLight.intensity = on ? 1.8 : 0;
+  ambient.intensity = on ? 1.6 : 0.8;
+  const b = $('ed-toggle-light');
+  if (b) {
+    b.textContent = `内部灯光：${on ? '开' : '关'}`;
+    b.classList.toggle('on', on);
+  }
+  setStatus(on ? '内部灯光已开启：相机跟随补光，进舰体内部也能看清' : '内部灯光已关闭');
+}
+
 function placeAt(hit) {
   const point = hit.point.clone();
   const normal = hit.face
@@ -925,6 +1265,18 @@ function placeAt(hit) {
     selectSel({ kind: 'torpedo', index: state.def.torpedo.launchers.length - 1 });
     markDirty();
     setStatus('已放置鱼雷发射点（方向沿表面法线）');
+  } else if (state.mode === 'dock') {
+    const dir = [round(normal.x, 3), round(normal.y, 3), round(normal.z, 3)];
+    if (Math.hypot(...dir) < 1e-6) dir[2] = 1;
+    state.def.dockingPorts.push({
+      position: [round(point.x, 1), round(point.y, 1), round(point.z, 1)],
+      direction: dir,
+      radius_m: Math.max(2, round(state.def.length_m * 0.015, 1)),
+    });
+    buildMarkers();
+    selectSel({ kind: 'dock', index: state.def.dockingPorts.length - 1 });
+    markDirty();
+    setStatus(`已放置对接口（${state.def.dockingPorts.length}号口），方向沿表面法线`);
   } else if (state.mode === 'ring') {
     const r = state.def.phaser.ring;
     r.center = [round(point.x, 1), round(point.y, 1), round(point.z, 1)];
@@ -936,8 +1288,13 @@ function placeAt(hit) {
 }
 
 renderer.domElement.addEventListener('pointermove', (e) => {
-  if (tc.dragging || tc.axis) return;
-  if (state.mode === 'warp' || state.mode === 'torpedo' || state.mode === 'ring') {
+  if (state.wholeShip || tc.dragging || tc.axis) return;
+  if (!state.surfacePick) {
+    if (ghost) ghost.visible = false;
+    renderer.domElement.style.cursor = 'default';
+    return;
+  }
+  if (state.mode === 'warp' || state.mode === 'torpedo' || state.mode === 'ring' || state.mode === 'dock') {
     const hit = pickModel(e);
     if (hit) {
       ghost.visible = true;
@@ -956,6 +1313,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || tc.dragging || tc.axis) return;
+  if (state.wholeShip) return;                       // 整船旋转中：交给手柄
   if (state.mode === 'view') return;                 // 这一页不标点：只转视角
   if (state.mode === 'shield') {
     const sel = pickSelectable(e, true);
@@ -965,6 +1323,20 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     }
     return;
   }
+  if (state.mode === 'dock') {
+    // 先看有没有点到已有对接口；点空处才在舰体上放新的
+    updateNdc(e);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObjects(
+      state.selectables.filter((o) => o.userData.sel?.kind === 'dock'), false,
+    );
+    if (hits.length) {
+      e.stopPropagation();
+      selectSel({ kind: 'dock', index: hits[0].object.userData.sel.index });
+      return;
+    }
+  }
+  if (!state.surfacePick) return;   // 关闭表面取点：只转视角，不往舰体上打点
   const hit = pickModel(e);
   if (hit) {
     e.stopPropagation();
@@ -974,7 +1346,16 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
 }, true);
 
 /* ---------------------------------------------------------------- 舰体 / 类参数 */
+async function loadStationDefense() {
+  try {
+    const t = await fetch('app://bundle/ships/station-defense.json').then((r) => r.json());
+    if (t?.defense) state.stationDefense = t.defense;
+  } catch { /* 用内置兜底 */ }
+}
+
 function syncClassFields() {
+  if (!state.def) return;
+  if ($('ship-kind')) $('ship-kind').value = state.def.kind === 'station' ? 'station' : 'ship';
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
   $('phaser-reload').value = String(state.def.phaser.reload_s);
@@ -991,6 +1372,17 @@ function bindClassFields() {
     markDirty();
     await reloadModelOnly();
     setStatus('长度已更新，模型已重新缩放；请检查标记点');
+  });
+  $('ship-kind')?.addEventListener('change', () => {
+    state.def.kind = $('ship-kind').value === 'station' ? 'station' : 'ship';
+    if (state.def.kind === 'station' && !state.def.defense) {
+      state.def.defense = { ...state.stationDefense };
+    }
+    state.def.dockingPorts ??= [];
+    markDirty();
+    setStatus(state.def.kind === 'station'
+      ? '已设为空间站：安防参数取自 ships/station-defense.json，可在“对接口”页标对接口'
+      : '已设为飞船');
   });
   for (const b of $('nose-btns').children) {
     b.addEventListener('click', async () => {
@@ -1078,7 +1470,7 @@ function currentInstance() {
 function renderInstanceFields() {
   const box = $('inst-edit');
   const inst = currentInstance();
-  if (!inst) {
+  if (!inst || !state.def) {
     box.innerHTML = '先在左侧选择一个实例，或新建一个同级舰实例。';
     return;
   }
@@ -1122,6 +1514,7 @@ async function saveCurrentInstance() {
     role,
     playable: inst.playable !== false,
     orbit: {
+      ...(inst.orbit ?? {}),
       alt_m: Number($('ie-alt')?.value) || 1200000,
       inc_deg: Number($('ie-inc')?.value) || 0,
       node_deg: Number($('ie-node')?.value) || 0,
@@ -1190,7 +1583,7 @@ async function deleteInstance() {
 
 /* ---------------------------------------------------------------- 保存 */
 async function saveClass() {
-  if (!state.def) return;
+  if (!state.def) { setStatus('还没有创建或选择飞船类', false); return; }
   if (!API?.saveClass) {
     // 浏览器兜底：下载 JSON
     const blob = new Blob([JSON.stringify(state.def, null, 2)], { type: 'application/json' });
@@ -1207,12 +1600,15 @@ async function saveClass() {
     classId: state.classId,
     classDef: state.def,
     modelSourcePath: state.newClassModelPath || state.modelSourcePath || null,
+    modelBinary: state.newModelBinary || null,
+    modelName: state.newModelBinary ? 'model.glb' : null,
     audioSources,
   };
   const r = await API.saveClass(payload);
   if (!r?.ok) { setStatus('保存失败：' + (r?.error || '未知错误'), false); return; }
-  const usedNewModel = !!state.newClassModelPath;
+  const usedNewModel = !!state.newClassModelPath || !!state.newModelBinary;
   state.newClassModelPath = null;
+  state.newModelBinary = null;
   state.modelSourcePath = null;
   state.audioSources = {};
   const keepSel = state.selected;
@@ -1230,30 +1626,104 @@ async function saveClass() {
   $('class-select').value = state.classId;
 }
 
-/* ---------------------------------------------------------------- 新建类 */
+/* ---------------------------------------------------------------- 新建飞船（导入模型） */
 let ncModelPath = null;
 
+function extOf(p) { return String(p).split('.').pop().toLowerCase(); }
+
+function toArrayBuffer(d) {
+  if (d instanceof ArrayBuffer) return d;
+  const b = d.buffer ?? d;
+  const off = d.byteOffset ?? 0;
+  return b.slice(off, off + d.byteLength);
+}
+
+/** 非 GLB 模型：在编辑器里解析后导出为二进制 GLB；游戏运行时仍只读 GLB */
+async function convertToGlb(filePath) {
+  const r = await API.readFile(filePath);
+  if (!r?.ok) throw new Error(r?.error || '读取模型失败');
+  const buf = toArrayBuffer(r.data);
+  const ext = extOf(filePath);
+  let object;
+  if (ext === 'fbx') {
+    object = new FBXLoader().parse(buf, '');
+  } else if (ext === 'obj') {
+    object = new OBJLoader().parse(new TextDecoder().decode(buf));
+    const mat = new THREE.MeshStandardMaterial({ color: 0x9fb2c8, metalness: 0.25, roughness: 0.55 });
+    object.traverse((o) => { if (o.isMesh) o.material = mat; });
+  } else if (ext === 'stl') {
+    const geo = new STLLoader().parse(buf);
+    object = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x9fb2c8, metalness: 0.25, roughness: 0.55 }));
+  } else if (ext === 'gltf') {
+    object = (await new GLTFLoader().parseAsync(new TextDecoder().decode(buf), '')).scene;
+  }
+  if (!object) throw new Error('无法解析该模型格式');
+  const glb = await new Promise((res, rej) => new GLTFExporter().parse(object, res, rej, { binary: true }));
+  return new Uint8Array(glb);
+}
+
+/** 清空当前飞船，回到“导入模型制作新飞船”状态 */
+function beginNewShip() {
+  clearSceneObjects();
+  state.classId = null;
+  state.def = null;
+  state.rawInstances = [];
+  state.instanceIdx = -1;
+  state.selected = null;
+  state.newClassModelPath = null;
+  state.newModelBinary = null;
+  state.modelSourcePath = null;
+  ncModelPath = null;
+  cleanMark();
+  $('class-select').value = '';
+  $('ship-length').value = '';
+  $('inst-select').innerHTML = '<option value="">（暂无实例）</option>';
+  $('inst-edit').innerHTML = '新飞船创建后，再在这里配置同级舰/角色。';
+  $('new-class-form').classList.remove('hidden');
+  $('nc-id').value = '';
+  $('nc-name').value = '';
+  $('nc-role').value = 'player';
+  $('nc-kind').value = 'ship';
+  $('nc-length').value = '641';
+  $('nc-model').textContent = '未选择模型';
+  $('hull-section').classList.add('hidden');
+  setPage('ship');
+  setStatus('导入一个模型（GLB / FBX / OBJ / STL），填写类 id 与名称，然后创建新飞船');
+  $('nc-id')?.focus();
+}
+
 function bindNewClass() {
-  $('btn-new-class').addEventListener('click', () => $('new-class-form').classList.toggle('hidden'));
-  $('nc-cancel').addEventListener('click', () => $('new-class-form').classList.add('hidden'));
+  $('btn-new-ship').addEventListener('click', beginNewShip);
+  $('nc-cancel').addEventListener('click', () => {
+    $('new-class-form').classList.add('hidden');
+    if (!state.def && state.classes.length) openClass(state.classes[0].classId);
+  });
   $('nc-pick').addEventListener('click', async () => {
     if (!API?.pickFile) { setStatus('浏览器模式无法选择模型', false); return; }
-    const r = await API.pickFile({ filters: [{ name: '3D 模型', extensions: ['glb', 'gltf'] }] });
+    const r = await API.pickFile({ filters: [{ name: '3D 模型', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }] });
     if (r?.ok && r.path) {
       ncModelPath = r.path;
-      $('nc-model').textContent = r.path;
+      const ext = extOf(r.path);
+      $('nc-model').textContent = `${r.path}${ext === 'glb' ? '' : '  ·  将转换为 GLB'}`;
     }
   });
   $('nc-create').addEventListener('click', async () => {
     const id = $('nc-id').value.trim();
     const name = $('nc-name').value.trim() || id;
-    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus('类 id 只能包含字母/数字/-/_', false); return; }
-    if (!ncModelPath) { setStatus('请先选择模型 GLB', false); return; }
+    const role = $('nc-role').value;
+    const kind = $('nc-kind')?.value === 'station' ? 'station' : 'ship';
+    const length_m = Math.max(1, Number($('nc-length').value) || 641);
+    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus('类 id 只能包含字母/数字/-/_，且不能以符号开头', false); return; }
+    if (!name) { setStatus('请填写名称', false); return; }
+    if (!ncModelPath) { setStatus('请先选择模型文件', false); return; }
     if (!API?.saveClass) { setStatus('浏览器模式无法创建类文件夹', false); return; }
     const def = normalizeShipDef({
       schemaVersion: 1, classId: id, id, name, shortName: name, class: name,
-      faction: 'federation', role: 'friendly', playable: true,
-      model: 'model.glb', length_m: 641,
+      faction: 'federation', role, playable: role === 'player',
+      kind,
+      defense: kind === 'station' ? { ...state.stationDefense } : undefined,
+      dockingPorts: [],
+      model: 'model.glb', length_m,
       orientation: { nose: '+Z', up: '+Y' },
       warp: { nacelles: [] },
       phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: '#ffd66b' }, reload_s: 2 },
@@ -1261,23 +1731,39 @@ function bindNewClass() {
       shield: { center: [0, 0, 0], radius: [255, 105, 348], color: '#4d8dff' },
       audio: {}, colliders: [],
     });
-    setStatus('创建类文件夹…');
-    const r = await API.saveClass({ classId: id, classDef: def, modelSourcePath: ncModelPath });
-    if (!r?.ok) { setStatus('创建失败：' + (r?.error || ''), false); return; }
-    ncModelPath = null;
-    $('new-class-form').classList.add('hidden');
-    $('nc-id').value = '';
-    $('nc-name').value = '';
-    $('nc-model').textContent = '未选择模型';
-    await refreshClassList(false);
-    await openClass(id);
-    setStatus(`已创建 <b>ships/${id}/</b>，现在可以标点了`);
+    try {
+      const payload = { classId: id, classDef: def };
+      if (extOf(ncModelPath) === 'glb') {
+        payload.modelSourcePath = ncModelPath;
+      } else {
+        setStatus('正在把模型转换为 GLB…');
+        payload.modelBinary = await convertToGlb(ncModelPath);
+        payload.modelName = 'model.glb';
+      }
+      setStatus('创建类文件夹…');
+      const r = await API.saveClass(payload);
+      if (!r?.ok) { setStatus('创建失败：' + (r?.error || ''), false); return; }
+      ncModelPath = null;
+      $('new-class-form').classList.add('hidden');
+      $('nc-id').value = '';
+      $('nc-name').value = '';
+      $('nc-model').textContent = '未选择模型';
+      await refreshClassList(false);
+      await openClass(id);
+      setStatus(`已创建 <b>ships/${id}/</b> · ${name}，现在可以继续标点`);
+    } catch (e) {
+      setStatus('导入失败：' + (e?.message || e), false);
+    }
   });
 }
 
 /* ---------------------------------------------------------------- 绑定 UI */
 function bindUI() {
-  $('class-select').addEventListener('change', (e) => openClass(e.target.value));
+  $('btn-whole-ship').addEventListener('click', () => setWholeShipMode(!state.wholeShip));
+  $('class-select').addEventListener('change', (e) => {
+    if (e.target.value) openClass(e.target.value);
+    else beginNewShip();
+  });
   $('btn-refresh').addEventListener('click', async () => { await refreshClassList(false); if (state.classId) await openClass(state.classId); });
   $('btn-del-class').addEventListener('click', async () => {
     if (!state.classId || !API?.deleteClass) { setStatus('无法删除：没有选中飞船类', false); return; }
@@ -1309,6 +1795,15 @@ function bindUI() {
   for (const b of $('ed-nav').querySelectorAll('button[data-page]')) {
     b.addEventListener('click', () => setPage(b.dataset.page));
   }
+  $('ed-toggle-pick')?.addEventListener('click', () => setSurfacePick(!state.surfacePick));
+  $('ed-toggle-light')?.addEventListener('click', () => {
+    const on = !state.interiorLights;
+    setInteriorLights(on);
+    if (state.def) {
+      state.def.interior_lights = on;
+      markDirty();
+    }
+  });
   for (const b of $('gizmo-btns').children) b.addEventListener('click', () => setGizmo(b.dataset.gizmo));
 
   bindClassFields();
@@ -1333,5 +1828,40 @@ addEventListener('resize', () => {
 buildGhost();
 bindUI();
 setPage('ship');
-refreshClassList(true);
+loadStationDefense();
+
+// 自动化/截图脚本用：与界面“全选整船”旋转等价（不落盘）
+window.__shipEditor = {
+  get def() { return state.def; },
+  rotateWholeShip(degX = 0, degY = 0, degZ = 0) {
+    if (!state.def) return null;
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(degX * D2R, degY * D2R, degZ * D2R, 'XYZ'));
+    commitWholeShip(q);
+    return state.def.model_rotation_deg;
+  },
+  addDockPort(position, direction = [0, 0, 1], radius_m = null) {
+    if (!state.def) return null;
+    state.def.dockingPorts = state.def.dockingPorts ?? [];
+    state.def.dockingPorts.push({
+      position: position.slice(),
+      direction,
+      radius_m: radius_m ?? Math.max(2, round(state.def.length_m * 0.015, 1)),
+    });
+    buildMarkers();
+    renderMarkerLists();
+    markDirty();
+    return state.def.dockingPorts.length;
+  },
+};
+
+if (EDIT_CLASS) {
+  refreshClassList(false).then(() => {
+    if (state.classes.some((c) => c.classId === EDIT_CLASS)) openClass(EDIT_CLASS);
+    else beginNewShip();
+  });
+} else if (NEW_MODE) {
+  refreshClassList(false).then(() => beginNewShip());
+} else {
+  refreshClassList(true);
+}
 animate();

@@ -17,56 +17,55 @@
   html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
   body { font: 12px/1.45 ui-sans-serif, -apple-system, "SF Pro Text", "PingFang SC", sans-serif; color: var(--fg); }
   #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
-  #hud {
-    position: fixed; top: 18px; left: 18px; width: 300px; padding: 12px 14px 11px; z-index: 2;
-    max-height: calc(100vh - 36px); overflow-y: auto;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
-    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-    pointer-events: auto; user-select: none;
+  /* ---------------- 顶部通栏：数字键多级菜单（铺满整条窗口宽度） ---------------- */
+  #ops-menu {
+    position: fixed; top: 0; left: 0; right: 0; height: 28px; z-index: 4;
+    display: flex; align-items: center; gap: 16px; padding: 0 12px;
+    background: rgba(6, 10, 18, 0.86); border-bottom: 1px solid var(--line);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    font: 10.5px/1 ui-monospace, "SF Mono", Menlo, monospace;
+    letter-spacing: .06em; color: var(--dim);
+    user-select: none; white-space: nowrap;
   }
-  #hud h1 { margin: 0 0 8px; font-size: 11px; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
-  .keys { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; margin-bottom: 10px; padding-bottom: 9px; border-bottom: 1px solid var(--line); }
-  .keys b { font-weight: 600; color: var(--accent); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; }
-  .keys span { color: var(--dim); font-size: 11px; }
-  .rows { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-  .rows .k { color: var(--dim); }
-  .rows .v { text-align: right; font-variant-numeric: tabular-nums; }
-  .rows .v.hi { color: var(--accent); }
-  #status { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 10.5px; white-space: pre-line; }
+  #ops-crumb { color: var(--accent); letter-spacing: .14em; flex: none; }
+  #ops-items { display: flex; align-items: center; gap: 20px; min-width: 0; overflow: hidden; flex: 1 1 auto; }
+  .ops-item { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; color: var(--fg); flex: none; }
+  .ops-item b { color: var(--warn); font-weight: 700; }
+  .ops-item.on span { color: var(--accent); }
+  .ops-item.on span::after { content: ' ●'; color: var(--accent); font-size: 8px; }
+  .ops-item em { color: var(--warn); font-style: normal; }
+  .ops-note { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 40px; min-width: 0; }
+  .ops-hint { color: var(--accent); white-space: nowrap; flex: none; }
+  #ops-foot { margin-left: auto; color: rgba(124, 147, 170, 0.7); font-size: 9.5px; padding-left: 12px; flex: none; }
+  #hud-msg {
+    position: absolute; top: 100%; left: 12px; margin-top: 4px; padding: 4px 9px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    font: 10px ui-monospace, Menlo, monospace; color: var(--warn); display: none;
+  }
 
-  /* 曲速控制面板 */
-  .warp { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); }
-  .warp .wtitle { display: flex; justify-content: space-between; align-items: center;
-    font-size: 10.5px; letter-spacing: .12em; color: var(--dim); font-weight: 600; margin-bottom: 7px; }
-  .warp .wtitle .state { color: var(--dim); font-family: ui-monospace, Menlo, monospace; letter-spacing: 0; }
-  .warp .wtitle .state.on { color: var(--warn); }
-  .presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin-bottom: 6px; }
-  .presets button {
-    padding: 4px 0; font: 11px ui-monospace, Menlo, monospace; color: var(--fg);
-    background: rgba(120, 170, 220, 0.08); border: 1px solid var(--line); border-radius: 7px; cursor: pointer;
+  /* 左上角：菜单下方的紧凑实时信息（信息栏在左，菜单不在左） */
+  #ops-col {
+    position: fixed; top: 36px; left: 10px; width: 224px; z-index: 3;
+    display: flex; flex-direction: column; gap: 8px;
+    pointer-events: none; user-select: none;
   }
-  .presets button:hover { background: rgba(120, 170, 220, 0.18); }
-  .presets button.on { color: #06111d; background: var(--warn); border-color: var(--warn); font-weight: 700; }
-  .wrow { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
-  .wrow input {
-    width: 100%; padding: 4px 8px; font: 11px ui-monospace, Menlo, monospace; color: var(--fg);
-    background: rgba(120, 170, 220, 0.08); border: 1px solid var(--line); border-radius: 7px; outline: none;
-  }
-  .wrow input:focus { border-color: var(--accent); }
-  .wrow button {
-    padding: 4px 14px; font: 11px ui-monospace, Menlo, monospace; color: #06111d;
-    background: var(--accent); border: 1px solid var(--accent); border-radius: 7px; cursor: pointer; font-weight: 700;
-  }
-  .wrow button.on { background: var(--warn); border-color: var(--warn); }
-  .wread { margin-top: 6px; font: 10.5px ui-monospace, Menlo, monospace; color: var(--dim); }
-  .wread b { color: var(--accent); font-weight: 600; }
-  /* 星图 */
-  #starmap-btn {
-    position: fixed; top: 18px; right: 18px; z-index: 3; padding: 7px 9px; cursor: pointer;
-    display: flex; align-items: center;
-    font: 11px ui-monospace, Menlo, monospace; letter-spacing: .16em; color: var(--fg);
+  #ops-info, #target-panel {
     background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
     backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  }
+
+  /* 紧凑实时信息 */
+  #ops-info { width: 224px; padding: 8px 10px; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px;
+    font: 10.5px/1.55 ui-monospace, Menlo, monospace; }
+  #ops-info .k { color: var(--dim); }
+  #ops-info .v { text-align: right; color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #ops-info .v.hi { color: var(--accent); }
+  /* 星图（形态与功能保持不变，仅入口按钮移到菜单栏右端） */
+  #starmap-btn {
+    position: static; padding: 2px 5px; cursor: pointer; display: flex; align-items: center;
+    font: 10px ui-monospace, Menlo, monospace; letter-spacing: .16em; color: var(--fg);
+    background: rgba(120, 170, 220, 0.06); border: 1px solid var(--line); border-radius: 6px;
+    pointer-events: auto;
   }
   #starmap-btn:hover { border-color: var(--accent); color: var(--accent); }
   #starmap {
@@ -131,17 +130,9 @@
   .sm-ship-row span { color: var(--dim); }
   .sm-ship-row.on { border-color: var(--warn); }
   .sm-ship-row.on b { color: var(--warn); }
+  .sm-ship-row.sm-ship-child { font-size: 11px; padding-top: 3px; padding-bottom: 3px; border-style: dashed; }
+  .sm-ship-row.sm-ship-child b { font-weight: 500; color: #9fc6e8; }
   .sm-empty { color: var(--dim); font: 10.5px ui-monospace, Menlo, monospace; padding: 6px 2px; }
-
-  /* ---------------- 武器面板 ---------------- */
-  .wp-row { display: grid; grid-template-columns: 46px 1fr auto; align-items: center; gap: 7px; margin: 5px 0; font: 10.5px ui-monospace, Menlo, monospace; color: var(--dim); }
-  .wp-bar { height: 5px; border-radius: 3px; background: rgba(120,170,220,.12); overflow: hidden; }
-  .wp-bar i { display: block; height: 100%; width: 0%; background: var(--warn); transition: width .08s linear; }
-  .wp-bar i.ready { background: #5fe08a; }
-  .wp-pips { display: flex; gap: 3px; }
-  .wp-pips i { width: 9px; height: 9px; border-radius: 2px; background: rgba(120,170,220,.15); border: 1px solid var(--line); }
-  .wp-pips i.on { background: var(--warn); border-color: var(--warn); }
-  .wp-pips i.empty { background: rgba(255,120,80,.18); border-color: rgba(255,120,80,.35); }
 
   /* ---------------- 锁定 UI ---------------- */
   #lock-reticle {
@@ -153,26 +144,21 @@
   #lock-reticle .ret-spin { transform-origin: 80px 80px; animation: ret-spin 3.4s linear infinite; }
   @keyframes ret-spin { to { transform: rotate(360deg); } }
 
-  /* 目标信息面板（锁定后出现，右侧） */
+  /* 目标信息面板（锁定后出现，右侧；只读，不做按钮） */
   #target-panel {
-    position: fixed; top: 64px; right: 18px; width: 196px; z-index: 2;
-    padding: 10px 12px; display: none;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
-    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-    font: 10.5px ui-monospace, Menlo, monospace; color: var(--dim);
+    position: fixed; top: 40px; right: 10px; width: 190px; z-index: 2;
+    padding: 8px 10px; display: none;
+    font: 10px ui-monospace, Menlo, monospace; color: var(--dim);
   }
   #target-panel.show { display: block; }
-  #target-panel .tp-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; color: var(--fg); font-size: 11.5px; }
+  #target-panel .tp-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--fg); font-size: 11px; }
   #target-panel .tp-head b { font-weight: 600; color: #4aa8ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #target-panel .tp-row { display: grid; grid-template-columns: 28px 1fr; align-items: center; gap: 7px; margin: 4px 0; }
+  #target-panel .tp-row { display: grid; grid-template-columns: 28px 1fr; align-items: center; gap: 7px; margin: 3px 0; }
   #target-panel .tp-bar { height: 5px; border-radius: 3px; background: rgba(120,170,220,.12); overflow: hidden; }
   #target-panel .tp-bar i { display: block; height: 100%; width: 100%; }
   #target-panel .tp-bar i.shield { background: #4aa8ff; }
   #target-panel .tp-bar i.hull { background: var(--warn); }
   #target-panel .tp-bar i.low { background: #ff784f; }
-
-  /* 面板内消息行（游戏画面本身不允许出现文字） */
-  #hud-msg { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font: 10.5px ui-monospace, Menlo, monospace; color: var(--warn); display: none; }
 
   /* ---------------- 开始界面 ---------------- */
   #start-screen {
@@ -190,7 +176,15 @@
     border-radius: 18px; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
     box-shadow: 0 30px 90px rgba(0,0,0,.55);
   }
+  .ss-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .ss-eyebrow { font: 10px ui-monospace, Menlo, monospace; letter-spacing: .34em; color: var(--accent); opacity: .8; }
+  #ss-new-ship {
+    cursor: pointer; padding: 7px 13px; border-radius: 9px; white-space: nowrap;
+    color: var(--warn); background: rgba(255, 184, 107, 0.08);
+    border: 1px solid rgba(255, 184, 107, 0.4);
+    font: 11px ui-monospace, Menlo, monospace; letter-spacing: .04em;
+  }
+  #ss-new-ship:hover { background: rgba(255, 184, 107, 0.18); border-color: var(--warn); }
   .ss-panel h2 { margin: 7px 0 16px; font-size: 22px; font-weight: 600; letter-spacing: .06em; }
   .ss-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 9px; max-height: 44vh; overflow-y: auto; padding-right: 4px; }
   .ss-card {
@@ -215,6 +209,8 @@
   }
   .ss-actions button:hover { border-color: var(--accent); }
   .ss-actions button.primary { color: #06111d; background: var(--accent); border-color: var(--accent); font-weight: 700; }
+  .ss-actions button.danger { color: #ff9b8a; border-color: rgba(255, 120, 90, 0.35); }
+  .ss-actions button.danger:hover { border-color: #ff9b8a; background: rgba(255, 120, 90, 0.1); }
   .ss-actions button:disabled { opacity: .35; cursor: not-allowed; }
   .ss-hint { margin-top: 10px; font: 10.5px ui-monospace, Menlo, monospace; color: var(--dim); }
   .ss-empty { padding: 26px; text-align: center; color: var(--dim); line-height: 1.8; }
@@ -232,51 +228,34 @@
 </head>
 <body>
   <canvas id="view"></canvas>
-  <div id="hud">
-    <h1 id="hud-title">ENTERPRISE NCC-1701-D · FLIGHT</h1>
-    <div class="rows">
-      <div class="k">推进</div><div class="v hi" id="hud-throttle">滑行</div>
+
+  <!-- 顶部通栏：数字键多级菜单（很低，铺满整个窗口宽度） -->
+  <div id="ops-menu">
+    <span id="ops-crumb"></span>
+    <div id="ops-items"></div>
+    <span id="ops-foot"></span>
+    <div id="hud-msg"></div>
+    <button id="starmap-btn" title="星图" aria-label="星图">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
+        <circle cx="8" cy="8" r="6" />
+        <path d="M2 8h12M8 2v12" />
+        <path d="M4.3 4.1c1.6 1.2 1.6 6.6 0 7.8M11.7 4.1c-1.6 1.2-1.6 6.6 0 7.8" />
+      </svg>
+    </button>
+  </div>
+
+  <!-- 左上角：菜单下方的紧凑实时信息（信息栏在左，菜单不在左） -->
+  <div id="ops-col">
+    <div id="ops-info">
       <div class="k">速度</div><div class="v" id="hud-speed">0 m/s</div>
-      <div class="k">对地垂直</div><div class="v" id="hud-vspeed">0.0 m/s</div>
       <div class="k">高度</div><div class="v" id="hud-alt">0 m</div>
-      <div class="k">重力</div><div class="v" id="hud-g">9.81 m/s²</div>
-      <div class="k">推力</div><div class="v" id="hud-thrust">0 m/s²</div>
-      <div class="k">俯仰</div><div class="v" id="hud-pitch">0.0°</div>
-      <div class="k">横滚</div><div class="v" id="hud-roll">0.0°</div>
+      <div class="k">对地垂直</div><div class="v" id="hud-vspeed">0.0 m/s</div>
+      <div class="k">推进</div><div class="v hi" id="hud-throttle">滑行</div>
       <div class="k">曲速</div><div class="v hi" id="hud-warp">关闭</div>
+      <div class="k">武器</div><div class="v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></div>
+      <div class="k">鱼雷</div><div class="v" id="wp-torp-text">5/5</div>
       <div class="k">时间</div><div class="v" id="hud-time">1×</div>
     </div>
-    <div class="warp">
-      <div class="wtitle"><span>WARP 曲速</span><span class="state" id="warp-state">STANDBY</span></div>
-      <div class="presets" id="warp-presets"></div>
-      <div class="wrow">
-        <input id="warp-input" type="number" step="0.001" min="0.1" max="9.9999" value="1" />
-        <button id="warp-engage">曲速</button>
-      </div>
-      <div class="wread" id="warp-readout">曲速 1 · <b>12 742 km/s</b>（1 秒 1 个地球直径）</div>
-    </div>
-    <div class="warp" id="orbit-panel" style="display:none">
-      <div class="wtitle"><span>ORBIT 地球轨道</span><span class="state" id="orbit-state">STANDBY</span></div>
-      <div class="wrow">
-        <input id="orbit-input" type="number" step="50" min="200" max="50000" value="400" />
-        <button id="orbit-go">进入轨道</button>
-      </div>
-      <div class="wread" id="orbit-readout">高度 400 km · 圆轨道</div>
-    </div>
-    <div class="warp">
-      <div class="wtitle"><span>IMPULSE 脉冲</span><span class="state" id="imp-state">OFF</span></div>
-      <div class="wread" id="imp-readout"><b>O</b> 加档 / <b>K</b> 减档</div>
-    </div>
-    <div class="warp">
-      <div class="wtitle"><span>WEAPONS 武器</span><span class="state" id="wp-state">STANDBY</span></div>
-      <div class="wp-row"><span>相位炮</span><div class="wp-bar"><i id="wp-phaser-bar"></i></div><span id="wp-phaser-text">就绪</span></div>
-      <div class="wp-row"><span>鱼雷</span><div class="wp-pips" id="wp-torp-pips"></div><span id="wp-torp-text">5/5</span></div>
-      <div class="wrow" style="margin-top:4px" id="wp-lock-row">
-        <button id="wp-lock-clear">解除锁定</button>
-      </div>
-    </div>
-    <div id="hud-msg"></div>
-    <div id="status">加载模型…</div>
   </div>
 
   <!-- 锁定 UI：三段短圆弧（圆头），延长可拼成一整圆；仅悬停待锁定阶段显示 -->
@@ -301,12 +280,16 @@
   <!-- 开始界面 -->
   <div id="start-screen" style="display:none">
     <div class="ss-panel">
-      <div class="ss-eyebrow">U.S.S. ENTERPRISE · DEEP SPACE</div>
+      <div class="ss-top">
+        <div class="ss-eyebrow">U.S.S. ENTERPRISE · DEEP SPACE</div>
+        <button id="ss-new-ship" type="button" title="导入自己的模型，制作新的飞船">＋ 制作新飞船</button>
+      </div>
       <h2>选择星舰</h2>
       <div class="ss-list" id="ss-list"></div>
       <div class="ss-actions">
         <button id="ss-start" class="primary" disabled>进入舰桥</button>
-        <button id="ss-editor">飞船编辑器</button>
+        <button id="ss-edit" disabled>编辑飞船</button>
+        <button id="ss-delete" class="danger" disabled>删除飞船</button>
         <button id="ss-refresh">刷新列表</button>
       </div>
       <div class="ss-hint" id="ss-hint">读取 ships/ 飞船文件夹…</div>
@@ -314,13 +297,6 @@
   </div>
 
   <!-- 右上角星图 -->
-  <button id="starmap-btn" title="星图" aria-label="星图">
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
-      <circle cx="8" cy="8" r="6" />
-      <path d="M2 8h12M8 2v12" />
-      <path d="M4.3 4.1c1.6 1.2 1.6 6.6 0 7.8M11.7 4.1c-1.6 1.2-1.6 6.6 0 7.8" />
-    </svg>
-  </button>
   <div id="starmap" class="hidden">
     <div class="sm-head">
       <span>STELLAR MAP · 星图</span>

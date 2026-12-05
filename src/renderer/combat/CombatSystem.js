@@ -36,6 +36,7 @@ export class CombatSystem {
 
     this.lock = null;                              // 已锁定目标
     this.hover = null;                             // 鼠标悬停目标
+    this.targetingEnabled = true;                  // Q：悬停/锁定标识总开关
     this.mouse = { x: -1e9, y: -1e9 };
     this.time = 0;
 
@@ -163,6 +164,21 @@ export class CombatSystem {
     await this.audio.prepareCombat(this.def, resolveShipAudioUrl);
   }
 
+  /** 切换玩家舰船：从场景/舰体上摘掉本系统添加的所有对象 */
+  dispose() {
+    this.clearLock();
+    this.shipRoot.remove(this.ring);
+    this.shipRoot.remove(this.playerShield);
+    this.fx.scene.remove(this.beam);
+    this.fx.scene.remove(this.torpedoes);
+    this.fx.scene.remove(this.balls);
+    this.fx.scene.remove(this.warpFlash);
+    for (const [s, sh] of this.aiShields) s.group.remove(sh);
+    this.aiShields.clear();
+    this.aiHealth.clear();
+    this.hover = null;
+  }
+
   /** 曲速启动：引擎点闪一下（不持续发光） */
   flashNacelles() {
     this.warpFlash.flash();
@@ -200,6 +216,7 @@ export class CombatSystem {
   }
 
   _updateHover() {
+    if (!this.targetingEnabled) { this.hover = null; return; }
     let best = null;
     let bestD = Infinity;
     for (const s of this.aiShips) {
@@ -218,7 +235,7 @@ export class CombatSystem {
     this.mouse.x = x;
     this.mouse.y = y;
     this._updateHover();
-    if (this.hover) {
+    if (this.targetingEnabled && this.hover) {
       this.lock = this.hover;
       this._refreshHud();
       return true;
@@ -229,6 +246,22 @@ export class CombatSystem {
   clearLock() {
     this.lock = null;
     this._refreshHud();
+  }
+
+  /** Q：开关悬停/锁定标识（关掉后不出准星、点击也不锁定） */
+  setTargeting(on) {
+    this.targetingEnabled = !!on;
+    if (!this.targetingEnabled) {
+      this.hover = null;
+      this.lock = null;
+    }
+    this._updateReticle();
+    this._refreshHud();
+    return this.targetingEnabled;
+  }
+
+  toggleTargeting() {
+    return this.setTargeting(!this.targetingEnabled);
   }
 
   // ---------------------------------------------------------------- 相位炮
@@ -463,7 +496,7 @@ export class CombatSystem {
     const el = this.el.reticle;
     if (!el) return;
     // 只在"待锁定"（悬停）阶段显示；锁定后由右侧目标面板替代，不再有圆环
-    const target = this.lock ? null : this.hover;
+    const target = this.targetingEnabled && !this.lock ? this.hover : null;
     if (!target) { el.classList.remove('show'); return; }
     const p = this._projectScenePoint(target.group.position);
     if (!p) { el.classList.remove('show'); return; }

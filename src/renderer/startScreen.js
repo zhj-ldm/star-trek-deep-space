@@ -70,7 +70,9 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const list = document.getElementById('ss-list');
     const hint = document.getElementById('ss-hint');
     const startBtn = document.getElementById('ss-start');
-    const editorBtn = document.getElementById('ss-editor');
+    const editBtn = document.getElementById('ss-edit');
+    const deleteBtn = document.getElementById('ss-delete');
+    const newShipBtn = document.getElementById('ss-new-ship');
     const refreshBtn = document.getElementById('ss-refresh');
 
     if (!root || !list) {
@@ -90,14 +92,26 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     let selected = defs.find((d) => d.role === 'player' && d.playable) ?? defs[0] ?? null;
     let cards = [];
 
+    const syncButtons = () => {
+      startBtn.disabled = !selected?.playable;
+      editBtn.disabled = !selected;
+      deleteBtn.disabled = !selected;
+    };
+
     const render = () => {
       list.innerHTML = '';
       cards = [];
       if (!defs.length) {
-        list.innerHTML = '<div class="ss-empty">ships/ 目录里没有可用的飞船<br/>可用 <b>飞船编辑器</b> 新建</div>';
-        hint.textContent = '未找到飞船配置';
+        selected = null;
+        list.innerHTML = '<div class="ss-empty">还没有可驾驶的飞船<br/>点右上角 <b>＋ 制作新飞船</b> 导入模型创建</div>';
+        hint.textContent = '未找到飞船';
         startBtn.disabled = true;
+        editBtn.disabled = true;
+        deleteBtn.disabled = true;
         return;
+      }
+      if (!defs.some((d) => d.id === selected?.id)) {
+        selected = defs.find((d) => d.playable) ?? defs[0];
       }
       for (const def of defs) {
         const card = document.createElement('button');
@@ -107,7 +121,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
         card.addEventListener('click', () => {
           selected = def;
           for (const c of cards) c.classList.toggle('on', c === card);
-          startBtn.disabled = false;
+          syncButtons();
           hint.textContent = def.playable ? `已选择 ${def.name}` : `${def.name} 未标记为可驾驶`;
         });
         card.addEventListener('dblclick', () => { if (def.playable) enter(); });
@@ -115,7 +129,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
         cards.push(card);
       }
       hint.textContent = selected ? `已选择 ${selected.name}` : '请选择一艘飞船';
-      startBtn.disabled = !selected?.playable;
+      syncButtons();
     };
 
     const enter = () => {
@@ -129,23 +143,42 @@ export function presentStartScreen(defs, { auto = null } = {}) {
 
     async function refresh() {
       if (!root || root.style.display === 'none') return;
-      const next = (await loadShipCatalog()).filter((d) => d.role === 'player');
-      if (!next.length) return;
-      defs = next;
-      if (!defs.some((d) => d.id === selected?.id)) selected = defs[0];
+      defs = (await loadShipCatalog()).filter((d) => d.role === 'player');
+      if (!defs.some((d) => d.id === selected?.id)) selected = defs[0] ?? null;
       render();
     }
 
-    startBtn.addEventListener('click', enter);
-    refreshBtn.addEventListener('click', refresh);
-    editorBtn.addEventListener('click', async () => {
+    const openEditor = async (classId = null) => {
       if (window.shipAPI?.openEditor) {
-        const r = await window.shipAPI.openEditor();
+        const r = await window.shipAPI.openEditor(classId ?? undefined);
         if (!r?.ok) hint.textContent = '编辑器打开失败：' + (r?.error || '未知错误');
       } else {
         hint.textContent = '编辑器只能在 Electron 桌面版中打开';
       }
-    });
+    };
+
+    const removeSelected = async () => {
+      if (!selected) return;
+      if (!window.shipAPI?.deleteShip) { hint.textContent = '只能在 Electron 桌面版中删除'; return; }
+      const name = selected.name;
+      startBtn.disabled = true;
+      editBtn.disabled = true;
+      deleteBtn.disabled = true;
+      const r = await window.shipAPI.deleteShip({ id: selected.id, classId: selected.classId, name });
+      if (r?.ok) {
+        hint.textContent = `已删除 ${name}`;
+        await refresh();
+      } else if (!r?.canceled) {
+        hint.textContent = '删除失败：' + (r?.error || '未知错误');
+        syncButtons();
+      }
+    };
+
+    startBtn.addEventListener('click', enter);
+    refreshBtn.addEventListener('click', refresh);
+    editBtn.addEventListener('click', () => { if (selected) openEditor(selected.classId); });
+    deleteBtn.addEventListener('click', removeSelected);
+    newShipBtn?.addEventListener('click', () => openEditor(null));
     window.addEventListener('focus', onFocus);
 
     render();
