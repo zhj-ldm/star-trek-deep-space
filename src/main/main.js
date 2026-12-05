@@ -1428,10 +1428,43 @@ async function runPerfTest(win) {
     const drag = await phase(true);
     const dpr15 = await phase(true, 'window.__flight.renderer.setPixelRatio(1.5); window.__flight.renderer.setSize(window.innerWidth, window.innerHeight);');
     const dpr1 = await phase(true, 'window.__flight.renderer.setPixelRatio(1); window.__flight.renderer.setSize(window.innerWidth, window.innerHeight);');
+    // 空间站近景：船坞 + 停靠银河级同时入镜（大会战模型）
+    const crowd = await phase(true, `(() => {
+      const f = window.__flight;
+      const st = f.aiShips.find((s) => s.id === 'earth-space-dock');
+      if (!st) return;
+      f.setTimeScale?.(1);
+      f.env.p = [st.pos[0] + 2600, st.pos[1] + 500, st.pos[2] + 2600];
+      f.env.v = [0, 0, 0];
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.controller.setForward([st.pos[0] - f.env.p[0], st.pos[1] - f.env.p[1], st.pos[2] - f.env.p[2]]);
+      f.rig.distance = 1100;
+    })()`);
+    const crowdInfo = await js(`(() => {
+      const r = window.__flight.renderer.info?.render ?? {};
+      return {
+        calls: r.calls ?? r.drawCalls ?? null,
+        tris: r.triangles ?? null,
+        dpr: window.devicePixelRatio,
+        size: [window.innerWidth, window.innerHeight],
+      };
+    })()`);
+    // 近地低空：地形流式加载 + 贴地相机保护
+    const low = await phase(true, `(() => {
+      const f = window.__flight;
+      f.env.p = [6371e3 + 9000, 0, 0];
+      f.env.v = [300, 0, 60];
+      f.env.autoVel = null;
+      f.controller.setAttitude([0.6, -0.15, -0.78], [0, 1, 0], 0);
+      f.rig.distance = 700;
+    })()`);
     console.log('PERF_BASE ' + JSON.stringify(base));
     console.log('PERF_DRAG ' + JSON.stringify(drag));
     console.log('PERF_DPR15 ' + JSON.stringify(dpr15));
     console.log('PERF_DPR10 ' + JSON.stringify(dpr1));
+    console.log('PERF_CROWD ' + JSON.stringify(crowd) + ' INFO ' + JSON.stringify(crowdInfo));
+    console.log('PERF_LOW ' + JSON.stringify(low));
     console.log('PERFTEST_DONE');
   } catch (err) {
     console.error('PERFTEST_FAIL', err?.stack || err);

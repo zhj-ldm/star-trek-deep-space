@@ -41,7 +41,7 @@ let opsMenu = null;
 
 // ---------------- 性能采样（仅 ?perf=1 开启，不影响正常游戏）
 const PERF = new URLSearchParams(location.search).has('perf');
-const perfRec = PERF ? { acc: null, frames: 0, sum: {}, log: [] } : null;
+const perfRec = PERF ? { acc: null, frames: 0, sum: {}, log: [], max: 0, spikes: 0 } : null;
 function perfMark() {
   if (!PERF) return null;
   if (!perfRec.acc) {
@@ -59,21 +59,28 @@ function perfAccum(acc, key) {
 function perfFinish(acc) {
   if (!PERF || !acc) return;
   perfRec.frames++;
+  const total = performance.now() - acc.t0;
+  if (total > perfRec.max) perfRec.max = total;
+  if (total > 33.4) perfRec.spikes++;
   for (const k of ['physics', 'aiCam', 'world', 'fxHud', 'render']) {
     perfRec.sum[k] = (perfRec.sum[k] ?? 0) + (acc[k] ?? 0);
   }
-  perfRec.sum.total = (perfRec.sum.total ?? 0) + (performance.now() - acc.t0);
+  perfRec.sum.total = (perfRec.sum.total ?? 0) + total;
   perfRec.acc = null;
   if (perfRec.frames >= 60) {
     const n = perfRec.frames;
     const rep = { fps: +(1000 * n / perfRec.sum.total).toFixed(1), ms: {} };
     for (const k of ['physics', 'aiCam', 'world', 'fxHud', 'render']) rep.ms[k] = +(perfRec.sum[k] / n).toFixed(2);
     rep.ms.total = +(perfRec.sum.total / n).toFixed(2);
+    rep.maxMs = +perfRec.max.toFixed(1);
+    rep.spikes = perfRec.spikes;
     perfRec.log.push(rep);
     if (perfRec.log.length > 20) perfRec.log.shift();
     console.log('PERF_REPORT ' + JSON.stringify(rep));
     perfRec.frames = 0;
     perfRec.sum = {};
+    perfRec.max = 0;
+    perfRec.spikes = 0;
   }
 }
 window.__perf = {
@@ -82,6 +89,7 @@ window.__perf = {
   reset: () => {
     if (!perfRec) return;
     perfRec.acc = null; perfRec.frames = 0; perfRec.sum = {}; perfRec.log = [];
+    perfRec.max = 0; perfRec.spikes = 0;
   },
 };
 
@@ -127,6 +135,28 @@ async function createRenderer() {
   }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
+  // 自适应分辨率：高负载（<约 42 fps）时逐级降 DPR，恢复后再升回，避免长时间拖影卡顿
+  const BASE_DPR = Math.min(window.devicePixelRatio || 1, 2);
+  let dprCur = BASE_DPR;
+  let dprT = 0, dprN = 0;
+  const applyDpr = () => {
+    renderer.setPixelRatio(dprCur);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  };
+  window.__adaptQuality = (dt) => {
+    if (document.hidden) return;
+    dprT += dt; dprN++;
+    if (dprT < 2) return;
+    const avg = dprT / dprN;
+    dprT = 0; dprN = 0;
+    if (avg > 0.0235 && dprCur > 1.25) {
+      dprCur = Math.max(1.25, +(dprCur - 0.25).toFixed(2));
+      applyDpr();
+    } else if (avg < 0.0125 && dprCur < BASE_DPR - 1e-3) {
+      dprCur = Math.min(BASE_DPR, +(dprCur + 0.25).toFixed(2));
+      applyDpr();
+    }
+  };
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
 }
@@ -331,24 +361,30 @@ function updateAiPoses(t) {
   }
 }
 
-/** 把停靠在某艘船/空间站上的 AI 舰钉到对接口（每帧，支持多层） */
+/** 把停靠在某艘船/空间站上的 AI 舰钉到对接口（每帧；按依赖顺序单遍求解） */
+const _dockOrder = [];
 function resolveDockedPoses() {
-  for (let pass = 0; pass < 4; pass++) {
-    let changed = false;
+  // 父级先于子级排序（层数很浅，n 很小）：无停靠 → 父已就位 → 依此类推
+  _dockOrder.length = 0;
+  for (const s of aiShips) if (!s.dockedTo) _dockOrder.push(s);
+  for (let guard = 0; guard < 8 && _dockOrder.length < aiShips.length; guard++) {
     for (const s of aiShips) {
-      if (!s.dockedTo) continue;
-      const parent = s.dockedTo.targetId === playerDef.id
-        ? { id: playerDef.id, def: playerDef, pos: env.p, vel: env.v, quat: controller.quaternion }
-        : aiShips.find((x) => x.id === s.dockedTo.targetId);
-      if (!parent?.def) continue;
-      const pose = dockingPose(parent, s.dockedTo.port ?? 0, s.def);
-      if (!pose) continue;
-      s.pos = [pose.pos.x, pose.pos.y, pose.pos.z];
-      s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
-      s.quat.copy(pose.quat);
-      changed = true;
+      if (!s.dockedTo || _dockOrder.includes(s)) continue;
+      const pid = s.dockedTo.targetId;
+      if (pid === playerDef.id || _dockOrder.some((x) => x.id === pid)) _dockOrder.push(s);
     }
-    if (!changed) break;
+  }
+  for (const s of _dockOrder) {
+    if (!s.dockedTo) continue;
+    const parent = s.dockedTo.targetId === playerDef.id
+      ? { id: playerDef.id, def: playerDef, pos: env.p, vel: env.v, quat: controller.quaternion }
+      : aiShips.find((x) => x.id === s.dockedTo.targetId);
+    if (!parent?.def) continue;
+    const pose = dockingPose(parent, s.dockedTo.port ?? 0, s.def);
+    if (!pose) continue;
+    s.pos = [pose.pos.x, pose.pos.y, pose.pos.z];
+    s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
+    s.quat.copy(pose.quat);
   }
 }
 
@@ -1902,9 +1938,11 @@ const shakeAxis = new Vector3();
 let camFovDeg = CONFIG.camera.fovDeg;
 let camGroundT = 1;                 // 贴地时相机沿视线段的可用比例（平滑，避免来回闪）
 const guardP = new Vector3();
+const _camShipPos = new Vector3();
+const _camTmp = new Vector3();
 
 function placeCamera(dt = 0) {
-  const shipPos = new Vector3(...env.p);
+  const shipPos = _camShipPos.set(env.p[0], env.p[1], env.p[2]);
   // 刚性追尾：相机位置/朝向由飞船四元数直接驱动，滚转、俯仰、翻转都会连续跟随
   const shipQ = controller.quaternion;
   // 贴地保护用最近天体（不写死地球，否则在别的星球会钻地）
@@ -1913,36 +1951,35 @@ function placeCamera(dt = 0) {
 
   const build = () => {
     const local = rig.getLocalFrame();
-    camWorld.copy(shipPos).add(local.dir.clone().applyQuaternion(shipQ).multiplyScalar(rig.distance));
+    camWorld.copy(shipPos).add(_camTmp.copy(local.dir).applyQuaternion(shipQ).multiplyScalar(rig.distance));
     camUpW.copy(local.up).applyQuaternion(shipQ).normalize();
   };
   build();
 
   // 贴地保护按“相机所在方向”的实际地形高度算（写死船下地形会让相机钻山）
   const MARGIN = 5;
-  const groundRAt = (p) => {
-    const cr = [p.x - bc[0], p.y - bc[1], p.z - bc[2]];
-    const r = Math.hypot(cr[0], cr[1], cr[2]) || 1;
-    const d = [cr[0] / r, cr[1] / r, cr[2] / r];
-    return nb.body.R + terrainHeight(d[0], d[1], d[2], nb.body.profile, nb.body.R) + MARGIN;
+  const groundRAt = (x, y, z) => {
+    const dx = x - bc[0], dy = y - bc[1], dz = z - bc[2];
+    const r = Math.hypot(dx, dy, dz) || 1;
+    return nb.body.R + terrainHeight(dx / r, dy / r, dz / r, nb.body.profile, nb.body.R) + MARGIN;
   };
   // 贴地保护：沿"船 → 期望机位"的视线段找最远不穿地的位置（二分）。
   // 位置随几何连续变化，不再做"抬高俯仰 + 径向硬抬"那种每帧跳变；
   // 相机只会稳定地停在贴地位置，不会反复前后缩放/闪。
-  const groundBelow = (p) => {
-    const cr = [p.x - bc[0], p.y - bc[1], p.z - bc[2]];
-    return Math.hypot(cr[0], cr[1], cr[2]) < groundRAt(p);
+  const groundBelow = (x, y, z) => {
+    const dx = x - bc[0], dy = y - bc[1], dz = z - bc[2];
+    return Math.hypot(dx, dy, dz) < groundRAt(x, y, z);
   };
   const segX = camWorld.x - shipPos.x;
   const segY = camWorld.y - shipPos.y;
   const segZ = camWorld.z - shipPos.z;
   let tTarget = 1;
-  if (groundBelow(camWorld)) {
+  if (groundBelow(camWorld.x, camWorld.y, camWorld.z)) {
     let lo = 0.04, hi = 1;
     for (let i = 0; i < 14; i++) {
       const mid = (lo + hi) * 0.5;
       guardP.set(shipPos.x + segX * mid, shipPos.y + segY * mid, shipPos.z + segZ * mid);
-      if (groundBelow(guardP)) hi = mid; else lo = mid;
+      if (groundBelow(guardP.x, guardP.y, guardP.z)) hi = mid; else lo = mid;
     }
     tTarget = lo;
   }
@@ -1956,12 +1993,12 @@ function placeCamera(dt = 0) {
   }
   // 兜底：船贴地时视线段本身可能略低于地表，沿径向最小抬起（连续，不会闪）
   {
-    const cr = [camWorld.x - bc[0], camWorld.y - bc[1], camWorld.z - bc[2]];
-    const crl = Math.hypot(cr[0], cr[1], cr[2]) || 1;
-    const need = groundRAt(camWorld);
+    const crx = camWorld.x - bc[0], cry = camWorld.y - bc[1], crz = camWorld.z - bc[2];
+    const crl = Math.hypot(crx, cry, crz) || 1;
+    const need = groundRAt(camWorld.x, camWorld.y, camWorld.z);
     if (crl < need) {
       const k = need / crl;
-      camWorld.set(bc[0] + cr[0] * k, bc[1] + cr[1] * k, bc[2] + cr[2] * k);
+      camWorld.set(bc[0] + crx * k, bc[1] + cry * k, bc[2] + crz * k);
     }
   }
   // 相机相对渲染：相机在原点
@@ -2127,6 +2164,7 @@ function frame(now) {
   frames++;
   fpsT += raw;
   if (fpsT >= 0.5) { fps = frames / fpsT; frames = 0; fpsT = 0; }
+  window.__adaptQuality?.(raw);
   updateHud(fps);
   perfAccum(pAcc, 'fxHud');
   renderer.render(scene, camera);

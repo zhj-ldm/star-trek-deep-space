@@ -8,6 +8,14 @@ const LOCAL_UP = new Vector3(0, 1, 0);
 const LOCAL_RIGHT = new Vector3(1, 0, 0);
 const LOCAL_BACK = new Vector3(0, 0, -1);
 
+/** 船体系下的环绕基：返回偏移方向与相机 up（均为局部坐标，未乘距离）
+   *  注意：先俯仰（绕局部 +X）再偏航（绕局部 +Y），否则在 yaw=±90° 时俯仰会失效
+   *  复用临时对象，避免每帧分配（调用方按帧消费返回值） */
+const _qYaw = new Quaternion();
+const _qPitch = new Quaternion();
+const _q = new Quaternion();
+const _fDir = new Vector3();
+const _fUp = new Vector3();
 export class OrbitCameraRig {
   constructor(cfg = CONFIG.camera) {
     this.cfg = cfg;
@@ -44,12 +52,12 @@ export class OrbitCameraRig {
   /** 船体系下的环绕基：返回偏移方向与相机 up（均为局部坐标，未乘距离）
    *  注意：先俯仰（绕局部 +X）再偏航（绕局部 +Y），否则在 yaw=±90° 时俯仰会失效 */
   getLocalFrame() {
-    const qYaw = new Quaternion().setFromAxisAngle(LOCAL_UP, this.yaw);
-    const qPitch = new Quaternion().setFromAxisAngle(LOCAL_RIGHT, this.pitch);
-    const q = qYaw.multiply(qPitch);
-    const dir = LOCAL_BACK.clone().applyQuaternion(q).normalize();
-    const up = LOCAL_UP.clone().applyQuaternion(q).normalize();
-    return { dir, up };
+    _qYaw.setFromAxisAngle(LOCAL_UP, this.yaw);
+    _qPitch.setFromAxisAngle(LOCAL_RIGHT, this.pitch);
+    _q.copy(_qYaw).multiply(_qPitch);
+    _fDir.copy(LOCAL_BACK).applyQuaternion(_q).normalize();
+    _fUp.copy(LOCAL_UP).applyQuaternion(_q).normalize();
+    return { dir: _fDir, up: _fUp };
   }
 
   /** 兼容旧接口：给定船体 forward/up 时的世界偏移（仅测试用） */

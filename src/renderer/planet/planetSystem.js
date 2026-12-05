@@ -150,6 +150,7 @@ export class PlanetSystem {
     this.material.color.setScalar(1.25); // 贴图整体偏暗，提亮以保留细节
     this.cache = new Map();        // key -> Mesh
     this.pending = new Map();      // key -> true
+    this.inQueue = [];             // worker 已完成、待主线程建几何的区块（分摊到多帧）
     this.selection = new Set();    // 当前帧需要的 key
     this.baseKeys = new Set();     // 常驻基础覆盖层（低级粗区块，内缩）
     this.workers = [];
@@ -235,6 +236,7 @@ export class PlanetSystem {
     }
     this.cache.clear();
     this.pending.clear();
+    this.inQueue.length = 0;
     this.baseKeys.clear();
     this.selection.clear();
     this._sel = null;
@@ -361,6 +363,11 @@ export class PlanetSystem {
   }
 
   _onChunk(data) {
+    this.inQueue.push(data);
+  }
+
+  /** 主线程建区块（受每帧时间预算限制，避免集中到一帧造成 50ms 级卡顿） */
+  _buildChunk(data) {
     this.pending.delete(data.key);
     const geo = new BufferGeometry();
     geo.setAttribute('position', new BufferAttribute(data.positions, 3));
@@ -382,6 +389,16 @@ export class PlanetSystem {
     this.root.add(mesh);
   }
 
+  /** 每帧最多花约 ms 毫秒（且不超过 cap 个）建区块 */
+  _drainQueue(ms, cap) {
+    let n = 0;
+    const deadline = performance.now() + ms;
+    while (this.inQueue.length && n < cap && performance.now() < deadline) {
+      this._buildChunk(this.inQueue.shift());
+      n++;
+    }
+  }
+
   _evict(selected) {
     for (const [key, mesh] of this.cache) {
       if (selected.has(key) || this.baseKeys.has(key)) continue;
@@ -396,6 +413,8 @@ export class PlanetSystem {
   update(camWorldPos, camForward) {
     if (!this.started || !this.workers.length) { this.root.visible = false; return; }
     this.root.visible = true;
+    // 主线程建区块限时（接近段/传送后 worker 会集中返回，分摊到多帧）
+    this._drainQueue(this.lodCfg.chunkBuildMsPerFrame ?? 3.5, 10);
     // 相机相对渲染：本星球局部坐标 = 世界 - 星球中心 - 相机
     const cam = [
       camWorldPos.x - this.center[0], camWorldPos.y - this.center[1], camWorldPos.z - this.center[2],
