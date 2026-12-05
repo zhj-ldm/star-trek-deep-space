@@ -1472,7 +1472,7 @@ function setImpulseMode(mode) {
 function startOrbitAtKm(km) {
   const o = CONFIG.orbit;
   const k = Math.max(o.minAlt_km, Math.min(o.maxAlt_km, Number(km) || o.defaultAlt_km));
-  if (!autopilot.startOrbit(k * 1000)) flashBanner('无法进入轨道：请靠近地球');
+  if (!autopilot.startOrbit(k * 1000)) flashBanner('无法进入轨道：请靠近最近的星球');
   opsMenu?.render();
 }
 
@@ -1748,8 +1748,13 @@ opsMenu = new OpsMenu({
       lockName: t?.name,
       lockDist: d,
       orbitHold: !!env.orbitHold,
-      orbitAltKm: env.orbitHold ? (env.orbitHold.R - R_PLANET) / 1000 : 0,
+      orbitAltKm: env.orbitHold
+        ? (env.orbitHold.R - (env.orbitHold.bodyR ?? R_PLANET)) / 1000 : 0,
       orbitSetKm,
+      orbitBody: (() => {
+        const nb = env.nearestBody();
+        return String(nb.body?.profile?.name ?? nb.body?.key ?? '星球').split(' ')[0];
+      })(),
       autoText: autopilot.statusText,
       dock: docking.menuState(),
       switchOptions: docking.switchOptions(playerDef?.id),
@@ -2221,7 +2226,8 @@ async function boot() {
   shipRoot.add(group);
   playerGroup = group;
   // 同级舰共享模型；其它 AI 舰按各自 class 文件夹加载（或克隆玩家模型）
-  const others = defs.filter((d) => d.id !== selected.id);
+  // 场景只放 index.json 里显式配置的舰；未配置的类只在开始列表里可选，不自动刷进场景
+  const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
   await buildAiShips(others, group);
 
   fxLayer.addHullProxy(group);
@@ -2277,6 +2283,7 @@ async function boot() {
     cameraDistance: CONFIG.planetScene.cameraDistance_m,
     vmax: CONFIG.throttle.Vmax_mps,
     phaserReload: selected.phaser.reload_s,
+    fleet: others.map((d) => `${d.id}:${d.classId}`),
   }));
 
   window.__flight = {

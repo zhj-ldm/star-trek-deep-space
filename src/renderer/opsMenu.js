@@ -213,10 +213,11 @@ export class OpsMenu {
       nav: {
         title: '导航',
         note: `${s.orbitHold ? `当前圆轨道 ${Math.round(s.orbitAltKm)} km · ` : ''}`
-          + `参考：默认 ${CONFIG.orbit.defaultAlt_km} km · 卡门线 100 km · 最低 ${CONFIG.orbit.minAlt_km} km`
+          + `自动选择最近星球（${s.orbitBody ?? '星球'}） · 默认 ${CONFIG.orbit.defaultAlt_km} km`
+          + ` · 最低 ${CONFIG.orbit.minAlt_km} km`
           + (s.autoText ? ` · ${s.autoText}` : ''),
         items: [
-          { k: '1', label: `进入地球轨道（${s.orbitSetKm} km）`, run: () => this.actions.orbitStart() },
+          { k: '1', label: `进入星球轨道（${s.orbitBody ?? '最近星球'} · ${s.orbitSetKm} km）`, run: () => this.actions.orbitStart() },
           {
             k: '2', label: '设定轨道高度',
             input: { mode: 'int', confirm: '保存', def: s.orbitSetKm, commit: (v) => this.actions.orbitAlt(v) },

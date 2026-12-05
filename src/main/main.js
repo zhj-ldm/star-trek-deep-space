@@ -66,6 +66,15 @@ function readManifest() {
     const out = list.map((s) => (typeof s === 'string'
       ? { id: s, classId: s }
       : s)).filter((s) => s && SAFE_ID.test(String(s.id)) && SAFE_ID.test(String(s.classId ?? s.id)));
+    // 巡检专用：拦截/漂移/停靠闪烁需要一艘在轨银河级作为移动目标（不写回 index.json）
+    if ((FLICKERTEST || INTERCEPTTEST || NODRIFTTEST)
+      && !out.some((s) => s.id === 'yamato')) {
+      out.splice(Math.min(1, out.length), 0, {
+        id: 'yamato', classId: 'galaxy', name: '银河级 · 大和号', shortName: '大和号',
+        role: 'friendly', playable: true,
+        orbit: { alt_m: 1200000, inc_deg: 28, node_deg: 20, phase: 0.6, aboveStart: false, lateral_m: 0 },
+      });
+    }
     // 巡检专用：临时放一艘飞艇停在银河级上（不写回 index.json）
     if (FLICKERTEST && fs.existsSync(path.join(SHIPS_DIR, 'danube', 'ship.json'))
       && !out.some((s) => s.id === 'flk-danube-p')) {
@@ -156,11 +165,14 @@ function listShips() {
       const cls = cache.get(classId);
       // 空间站只有显式写进 index.json（带轨道）才进游戏，避免编辑器里新建的站自动刷到轨道上
       if (String(cls.kind ?? 'ship') === 'station') continue;
-      out.push(mergeShipInstance(cls, {
+      const def = mergeShipInstance(cls, {
         id: classId, classId, name: cls.name ?? classId,
         shortName: cls.shortName ?? cls.name ?? classId,
         role: cls.role ?? 'friendly', playable: cls.playable !== false,
-      }));
+      });
+      // 只进开始界面的可驾驶列表，不自动刷进场景（场景只放 index.json 里显式配置的舰）
+      def.sceneDefault = false;
+      out.push(def);
     } catch (e) {
       console.warn('SHIP_CLASS_FAIL ' + classId + ' :: ' + (e?.message || e));
     }
@@ -1850,12 +1862,32 @@ async function runNoDriftTest(win) {
           f.env.p[0] - bp[0], f.env.p[1] - bp[1], f.env.p[2] - bp[2]));
       }
       const stopV = Math.hypot(f.env.v[0], f.env.v[1], f.env.v[2]);
+      const moon = f.env.bodies.find((b) => b.key === 'moon');
+      f.env.p = [moon.center[0] + moon.R + 100e3, moon.center[1], moon.center[2]];
+      f.env.v = [0, 0, 0];
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.env.setImpulse(false, 0);
+      const orbitOk = f.autopilot.startOrbit(400e3);
+      const tOrb = performance.now();
+      while (!f.env.orbitHold && performance.now() - tOrb < 20000) await sleep(250);
+      const oh = f.env.orbitHold;
+      const orbitNearest = {
+        ok: orbitOk,
+        mode: f.autopilot.mode,
+        hasHold: !!oh,
+        bodyName: oh?.bodyName ?? null,
+        centerErr_m: oh ? +Math.hypot(
+          oh.center[0] - moon.center[0], oh.center[1] - moon.center[1], oh.center[2] - moon.center[2]).toFixed(1) : null,
+        altKm: oh ? Math.round((oh.R - (oh.bodyR ?? 0)) / 1000) : null,
+      };
 
       return {
         engagedE: !!holdE, holdNameE: holdE?.name ?? null, sync, speedE: +speedE.toFixed(1),
         engagedU: !!holdU, holdNameU: holdU?.name ?? null, undock, distU: +distU.toFixed(1),
         clearedOnThrust: cleared, gearSpeed: +gearSpeed.toFixed(1), converge_s: +converge_s.toFixed(1),
         brake_s: +brake_s.toFixed(1), stopDrift: +stopMax.toFixed(2), stopSpeed: +stopV.toFixed(2),
+        orbitNearest,
       };
     })()`);
     console.log('NODRIFT ' + JSON.stringify(drive));
@@ -1863,7 +1895,9 @@ async function runNoDriftTest(win) {
       && drive.engagedE && drive.sync.maxDrift_m < 30
       && drive.engagedU && drive.undock.maxDrift_m < 30
       && drive.clearedOnThrust
-      && drive.gearSpeed > 60 && drive.stopDrift < 2 && drive.stopSpeed < 1;
+      && drive.gearSpeed > 60 && drive.stopDrift < 2 && drive.stopSpeed < 1
+      && drive.orbitNearest?.hasHold && drive.orbitNearest.bodyName === '月球'
+      && drive.orbitNearest.centerErr_m < 1 && drive.orbitNearest.altKm === 400;
     console.log(ok ? 'NODRIFTTEST_OK' : 'NODRIFTTEST_FAIL');
   } catch (err) {
     console.error('NODRIFTTEST_FAIL', err?.stack || err);

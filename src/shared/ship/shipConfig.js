@@ -77,6 +77,8 @@ export function normalizeShipDef(raw = {}) {
     faction: String(def.faction ?? 'federation'),
     role: String(def.role ?? 'friendly'),        // player | friendly | enemy
     playable: def.playable !== false,
+    // false = 只出现在开始界面的可驾驶列表，不自动刷进场景（未在 index.json 配置的类）
+    sceneDefault: def.sceneDefault !== false,
     kind: def.kind === 'station' ? 'station' : 'ship',   // ship | station
     interior_lights: def.interior_lights === true,        // 编辑器里打开内部补光（随配置保存）
     model: String(def.model ?? ''),

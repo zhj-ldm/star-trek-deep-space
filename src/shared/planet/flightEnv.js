@@ -542,9 +542,10 @@ export class PlanetFlight {
   }
 
   /** 进入圆轨道运动学保持 */
-  startOrbitHold({ center, R, e1, e2, angle, omega }) {
+  startOrbitHold({ center, R, e1, e2, angle, omega, bodyR = null, bodyName = '' }) {
     this.orbitHold = {
       center: center.slice(), R, e1: e1.slice(), e2: e2.slice(), angle, omega,
+      bodyR, bodyName,
     };
     this.autoVel = null;
     this.impulseActive = false;

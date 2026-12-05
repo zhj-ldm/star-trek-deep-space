@@ -83,22 +83,27 @@ export class Autopilot {
     this.orbit = null;
   }
 
-  // ---------------------------------------------------------------- 地球轨道
+  // ---------------------------------------------------------------- 圆轨道（自动选最近星球）
   startOrbit(alt_m) {
     const o = CONFIG.orbit ?? {};
-    const earth = this.env.bodies.find((b) => b.key === 'earth');
-    if (!earth) return false;
+    // 自动选最近的星球（不再写死地球）
+    const nb = this.env.nearestBody();
+    const body = nb.body;
+    if (!body) return false;
     if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
     this.cancel();
     if (this.env.orbitHold) this.env.stopOrbitHold();
 
-    const rel = sub(this.env.p, earth.center);
-    if (mag(rel) > (o.maxDistFromEarth_m ?? 200e6)) {
-      this.onStatus?.('离地球太远，无法进入轨道');
+    const rel = sub(this.env.p, body.center);
+    const maxDist = o.maxDistFromBody_m ?? o.maxDistFromEarth_m ?? 200e6;
+    if (mag(rel) > maxDist) {
+      this.onStatus?.('离最近的星球太远，无法进入轨道');
       return false;
     }
-    const alt = clamp(alt_m, (o.minAlt_km ?? 200) * 1e3, (o.maxAlt_km ?? 50000) * 1e3);
-    const R = earth.R + alt;
+    const minAlt = Math.max((o.minAlt_km ?? 200) * 1e3, body.R * 0.02);
+    const maxAlt = Math.max((o.maxAlt_km ?? 50000) * 1e3, body.R * 2);
+    const alt = clamp(alt_m, minAlt, maxAlt);
+    const R = body.R + alt;
 
     const up = n3(rel);
     const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
@@ -106,12 +111,15 @@ export class Autopilot {
     if (mag(prog) < 0.2) prog = sub(this.env.v, scale(up, dot(this.env.v, up)));
     if (mag(prog) < 0.2) prog = sub([1, 0, 0], scale(up, up[0]));
     const e2 = n3(prog);
-    const omega = Math.sqrt(EARTH_MU / (R * R * R));
+    const omega = Math.sqrt((body.mu ?? EARTH_MU) / (R * R * R));
 
-    this.orbit = { center: earth.center.slice(), R, e1: up, e2, omega };
+    const bname = String(body.profile?.name ?? body.key).split(' ')[0];
+    this.orbit = {
+      center: body.center.slice(), bodyR: body.R, bodyName: bname, R, e1: up, e2, omega,
+    };
     this.env.autoVel = this.env.v.slice();
     this.mode = 'orbit-transfer';
-    this.onStatus?.(`正在飞往 ${Math.round(alt / 1000)} km 圆轨道`);
+    this.onStatus?.(`正在飞往 ${bname} ${Math.round(alt / 1000)} km 圆轨道`);
     return true;
   }
 
@@ -226,7 +234,8 @@ export class Autopilot {
     const dv = mag(sub(targetVel, env.v));
     if (dErr < (cfg.engageDist_m ?? 1500) && dv < (cfg.engageDv_mps ?? 40)) {
       env.startOrbitHold({
-        center: o.center, R: o.R, e1: o.e1, e2: o.e2, angle: phi, omega: o.omega,
+        center: o.center, bodyR: o.bodyR, bodyName: o.bodyName,
+        R: o.R, e1: o.e1, e2: o.e2, angle: phi, omega: o.omega,
       });
       this.mode = 'orbit-hold';
       this.orbit = null;
