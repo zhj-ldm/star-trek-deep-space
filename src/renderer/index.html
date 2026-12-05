@@ -153,12 +153,13 @@
   #target-panel.show { display: block; }
   #target-panel .tp-head { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--fg); font-size: 11px; }
   #target-panel .tp-head b { font-weight: 600; color: #4aa8ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #target-panel .tp-row { display: grid; grid-template-columns: 28px 1fr; align-items: center; gap: 7px; margin: 3px 0; }
+  #target-panel .tp-row { display: grid; grid-template-columns: 28px 1fr auto; align-items: center; gap: 7px; margin: 3px 0; }
   #target-panel .tp-bar { height: 5px; border-radius: 3px; background: rgba(120,170,220,.12); overflow: hidden; }
   #target-panel .tp-bar i { display: block; height: 100%; width: 100%; }
   #target-panel .tp-bar i.shield { background: #4aa8ff; }
   #target-panel .tp-bar i.hull { background: var(--warn); }
   #target-panel .tp-bar i.low { background: #ff784f; }
+  #target-panel .tp-num { font-size: 9px; font-weight: 400; color: var(--dim); text-align: right; font-variant-numeric: tabular-nums; }
 
   /* ---------------- 开始界面 ---------------- */
   #start-screen {
@@ -274,8 +275,8 @@
   <!-- 锁定目标信息（右侧，锁定后出现） -->
   <div id="target-panel">
     <div class="tp-head"><b id="tp-name">—</b><span id="tp-dist"></span></div>
-    <div class="tp-row"><span>护盾</span><div class="tp-bar"><i class="shield" id="tp-shield"></i></div></div>
-    <div class="tp-row"><span>舰体</span><div class="tp-bar"><i class="hull" id="tp-hull"></i></div></div>
+    <div class="tp-row"><span>护盾</span><div class="tp-bar"><i class="shield" id="tp-shield"></i></div><b class="tp-num" id="tp-shield-num"></b></div>
+    <div class="tp-row"><span>舰体</span><div class="tp-bar"><i class="hull" id="tp-hull"></i></div><b class="tp-num" id="tp-hull-num"></b></div>
   </div>
 
   <!-- 开始界面 -->

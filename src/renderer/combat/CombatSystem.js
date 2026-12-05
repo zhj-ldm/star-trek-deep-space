@@ -138,6 +138,7 @@ export class CombatSystem {
     this.shipRoot.add(this.playerShield);
     this.aiShields = new Map();
     this.aiHealth = new Map();
+    this.aiMaxHealth = new Map();
     for (const s of this.aiShips) {
       const sh = new ShieldEffect({
         radius: s.def?.shield?.radius ?? [200, 100, 300],
@@ -147,7 +148,9 @@ export class CombatSystem {
       sh.position.fromArray(s.def?.shield?.center ?? [0, 0, 0]);
       s.group.add(sh);
       this.aiShields.set(s, sh);
-      this.aiHealth.set(s, { shield: 1, hull: 1 });   // 0..1
+      const hp = s.def?.health ?? { shield: 1000, hull: 1000 };
+      this.aiHealth.set(s, { shield: hp.shield, hull: hp.hull });
+      this.aiMaxHealth.set(s, { shield: hp.shield, hull: hp.hull });
     }
 
     // HUD / reticle
@@ -165,6 +168,8 @@ export class CombatSystem {
       tpDist: document.getElementById('tp-dist'),
       tpShield: document.getElementById('tp-shield'),
       tpHull: document.getElementById('tp-hull'),
+      tpShieldNum: document.getElementById('tp-shield-num'),
+      tpHullNum: document.getElementById('tp-hull-num'),
       pulse: document.getElementById('hud-pulse'),
     };
     this._pips = [];
@@ -202,6 +207,7 @@ export class CombatSystem {
     for (const [s, sh] of this.aiShields) s.group.remove(sh);
     this.aiShields.clear();
     this.aiHealth.clear();
+    this.aiMaxHealth.clear();
     this.hover = null;
   }
 
@@ -407,10 +413,11 @@ export class CombatSystem {
     sh.impact(point, strength);
     this.impacts.push({ t: 0 });
     if (this.impacts.length > 8) this.impacts.shift();
-    this._damage(this.lock, 0.025, 0.02);
+    const max = this.aiMaxHealth.get(this.lock) ?? { shield: 1000, hull: 1000 };
+    this._damage(this.lock, max.shield * 0.025, max.hull * 0.02);
   }
 
-  /** 先扣护盾，护盾破后扣舰体（归一化 0..1） */
+  /** 先扣护盾，护盾破后扣舰体（绝对值 HP） */
   _damage(target, shieldDmg, hullDmg) {
     const h = this.aiHealth.get(target);
     if (!h) return;
@@ -463,7 +470,8 @@ export class CombatSystem {
       sh?.impact(hit, 1.0);
       this.impacts.push({ t: 0 });
       if (this.impacts.length > 8) this.impacts.shift();
-      this._damage(targetShip, 0.35, 0.3);
+      const max = this.aiMaxHealth.get(targetShip) ?? { shield: 1000, hull: 1000 };
+      this._damage(targetShip, max.shield * 0.35, max.hull * 0.3);
     };
     this.torpedoes.fire(from, to, cfg.speed_mps, targetFn, onHit);
     this.audio?.playTorpedoLaunch();
@@ -733,16 +741,21 @@ export class CombatSystem {
     if (!tp) return;
     if (!this.lock) { tp.classList.remove('show'); return; }
     const h = this.aiHealth.get(this.lock) ?? { shield: 0, hull: 0 };
+    const max = this.aiMaxHealth.get(this.lock) ?? { shield: 1, hull: 1 };
+    const sp = Math.max(0, Math.min(1, h.shield / Math.max(1, max.shield)));
+    const hp = Math.max(0, Math.min(1, h.hull / Math.max(1, max.hull)));
     tp.classList.add('show');
     if (el.tpName) el.tpName.textContent = this.lock.short ?? this.lock.name;
     if (el.tpDist) {
       const d = this.shipRoot.position.distanceTo(this.lock.group.position);
       el.tpDist.textContent = d >= 1000 ? `${(d / 1000).toFixed(1)} km` : `${d.toFixed(0)} m`;
     }
-    if (el.tpShield) el.tpShield.style.width = `${(h.shield * 100).toFixed(1)}%`;
+    if (el.tpShield) el.tpShield.style.width = `${(sp * 100).toFixed(1)}%`;
     if (el.tpHull) {
-      el.tpHull.style.width = `${(h.hull * 100).toFixed(1)}%`;
-      el.tpHull.classList.toggle('low', h.hull < 0.35);
+      el.tpHull.style.width = `${(hp * 100).toFixed(1)}%`;
+      el.tpHull.classList.toggle('low', hp < 0.35);
     }
+    if (el.tpShieldNum) el.tpShieldNum.textContent = `${Math.round(Math.max(0, h.shield))} / ${Math.round(max.shield)}`;
+    if (el.tpHullNum) el.tpHullNum.textContent = `${Math.round(Math.max(0, h.hull))} / ${Math.round(max.hull)}`;
   }
 }

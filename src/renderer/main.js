@@ -41,7 +41,7 @@ let opsMenu = null;
 
 // ---------------- 性能采样（仅 ?perf=1 开启，不影响正常游戏）
 const PERF = new URLSearchParams(location.search).has('perf');
-const perfRec = PERF ? { acc: null, frames: 0, sum: {}, log: [], max: 0, spikes: 0 } : null;
+const perfRec = PERF ? { acc: null, frames: 0, sum: {}, log: [], max: 0, maxFrame: null, spikes: 0 } : null;
 function perfMark() {
   if (!PERF) return null;
   if (!perfRec.acc) {
@@ -60,7 +60,17 @@ function perfFinish(acc) {
   if (!PERF || !acc) return;
   perfRec.frames++;
   const total = performance.now() - acc.t0;
-  if (total > perfRec.max) perfRec.max = total;
+  if (total > perfRec.max) {
+    perfRec.max = total;
+    perfRec.maxFrame = {
+      total: +total.toFixed(1),
+      physics: +(acc.physics ?? 0).toFixed(1),
+      aiCam: +(acc.aiCam ?? 0).toFixed(1),
+      world: +(acc.world ?? 0).toFixed(1),
+      fxHud: +(acc.fxHud ?? 0).toFixed(1),
+      render: +(acc.render ?? 0).toFixed(1),
+    };
+  }
   if (total > 33.4) perfRec.spikes++;
   for (const k of ['physics', 'aiCam', 'world', 'fxHud', 'render']) {
     perfRec.sum[k] = (perfRec.sum[k] ?? 0) + (acc[k] ?? 0);
@@ -73,6 +83,7 @@ function perfFinish(acc) {
     for (const k of ['physics', 'aiCam', 'world', 'fxHud', 'render']) rep.ms[k] = +(perfRec.sum[k] / n).toFixed(2);
     rep.ms.total = +(perfRec.sum.total / n).toFixed(2);
     rep.maxMs = +perfRec.max.toFixed(1);
+    rep.maxFrame = perfRec.maxFrame;
     rep.spikes = perfRec.spikes;
     perfRec.log.push(rep);
     if (perfRec.log.length > 20) perfRec.log.shift();
@@ -80,6 +91,7 @@ function perfFinish(acc) {
     perfRec.frames = 0;
     perfRec.sum = {};
     perfRec.max = 0;
+    perfRec.maxFrame = null;
     perfRec.spikes = 0;
   }
 }
@@ -89,7 +101,7 @@ window.__perf = {
   reset: () => {
     if (!perfRec) return;
     perfRec.acc = null; perfRec.frames = 0; perfRec.sum = {}; perfRec.log = [];
-    perfRec.max = 0; perfRec.spikes = 0;
+    perfRec.max = 0; perfRec.maxFrame = null; perfRec.spikes = 0;
   },
 };
 

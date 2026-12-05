@@ -160,6 +160,9 @@ export class PlanetSystem {
     this.chunkCount = 0;
     this.maxLevel = 0;
     this.stats = { requested: 0, built: 0, evicted: 0 };
+    // 巡检用：LOD 选择 / 主线程建区块的单帧最大耗时（毫秒）
+    this.perfSelMax = 0;
+    this.perfDrainMax = 0;
     this.atmo = buildAtmosphere({ R: this.R, A: profile.atmo, sunDir: SUN_DIR });
     this.planetName = key;
     // 无大气天体（月球等）：不加天穹，天空直接是星空
@@ -414,7 +417,9 @@ export class PlanetSystem {
     if (!this.started || !this.workers.length) { this.root.visible = false; return; }
     this.root.visible = true;
     // 主线程建区块限时（接近段/传送后 worker 会集中返回，分摊到多帧）
+    const tDrain = performance.now();
     this._drainQueue(this.lodCfg.chunkBuildMsPerFrame ?? 3.5, 10);
+    this.perfDrainMax = Math.max(this.perfDrainMax, performance.now() - tDrain);
     // 相机相对渲染：本星球局部坐标 = 世界 - 星球中心 - 相机
     const cam = [
       camWorldPos.x - this.center[0], camWorldPos.y - this.center[1], camWorldPos.z - this.center[2],
@@ -423,11 +428,13 @@ export class PlanetSystem {
     const nowSel = performance.now();
     let sel = this._sel;
     if (!sel || nowSel - (this._selT ?? 0) > 120) {
+      const tSel = performance.now();
       sel = selectChunks(cam, camForward, {
         maxLevel: this.lodCfg.maxLevel,
         threshold: this.lodCfg.threshold,
         maxChunks: this.lodCfg.maxChunks,
       });
+      this.perfSelMax = Math.max(this.perfSelMax, performance.now() - tSel);
       this._sel = sel;
       this._selT = nowSel;
       this.maxLevel = sel.maxLevel;
@@ -453,12 +460,17 @@ export class PlanetSystem {
 
     const now = performance.now();
     const staleMs = this.lodCfg.staleKeep_ms ?? 1200;
+    // 新显现区块限量：已经可见的不变；本帧只让少量新块首次渲染（GPU 上传分摊到多帧）
+    let revealBudget = this.lodCfg.chunkRevealPerFrame ?? 12;
     for (const c of sel.chunks) {
       const mesh = this.cache.get(c.key);
-      if (mesh) {
+      if (!mesh) continue;
+      if (!mesh.visible) {
+        if (revealBudget <= 0) continue;
+        revealBudget--;
         mesh.visible = true;
-        mesh.userData.keepUntil = now + staleMs; // 过渡期：被替换后仍保留，填补 LOD 缺口
       }
+      mesh.userData.keepUntil = now + staleMs; // 过渡期：被替换后仍保留，填补 LOD 缺口
     }
     // 基础覆盖层常驻可见（内缩，只在缺口处露出）
     for (const key of this.baseKeys) {

@@ -1508,6 +1508,8 @@ function syncClassFields() {
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
   $('phaser-reload').value = String(state.def.phaser.reload_s);
+  if ($('shield-hp')) $('shield-hp').value = String(round(state.def.health?.shield ?? 1000, 0));
+  if ($('hull-hp')) $('hull-hp').value = String(round(state.def.health?.hull ?? 1000, 0));
   $('torp-reload').value = String(state.def.torpedo.reload_s);
   $('torp-mag').value = String(state.def.torpedo.magazine);
   $('torp-interval').value = String(state.def.torpedo.burstInterval_s);
@@ -1547,6 +1549,18 @@ function bindClassFields() {
   }
   $('phaser-reload').addEventListener('change', () => {
     state.def.phaser.reload_s = Math.max(0.1, Number($('phaser-reload').value) || 2);
+    markDirty();
+  });
+  $('shield-hp')?.addEventListener('change', () => {
+    state.def.health = state.def.health ?? { shield: 1000, hull: 1000 };
+    state.def.health.shield = Math.max(1, Math.round(Number($('shield-hp').value) || 1000));
+    syncClassFields();
+    markDirty();
+  });
+  $('hull-hp')?.addEventListener('change', () => {
+    state.def.health = state.def.health ?? { shield: 1000, hull: 1000 };
+    state.def.health.hull = Math.max(1, Math.round(Number($('hull-hp').value) || 1000));
+    syncClassFields();
     markDirty();
   });
   $('torp-reload').addEventListener('change', () => { state.def.torpedo.reload_s = Math.max(0.1, Number($('torp-reload').value) || 8); markDirty(); });

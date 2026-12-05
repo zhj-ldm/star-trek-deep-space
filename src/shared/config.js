@@ -310,6 +310,8 @@ export const CONFIG = {
     grid: 32,           // 每区块网格段数（32 → 33×33 顶点 + 裙边）
     workers: 4,
     chunkBudgetPerFrame: 48,
+    // 新选中区块每帧最多显现多少个（分批上传 GPU，避免一帧里几百个区块同时上传造成卡顿）
+    chunkRevealPerFrame: 12,
     cacheMax: 1800,
     staleKeep_ms: 1200,   // 被替换的区块保留时间（填补 LOD 缺口；太短会出现云层透出的空洞感）
     // 基础覆盖层：常驻的粗区块（内缩 baseDrop_m），保证任何 LOD 缺口都不会露出天空

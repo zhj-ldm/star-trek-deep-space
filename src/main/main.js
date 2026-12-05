@@ -1439,6 +1439,10 @@ async function runPerfTest(win) {
     ${prelude}
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     window.__perf.reset();
+    for (const p of window.__planetSystems?.values?.() ?? []) {
+      p.perfSelMax = 0;
+      p.perfDrainMax = 0;
+    }
     let raf = 0;
     if (${drag}) {
       const tick = (t) => {
@@ -1449,7 +1453,14 @@ async function runPerfTest(win) {
     }
     await sleep(6000);
     if (raf) cancelAnimationFrame(raf);
-    return { enabled: window.__perf.enabled, log: window.__perf.log() };
+    const planet = {};
+    for (const [k, p] of window.__planetSystems ?? []) {
+      planet[k] = {
+        selMax: +p.perfSelMax.toFixed(1), drainMax: +p.perfDrainMax.toFixed(1),
+        chunks: p.cache?.size ?? 0, evicted: p.stats.evicted,
+      };
+    }
+    return { enabled: window.__perf.enabled, log: window.__perf.log(), planet };
   })()`);
   try {
     await new Promise((r) => setTimeout(r, 6000));   // 等行星地形首批区块就绪
@@ -2272,6 +2283,19 @@ app.whenReady().then(async () => {
           mode: window.__shipEditor.def.phaser.emitter_mode,
           toolsShown: !document.getElementById('emitter-tools').classList.contains('hidden'),
           pagesOn: pagesOn(),
+        };
+
+        nav('shield'); await sleep(120);
+        document.getElementById('shield-hp').value = '2500';
+        document.getElementById('shield-hp').dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(80);
+        nav('ship'); await sleep(80);
+        document.getElementById('hull-hp').value = '8000';
+        document.getElementById('hull-hp').dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(80);
+        out.health = {
+          shield: window.__shipEditor.def.health.shield,
+          hull: window.__shipEditor.def.health.hull,
         };
         return out;
       })()`);

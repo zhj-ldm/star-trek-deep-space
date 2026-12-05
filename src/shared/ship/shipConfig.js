@@ -149,6 +149,11 @@ export function normalizeShipDef(raw = {}) {
       radius: vec3(shield.radius, [255, 105, 348]).map((v) => Math.max(1, v)),
       color: String(shield.color ?? '#4d8dff'),
     },
+    // 护盾 / 舰体血量（HP）：游戏里的伤害按绝对值扣除
+    health: {
+      shield: Math.max(1, num(def.health?.shield, 1000)),
+      hull: Math.max(1, num(def.health?.hull, 1000)),
+    },
     // 脉冲炮（N）：一轮点射，每 interval_s 发射一对并排平行光弹；
     // 一轮持续时间 = 音效长度（无音效用 duration_s 兜底），结束后整轮冷却。
     pulse: {
@@ -159,7 +164,7 @@ export function normalizeShipDef(raw = {}) {
       color: String(def.pulse?.color ?? '#ffd66b'),
       size_m: Math.max(0.1, num(def.pulse?.size_m, 3)),
       speed_mps: Math.max(10, num(def.pulse?.speed_mps, 1500)),
-      damage: Math.max(0, num(def.pulse?.damage, 0.05)),
+      damage: Math.max(0, num(def.pulse?.damage, 50)),
       interval_s: Math.max(0.05, num(def.pulse?.interval_s, 0.2)),
       cooldown_s: Math.max(0, num(def.pulse?.cooldown_s, 4)),
       hitRadius_m: Math.max(1, num(def.pulse?.hitRadius_m, 60)),
@@ -217,6 +222,11 @@ export function mergeShipInstance(classDef = {}, instance = {}) {
       ...classDef.pulse,
       ...(instance.pulse ?? {}),
       ...(o.pulse ?? {}),
+    },
+    health: {
+      ...classDef.health,
+      ...(instance.health ?? {}),
+      ...(o.health ?? {}),
     },
   };
   return normalizeShipDef(merged);
