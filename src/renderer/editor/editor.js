@@ -1184,7 +1184,7 @@ function updateProperties() {
       selectSel({ kind: 'pulse', index: sel.index });
     }, 0.1);
     body.appendChild(document.createElement('div')).className = 'hint';
-    body.lastChild.textContent = `第 ${sel.index + 1} 对发射口：左右对称。间距滑条在页面上方，改后两口水同时向内/外移动。`;
+    body.lastChild.textContent = `第 ${sel.index + 1} 对发射口：左右对称。间距在页面上方输入（米，无上限），改后两口水同时向内/外移动。`;
     addBtnRow(body, [['删除', () => {
       state.def.pulse.pairs.splice(sel.index, 1);
       selectSel(null);
@@ -1490,7 +1490,7 @@ function syncPulseFields() {
   if (!state.def.pulse) return;
   const p = state.def.pulse;
   const setV = (id, v) => { if ($(id)) $(id).value = String(round(v)); };
-  if ($('pulse-spacing')) $('pulse-spacing').value = String(p.spacing_m);
+  if ($('pulse-spacing')) $('pulse-spacing').value = String(round(p.spacing_m));
   if ($('pulse-spacing-val')) $('pulse-spacing-val').textContent = String(round(p.spacing_m));
   if ($('pulse-color')) $('pulse-color').value = p.color;
   setV('pulse-size', p.size_m);
@@ -1612,10 +1612,10 @@ function bindClassFields() {
     markDirty();
     setStatus(`已添加第 ${state.def.pulse.pairs.length} 对发射口（左右各一个，默认间距 ${state.def.pulse.spacing_m} m）`);
   });
-  $('pulse-spacing')?.addEventListener('input', () => {
+  $('pulse-spacing')?.addEventListener('change', () => {
     const v = Math.max(0.02, Number($('pulse-spacing').value) || 0.8);
     state.def.pulse.spacing_m = v;
-    $('pulse-spacing-val').textContent = String(round(v));
+    if ($('pulse-spacing-val')) $('pulse-spacing-val').textContent = String(round(v));
     const keep = state.selected?.kind === 'pulse' ? state.selected.index : null;
     buildMarkers();
     if (keep != null) selectSel({ kind: 'pulse', index: keep });

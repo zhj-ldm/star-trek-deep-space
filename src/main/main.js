@@ -2249,8 +2249,8 @@ app.whenReady().then(async () => {
         await sleep(150);
         const pc1 = cnt('pulse-count');
         const sp = document.getElementById('pulse-spacing');
-        sp.value = '2.5';
-        sp.dispatchEvent(new Event('input', { bubbles: true }));
+        sp.value = '120';
+        sp.dispatchEvent(new Event('change', { bubbles: true }));
         await sleep(120);
         out.pulse = {
           pagesOn: pagesOn(), added: pc1 - pc0,
