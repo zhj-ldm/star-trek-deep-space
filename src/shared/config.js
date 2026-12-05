@@ -104,6 +104,64 @@ export const CONFIG = {
     attitudeTauDown_s: 0.16,
   },
 
+  // ---------------- 高速脉冲（非曲速推进）
+  // 6 档线性：第 6 档 = 1/4 个地球直径/秒（1 592.75 km/s），其余档位按比例递减。
+  // 有惯性，但侧向速度会快速衰减、沿船头方向推进（不是曲速，不是无惯性）。
+  impulse: {
+    levels: 6,
+    Vmax_mps: 1592.75e3,
+    reverseFraction: 0.5,       // 倒档速度 = 第 6 档的一半（反方向）
+    responseTime_s: 0.4,        // 沿船头速度建立时间常数
+    maxAccel_mps2: 4e6,         // 推力加速度上限
+    lateralTau_s: 0.35,         // 侧向惯性衰减时间常数（越快越"跟船头"）
+    brakeAccel_mps2: 6e6,       // 停档制动减速度（最高档约 0.27 s 刹停）
+    autoTau_s: 0.45,            // 自动驾驶速度跟踪时间常数
+    autoMaxAccel_mps2: 6e6,     // 自动驾驶加速度上限
+    // 常规脉冲（默认推进）：按住 O 正向全推力 / L 反向全推力，松手滑行（Orbiter 式微调）
+    manualThrustAccel_mps2: 40,
+  },
+
+  // ---------------- 地球轨道自动盘旋
+  orbit: {
+    defaultAlt_km: 400,
+    minAlt_km: 200,
+    maxAlt_km: 50000,
+    maxDistFromEarth_m: 200e6,  // 离地球超过这个距离不允许进入轨道
+    engageDist_m: 1500,         // 转移段结束：与轨道目标点距离
+    engageDv_mps: 40,           // 转移段结束：与轨道速度差
+    transferMaxSpeed_mps: 60e3, // 转移段接近速度上限
+  },
+
+  // ---------------- 拦截航线（标准流程：先入轨，再沿轨道追赶；不用曲速）
+  intercept: {
+    holdDist_m: 2200,           // 最终保持距离
+    holdDv_mps: 30,             // 速度匹配容差
+    holdTime_s: 1.2,            // 稳定保持多久后交还手动
+    turnRateDeg_s: 22,          // 机头持续慢转（平滑圆弧，不折线）
+    closeTime_s: 2.5,           // 速度匹配段闭合时间常数
+    finalApproach_m: 60e3,      // 进入速度匹配的距离
+    climbTime_s: 4,             // 爬升速度规划：高度差 / 该时间
+    climbMaxSpeed_mps: 300e3,   // 爬升速度上限
+    lateralFromAlt_m: 200e3,    // 该高度以上才展开横向转移（避免贴地飞）
+    lateralTime_s: 1.2,         // 横向转移速度规划时间常数
+    lateralMax_mps: 400e3,      // 横向转移速度上限
+    insertSwitch_m: 200e3,      // 距插入点该值以内转入"圆轨道捕获"段
+    // 圆轨道捕获（纯追踪）：瞄准轨道圆上当前相位前方一小段弧长的"胡萝卜"，
+    // 越接近圆轨道，瞄准方向越贴近切向，入轨时不甩头、不侧飞。
+    carrotLead_rad: 0.03,       // 前导角（弧度）
+    captureTime_s: 0.5,         // 捕获段速度规划时间常数（距离 / 该值）
+    captureSpeedMax_mps: 80e3,  // 捕获段速度上限
+    engageCircle_m: 12e3,       // 与圆轨道的距离小于该值即接入轨道保持
+    arriveDist_m: 5e3,          // 距轨道插入点该值以内即转入轨道追赶
+    catchTime_s: 2.5,           // 沿轨道相位追赶时间常数
+    catchRamp_s: 1.5,           // 追赶速度从轨道速度平滑建立的时间
+  },
+
+  // 锁定后速度同步（E）：保持相对位置，限时把相对速度降为 0
+  velocityMatch: {
+    time_s: 2,
+  },
+
   // ---------------- 曲速（Warp）
   // 采用《星际迷航 TNG》技术手册公式：v = w^(10/3) × c
   // 但按本项目的口径把"光速基准"换成"1 秒飞过一个地球直径"（12742 km），
@@ -128,13 +186,6 @@ export const CONFIG = {
     stretchScale: 8,                // 沿船头方向拉长倍率（宽度/高度不变，拉得很长）
     stretchPivot_m: 320,            // 船尾锚点：只向船头方向拉长
     pullForward_m: 45,              // 蓄力时轻微前拽的距离（米）
-    nacelleGlow: {
-      // 两个曲速引擎舱（船体系：x ±96，y -26，z ≈ -205，来自碰撞代理实测）
-      points: [[-96, -26, -205], [96, -26, -205]],
-      size_m: [300, 170],
-      growFrom: 0.55,               // 蓄力开始时相对尺寸（0.55 → 1 表示向外扩散）
-      peak: 1.0,
-    },
     // 启动镜头：蓄力/拉长期间相机原地不动；飞船"嗖"地飞远后镜头再跟上
     camera: {
       freeze: true,                 // 启动时相机钉在原地（false = 一直追尾）

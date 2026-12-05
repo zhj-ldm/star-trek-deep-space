@@ -1,0 +1,17 @@
+// 预加载：只暴露飞船文件夹相关的桌面能力（文件读写/导入/打开编辑器）
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('shipAPI', {
+  listShips: () => ipcRenderer.invoke('ships:list'),
+  listClasses: () => ipcRenderer.invoke('ships:list-classes'),
+  readClass: (classId) => ipcRenderer.invoke('ships:read-class', classId),
+  saveClass: (payload) => ipcRenderer.invoke('ships:save-class', payload),
+  saveInstance: (instance) => ipcRenderer.invoke('ships:save-instance', instance),
+  deleteClass: (classId) => ipcRenderer.invoke('ships:delete-class', classId),
+  deleteInstance: (id) => ipcRenderer.invoke('ships:delete-instance', id),
+  pickFile: (options) => ipcRenderer.invoke('dialog:pick-file', options || {}),
+  openEditor: () => ipcRenderer.invoke('editor:open'),
+  openShipsFolder: () => ipcRenderer.invoke('ships:open-folder'),
+  closeWindow: () => ipcRenderer.invoke('window:close'),
+  focusWindow: () => ipcRenderer.invoke('window:focus'),
+});

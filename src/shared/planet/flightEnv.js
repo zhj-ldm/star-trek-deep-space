@@ -62,6 +62,18 @@ export class PlanetFlight {
     this.warpSpeedNow = 0;
     // 导航接近减速用：曲速实际速度不得高于此上限（Infinity = 不限制）
     this.warpSpeedLimit = Infinity;
+    // 高速脉冲（6 档，最高 = 半个地球直径/秒）
+    this.impulseActive = false;
+    this.impulseLevel = 0;
+    // 停档制动：高速模式下把速度在极短时间内刹到 0
+    this.impulseBraking = false;
+    // 脉冲引擎模式：high = 高速 6 档；normal = 常规脉冲（O/L 正向/反向全推力，松手滑行）
+    this.impulseMode = 'normal';
+    this.thrustInput = 0;       // +1 正推 / -1 反推（按住生效）
+    // 自动驾驶速度指令（世界系，m/s）：非 null 时接管推进（轨道转移 / 拦截接近）
+    this.autoVel = null;
+    // 圆轨道运动学保持（自动驾驶进入轨道后）
+    this.orbitHold = null;
     this.restHeight = -collidersLocalAABB(config.ship.colliders).min[1]; // 中心到最低点（米）
 
     // 多天体：所有星球同时存在，p 是"星系世界坐标"（地球中心 = 原点）
@@ -110,6 +122,20 @@ export class PlanetFlight {
 
   /** 实际总速率 (m/s) */
   get speed() { return mag(this.v); }
+
+  /** 当前脉冲档位对应的沿船头速度（m/s）；-1 = 倒档 */
+  get impulseSpeed() {
+    if (!this.impulseActive) return 0;
+    return this._impulseCmd();
+  }
+
+  /** 档位 → 沿船头速度指令；-1 为倒档（第 6 档的一半，反向） */
+  _impulseCmd() {
+    const ip = this.cfg.impulse ?? {};
+    const L = ip.levels ?? 6;
+    const f = this.impulseLevel < 0 ? -(ip.reverseFraction ?? 0.5) : this.impulseLevel / L;
+    return f * (ip.Vmax_mps ?? 6371e3);
+  }
 
   /** 初始姿态：船头沿东向水平，up=当地径向 */
   initParked() {
@@ -203,7 +229,73 @@ export class PlanetFlight {
       this.vNose = ws;
       this.mode = this.warpActive ? 'warp' : 'surface';
       this.inKepler = false;
-    } else if (!thrustOn && hStart >= this.cfg.physics.keplerSwitchAltitude_m) {
+    } else if (this.orbitHold) {
+      // 圆轨道运动学保持：严格沿轨道面匀速盘旋，船头沿切向、机腹朝地
+      const oh = this.orbitHold;
+      oh.angle += oh.omega * dt;
+      const c = Math.cos(oh.angle), sn = Math.sin(oh.angle);
+      const rel = add(scale(oh.e1, oh.R * c), scale(oh.e2, oh.R * sn));
+      this.p = add(oh.center, rel);
+      this.v = add(scale(oh.e1, -oh.R * oh.omega * sn), scale(oh.e2, oh.R * oh.omega * c));
+      const radial = n3(rel);
+      const tang = n3(this.v);
+      this.controller.setAttitude(new Vector3(...tang), new Vector3(...radial), 0);
+      this.thrustAccel = 0;
+      this.dragAccel = 0;
+      this.vNose = dot(this.v, tang);
+      this.mode = 'orbit';
+      this.inKepler = false;
+    } else if (this.autoVel) {
+      // 自动驾驶：高权限速度跟踪（快速抵消惯性，朝指令速度收敛）
+      const ip = this.cfg.impulse ?? {};
+      const tau = ip.autoTau_s ?? 0.45;
+      const maxA = ip.autoMaxAccel_mps2 ?? 6e6;
+      const dv = sub(this.autoVel, this.v);
+      const dvLen = mag(dv);
+      const aMag = Math.min(dvLen / Math.max(tau, 1e-4), maxA);
+      if (dvLen > 1e-9) this.v = add(this.v, scale(dv, (aMag * dt) / dvLen));
+      this.p = add(this.p, scale(this.v, dt));
+      this.thrustAccel = aMag;
+      this.dragAccel = 0;
+      this.vNose = dot(this.v, fwd);
+      this.mode = 'auto';
+      this.inKepler = false;
+    } else if (this.impulseBraking) {
+      // 停档：以恒定强减速在极短时间内把速度刹到 0（几十毫秒到零点几秒）
+      const ip = this.cfg.impulse ?? {};
+      const dec = ip.brakeAccel_mps2 ?? 6e6;
+      const spd = mag(this.v);
+      if (spd > dec * dt) {
+        this.v = scale(this.v, (spd - dec * dt) / spd);
+        this.thrustAccel = -dec;
+      } else {
+        this.v = [0, 0, 0];
+        this.impulseBraking = false;
+        this.thrustAccel = 0;
+      }
+      this.p = add(this.p, scale(this.v, dt));
+      this.dragAccel = 0;
+      this.vNose = dot(this.v, fwd);
+      this.mode = 'impulse';
+      this.inKepler = false;
+    } else if (this.impulseActive) {
+      // 高速脉冲：沿船头速度按档位目标快速建立，侧向惯性快速衰减；不受重力/阻力
+      const ip = this.cfg.impulse ?? {};
+      const cmdI = this._impulseCmd();
+      const vNose = dot(this.v, fwd);
+      const tau = ip.responseTime_s ?? 0.4;
+      const maxA = ip.maxAccel_mps2 ?? 4e6;
+      const aMag = clamp((cmdI - vNose) / Math.max(tau, 1e-4), -maxA, maxA);
+      const vPerp = sub(this.v, scale(fwd, vNose));
+      const latK = 1 - Math.exp(-dt / Math.max(ip.lateralTau_s ?? 0.35, 1e-4));
+      this.v = add(add(this.v, scale(fwd, aMag * dt)), scale(vPerp, -latK));
+      this.p = add(this.p, scale(this.v, dt));
+      this.thrustAccel = aMag;
+      this.dragAccel = 0;
+      this.vNose = dot(this.v, fwd);
+      this.mode = 'impulse';
+      this.inKepler = false;
+    } else if (!thrustOn && this.thrustInput === 0 && hStart >= this.cfg.physics.keplerSwitchAltitude_m) {
       // 熄火 + 高空：Kepler 解析推进（两体无摄动，保留惯性）
       const c = near.body.center;
       const kep = keplerPropagate(sub(this.p, c), this.v, dt);
@@ -222,6 +314,10 @@ export class PlanetFlight {
         const tau = this.cfg.throttle.responseTime_s ?? 1.0;
         const maxA = this.cfg.throttle.maxAccel_mps2 ?? 2000;
         aMag = clamp((cmd - vNose) / tau, -maxA, maxA);
+      }
+      // 常规脉冲：按住 O/L 正向或反向全推力（位置/速度按真实惯性叠加）
+      if (this.thrustInput !== 0) {
+        aMag += this.thrustInput * (this.cfg.impulse?.manualThrustAccel_mps2 ?? 40);
       }
       this.thrustAccel = aMag;
 
@@ -244,7 +340,7 @@ export class PlanetFlight {
       this.v = add(this.v, scale(a, dt));
       this.p = add(this.p, scale(this.v, dt));
       this.vNose = dot(this.v, fwd);
-      this.mode = thrustOn ? 'thrust' : 'coast';
+      this.mode = (thrustOn || this.thrustInput !== 0) ? 'thrust' : 'coast';
       this.inKepler = false;
     }
 
@@ -275,10 +371,11 @@ export class PlanetFlight {
       const rollAcc = this.cfg.physics.groundRollAccel_mps2 ?? 0;
       const rollDec = this.cfg.physics.groundRollDecel_mps2 ?? 0;
 
-      // 推力在切平面（地面）上的分量方向
+      // 推力在切平面（地面）上的分量方向（含常规脉冲 O/L 推力）
+      const tSign = (thrustOn ? Math.sign(cmd) : 0) + this.thrustInput;
       const t = sub(fwd, scale(upNow, dot(fwd, upNow)));
       const tLen = mag(t);
-      const thrustTangent = thrustOn && tLen > 1e-9;
+      const thrustTangent = Math.abs(tSign) > 1e-9 && tLen > 1e-9;
 
       let vtNew = vt;
       if (rollMax <= 0) {
@@ -291,7 +388,7 @@ export class PlanetFlight {
         vtNew = scale(dir, Math.min(rollMax, next));
       } else if (thrustTangent) {
         // 有推力但无切向速度：从静止沿推力切向分量起步
-        const dir = scale(t, 1 / tLen);
+        const dir = scale(t, (tSign >= 0 ? 1 : -1) / tLen);
         vtNew = scale(dir, Math.min(rollMax, rollAcc * dt));
       } else if (vtLen > 1e-6) {
         // 滚动阻力：缓慢减速
@@ -329,6 +426,13 @@ export class PlanetFlight {
     if (this.warpActive === active) return;
     this.warpActive = active;
     this.warpSpeedLimit = Infinity;   // 每次开关曲速都重置接近减速上限
+    if (active) {
+      // 曲速优先：接管所有其他推进/自动驾驶
+      this.impulseActive = false;
+      this.impulseBraking = false;
+      this.autoVel = null;
+      this.orbitHold = null;
+    }
     if (!active) {
       const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
       const cmd = this.controller.speed;
@@ -342,13 +446,66 @@ export class PlanetFlight {
     }
   }
 
+  /** 高速脉冲开关 / 档位（1..6；-1 = 倒档；0 = 关） */
+  setImpulse(active, level = this.impulseLevel) {
+    const max = this.cfg.impulse?.levels ?? 6;
+    this.impulseLevel = Math.max(-1, Math.min(max, Math.round(level)));
+    this.impulseActive = !!active && this.impulseLevel !== 0 && !this.warpActive;
+    this.impulseBraking = false;
+    if (this.impulseActive) {
+      this.autoVel = null;
+      this.orbitHold = null;
+    }
+  }
+
+  /** 停档：高速模式下把速度在很短时间内刹到 0（档位停在 0） */
+  stopImpulse() {
+    this.impulseLevel = 0;
+    this.impulseActive = false;
+    this.autoVel = null;
+    this.impulseBraking = this.impulseMode === 'high' && !this.warpActive && this.speed > 1;
+  }
+
+  /** 脉冲引擎模式：'high'（高速 6 档）/ 'normal'（常规脉冲：O/L 全推力） */
+  setImpulseMode(mode) {
+    this.impulseMode = mode === 'high' ? 'high' : 'normal';
+    if (this.impulseMode === 'high') this.thrustInput = 0;
+    else this.setImpulse(false);
+  }
+
+  /** 切换飞船时更新碰撞代理与停放高度（不同飞船可以有不同的代理体） */
+  applyColliders(colliders) {
+    if (!Array.isArray(colliders) || !colliders.length) return;
+    this.cfg.ship.colliders = colliders;
+    this.restHeight = -collidersLocalAABB(colliders).min[1];
+  }
+
+  /** 进入圆轨道运动学保持 */
+  startOrbitHold({ center, R, e1, e2, angle, omega }) {
+    this.orbitHold = {
+      center: center.slice(), R, e1: e1.slice(), e2: e2.slice(), angle, omega,
+    };
+    this.autoVel = null;
+    this.impulseActive = false;
+    this.impulseBraking = false;
+  }
+
+  stopOrbitHold() {
+    this.orbitHold = null;
+  }
+
   /** 时间加速：把 dt*timeScale 拆成固定子步，逐子步回调（用于 A7 记录） */
   advance(dt, timeScale, input, onSubstep) {
     const sim = dt * timeScale;
     // 子步上限 600 个：低倍率保持 1/60 s 精度；高倍率放大子步，
     // 否则 10 万倍会被固定子步数量截断成几百倍（时间倍率就"失效"了）。
     // 子步最大 2.5 s，避免一步直接跨过地表。
-    const sub = Math.min(2.5, Math.max(1 / 60, sim / 600));
+    let sub = Math.min(2.5, Math.max(1 / 60, sim / 600));
+    // 高速脉冲 / 自动驾驶：每步位移限制在 40 km 内，避免一步穿过星球
+    if (this.impulseActive || this.impulseBraking || this.autoVel) {
+      const vmax = Math.max(mag(this.v), this.impulseSpeed, 1);
+      sub = Math.min(sub, Math.max(1 / 240, 4e4 / vmax));
+    }
     let remaining = sim;
     const maxSteps = Math.ceil(sim / sub) + 1;
     let n = 0;

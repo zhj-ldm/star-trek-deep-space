@@ -9,7 +9,12 @@ export class ShipAudio {
     this.master = null;
     this.buffers = new Map();
     this.loops = new Map();      // name -> { src, gain, on }
+    this.combat = new Map();     // phaser / torpedoLaunch / torpedoHit -> AudioBuffer|null
+    this._urlCache = new Map();  // url -> AudioBuffer
+    this.phaserSrc = null;
+    this.torpedoSrc = null;
     this.ready = false;
+    this._warned = new Set();
   }
 
   async init() {
@@ -19,7 +24,15 @@ export class ShipAudio {
       this.ctx = new Ctx({ latencyHint: 'interactive' });
       this.master = this.ctx.createGain();
       this.master.gain.value = this.cfg.masterVolume ?? 1;
-      this.master.connect(this.ctx.destination);
+      // 限幅器：鱼雷发射音量按设定可以 >1，这里防止叠加时爆音
+      this.limiter = this.ctx.createDynamicsCompressor();
+      this.limiter.threshold.value = -6;
+      this.limiter.knee.value = 4;
+      this.limiter.ratio.value = 16;
+      this.limiter.attack.value = 0.003;
+      this.limiter.release.value = 0.24;
+      this.master.connect(this.limiter);
+      this.limiter.connect(this.ctx.destination);
     } catch (e) {
       console.warn('AUDIO_CTX_FAIL ' + (e?.message || e));
       return;
@@ -104,5 +117,112 @@ export class ShipAudio {
       try { l.src.stop(); } catch { /* 已停止 */ }
       this.loops.delete(name);
     }
+  }
+
+  // ---------------------------------------------------------------- 武器音效
+  _warnOnce(key, msg) {
+    if (this._warned.has(key)) return;
+    this._warned.add(key);
+    console.warn(msg);
+  }
+
+  async _loadUrl(url) {
+    if (this._urlCache.has(url)) return this._urlCache.get(url);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const buf = await this.ctx.decodeAudioData(await res.arrayBuffer());
+    this._urlCache.set(url, buf);
+    return buf;
+  }
+
+  /** 按飞船配置预载三处武器音效；失败/为空时静默回退，但只提示一次 */
+  async prepareCombat(def, resolveUrl) {
+    if (!this.ctx) return;
+    const keys = ['phaser', 'torpedoLaunch', 'torpedoHit'];
+    await Promise.all(keys.map(async (key) => {
+      const url = resolveUrl(def, key, (msg) => this._warnOnce(key, msg));
+      try {
+        const buf = await this._loadUrl(url);
+        this.combat.set(key, buf);
+        console.log('COMBAT_AUDIO ' + key + ' ' + buf.duration.toFixed(3) + 's');
+      } catch (e) {
+        this.combat.set(key, null);
+        this._warnOnce('fail:' + key, `AUDIO_COMBAT_FAIL ${key} :: ${e?.message || e}（使用兜底时长）`);
+      }
+    }));
+  }
+
+  /** 相位炮光束时长 = 音效长度；没有音效时 6 秒 */
+  phaserDuration() {
+    return this.combat.get('phaser')?.duration ?? 6;
+  }
+
+  /** 开始相位炮音效（播放/停止方式，和光束严格同长） */
+  startPhaser() {
+    const buf = this.combat.get('phaser');
+    if (!this.ctx || !buf) return this.phaserDuration();
+    this.resume();
+    this.stopPhaser();
+    const t0 = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(0.4, t0 + 0.02);
+    src.connect(g).connect(this.master);
+    src.start(t0);
+    this.phaserSrc = { src, gain: g };
+    return buf.duration;
+  }
+
+  stopPhaser() {
+    if (!this.ctx || !this.phaserSrc) return;
+    const { src, gain } = this.phaserSrc;
+    this.phaserSrc = null;
+    const t0 = this.ctx.currentTime;
+    try {
+      gain.gain.cancelScheduledValues(t0);
+      gain.gain.setValueAtTime(gain.gain.value, t0);
+      gain.gain.linearRampToValueAtTime(0, t0 + 0.02);
+      src.stop(t0 + 0.03);
+    } catch { /* 已停止 */ }
+  }
+
+  /** 鱼雷发射：同一个音源复用，新一发打断上一发；音量 2.4 */
+  playTorpedoLaunch() {
+    const buf = this.combat.get('torpedoLaunch');
+    if (!this.ctx || !buf) return;
+    this.resume();
+    if (this.torpedoSrc) {
+      try { this.torpedoSrc.src.stop(); } catch { /* ignore */ }
+    }
+    const t0 = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(2.4, t0 + 0.015);
+    src.connect(g).connect(this.master);
+    src.start(t0);
+    this.torpedoSrc = { src, gain: g };
+    src.onended = () => {
+      if (this.torpedoSrc?.src === src) this.torpedoSrc = null;
+    };
+  }
+
+  /** 鱼雷命中：一次性播放，允许叠加 */
+  playTorpedoHit() {
+    const buf = this.combat.get('torpedoHit');
+    if (!this.ctx || !buf) return;
+    this.resume();
+    const t0 = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(0.5, t0 + 0.015);
+    src.connect(g).connect(this.master);
+    src.start(t0);
+    src.onended = () => { try { g.disconnect(); } catch { /* ignore */ } };
   }
 }

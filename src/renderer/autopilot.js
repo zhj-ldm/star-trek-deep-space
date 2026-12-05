@@ -1,0 +1,397 @@
+// 自动驾驶：地球圆轨道进入/保持 + 拦截航线（高速脉冲平滑接近 → 速度匹配，不用曲速）
+// 只通过 env.autoVel / env.startOrbitHold 接管推进，不改动飞行物理本身。
+import { CONFIG } from '../shared/config.js';
+
+const EARTH_MU = 3.986004418e14;
+const DEG = Math.PI / 180;
+
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const scale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+const mag = (a) => Math.hypot(a[0], a[1], a[2]);
+const n3 = (a) => { const l = mag(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function fmtDist(m) {
+  if (m >= 1e6) return (m / 1e6).toFixed(2) + ' Mm';
+  if (m >= 1e3) return (m / 1e3).toFixed(0) + ' km';
+  return m.toFixed(0) + ' m';
+}
+
+export class Autopilot {
+  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish }) {
+    this.env = env;
+    this.controller = controller;
+    this.onWarpStart = onWarpStart;
+    this.onWarpStop = onWarpStop;
+    this.onStatus = onStatus;
+    this.onFinish = onFinish;
+    this.mode = 'none';   // none | orbit-transfer | orbit-hold | intercept-* | match-vel
+    this.orbit = null;
+    this.ic = null;
+    this.mv = null;
+  }
+
+  get active() { return this.mode !== 'none'; }
+
+  get statusText() {
+    if (this.mode === 'orbit-transfer') return '轨道转移中';
+    if (this.mode === 'orbit-hold') return '圆轨道盘旋';
+    if (this.mode === 'match-vel') return '速度同步';
+    if (this.mode.startsWith('intercept') && this.ic?.target) {
+      const d = mag(sub(this.ic.target.pos, this.env.p));
+      const ph = this.mode === 'intercept-hold'
+        ? '速度匹配'
+        : (this.mode === 'intercept-chase' ? '轨道追赶'
+          : (this.mode === 'intercept-capture' ? '入轨' : '进入轨道'));
+      return `${ph} · ${fmtDist(d)}`;
+    }
+    return '';
+  }
+
+  cancel() {
+    // 拦截是高速脉冲推进：取消时退回停档，避免保留最高档速度冲出去
+    if (this.mode.startsWith('intercept') && this.env.impulseMode === 'high') {
+      this.env.setImpulse(false, 0);
+    }
+    if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
+    this.env.autoVel = null;
+    this.mode = 'none';
+    this.ic = null;
+    this.mv = null;
+  }
+
+  /** 立刻放弃自动驾驶，但不触发任何曲速开关（用于切换推进方式） */
+  abort() {
+    if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
+    this.env.autoVel = null;
+    this.mode = 'none';
+    this.ic = null;
+    this.mv = null;
+    this.orbit = null;
+  }
+
+  // ---------------------------------------------------------------- 地球轨道
+  startOrbit(alt_m) {
+    const o = CONFIG.orbit ?? {};
+    const earth = this.env.bodies.find((b) => b.key === 'earth');
+    if (!earth) return false;
+    if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
+    this.cancel();
+    if (this.env.orbitHold) this.env.stopOrbitHold();
+
+    const rel = sub(this.env.p, earth.center);
+    if (mag(rel) > (o.maxDistFromEarth_m ?? 200e6)) {
+      this.onStatus?.('离地球太远，无法进入轨道');
+      return false;
+    }
+    const alt = clamp(alt_m, (o.minAlt_km ?? 200) * 1e3, (o.maxAlt_km ?? 50000) * 1e3);
+    const R = earth.R + alt;
+
+    const up = n3(rel);
+    const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
+    let prog = sub(f, scale(up, dot(f, up)));
+    if (mag(prog) < 0.2) prog = sub(this.env.v, scale(up, dot(this.env.v, up)));
+    if (mag(prog) < 0.2) prog = sub([1, 0, 0], scale(up, up[0]));
+    const e2 = n3(prog);
+    const omega = Math.sqrt(EARTH_MU / (R * R * R));
+
+    this.orbit = { center: earth.center.slice(), R, e1: up, e2, omega };
+    this.env.autoVel = this.env.v.slice();
+    this.mode = 'orbit-transfer';
+    this.onStatus?.(`正在飞往 ${Math.round(alt / 1000)} km 圆轨道`);
+    return true;
+  }
+
+  stopOrbit() {
+    if (this.env.orbitHold) {
+      this.env.stopOrbitHold();
+      this.onStatus?.('已脱离轨道');
+    }
+    if (this.mode === 'orbit-transfer' || this.mode === 'orbit-hold') {
+      this.cancel();
+      this.mode = 'none';
+    }
+  }
+
+  // ---------------------------------------------------------------- 拦截（标准流程：先入轨，再沿轨道追赶，不用曲速）
+  startIntercept(target) {
+    this.cancel();
+    if (this.env.orbitHold) this.env.stopOrbitHold();
+    if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
+    const maxGear = CONFIG.impulse?.levels ?? 6;
+    this.env.setImpulseMode('high');
+    this.env.setImpulse(true, maxGear);     // 追赶段默认最高档
+    const cfg = CONFIG.intercept ?? {};
+    const center = target.center ?? this.env.nearestBody().body.center;
+    const relT = sub(target.pos, center);
+    const Rt = mag(relT);
+    let e1 = target.e1, e2 = target.e2;
+    if (!e1 || !e2) {
+      e1 = n3(relT);
+      const n = cross(relT, target.vel ?? [0, 0, 0]);
+      e2 = mag(n) > 1e-6 ? n3(cross(n3(n), e1)) : n3(cross([0, 1, 0], e1));
+    }
+    this.ic = {
+      target, center, Rt,
+      e1: e1.slice(), e2: e2.slice(),
+      omegaT: target.omega ?? Math.sqrt(EARTH_MU / (Rt * Rt * Rt)),
+      catchT: 0, holdT: 0,
+    };
+    // 轨道插入点：目标轨道面上离当前方向最近的点（爬升目标）
+    const relP = sub(this.env.p, center);
+    const phi0 = Math.atan2(dot(relP, e2), dot(relP, e1));
+    this.ic.insert = add(center, add(
+      scale(e1, Rt * Math.cos(phi0)),
+      scale(e2, Rt * Math.sin(phi0)),
+    ));
+    const dIns = mag(sub(this.ic.insert, this.env.p));
+    this.mode = dIns < (cfg.arriveDist_m ?? 5e3) ? 'intercept-chase' : 'intercept-ascent';
+    if (this.mode === 'intercept-chase') {
+      // 已在插入点附近：直接进入目标圆轨道
+      this.env.startOrbitHold({
+        center, R: Rt, e1: this.ic.e1, e2: this.ic.e2, angle: phi0, omega: this.ic.omegaT,
+      });
+      this.ic.catchT = 0;
+    }
+    this.onStatus?.(`拦截 ${target.name} · ${this.mode === 'intercept-chase' ? '沿轨道追赶' : '爬升进入轨道'}`);
+    return true;
+  }
+
+  // ---------------------------------------------------------------- 速度同步（锁定后按 E）
+  /** 与锁定舰同步速度：保持当前相对位置，2 秒内把相对速度降为 0 */
+  startVelocityMatch(target) {
+    this.cancel();
+    if (this.env.orbitHold) this.env.stopOrbitHold();
+    if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
+    if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
+    this.mv = { target, t: 0 };
+    this.mode = 'match-vel';
+    this.onStatus?.(`速度同步 · ${target.name}`);
+    return true;
+  }
+
+  // ---------------------------------------------------------------- 每帧推进
+  update(dt) {
+    if (this.mode === 'orbit-transfer') this._updateOrbitTransfer(dt);
+    else if (this.mode === 'orbit-hold') this._updateOrbitHold();
+    else if (this.mode.startsWith('intercept')) this._updateIntercept(dt);
+    else if (this.mode === 'match-vel') this._updateVelocityMatch(dt);
+  }
+
+  _updateOrbitTransfer(dt) {
+    const env = this.env;
+    const o = this.orbit;
+    const rel = sub(env.p, o.center);
+    const phi = Math.atan2(dot(rel, o.e2), dot(rel, o.e1));
+    const c = Math.cos(phi), s = Math.sin(phi);
+    const targetPos = add(o.center, add(scale(o.e1, o.R * c), scale(o.e2, o.R * s)));
+    const prograde = add(scale(o.e1, -s), scale(o.e2, c));
+    const targetVel = scale(prograde, o.R * o.omega);
+    const err = sub(targetPos, env.p);
+    const dErr = mag(err);
+    const cfg = CONFIG.orbit ?? {};
+    const close = Math.min(dErr * 0.8, cfg.transferMaxSpeed_mps ?? 60e3);
+    env.autoVel = add(targetVel, scale(n3(err), close));
+    // 船头沿目标切向（顺行），平滑转向
+    this.controller.aimAt(prograde, 0.6 * dt);
+
+    const dv = mag(sub(targetVel, env.v));
+    if (dErr < (cfg.engageDist_m ?? 1500) && dv < (cfg.engageDv_mps ?? 40)) {
+      env.startOrbitHold({
+        center: o.center, R: o.R, e1: o.e1, e2: o.e2, angle: phi, omega: o.omega,
+      });
+      this.mode = 'orbit-hold';
+      this.orbit = null;
+      this.onStatus?.('已进入圆轨道');
+    }
+  }
+
+  _updateOrbitHold() {
+    if (!this.env.orbitHold) {
+      this.mode = 'none';
+      this.onStatus?.('轨道已解除');
+    }
+  }
+
+  _updateVelocityMatch(dt) {
+    const env = this.env;
+    const T = this.mv?.target;
+    if (!T?.vel) { this.cancel(); return; }
+    env.autoVel = T.vel.slice();
+    this.mv.t += dt;
+    if (this.mv.t >= (CONFIG.velocityMatch?.time_s ?? 2)) {
+      env.autoVel = null;
+      env.v = T.vel.slice();       // 2 秒内必然完成：直接对齐，相对速度归零
+      this.mode = 'none';
+      this.mv = null;
+      this.onFinish?.('已与目标同速');
+    }
+  }
+
+  _updateIntercept(dt) {
+    const T = this.ic?.target;
+    if (!T || !T.pos) { this.cancel(); return; }
+    if (this.mode === 'intercept-ascent') { this._updateInterceptAscent(dt); return; }
+    if (this.mode === 'intercept-capture') { this._updateInterceptCapture(dt); return; }
+    if (this.mode === 'intercept-chase') { this._updateInterceptChase(dt); return; }
+    this._updateInterceptHold(dt);
+  }
+
+  /** 只沿船头正方向给速度：机头还没对准就先压住速度，绝不让船侧飞/倒飞 */
+  _noseVel(aim, speed, align0 = 0.5) {
+    const fw = this.controller.forward;
+    const fwd = [fw.x, fw.y, fw.z];
+    const align = dot(fwd, aim);
+    const gate = clamp((align - align0) / 0.4, 0, 1);
+    return scale(fwd, speed * gate);
+  }
+
+  /** 第一段：先垂直离开地面，高空再移向轨道插入点（不贴地飞行）；机头即飞行方向 */
+  _updateInterceptAscent(dt) {
+    const env = this.env;
+    const ic = this.ic;
+    const cfg = CONFIG.intercept ?? {};
+    const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
+    const up = n3(sub(env.p, ic.center));
+    const r = mag(sub(env.p, ic.center));
+    const gap = ic.Rt - r;
+    const vUpMax = cfg.climbMaxSpeed_mps ?? 300e3;
+    // 双向径向修正：半径过冲后必须能降回来，否则会卡在轨道外永远到不了插入点
+    const vUp = clamp(gap / Math.max(cfg.climbTime_s ?? 4, 0.1), -vUpMax, vUpMax);
+    // 横向转移只在离地后逐步展开，低空保持纯垂直爬升
+    const toIns = sub(ic.insert, env.p);
+    const dIns = mag(toIns);
+    const lat = sub(toIns, scale(up, dot(toIns, up)));
+    const f = clamp((env.altitude - (cfg.lateralFromAlt_m ?? 100e3)) / 400e3, 0, 1);
+    const vLat = scale(n3(lat), Math.min(
+      cfg.lateralMax_mps ?? 400e3,
+      mag(lat) * f / Math.max(cfg.lateralTime_s ?? 1.2, 1e-3),
+    ));
+    let v = add(scale(up, vUp), vLat);
+    if (mag(v) < 1) v = scale(n3(dIns > 1 ? toIns : up), 1);
+    const aim = n3(v);
+    this.controller.aimAt(aim, turn * dt);
+    env.autoVel = this._noseVel(aim, mag(v));
+
+    if (dIns < (cfg.insertSwitch_m ?? 200e3)) {
+      // 已接近轨道：转入纯追踪捕获段，最后一段沿切向贴进圆轨道
+      this.mode = 'intercept-capture';
+      this.onStatus?.('接近轨道 · 入轨');
+      this._updateInterceptCapture(dt);
+    }
+  }
+
+  /** 入轨段：瞄准圆轨道上前方一段弧的"胡萝卜"做纯追踪，越近越沿切向，机头始终是飞行方向 */
+  _updateInterceptCapture(dt) {
+    const env = this.env;
+    const ic = this.ic;
+    const cfg = CONFIG.intercept ?? {};
+    const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
+    const R = ic.Rt;
+    const rel = sub(env.p, ic.center);
+    const phi = Math.atan2(dot(rel, ic.e2), dot(rel, ic.e1));
+    const cphi = phi + (cfg.carrotLead_rad ?? 0.03);
+    const carrot = add(ic.center, add(
+      scale(ic.e1, R * Math.cos(cphi)),
+      scale(ic.e2, R * Math.sin(cphi)),
+    ));
+    const e = sub(carrot, env.p);
+    const err = mag(e);
+    const tang = add(scale(ic.e1, -Math.sin(phi)), scale(ic.e2, Math.cos(phi)));
+    const aim = n3(err > 1 ? e : tang);
+    this.controller.aimAt(aim, turn * dt);
+    const spd = Math.min(
+      cfg.captureSpeedMax_mps ?? 80e3,
+      err / Math.max(cfg.captureTime_s ?? 0.5, 1e-3),
+    );
+    env.autoVel = this._noseVel(aim, spd);
+
+    // 与目标圆轨道的距离（含轨道面外偏差）
+    const proj = add(ic.center, add(
+      scale(ic.e1, R * Math.cos(phi)),
+      scale(ic.e2, R * Math.sin(phi)),
+    ));
+    if (mag(sub(proj, env.p)) < (cfg.engageCircle_m ?? 12e3)) {
+      env.startOrbitHold({
+        center: ic.center, R, e1: ic.e1, e2: ic.e2,
+        angle: phi, omega: ic.omegaT,
+      });
+      this.mode = 'intercept-chase';
+      ic.catchT = 0;
+      this.onStatus?.('已进入轨道 · 沿轨道追赶');
+    }
+  }
+
+  /** 第二段：在目标圆轨道上平滑追赶（轨道保持推进，切向速度逐级加码） */
+  _updateInterceptChase(dt) {
+    const env = this.env;
+    const ic = this.ic;
+    const cfg = CONFIG.intercept ?? {};
+    const oh = env.orbitHold;
+    if (!oh) { this.cancel(); return; }
+    const relT = sub(ic.target.pos, ic.center);
+    const phiT = Math.atan2(dot(relT, ic.e2), dot(relT, ic.e1));
+    let dphi = phiT - oh.angle;
+    dphi = Math.atan2(Math.sin(dphi), Math.cos(dphi));   // 相位差（-π..π）
+
+    ic.catchT += dt;
+    const vmax = CONFIG.impulse?.Vmax_mps ?? 1.6e6;
+    const wMax = vmax / Math.max(ic.Rt, 1);
+    const ramp = Math.min(1, ic.catchT / Math.max(cfg.catchRamp_s ?? 1.5, 1e-3));
+    oh.omega = ic.omegaT + clamp(
+      dphi / Math.max(cfg.catchTime_s ?? 2.5, 0.1),
+      -wMax * ramp, wMax * ramp,
+    );
+
+    const dist = mag(sub(ic.target.pos, env.p));
+    if (dist < (cfg.finalApproach_m ?? 60e3)) {
+      env.stopOrbitHold();
+      this.mode = 'intercept-hold';
+      ic.holdT = 0;
+      // 当帧就接管速度，避免一帧空档让脉冲引擎全速冲出去
+      const los = n3(sub(ic.target.pos, env.p));
+      const hold = cfg.holdDist_m ?? 2200;
+      env.autoVel = add(ic.target.vel, scale(los, clamp(
+        (dist - hold) / Math.max(cfg.closeTime_s ?? 2.5, 0.1), 0, 12e3,
+      )));
+    }
+  }
+
+  /** 第三段：速度匹配（与目标同速保持） */
+  _updateInterceptHold(dt) {
+    const env = this.env;
+    const ic = this.ic;
+    const T = ic.target;
+    const cfg = CONFIG.intercept ?? {};
+    const hold = cfg.holdDist_m ?? 2200;
+    const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
+    const rel = sub(T.pos, env.p);
+    const dist = mag(rel) || 1;
+    const los = n3(rel);
+
+    const closing = clamp((dist - hold) / Math.max(cfg.closeTime_s ?? 2.5, 0.1), 0, 12e3);
+    const desired = add(T.vel, scale(los, closing));
+    const aim = n3(desired);
+    this.controller.aimAt(aim, turn * dt);
+    env.autoVel = this._noseVel(aim, mag(desired), 0.25);
+
+    const dv = mag(sub(T.vel, env.v));
+    const settled = dist < hold * 1.8 && dv < (cfg.holdDv_mps ?? 30);
+    ic.holdT = settled ? ic.holdT + dt : 0;
+    if (ic.holdT >= (cfg.holdTime_s ?? 1.2)) {
+      env.autoVel = null;
+      env.v = T.vel.slice();
+      env.setImpulse(false, 0);            // 停在停档，交还手动
+      this.mode = 'none';
+      this.ic = null;
+      this.onFinish?.('已与目标同速 · 交还手动控制');
+    }
+  }
+}

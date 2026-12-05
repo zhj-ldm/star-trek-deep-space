@@ -1,0 +1,182 @@
+// 飞船文件夹标准（玩家 / 友舰 / 敌舰统一格式）
+//
+// ships/
+//   index.json                  { schemaVersion, ships: ["id", ...] }
+//   <id>/
+//     ship.json                 本文件定义的配置
+//     <model>.glb               模型（可相对引用其它飞船文件夹）
+//     audio/*.mp3               可选的每艘船独立音效
+//
+// 坐标系约定（所有标记点都用这套局部坐标，单位：米）：
+//   +Z = 船头，+Y = 舰体上方，原点 = 模型包围盒中心。
+//   游戏与编辑器都会把模型按 length_m 缩放到这个坐标系后再对齐标记点。
+
+export const SHIP_SCHEMA_VERSION = 1;
+
+export const DEFAULT_AUDIO_URLS = {
+  phaser: 'app://bundle/assets/audio/PhaserFire.mp3',
+  torpedoLaunch: 'app://bundle/assets/audio/TorpedoLaunch.mp3',
+  torpedoHit: 'app://bundle/assets/audio/TorpedoHit.mp3',
+};
+
+export const DEFAULT_AUDIO_VOLUMES = {
+  phaser: 0.4,
+  torpedoLaunch: 2.4,
+  torpedoHit: 0.5,
+};
+
+const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+const vec3 = (v, d) => (Array.isArray(v) && v.length === 3
+  ? v.map((x, i) => num(x, d[i]))
+  : d.slice());
+
+/** 环半径：本地 X / Y 两个半径。旧配置的单个数按正圆处理，输出统一为 [rx, ry] */
+export function ringRadii(v) {
+  if (Array.isArray(v)) {
+    const rx = Math.max(1, num(v[0], 150));
+    return [rx, Math.max(1, num(v[1], rx))];
+  }
+  const r = Math.max(1, num(v, 150));
+  return [r, r];
+}
+
+/** 规范化一艘飞船的配置（补齐默认值，保证旧配置也能读） */
+export function normalizeShipDef(raw = {}) {
+  const def = raw ?? {};
+  const id = String(def.id ?? '').trim() || 'unnamed';
+  const classId = String(def.classId ?? id);
+  const phaser = def.phaser ?? {};
+  const torpedo = def.torpedo ?? {};
+  const shield = def.shield ?? {};
+  return {
+    schemaVersion: SHIP_SCHEMA_VERSION,
+    id,
+    classId,
+    name: String(def.name ?? id),
+    shortName: String(def.shortName ?? def.name ?? id),
+    aliases: Array.isArray(def.aliases) ? def.aliases.map(String) : [],
+    class: String(def.class ?? 'Unknown'),
+    faction: String(def.faction ?? 'federation'),
+    role: String(def.role ?? 'friendly'),        // player | friendly | enemy
+    playable: def.playable !== false,
+    model: String(def.model ?? ''),
+    length_m: num(def.length_m, 641),
+    orientation: {
+      nose: ['+Z', '-Z', '+X', '-X'].includes(def.orientation?.nose) ? def.orientation.nose : '+Z',
+      up: ['+Y', '-Y'].includes(def.orientation?.up) ? def.orientation.up : '+Y',
+    },
+    orbit: def.orbit ? {
+      alt_m: num(def.orbit.alt_m, 1200e3),
+      inc_deg: num(def.orbit.inc_deg, 28),
+      node_deg: num(def.orbit.node_deg, 20),
+      phase: num(def.orbit.phase, 0),
+    } : null,
+    warp: {
+      nacelles: (Array.isArray(def.warp?.nacelles) ? def.warp.nacelles : []).map((n) => ({
+        position: vec3(n?.position, [0, 0, 0]),
+        radius_m: num(n?.radius_m, 24),
+        color: String(n?.color ?? '#6fb6ff'),
+      })),
+    },
+    phaser: {
+      // 发射阵列：一个完整的环面网格，躺在自己的本地 XY 平面，法线是本地 Z 轴
+      ring: {
+        center: vec3(phaser.ring?.center, [0, 0, 0]),
+        rotation_deg: vec3(phaser.ring?.rotation_deg, [-90, 0, 0]),
+        radius_m: ringRadii(phaser.ring?.radius_m),
+        tube_m: Math.max(0.2, num(phaser.ring?.tube_m, 2.4)),
+        color: String(phaser.ring?.color ?? '#ffd66b'),
+      },
+      reload_s: Math.max(0.05, num(phaser.reload_s, 2.0)),
+    },
+    torpedo: {
+      launchers: (Array.isArray(torpedo.launchers) ? torpedo.launchers : []).map((l) => ({
+        position: vec3(l?.position, [0, 0, 100]),
+        direction: vec3(l?.direction, [0, 0, 1]),
+      })),
+      reload_s: Math.max(0.1, num(torpedo.reload_s, 8.0)),
+      magazine: Math.max(1, Math.round(num(torpedo.magazine, 5))),
+      burstInterval_s: Math.max(0.05, num(torpedo.burstInterval_s, 1.0)),
+      reserve: Math.max(0, Math.round(num(torpedo.reserve, 100))),
+      speed_mps: Math.max(10, num(torpedo.speed_mps, 24000)),
+    },
+    shield: {
+      center: vec3(shield.center, [0, 0, 0]),
+      radius: vec3(shield.radius, [255, 105, 348]).map((v) => Math.max(1, v)),
+      color: String(shield.color ?? '#4d8dff'),
+    },
+    audio: {
+      phaser: String(def.audio?.phaser ?? ''),
+      torpedoLaunch: String(def.audio?.torpedoLaunch ?? ''),
+      torpedoHit: String(def.audio?.torpedoHit ?? ''),
+    },
+    colliders: Array.isArray(def.colliders) ? def.colliders : [],
+  };
+}
+
+/**
+ * 同级舰：一个类文件夹 + 若干"实例"。
+ * classDef 是 ships/<classId>/ship.json（模型、标记点、默认武器配置）；
+ * instance 是 ships/index.json 里的一项（名字、阵营、轨道、可选单舰覆盖）。
+ */
+export function mergeShipInstance(classDef = {}, instance = {}) {
+  const classId = String(classDef.classId ?? classDef.id ?? instance.classId ?? '');
+  const o = instance.overrides ?? {};
+  const merged = {
+    ...classDef,
+    ...instance,
+    id: instance.id ?? classId,
+    classId,
+    name: instance.name ?? classDef.name,
+    shortName: instance.shortName ?? instance.name ?? classDef.shortName,
+    aliases: instance.aliases ?? classDef.aliases ?? [],
+    class: instance.class ?? classDef.class,
+    faction: instance.faction ?? classDef.faction,
+    role: instance.role ?? 'friendly',
+    playable: instance.playable ?? classDef.playable,
+    phaser: {
+      ...classDef.phaser,
+      ...(instance.phaser ?? {}),
+      ...(o.phaser ?? {}),
+    },
+    torpedo: {
+      ...classDef.torpedo,
+      ...(instance.torpedo ?? {}),
+      ...(o.torpedo ?? {}),
+    },
+    audio: {
+      ...classDef.audio,
+      ...(instance.audio ?? {}),
+      ...(o.audio ?? {}),
+    },
+  };
+  return normalizeShipDef(merged);
+}
+
+/** ships/<classId>/<file> 的 app:// 地址 */
+export function shipFileUrl(def, file) {
+  const dir = def.classId || def.id;
+  return `app://bundle/ships/${encodeURIComponent(dir)}/${String(file).replace(/^\/+/, '')}`;
+}
+
+/** 模型 URL：配置里的相对路径按飞船文件夹解析；绝对 app:// 原样返回 */
+export function resolveShipModelUrl(def) {
+  const m = def.model || 'model.glb';
+  if (/^(app|https?):\/\//.test(m)) return m;
+  return shipFileUrl(def, m);
+}
+
+/** 音效 URL：为空时用项目默认资源，并记录一次兜底警告 */
+const warnedAudio = new Set();
+export function resolveShipAudioUrl(def, key, onWarn) {
+  const raw = def.audio?.[key];
+  if (!raw) {
+    if (!warnedAudio.has(key)) {
+      warnedAudio.add(key);
+      onWarn?.(`AUDIO_FALLBACK ${key} -> 默认资源`);
+    }
+    return DEFAULT_AUDIO_URLS[key];
+  }
+  if (/^(app|https?):\/\//.test(raw)) return raw;
+  return shipFileUrl(def, raw);
+}

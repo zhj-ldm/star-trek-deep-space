@@ -1,8 +1,9 @@
 // Electron 主进程：本地 app:// 协议 + WebGPU 启用 + 冒烟截图模式
-import { app, BrowserWindow, protocol, net } from 'electron';
+import { app, BrowserWindow, protocol, net, ipcMain, dialog, shell } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -13,6 +14,15 @@ const WARPDEMO = process.argv.includes('--warpdemo');
 const SOLARSHOTS = process.argv.includes('--solarshots');
 const VIEW = process.argv.includes('--view');
 const FLY = process.argv.includes('--fly');
+const EDITOR_SHOT = process.argv.includes('--editor-shot');
+const EDITOR = process.argv.includes('--editor') || EDITOR_SHOT;
+const COMBATTEST = process.argv.includes('--combattest');
+const CAMTEST = process.argv.includes('--camtest');
+const STARTCLICK = process.argv.includes('--startclick');
+const START_SHOT = process.argv.includes('--start-shot');
+const SMAPSHOT = process.argv.includes('--smapshot');
+const EDITOR_TEST = process.argv.includes('--editor-test');
+const EDITOR_MODE = EDITOR || EDITOR_TEST;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -31,6 +41,284 @@ function serveAppProtocol() {
     return net.fetch(pathToFileURL(filePath).toString());
   });
 }
+
+// ---------------- 飞船文件夹（同级舰共享一个类文件夹）
+// ships/<classId>/ship.json + 模型 + 音效；ships/index.json 存同级舰实例。
+const SHIPS_DIR = path.join(ROOT, 'ships');
+const MANIFEST = path.join(SHIPS_DIR, 'index.json');
+const SAFE_ID = /^[a-z0-9][a-z0-9-_]{0,63}$/i;
+
+function ensureShipsDir() {
+  fs.mkdirSync(SHIPS_DIR, { recursive: true });
+}
+
+/** 读取实例列表；兼容旧格式（字符串 id） */
+function readManifest() {
+  try {
+    const j = JSON.parse(fs.readFileSync(MANIFEST, 'utf8'));
+    const list = Array.isArray(j.ships) ? j.ships : [];
+    return list.map((s) => (typeof s === 'string'
+      ? { id: s, classId: s }
+      : s)).filter((s) => s && SAFE_ID.test(String(s.id)) && SAFE_ID.test(String(s.classId ?? s.id)));
+  } catch {
+    try {
+      return fs.readdirSync(SHIPS_DIR, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && SAFE_ID.test(d.name))
+        .map((d) => d.name)
+        .filter((id) => fs.existsSync(path.join(SHIPS_DIR, id, 'ship.json')))
+        .map((id) => ({ id, classId: id }));
+    } catch { return []; }
+  }
+}
+
+function writeManifest(instances) {
+  const seen = new Set();
+  const out = [];
+  for (const s of instances) {
+    const id = String(s?.id ?? '');
+    if (!SAFE_ID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const classId = String(s.classId ?? id);
+    if (!SAFE_ID.test(classId)) continue;
+    out.push({ ...s, id, classId });
+  }
+  fs.writeFileSync(MANIFEST, JSON.stringify({ schemaVersion: 1, ships: out }, null, 2));
+}
+
+function scanClassIds() {
+  try {
+    return fs.readdirSync(SHIPS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && SAFE_ID.test(d.name))
+      .map((d) => d.name)
+      .filter((id) => fs.existsSync(path.join(SHIPS_DIR, id, 'ship.json')));
+  } catch { return []; }
+}
+
+function readClassRaw(classId) {
+  const file = path.join(SHIPS_DIR, String(classId), 'ship.json');
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+function listShips() {
+  const cache = new Map();
+  const out = [];
+  const instances = readManifest();
+  for (const inst of instances) {
+    try {
+      const classId = String(inst.classId ?? inst.id);
+      if (!cache.has(classId)) cache.set(classId, readClassRaw(classId));
+      out.push(mergeShipInstance(cache.get(classId), inst));
+    } catch (e) {
+      console.warn('SHIP_READ_FAIL ' + inst.id + ' :: ' + (e?.message || e));
+    }
+  }
+  // 新建的类文件夹即使还没有实例，也自动识别为一艘可驾驶飞船
+  const used = new Set(out.map((s) => s.classId));
+  for (const classId of scanClassIds()) {
+    if (used.has(classId)) continue;
+    try {
+      if (!cache.has(classId)) cache.set(classId, readClassRaw(classId));
+      const cls = cache.get(classId);
+      out.push(mergeShipInstance(cls, {
+        id: classId, classId, name: cls.name ?? classId,
+        shortName: cls.shortName ?? cls.name ?? classId,
+        role: cls.role ?? 'friendly', playable: cls.playable !== false,
+      }));
+    } catch (e) {
+      console.warn('SHIP_CLASS_FAIL ' + classId + ' :: ' + (e?.message || e));
+    }
+  }
+  return out;
+}
+
+function safeName(name, fallback) {
+  const base = path.basename(String(name || '')).replace(/[^\w.\-]+/g, '_');
+  return base || fallback;
+}
+
+ipcMain.handle('ships:list', () => {
+  try { return { ok: true, ships: listShips(), dir: SHIPS_DIR }; }
+  catch (e) { return { ok: false, error: String(e?.message || e) }; }
+});
+
+/** 编辑器读取：一个类文件夹的原始配置 + 该类的所有实例 */
+ipcMain.handle('ships:read-class', (_e, classId) => {
+  try {
+    const raw = readClassRaw(String(classId));
+    const instances = readManifest().filter((s) => String(s.classId ?? s.id) === String(classId));
+    return { ok: true, classDef: raw, instances };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+ipcMain.handle('ships:list-classes', () => {
+  try {
+    const classes = scanClassIds().map((id) => {
+      try {
+        const raw = readClassRaw(id);
+        return { classId: id, name: raw.name ?? id, class: raw.class ?? '', model: raw.model ?? '' };
+      } catch { return null; }
+    }).filter(Boolean);
+    return { ok: true, classes };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 保存一个类文件夹（模型/标记点/默认武器配置） */
+ipcMain.handle('ships:save-class', (_e, payload = {}) => {
+  try {
+    ensureShipsDir();
+    const classId = String(payload.classId ?? payload.classDef?.classId ?? payload.classDef?.id ?? '');
+    if (!SAFE_ID.test(classId)) throw new Error('飞船类 id 只能包含字母/数字/-/_，且不能以符号开头');
+    const dir = path.join(SHIPS_DIR, classId);
+    fs.mkdirSync(dir, { recursive: true });
+
+    let classDef = { ...(payload.classDef ?? {}), classId };
+    // 编辑已有类时，保留原来的模型路径
+    const existingFile = path.join(dir, 'ship.json');
+    if (!payload.modelSourcePath && !classDef.model && fs.existsSync(existingFile)) {
+      try { classDef.model = JSON.parse(fs.readFileSync(existingFile, 'utf8')).model; } catch { /* ignore */ }
+    }
+
+    if (payload.modelSourcePath && fs.existsSync(payload.modelSourcePath)) {
+      const name = safeName(payload.modelSourcePath, 'model.glb');
+      fs.copyFileSync(payload.modelSourcePath, path.join(dir, name));
+      classDef.model = name;
+    }
+    if (!classDef.model) throw new Error('缺少模型文件');
+
+    const audioSources = payload.audioSources || {};
+    if (Object.keys(audioSources).length) {
+      fs.mkdirSync(path.join(dir, 'audio'), { recursive: true });
+      classDef.audio = classDef.audio || {};
+      for (const [key, src] of Object.entries(audioSources)) {
+        if (!src || !fs.existsSync(src)) continue;
+        const name = safeName(src, `${key}.mp3`);
+        fs.copyFileSync(src, path.join(dir, 'audio', name));
+        classDef.audio[key] = `audio/${name}`;
+      }
+    }
+
+    const normalized = normalizeShipDef({ ...classDef, id: classId, classId });
+    fs.writeFileSync(existingFile, JSON.stringify({ ...normalized, classId }, null, 2));
+    return { ok: true, classDef: normalized, dir };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 保存一艘同级舰实例（名字/阵营/轨道/单舰武器覆盖） */
+ipcMain.handle('ships:save-instance', (_e, instance = {}) => {
+  try {
+    ensureShipsDir();
+    const id = String(instance.id ?? '');
+    const classId = String(instance.classId ?? '');
+    if (!SAFE_ID.test(id)) throw new Error('舰名 id 只能包含字母/数字/-/_');
+    if (!SAFE_ID.test(classId)) throw new Error('非法 classId');
+    if (!fs.existsSync(path.join(SHIPS_DIR, classId, 'ship.json'))) throw new Error('飞船类不存在：' + classId);
+    const list = readManifest();
+    const i = list.findIndex((s) => s.id === id);
+    if (i >= 0) {
+      const merged = { ...list[i], ...instance };
+      if ('overrides' in instance && !instance.overrides) delete merged.overrides;
+      list[i] = merged;
+    } else list.push(instance);
+    writeManifest(list);
+    return { ok: true, instance: list.find((s) => s.id === id) };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+ipcMain.handle('ships:delete-instance', (_e, id) => {
+  try {
+    if (!SAFE_ID.test(String(id))) throw new Error('非法 id');
+    writeManifest(readManifest().filter((s) => s.id !== String(id)));
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+ipcMain.handle('ships:delete-class', async (e, classId) => {
+  try {
+    if (!SAFE_ID.test(String(classId))) throw new Error('非法 classId');
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const r = await dialog.showMessageBox(win, {
+      type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
+      message: `删除飞船类 "${classId}"？`,
+      detail: '会删除 ships/<classId>/ 整个文件夹（模型与音效），并移除该类所有实例，不可恢复。',
+    });
+    if (r.response !== 0) return { ok: false, canceled: true };
+    fs.rmSync(path.join(SHIPS_DIR, String(classId)), { recursive: true, force: true });
+    writeManifest(readManifest().filter((s) => String(s.classId ?? s.id) !== String(classId)));
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('dialog:pick-file', async (e, options = {}) => {
+  try {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const filters = Array.isArray(options.filters) && options.filters.length
+      ? options.filters
+      : [{ name: '所有文件', extensions: ['*'] }];
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters });
+    return { ok: true, path: r.canceled ? null : r.filePaths[0] };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+ipcMain.handle('ships:open-folder', () => { ensureShipsDir(); shell.openPath(SHIPS_DIR); return { ok: true }; });
+
+let editorWin = null;
+async function createEditorWindow() {
+  if (editorWin && !editorWin.isDestroyed()) { raiseWindow(editorWin); return editorWin; }
+  editorWin = new BrowserWindow({
+    width: 1280, height: 820, backgroundColor: '#05070d',
+    acceptFirstMouse: true,
+    title: 'Ship Editor',
+    webPreferences: {
+      contextIsolation: true, nodeIntegration: false,
+      preload: path.join(ROOT, 'src/main/preload.cjs'),
+    },
+  });
+  editorWin.webContents.on('console-message', (_e, level, message) => {
+    console.log(`[editor] ${message}`);
+  });
+  await editorWin.loadURL('app://bundle/src/renderer/editor/index.html');
+  editorWin.on('closed', () => { editorWin = null; });
+  return editorWin;
+}
+
+ipcMain.handle('editor:open', async () => {
+  await createEditorWindow();
+  return { ok: true };
+});
+
+ipcMain.handle('window:close', (e) => {
+  BrowserWindow.fromWebContents(e.sender)?.close();
+  return { ok: true };
+});
+
+// 把窗口拉到最前：恢复/显示 + 同应用内提到最上层（不主动"抢别的应用"的激活权，避免反被系统打回后面）
+function raiseWindow(win) {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.moveTop();
+  win.focus();
+}
+
+ipcMain.handle('window:focus', (e) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  raiseWindow(win);
+  return { ok: true };
+});
 
 function outDir() {
   const dir = path.join(ROOT, 'tests/output');
@@ -464,22 +752,473 @@ async function runFly(win) {
   app.exit(0);
 }
 
+// 武器巡检：把玩家送到 AI 舰附近，锁定后逐帧记录相位环汇聚 / 光束 / 鱼雷
+async function runCombatTest(win, logs) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const shot = async (name) => {
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir(), `${name}.png`), img.toPNG());
+    console.log('SHOT ' + name);
+  };
+  const state = () => js(`(() => {
+    const c = window.__combat;
+    const b = c.beam;
+    const r3 = (v) => v.toArray().map((x) => +x.toFixed(1));
+    return {
+      phase: c.phase, lock: c.lock?.name ?? null, loaded: c.torp.loaded,
+      reserve: c.torp.reserve, beamDur: +c.beamDuration.toFixed(3),
+      ringRadii: c.ringRadii.map((x) => +x.toFixed(2)), halfSpread: +c.halfSpread.toFixed(4),
+      fireAngle: +c.fireAngle.toFixed(4),
+      ballsVisible: c.balls.visible,
+      balls: c.balls.visible ? [r3(c.balls.a.position), r3(c.balls.b.position)] : null,
+      beam: {
+        visible: b.visible, active: +b.active.toFixed(3),
+        from: b.from ? r3(b.from) : null, to: b.to ? r3(b.to) : null,
+        inFx: b.parent === c.fx.scene,
+      },
+    };
+  })()`);
+  const wrapPi = (a) => {
+    const two = Math.PI * 2;
+    let x = (a + Math.PI) % two;
+    if (x < 0) x += two;
+    return x - Math.PI;
+  };
+  try {
+    await sleep(1500);
+    const info = await js(`(() => {
+      const f = window.__flight;
+      const V = f.controller.forward.constructor;
+      const s = f.aiShips[0];
+      // 冻结目标轨道，便于稳定观察光束（真实游戏里目标会移动）
+      s.phase = s.phase + s.omega * f.env.time;
+      s.omega = 0;
+      const p = [s.pos[0], s.pos[1], s.pos[2] + 15000];
+      f.env.p = p;
+      f.env.v = [0, 0, 0];
+      f.env.setWarp(false);
+      const dir = new V(s.pos[0] - p[0], s.pos[1] - p[1], s.pos[2] - p[2]).normalize();
+      f.controller.setAttitude(dir, new V(...f.env.up), 0);
+      f.combat.lock = s;
+      // 从斜上方看环面，便于看清两颗球沿环滑动
+      f.rig.reset();
+      f.rig.yaw = 0.55;
+      f.rig.pitch = 0.62;
+      f.rig.distance = 1150;
+      return { target: s.name, dist: 15000 };
+    })()`);
+    console.log('COMBAT_SETUP ' + JSON.stringify(info));
+    const hull = await js(`(() => {
+      const s = window.__combat.hullSurface;
+      if (!s) return null;
+      let covered = 0, topMin = Infinity, topMax = -Infinity, lowMin = Infinity, lowMax = -Infinity;
+      for (let i = 0; i < s.has.length; i++) {
+        if (!s.has[i]) continue;
+        covered++;
+        topMin = Math.min(topMin, s.top[i]); topMax = Math.max(topMax, s.top[i]);
+        lowMin = Math.min(lowMin, s.bottom[i]); lowMax = Math.max(lowMax, s.bottom[i]);
+      }
+      return { cells: s.has.length, covered, nx: s.nx, nz: s.nz,
+        top: [+topMin.toFixed(1), +topMax.toFixed(1)],
+        bottom: [+lowMin.toFixed(1), +lowMax.toFixed(1)] };
+    })()`);
+    console.log('HULL_SURFACE ' + JSON.stringify(hull));
+    await sleep(600);
+
+    // ---- 逐帧探针：记录两颗球在环本地坐标里的角度/半径/离面量，以及光束根部角度 ----
+    await js(`(() => {
+      const c = window.__combat;
+      const probe = (window.__probe = []);
+      const tick = () => {
+        const inv = c.ring.matrixWorld.clone().invert();
+        const invShip = c.shipRoot.matrixWorld.clone().invert();
+        const a = c.balls.a.position.clone().applyMatrix4(inv);
+        const b = c.balls.b.position.clone().applyMatrix4(inv);
+        const rootS = c.beam.from.clone().applyMatrix4(invShip);
+        const target = c.lock ? c.lock.group.position : null;
+        probe.push({
+          phase: c.phase, t: +c.phaseT.toFixed(4),
+          balls: c.balls.visible,
+          angA: Math.atan2(a.y, a.x), angB: Math.atan2(b.y, b.x),
+          radA: Math.hypot(a.x, a.y), radB: Math.hypot(b.x, b.y),
+          zA: a.z, zB: b.z,
+          side: c.chargeSide,
+          theta: c._targetAngle(),
+          rootLocal: [rootS.x, rootS.y, rootS.z],
+          toErr: target ? +c.beam.to.distanceTo(target).toFixed(4) : null,
+          aimErr: target
+            ? +c.beam.to.clone().sub(c.beam.from).normalize()
+              .angleTo(target.clone().sub(c.beam.from).normalize()).toFixed(6)
+            : null,
+          beam: c.beam.visible, active: +c.beam.active.toFixed(3),
+        });
+        if (probe.length < 4000) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    })()`);
+
+    // ---- 第一次开火：真实 1.5 秒汇聚，逐帧核对几何 ----
+    await js('window.__combat.firePhaser()');
+    await sleep(5900);
+    const probe = await js('window.__probe');
+    // 探针在环本地坐标里看角度/平面半径；高度方向由舰体表面高度场给出，不再是平面
+    const c = await js('({ half: window.__combat.halfSpread, dur: window.__combat.chargeDuration, side: window.__combat.activeSide })');
+    const charge = probe.filter((f) => f.phase === 'charging');
+    const firstFire = probe.findIndex((f) => f.phase === 'firing');
+    let maxLin = 0, maxSym = 0, maxRad = 0, sideErr = 0;
+    for (const f of charge) {
+      const p = Math.min(1, f.t / c.dur);
+      const dA = Math.abs(wrapPi(f.angA - f.theta));
+      const dB = Math.abs(wrapPi(f.angB - f.theta));
+      maxLin = Math.max(maxLin, Math.abs(dA - c.half * (1 - p)), Math.abs(dB - c.half * (1 - p)));
+      maxSym = Math.max(maxSym, Math.abs(dA - dB));
+      maxRad = Math.max(maxRad, Math.abs(f.radA - 1), Math.abs(f.radB - 1));
+      if (f.side !== c.side) sideErr += 1;
+    }
+    const before = probe[firstFire - 1];
+    const at = probe[firstFire];
+    const beamFrames = probe.filter((f) => f.phase === 'firing' && f.active > 0);
+    // 单轮射击内：发射点在舰体参考系里固定；方向每帧重新指向目标
+    let maxRootMove = 0, maxAim = 0;
+    const root0 = beamFrames[0]?.rootLocal;
+    for (const f of beamFrames) {
+      if (root0) {
+        maxRootMove = Math.max(maxRootMove, Math.hypot(
+          f.rootLocal[0] - root0[0], f.rootLocal[1] - root0[1], f.rootLocal[2] - root0[2],
+        ));
+      }
+      if (f.aimErr !== null) maxAim = Math.max(maxAim, f.aimErr);
+    }
+    console.log('PHASER_REPORT ' + JSON.stringify({
+      chargeFrames: charge.length,
+      lastChargeT: charge.length ? charge[charge.length - 1].t : null,
+      side: c.side,
+      sideErr,
+      maxLinearErr: +maxLin.toExponential(2),
+      maxSymmetryErr: +maxSym.toExponential(2),
+      maxRadiusErr: +maxRad.toExponential(2),
+      lastChargeBalls: before ? [before.balls, +Math.abs(wrapPi(before.angA - before.theta)).toFixed(4)] : null,
+      fireFrame: at ? { balls: at.balls, beam: at.beam, active: at.active } : null,
+      beamFrames: beamFrames.length,
+      maxRootMove: +maxRootMove.toExponential(2),
+      maxAimErr: +maxAim.toExponential(2),
+    }));
+
+    // ---- 第二次开火：把汇聚拉长到 6 秒，只为截图看两颗球沿环滑动 ----
+    await js('window.__probe.length = 0; window.__combat.chargeDuration = 6; window.__combat.firePhaser()');
+    await sleep(600);
+    await shot('combat_charge_0');
+    await sleep(1400);
+    await shot('combat_charge_1');
+    await sleep(2000);
+    await shot('combat_charge_2');
+    await sleep(1800);
+    await shot('combat_charge_3');
+    console.log('COMBAT_STATE ' + JSON.stringify(await state()));
+    await sleep(1000);
+    await shot('combat_beam');
+    console.log('COMBAT_STATE ' + JSON.stringify(await state()));
+    // 偏航 30°：发射点在舰体参考系里应保持不动，光束方向重新指向目标
+    await js(`(() => {
+      const f = window.__flight;
+      const V = f.controller.forward.constructor;
+      const s = f.aiShips[0];
+      const cur = new V(s.pos[0] - f.env.p[0], s.pos[1] - f.env.p[1], s.pos[2] - f.env.p[2]);
+      const up = new V(...f.env.up);
+      const right = new V().crossVectors(cur, up).normalize();
+      f.controller.setAttitude(cur.clone().addScaledVector(right, cur.length() * 0.58).normalize(), up, 0);
+      window.__probe.length = 0;
+    })()`);
+    await sleep(400);
+    await shot('combat_beam_slide');
+    const slide = await js(`(() => {
+      const f = window.__probe.filter((x) => x.phase === 'firing' && x.active > 0);
+      const r0 = f[0]?.rootLocal;
+      let rootMove = 0, aim = 0, toErr = 0;
+      for (const x of f) {
+        if (r0) rootMove = Math.max(rootMove, Math.hypot(
+          x.rootLocal[0] - r0[0], x.rootLocal[1] - r0[1], x.rootLocal[2] - r0[2]));
+        if (x.aimErr !== null) aim = Math.max(aim, x.aimErr);
+        if (x.toErr !== null) toErr = Math.max(toErr, x.toErr);
+      }
+      return {
+        frames: f.length,
+        rootFixed: rootMove < 1e-6,
+        maxAimErr: +aim.toExponential(2),
+        maxToErr: +toErr.toFixed(3),
+      };
+    })()`);
+    console.log('BEAM_ROOT_SLIDE ' + JSON.stringify(slide));
+    await js('window.__combat.chargeDuration = 1.5');
+    await sleep(4500);
+    await shot('combat_cooldown');
+
+    // ---- 鱼雷：贴近目标，便于看清弹体与命中 ----
+    await js(`(() => {
+      const f = window.__flight;
+      const V = f.controller.forward.constructor;
+      const s = f.aiShips[0];
+      const p = [s.pos[0], s.pos[1], s.pos[2] + 1600];
+      f.env.p = p;
+      f.env.v = [0, 0, 0];
+      const dir = new V(s.pos[0] - p[0], s.pos[1] - p[1], s.pos[2] - p[2]).normalize();
+      f.controller.setAttitude(dir, new V(...f.env.up), 0);
+      f.rig.reset();
+      f.rig.yaw = 0.45;
+      f.rig.pitch = 0.25;
+      f.rig.distance = 620;
+    })()`);
+    await sleep(700);
+    await js('window.__combat.onTorpedoDown(); setTimeout(() => window.__combat.onTorpedoUp(), 160)');
+    await sleep(120);
+    await shot('combat_torpedo_0');
+    await sleep(250);
+    await shot('combat_torpedo_1');
+    await sleep(420);
+    await shot('combat_torpedo_hit');
+    console.log('COMBAT_STATE ' + JSON.stringify(await state()));
+    fs.writeFileSync(path.join(outDir(), 'combat_log.txt'), logs.join('\n'));
+    console.log('COMBATTEST_OK');
+  } catch (err) {
+    console.error('COMBATTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 相机/锁定交互巡检：注入真实鼠标与键盘事件，核对"锁定是否吞掉拖拽""无输入时视角是否自己变"
+async function runCamTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const mouse = (type, x, y) => win.webContents.sendInputEvent({
+    type, x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1,
+  });
+  const drag = async (x, y, dx) => {
+    await mouse('mouseMove', x, y);
+    await mouse('mouseDown', x, y);
+    for (let i = 1; i <= 10; i++) { await mouse('mouseMove', x + (dx * i) / 10, y); await sleep(20); }
+    await mouse('mouseUp', x + dx, y);
+    await sleep(250);
+  };
+  const snap = () => js(`(() => {
+    const f = window.__flight;
+    return {
+      yaw: f.rig.yaw, pitch: f.rig.pitch, dist: f.rig.distance,
+      shipQ: f.controller.quaternion.toArray(), camQ: f.camera.quaternion.toArray(),
+      lock: f.combat.lock?.name ?? null, phase: f.combat.phase,
+    };
+  })()`);
+  const shipScreen = () => js(`(() => {
+    const f = window.__flight;
+    return f.combat._projectScenePoint(f.aiShips[0].group.position);
+  })()`);
+  const sampleFor = async (ms, step = 100) => {
+    const out = [];
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) { out.push(await snap()); await sleep(step); }
+    return out;
+  };
+  const angDeg = (a, b) => {
+    const d = Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+    return 2 * Math.acos(Math.min(1, d)) * 180 / Math.PI;
+  };
+  const maxCam = (arr) => Math.max(...arr.map((s) => angDeg(arr[0].camQ, s.camQ)));
+  const maxShip = (arr) => Math.max(...arr.map((s) => angDeg(arr[0].shipQ, s.shipQ)));
+  const rigMoved = (arr) => arr.some((s) => Math.abs(s.yaw - arr[0].yaw) > 1e-6 || Math.abs(s.pitch - arr[0].pitch) > 1e-6);
+  const report = {};
+  try {
+    await sleep(1500);
+    await js(`(() => {
+      const f = window.__flight;
+      const V = f.controller.forward.constructor;
+      const s = f.aiShips[0];
+      s.phase = s.phase + s.omega * f.env.time;
+      s.omega = 0;
+      const p = [s.pos[0], s.pos[1], s.pos[2] + 1600];
+      f.env.p = p;
+      f.env.v = [0, 0, 0];
+      f.env.setWarp(false);
+      const dir = new V(s.pos[0] - p[0], s.pos[1] - p[1], s.pos[2] - p[2]).normalize();
+      f.controller.setAttitude(dir, new V(...f.env.up), 0);
+      f.combat.lock = null;
+      f.rig.reset();
+      f.rig.distance = 800;
+    })()`);
+    await sleep(800);
+
+    // 1) 无任何输入 2.5 s：视角/舰体姿态是否自己变
+    const idle = await sampleFor(2500);
+    report.idle = { maxCamDeg: +maxCam(idle).toFixed(4), maxShipDeg: +maxShip(idle).toFixed(4), rigMoved: rigMoved(idle) };
+
+    // 2) 真实点击目标飞船 → 是否锁定
+    const sp = await js(`(() => {
+      const f = window.__flight;
+      return f.combat._projectScenePoint(f.aiShips[0].group.position);
+    })()`);
+    await mouse('mouseMove', sp.x, sp.y);
+    await mouse('mouseDown', sp.x, sp.y);
+    await sleep(60);
+    await mouse('mouseUp', sp.x, sp.y);
+    await sleep(250);
+    report.clickLock = { at: [Math.round(sp.x), Math.round(sp.y)], lock: (await snap()).lock };
+
+    // 3) 空白处拖动 150 px：应该转动相机
+    const ex = Math.min(1300, Math.max(700, sp.x + 260));
+    const ey = Math.min(700, Math.max(150, sp.y + 200));
+    let a = await snap();
+    await drag(ex, ey, 150);
+    let b = await snap();
+    report.dragEmpty = {
+      from: [Math.round(ex), Math.round(ey)],
+      dYawDeg: +((b.yaw - a.yaw) * 180 / Math.PI).toFixed(2),
+      dPitchDeg: +((b.pitch - a.pitch) * 180 / Math.PI).toFixed(2),
+    };
+
+    // 4) 按在目标飞船上拖动 150 px：拖动必须生效，且不能被当成点击锁定
+    await js('window.__flight.rig.reset()');
+    await sleep(400);
+    const sp2 = await shipScreen();
+    a = await snap();
+    await drag(sp2.x, sp2.y, 150);
+    b = await snap();
+    report.dragOnShip = {
+      at: [Math.round(sp2.x), Math.round(sp2.y)],
+      dYawDeg: +((b.yaw - a.yaw) * 180 / Math.PI).toFixed(2),
+      dPitchDeg: +((b.pitch - a.pitch) * 180 / Math.PI).toFixed(2),
+      lock: b.lock,
+    };
+
+    // 5) 锁定后按空格开火，全程不碰鼠标：镜头是否自己横移
+    a = await snap();
+    await win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Space' });
+    await sleep(60);
+    await win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Space' });
+    await sleep(200);
+    if ((await snap()).phase === 'idle') await js('window.__combat.firePhaser()');
+    const fire = await sampleFor(4200);
+    report.fire = {
+      phases: [...new Set(fire.map((s) => s.phase))],
+      maxCamDeg: +maxCam(fire).toFixed(3),
+      maxShipDeg: +maxShip(fire).toFixed(3),
+      rigMoved: rigMoved(fire),
+    };
+    console.log('CAMTEST ' + JSON.stringify(report));
+  } catch (err) {
+    console.error('CAMTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 开始界面巡检：用真实鼠标点击"进入舰桥"，核对是否能进入、窗口是否丢焦点
+async function runStartClick(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(4000);
+    const btn = await js(`(() => {
+      const b = document.getElementById('ss-start');
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, disabled: b.disabled };
+    })()`);
+    console.log('STARTCLICK_BTN ' + JSON.stringify(btn) + ' winFocused=' + win.isFocused());
+    if (!btn) { console.log('STARTCLICK_FAIL no button'); app.exit(1); return; }
+    const x = Math.round(btn.x), y = Math.round(btn.y);
+    await win.webContents.sendInputEvent({ type: 'mouseMove', x, y });
+    await win.webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    await sleep(60);
+    await win.webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    await sleep(1200);
+    const after = await js(`(() => ({
+      startHidden: document.getElementById('start-screen')?.style.display === 'none',
+      banner: document.getElementById('banner')?.textContent ?? null,
+      hasFocus: document.hasFocus(),
+    }))()`);
+    console.log('STARTCLICK_AFTER ' + JSON.stringify(after) + ' winFocused=' + win.isFocused());
+    let entered = false;
+    for (let i = 0; i < 60 && !entered; i++) {
+      await sleep(1000);
+      entered = await js('!!window.__flight');
+    }
+    console.log('STARTCLICK_ENTERED ' + entered + ' winFocused=' + win.isFocused()
+      + ' banner=' + JSON.stringify(await js(`document.getElementById('banner')?.textContent ?? null`)));
+  } catch (err) {
+    console.error('STARTCLICK_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+async function runStarMapShot(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const shot = async (name) => {
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir(), `${name}.png`), img.toPNG());
+    console.log('SHOT ' + name);
+  };
+  try {
+    await sleep(3000);
+    // ?starmap=1 启动时已打开；只在关闭时才点按钮，避免把它关掉
+    const hidden = await js(`document.getElementById('starmap').classList.contains('hidden')`);
+    if (hidden) await js(`document.getElementById('starmap-btn').click()`);
+    await sleep(500);
+    await shot('smap_system');
+    // 系统视图：设目标后拖动，连线必须锚在玩家三角上（不是屏幕中心）
+    await js(`window.__starmap.selectTarget('mars')`);
+    await sleep(400);
+    const sys = await js(`(() => {
+      const r = document.getElementById('starmap-canvas').getBoundingClientRect();
+      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    })()`);
+    await win.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(sys.x), y: Math.round(sys.y), button: 'left', clickCount: 1 });
+    await win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(sys.x) - 120, y: Math.round(sys.y) + 40, button: 'left' });
+    await sleep(120);
+    await win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(sys.x) - 120, y: Math.round(sys.y) + 40, button: 'left', clickCount: 1 });
+    await sleep(500);
+    await shot('smap_drag_sys');
+    await js(`window.__starmap.focusPlanet('earth')`);
+    await sleep(700);
+    await shot('smap_focus');
+    await js(`window.__starmap.focusShip(0)`);
+    await sleep(500);
+    await shot('smap_ship');
+    // 拖动星图：连线锚点必须跟着玩家三角走，不能固定在屏幕中心
+    const box = await js(`(() => {
+      const r = document.getElementById('starmap-canvas').getBoundingClientRect();
+      return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    })()`);
+    await win.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(box.x), y: Math.round(box.y), button: 'left', clickCount: 1 });
+    await win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(box.x) - 120, y: Math.round(box.y) + 40, button: 'left' });
+    await sleep(120);
+    await win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(box.x) - 120, y: Math.round(box.y) + 40, button: 'left', clickCount: 1 });
+    await sleep(500);
+    await shot('smap_drag');
+    console.log('SMAPSHOT_OK');
+  } catch (err) {
+    console.error('SMAPSHOT_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
 async function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
     backgroundColor: '#05070d',
+    acceptFirstMouse: true,   // 窗口不在前台时，第一次点击也要真的按到按钮
     show: !SMOKE ? true : true,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
+      preload: path.join(ROOT, 'src/main/preload.cjs'),
     },
   });
 
   const logs = [];
+  // 排查"窗口被压到后面"：记录焦点/可见性变化
+  win.on('focus', () => console.log('WIN_FOCUS ' + Date.now()));
+  win.on('blur', () => console.log('WIN_BLUR ' + Date.now()));
+  win.on('hide', () => console.log('WIN_HIDE'));
+  win.on('minimize', () => console.log('WIN_MINIMIZE'));
   // 自检期间屏蔽物理鼠标（真实拖动/滚轮会污染相机指标）；webContents.sendInputEvent 注入的事件仍生效。
-  if (SELFTEST || SHOTS || FLY) win.setIgnoreMouseEvents(true);
+  if (SELFTEST || SHOTS || FLY || CAMTEST || SMAPSHOT) win.setIgnoreMouseEvents(true);
   win.webContents.on('console-message', (_e, level, message) => {
     logs.push(message);
     console.log(`[renderer] ${message}`);
@@ -490,6 +1229,10 @@ async function createWindow() {
       else if (SOLARSHOTS) runSolarShots(win);
       else if (VIEW) runPlanetView(win);
       else if (FLY) runFly(win);
+      else if (COMBATTEST) runCombatTest(win, logs);
+      else if (CAMTEST) runCamTest(win);
+      else if (STARTCLICK) runStartClick(win);
+      else if (SMAPSHOT) runStarMapShot(win);
       else if (SMOKE) captureAndExit(win, logs, message.slice('SHIP_READY '.length));
     }
   });
@@ -502,9 +1245,11 @@ async function createWindow() {
   // --planet=moon 选择星球（默认地球）
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT) q.push('noinput=1');
+  if (COMBATTEST) q.push('combattest=1');
+  if (CAMTEST) q.push('ship=enterprise-d');   // 跳过开始界面，但保留真实鼠标输入
   if (process.argv.includes('--nocloud')) q.push('nocloud=1');
-  if (process.argv.includes('--starmap')) q.push('starmap=1');
+  if (process.argv.includes('--starmap') || SMAPSHOT) q.push('starmap=1');
   if (planetArg) q.push('planet=' + encodeURIComponent(planetArg));
   await win.loadURL('app://bundle/src/renderer/index.html' + (q.length ? '?' + q.join('&') : ''));
   if (SMOKE) {
@@ -521,9 +1266,141 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   serveAppProtocol();
+  if (EDITOR_MODE) {
+    const win = await createEditorWindow();
+    // 自动截图/自检期间屏蔽物理鼠标，避免真实点击污染页面状态；sendInputEvent 注入仍生效
+    if (EDITOR_TEST || EDITOR_SHOT) win.setIgnoreMouseEvents(true);
+    if (EDITOR_TEST) {
+      await sleep(3500);
+      const ready = `(() => document.getElementById('ed-status')?.textContent.includes('标记点单位米'))()`;
+      for (let i = 0; i < 60; i++) {
+        if (await win.webContents.executeJavaScript(ready)) break;
+        await sleep(500);
+      }
+      await sleep(800);
+      // 页面/交互自检：单页单功能、标记点放置、选中面板只在对应页出现
+      const ui = await win.webContents.executeJavaScript(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const canvas = document.querySelector('#ed-view');
+        const rect = canvas.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const click = () => canvas.dispatchEvent(new PointerEvent('pointerdown', { button: 0, clientX: cx, clientY: cy, bubbles: true }));
+        const nav = (p) => document.querySelector('#ed-nav button[data-page="' + p + '"]').click();
+        const pagesOn = () => document.querySelectorAll('#ed-right .page.on').length;
+        const selVisible = () => !document.getElementById('sel-section').classList.contains('hidden');
+        const propTitle = () => document.getElementById('prop-title').textContent;
+        const cnt = (id) => Number(document.getElementById(id).textContent);
+        const out = {};
+        const w0 = cnt('warp-count');
+        const t0 = cnt('torp-count');
+
+        nav('ship'); await sleep(120);
+        click(); await sleep(120);
+        out.ship = { pagesOn: pagesOn(), sel: selVisible(), warp: cnt('warp-count') - w0, torp: cnt('torp-count') - t0 };
+
+        nav('warp'); await sleep(120);
+        click(); await sleep(150);
+        out.warp = { pagesOn: pagesOn(), sel: selVisible(), title: propTitle(), added: cnt('warp-count') - w0 };
+
+        nav('torpedo'); await sleep(120);
+        click(); await sleep(150);
+        out.torpedo = { pagesOn: pagesOn(), sel: selVisible(), title: propTitle(), added: cnt('torp-count') - t0 };
+
+        nav('ring'); await sleep(120);
+        click(); await sleep(150);
+        out.ring = { pagesOn: pagesOn(), sel: selVisible(), title: propTitle(), warp: cnt('warp-count') - w0, torp: cnt('torp-count') - t0 };
+
+        nav('shield'); await sleep(120);
+        out.shield = { pagesOn: pagesOn(), sel: selVisible(), title: propTitle() };
+
+        nav('phaser'); await sleep(120);
+        out.phaser = { pagesOn: pagesOn(), sel: selVisible() };
+
+        nav('torpedoParams'); await sleep(120);
+        out.torpedoParams = { pagesOn: pagesOn(), sel: selVisible() };
+
+        nav('audio'); await sleep(120);
+        out.audio = { pagesOn: pagesOn(), sel: selVisible(), rows: document.querySelectorAll('#audio-fields .audio-row').length };
+
+        nav('ship'); await sleep(120);
+        out.backToShip = { pagesOn: pagesOn(), sel: selVisible() };
+        return out;
+      })()`);
+      console.log('EDITOR_UI ' + JSON.stringify(ui));
+      const out = await win.webContents.executeJavaScript(`(async () => {
+        const api = window.shipAPI;
+        const before = await api.listShips();
+        const y = before.ships.find((s) => s.id === 'yamato');
+        const e0 = before.ships.find((s) => s.id === 'enterprise-d');
+        const origOv = y.overrides ? JSON.parse(JSON.stringify(y.overrides)) : null;
+        const inst = {
+          id: y.id, classId: y.classId, name: y.name, shortName: y.shortName,
+          aliases: y.aliases, role: y.role, playable: y.playable, orbit: y.orbit,
+          overrides: { phaser: { reload_s: 4.25 }, torpedo: { magazine: 3 } },
+        };
+        const save = await api.saveInstance(inst);
+        const after = await api.listShips();
+        const e = after.ships.find((s) => s.id === 'enterprise-d');
+        const y2 = after.ships.find((s) => s.id === 'yamato');
+        const revert = { ...inst };
+        revert.overrides = origOv;
+        await api.saveInstance(revert);
+        const cls = await api.readClass('galaxy');
+        const clsSave = await api.saveClass({ classId: 'galaxy', classDef: cls.classDef });
+        return {
+          saveOk: save.ok,
+          enterpriseBefore: e0.phaser.reload_s,
+          enterpriseAfter: e.phaser.reload_s,
+          yamatoReload: y2.phaser.reload_s,
+          yamatoMag: y2.torpedo.magazine,
+          enterpriseMag: e.torpedo.magazine,
+          classSaveOk: clsSave.ok,
+          classRingRadius: clsSave.classDef?.phaser?.ring?.radius_m,
+          classNacelles: clsSave.classDef?.warp?.nacelles?.length,
+          classModel: clsSave.classDef?.model,
+        };
+      })()`);
+      console.log('EDITOR_TEST ' + JSON.stringify(out));
+      app.exit(0);
+      return;
+    }
+    if (EDITOR_SHOT) {
+      await sleep(16000);
+      const out = path.join(ROOT, 'tests/output');
+      fs.mkdirSync(out, { recursive: true });
+      const grab = async (name) => {
+        const img = await win.webContents.capturePage();
+        fs.writeFileSync(path.join(out, `${name}.png`), img.toPNG());
+      };
+      await grab('editor');
+      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio']) {
+        await win.webContents.executeJavaScript(
+          `document.querySelector('#ed-nav button[data-page="${page}"]').click()`,
+        );
+        await sleep(700);
+        await grab(`editor_${page}`);
+      }
+      console.log('EDITOR_SHOT_OK');
+      app.exit(0);
+    }
+    return;
+  }
   await createWindow();
+  if (STARTCLICK) runStartClick(BrowserWindow.getAllWindows()[0]);
+  if (START_SHOT) {
+    await sleep(5000);
+    const win = BrowserWindow.getAllWindows()[0];
+    const img = await win.webContents.capturePage();
+    fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+    fs.writeFileSync(path.join(ROOT, 'tests/output/start_screen.png'), img.toPNG());
+    console.log('START_SHOT_OK');
+    app.exit(0);
+  }
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    const wins = BrowserWindow.getAllWindows();
+    if (!wins.length) { createWindow(); return; }
+    raiseWindow(wins.find((w) => w.isVisible()) ?? wins[0]);
   });
 });
 

@@ -1,4 +1,4 @@
-// 曲速表现层（纯视觉，不改玩法）：舱体蓄力辉光 → 拉长消失 → 十字星芒 → 巡航拉丝 → 退出回弹
+// 曲速表现层（纯视觉，不改玩法）：蓄力前拽 → 拉长消失 → 十字星芒 → 巡航拉丝 → 退出回弹
 // 所有参数来自 CONFIG.warpFx（等价 Unity 的 Inspector，运行中可直接改 window.__warpFx.cfg）。
 // 约束：光条 / 光刺 / 光晕对象只在构造时创建一次，运行中只改 transform 与 opacity。
 import {
@@ -239,11 +239,9 @@ export class WarpFx {
     this.streakPending = false; // 切回追尾后再亮拉丝
     this.farNow = CONFIG.camera.far;
     this.fovNow = CONFIG.camera.fovDeg;
-    this.glowScale = 1;
 
     this._buildBurst();
     this._buildStreaks();
-    this._buildNacelleGlow();
     this._setShip(1, true);
   }
 
@@ -359,26 +357,6 @@ export class WarpFx {
     m.scale.set(v.width, v.width, len);
   }
 
-  _buildNacelleGlow() {
-    const cfg = this.cfg.nacelleGlow;
-    this.glowMat = new MeshBasicMaterial({
-      map: createGlowTexture(256), color: 0xd8ecff, transparent: true, opacity: 0,
-      blending: AdditiveBlending, depthWrite: false, depthTest: false, toneMapped: false,
-      side: DoubleSide, fog: false,
-    });
-    this.glowGroup = new Group();
-    this.glowGroup.name = 'warpNacelleGlow';
-    this.glowGroup.renderOrder = 12;
-    this.scene.add(this.glowGroup);
-    this.glowMeshes = [];
-    for (const p of cfg.points) {
-      const m = new Mesh(new PlaneGeometry(1, 1), this.glowMat);
-      m.userData.local = new Vector3(p[0], p[1], p[2]);
-      this.glowGroup.add(m);
-      this.glowMeshes.push(m);
-    }
-  }
-
   // ---------------------------------------------------------------- 状态切换
   engage() {
     if (this.state === 'engaging' || this.state === 'launching'
@@ -391,7 +369,6 @@ export class WarpFx {
     this.holdCamCur = null;
     this.holdQuatCur = null;
     this._setShip(1, true);
-    this.glowGroup.visible = true;
     // 退出过程中再开曲速：必须清掉上一轮残留的拉丝，否则长条会冻在屏幕上
     this.streakGroup.visible = false;
     this.streakMat.opacity = 0;
@@ -408,8 +385,6 @@ export class WarpFx {
     this.dropT = -1;
     this.burstT = -1;
     this.burstGroup.visible = false;
-    this.glowGroup.visible = false;
-    this.glowMat.opacity = 0;
     this.holdCam = null;
     this.holdQuat = null;
     this._setShip(1, true);
@@ -431,8 +406,6 @@ export class WarpFx {
     this.holdCam = null;
     this.holdQuat = null;
     this._setShip(1, true);
-    this.glowGroup.visible = false;
-    this.glowMat.opacity = 0;
     this.streakGroup.visible = false;
     this.streakMat.opacity = 0;
     this.burstT = -1;
@@ -594,7 +567,7 @@ export class WarpFx {
   /**
    * @param {number} dt 帧时间（秒）
    * @param {number} warpSpeed_mps 当前曲速速率（非曲速时传 0）
-   * @param {object} camWorld 相机世界坐标（f64），用于舱体辉光定位
+   * @param {object} camWorld 相机世界坐标（f64）
    */
   update(dt, warpSpeed_mps = 0, camWorld = null) {
     this.t += dt;
@@ -605,10 +578,8 @@ export class WarpFx {
       const charge = cfg.charge_s;
       const stretch = cfg.stretch_s;
       const t = this.t;
-      // 1) 蓄力：舱体辉光拉满 + 轻微前拽（船体沿船头前移一点）
+      // 1) 蓄力：轻微前拽（船体沿船头前移一点）
       const k = clamp01(t / charge);
-      this.glowMat.opacity = easeOut(k) * cfg.nacelleGlow.peak;
-      this.glowScale = cfg.nacelleGlow.growFrom + (1 - cfg.nacelleGlow.growFrom) * easeOut(k);
       const pull = cfg.pullForward_m * easeOut(k);
       TMP_FWD.copy(this._forwardWorld());
       this.shipRoot.position.addScaledVector(TMP_FWD, pull);
@@ -643,7 +614,6 @@ export class WarpFx {
       );
       this.shipRoot.scale.set(1, 1, scaleZ);
       this.shipRoot.visible = true;
-      this.glowMat.opacity = cfg.nacelleGlow.peak * (1 - 0.7 * p);
       if (p >= 1) {
         // 飞走那一刻：飞船彻底消失，但镜头先不动，等一小会再闪十字星芒
         this.shipRoot.visible = false;
@@ -653,8 +623,6 @@ export class WarpFx {
         this.t = 0;
         this.postT = 0;
         this.flashSpawned = false;
-        this.glowGroup.visible = false;
-        this.glowMat.opacity = 0;
         // 拉伸/飞走完成这一帧才真正进入曲速（由 main 把 env.setWarp(true) 挂上）
         this.onEngaged?.();
       }
@@ -718,8 +686,6 @@ export class WarpFx {
         this.state = 'idle';
         this.t = 0;
         this.dropT = -1;
-        this.glowGroup.visible = false;
-        this.glowMat.opacity = 0;
         this.streakGroup.visible = false;
         this.streakMat.opacity = 0;
       }
@@ -727,7 +693,6 @@ export class WarpFx {
 
     this._updateBurst(dt);
     this._updateCamera(dt, warpSpeed_mps);
-    this._updateNacelleGlow();
   }
 
   _forwardWorld() {
@@ -756,20 +721,6 @@ export class WarpFx {
       m.position.z -= this._vol.speed * m.userData.k * dt;
       if (m.position.z < this._vol.zBack) this._respawnStreak(m, false);
       else this._shapeStreak(m);
-    }
-  }
-
-  _updateNacelleGlow() {
-    if (!this.glowGroup.visible) return;
-    const size = this.cfg.nacelleGlow.size_m;
-    const gs = this.glowScale ?? 1;
-    this.shipRoot.updateMatrixWorld();
-    this.camera.updateMatrixWorld();
-    for (const m of this.glowMeshes) {
-      TMP.copy(m.userData.local).applyMatrix4(this.shipRoot.matrixWorld);
-      m.position.copy(TMP);
-      m.quaternion.copy(this.camera.quaternion);
-      m.scale.set(size[0] * gs, size[1] * gs, 1);
     }
   }
 

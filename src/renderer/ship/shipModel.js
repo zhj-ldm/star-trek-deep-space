@@ -34,7 +34,7 @@ function samplePoints(root) {
   return { points, bbox };
 }
 
-export async function loadShip(url, onProgress) {
+export async function loadShip(url, onProgress, def = {}, options = {}) {
   const loader = new GLTFLoader();
   const gltf = await loader.loadAsync(url, (e) => {
     if (onProgress && e.total) onProgress(e.loaded / e.total);
@@ -42,20 +42,24 @@ export async function loadShip(url, onProgress) {
   const model = gltf.scene;
   model.updateMatrixWorld(true);
 
-  // --- 1. 包围盒 / 自动缩放（最长轴 -> 641 m） ---
+  const length_m = Number(def.length_m) || CONFIG.ship.realLength_m;
+  const debug = options.debug !== false;
+
+  // --- 1. 包围盒 / 自动缩放（最长轴 -> length_m） ---
   const { points, bbox } = samplePoints(model);
   const size = [bbox.max[0] - bbox.min[0], bbox.max[1] - bbox.min[1], bbox.max[2] - bbox.min[2]];
   const longest = Math.max(...size);
-  const scale = CONFIG.ship.realLength_m / longest;
+  const scale = length_m / longest;
   CONFIG.ship.scaleFactor = scale;
   CONFIG.ship.bboxModel = bbox;
   CONFIG.ship.bboxRaw_m = size;
 
-  // --- 2. 船头轴向识别 ---
+  // --- 2. 船头轴向：优先用飞船配置里标定的朝向，其次自动探测 ---
   let nose = detectNoseAxis(points, bbox);
-  if (CONFIG.ship.noseAxisOverride) {
-    nose = { ...nose, axis: CONFIG.ship.noseAxisOverride, axisKey: CONFIG.ship.noseAxisOverride[1].toLowerCase(),
-      sign: CONFIG.ship.noseAxisOverride[0] === '+' ? 1 : -1, confidence: 1, overridden: true };
+  const noseOverride = def.orientation?.nose || CONFIG.ship.noseAxisOverride;
+  if (noseOverride) {
+    nose = { ...nose, axis: noseOverride, axisKey: noseOverride[1].toLowerCase(),
+      sign: noseOverride[0] === '+' ? 1 : -1, confidence: 1, overridden: true };
   }
   CONFIG.ship.noseAxis = nose.axis;
   CONFIG.ship.noseConfidence = nose.confidence;
@@ -82,24 +86,34 @@ export async function loadShip(url, onProgress) {
   const scaledSize = size.map((v) => v * scale);
   const halfLocal = new Vector3(scaledSize[0] / 2, scaledSize[1] / 2, scaledSize[2] / 2);
   // 局部坐标系下最长轴始终是 Z
-  const localHalfZ = CONFIG.ship.realLength_m / 2;
+  const localHalfZ = length_m / 2;
 
-  // --- 4. 船头调试轴线（200 m 红线） ---
-  const axisLen = CONFIG.ship.debugNoseAxisLength_m;
-  const axisGeo = new BufferGeometry().setFromPoints([
-    new Vector3(0, 0, localHalfZ - 10),
-    new Vector3(0, 0, localHalfZ - 10 + axisLen),
-  ]);
-  const axisLine = new Line(axisGeo, new LineBasicMaterial({ color: 0xff2222, depthTest: false }));
-  axisLine.name = 'noseAxisDebug';
-  axisLine.renderOrder = 999;
-  ship.add(axisLine);
+  // 舰体宽度（舰体局部 X 方向），相位环汇聚张角要用
+  ship.updateMatrixWorld(true);
+  const hullBox = new Box3().setFromObject(ship);
+  const hullWidth = hullBox.max.x - hullBox.min.x;
+
+  // --- 4. 船头调试轴线（200 m 红线；AI/编辑器可关） ---
+  let axisLine = null;
+  if (debug) {
+    const axisLen = CONFIG.ship.debugNoseAxisLength_m;
+    const axisGeo = new BufferGeometry().setFromPoints([
+      new Vector3(0, 0, localHalfZ - 10),
+      new Vector3(0, 0, localHalfZ - 10 + axisLen),
+    ]);
+    axisLine = new Line(axisGeo, new LineBasicMaterial({ color: 0xff2222, depthTest: false }));
+    axisLine.name = 'noseAxisDebug';
+    axisLine.renderOrder = 999;
+    ship.add(axisLine);
+  }
 
   // --- 5. 碰撞代理可视化（默认隐藏） ---
   const colliderGroup = new Group();
   colliderGroup.name = 'colliderDebug';
   colliderGroup.visible = false;
-  for (const c of CONFIG.ship.colliders) {
+  const colliders = Array.isArray(def.colliders) && def.colliders.length
+    ? def.colliders : CONFIG.ship.colliders;
+  for (const c of colliders) {
     if (c.type === 'obb') {
       const g = new Box3(
         new Vector3(...c.center).add(new Vector3(...c.halfExtents).negate()),
@@ -133,9 +147,10 @@ export async function loadShip(url, onProgress) {
     noseConfidence: +nose.confidence.toFixed(3),
     noseDetail: nose.detail,
     vertexSamples: points.length,
-    colliders: CONFIG.ship.colliders.length,
+    colliders: colliders.length,
     halfLocal: halfLocal.toArray().map((v) => +v.toFixed(1)),
     localHalfZ,
+    hullWidth_m: +hullWidth.toFixed(1),
   };
 
   console.log('SHIP_BBOX raw=' + JSON.stringify(metrics.rawSize)
