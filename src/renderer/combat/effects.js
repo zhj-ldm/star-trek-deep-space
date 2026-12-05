@@ -131,30 +131,11 @@ export class ShieldEffect extends Group {
     this.shell.scale.set(radius[0], radius[1], radius[2]);
     this.shell.renderOrder = 8;
     this.add(this.shell);
-    const tex = radialTexture([
-      [0, 'rgba(255,255,255,1)'],
-      [0.22, 'rgba(190,235,255,0.85)'],
-      [0.55, 'rgba(70,150,255,0.22)'],
-      [1, 'rgba(30,90,255,0)'],
-    ]);
-    this.hitSprite = new Sprite(new SpriteMaterial({
-      map: tex, color: new Color(1.0, 1.25, 1.7),
-      blending: AdditiveBlending, transparent: true, depthWrite: false, depthTest: false, opacity: 0,
-    }));
-    this.hitSprite.scale.setScalar(Math.max(...radius) * 0.25);
-    this.hitSprite.renderOrder = 9;
-    this.add(this.hitSprite);
-    this._local = new Vector3();
     this._t = 99;
   }
 
-  /** worldPoint 用的是"场景坐标"（相机相对渲染坐标系） */
+  /** worldPoint 用的是"场景坐标"（相机相对渲染坐标系）；只让护盾表面局部变亮 */
   impact(worldPoint, strength = 1) {
-    this.updateWorldMatrix(true, false);
-    this.worldToLocal(this._local.copy(worldPoint));
-    if (this._local.lengthSq() < 1e-6) this._local.set(0, 1, 0);
-    this._local.normalize().multiplyScalar(Math.max(...this.radius) * 0.92);
-    this.hitSprite.position.copy(this._local);
     this._t = 0;
     this._strength = strength;
     this.flash = Math.max(this.flash, strength);
@@ -174,8 +155,6 @@ export class ShieldEffect extends Group {
     this.flash = env;
     const mesh = this.shell.material;
     mesh.opacity = this.base + env * (0.10 + 0.22 * Math.pow(1 - Math.min(1, t / 1.5), 2));
-    this.hitSprite.material.opacity = env * 0.55;
-    this.hitSprite.scale.setScalar(Math.max(...this.radius) * (0.18 + Math.min(0.35, t * 0.5)));
   }
 }
 
