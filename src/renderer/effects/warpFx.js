@@ -427,7 +427,7 @@ export class WarpFx {
     if (this.state === 'engaging') {
       // 启动机位：从正后方平滑侧移一点（固定机位、不追飞船），
       // 让"沿船头拉伸"真正看得见；结束时沿用这个角度拍飞走。
-      const total = (this.cfg.charge_s ?? 0.35) + (this.cfg.stretch_s ?? 1.2);
+      const total = (this.cfg.charge_s ?? 0.6) + (this.cfg.stretch_s ?? 0.95);
       const k = easeOut(clamp01(this.t / Math.max(0.1, total)));
       const right = TMP_R.set(1, 0, 0).applyQuaternion(this.holdQuat);
       const upv = TMP_U.set(0, 1, 0).applyQuaternion(this.holdQuat);

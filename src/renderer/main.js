@@ -22,8 +22,13 @@ import { ShipAudio } from './audio/shipAudio.js';
 import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { CombatSystem } from './combat/CombatSystem.js';
+import { NpcCombat } from './combat/npcCombat.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
+import {
+  placementOf, defaultOrbitKm, orbitBasis, bodyGamePos,
+  helioToGame, gameToHelio, nearestBodyKeyHelio, detectionRadiusM,
+} from '../shared/scenario/scenario.js';
 import { OpsMenu } from './opsMenu.js';
 import { DockingSystem, dockingPose } from './docking.js';
 
@@ -238,6 +243,7 @@ const aiShips = [];
 let playerDef = null;
 let playerGroup = null;
 let combat = null;
+let npcCombat = null;
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
   { alt_m: 2600e3, inc_deg: 57, node_deg: 140, phase: 2.4 },
@@ -246,8 +252,46 @@ const EARTH_MU = 3.986004418e14;
 const _aiX = new Vector3();
 const _aiY = new Vector3();
 const _aiZ = new Vector3();
+const _aiF = new Vector3();
+const _aiU = new Vector3();
+const _aiR = new Vector3();
 const _aiM = new Matrix4();
 const _aiQ = new Quaternion();
+
+/** 让 AI 舰机头朝向某点（+Z = 船头，+Y 尽量取当地竖直） */
+function aiFaceQuat(pos, target, upHint = [0, 1, 0]) {
+  _aiF.set(target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]);
+  if (_aiF.lengthSq() < 1e-12) _aiF.set(0, 0, 1);
+  _aiF.normalize();
+  _aiU.set(upHint[0], upHint[1], upHint[2]);
+  if (Math.abs(_aiU.dot(_aiF)) > 0.995) _aiU.set(0, 0, 1);
+  _aiR.crossVectors(_aiU, _aiF).normalize();
+  _aiU.crossVectors(_aiF, _aiR).normalize();
+  return new Quaternion().setFromRotationMatrix(_aiM.makeBasis(_aiR, _aiU, _aiF));
+}
+
+/** 轨道相位处的位姿（位置 + 切向姿态） */
+function aiOrbitPose(body, R, e1, e2, omega, phase) {
+  const c = Math.cos(phase), sn = Math.sin(phase);
+  const rel = [
+    (e1[0] * c + e2[0] * sn) * R,
+    (e1[1] * c + e2[1] * sn) * R,
+    (e1[2] * c + e2[2] * sn) * R,
+  ];
+  const pos = [body.center[0] + rel[0], body.center[1] + rel[1], body.center[2] + rel[2]];
+  const tangent = [
+    -e1[0] * sn + e2[0] * c,
+    -e1[1] * sn + e2[1] * c,
+    -e1[2] * sn + e2[2] * c,
+  ].map((v) => v * Math.sign(omega));
+  const up = rel;
+  const x = new Vector3().crossVectors(new Vector3(...up), new Vector3(...tangent)).normalize();
+  const y = new Vector3().crossVectors(new Vector3(...tangent), x).normalize();
+  const quat = new Quaternion().setFromRotationMatrix(
+    new Matrix4().makeBasis(x, y, new Vector3(...tangent).normalize()),
+  );
+  return { pos, quat };
+}
 
 async function buildAiShips(otherDefs, playerModelGroup) {
   const earth = env.bodies.find((b) => b.key === 'earth');
@@ -270,65 +314,105 @@ async function buildAiShips(otherDefs, playerModelGroup) {
       metrics = r.metrics;
     }
     scene.add(g);
-    const orbit = def.orbit ?? DEFAULT_AI_ORBITS[idx % DEFAULT_AI_ORBITS.length];
-    idx++;
-    const i = orbit.inc_deg * Math.PI / 180;
-    const Om = orbit.node_deg * Math.PI / 180;
-    const n = [Math.sin(i) * Math.cos(Om), Math.cos(i), Math.sin(i) * Math.sin(Om)];
-    const e1 = [0, n[2], -n[1]];
-    const l1 = Math.hypot(...e1) || 1;
-    e1[0] /= l1; e1[1] /= l1; e1[2] /= l1;
-    const e2 = [
-      n[1] * e1[2] - n[2] * e1[1],
-      n[2] * e1[0] - n[0] * e1[2],
-      n[0] * e1[1] - n[1] * e1[0],
-    ];
-    const R = earth.R + orbit.alt_m;
+
+    const placement = placementOf(def);
     const isStation = def.kind === 'station';
+    const aiIdx = idx++;
+    const orbit = placement === 'fixed' && def.fixed?.bodyKey
+      ? { ...def.fixed, bodyKey: def.fixed.bodyKey }
+      : (def.orbit ?? {
+        ...DEFAULT_AI_ORBITS[aiIdx % DEFAULT_AI_ORBITS.length],
+        bodyKey: 'earth',
+        direction: 'prograde',
+        // 同类默认轨道按序号错开相位，避免多艘无 orbit 配置的舰完全重叠
+        phase: DEFAULT_AI_ORBITS[aiIdx % DEFAULT_AI_ORBITS.length].phase
+          + Math.floor(aiIdx / DEFAULT_AI_ORBITS.length) * 1.15,
+      });
+    const requestedKey = placement === 'fixed'
+      ? (def.fixed?.bodyKey ?? null)
+      : (orbit.bodyKey ?? 'earth');
+    const body = requestedKey
+      ? (env.bodies.find((b) => b.key === requestedKey) ?? earth)
+      : earth;
+    const basis = orbitBasis(orbit.inc_deg ?? 28, orbit.node_deg ?? 20);
+    const R = body.R + (Number(orbit.alt_m) || defaultOrbitKm(body.key) * 1000);
+    const direction = orbit.direction === 'retrograde' ? -1 : 1;
+    const omega = Math.sqrt((body.mu ?? EARTH_MU) / (R * R * R)) * direction;
     const ent = {
       id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
-      group: g, metrics, bodyKey: 'earth',
-      center: earth.center.slice(), R, e1, e2,
-      omega: Math.sqrt(EARTH_MU / (R * R * R)),
-      phase: orbit.phase,
+      group: g, metrics, placement, bodyKey: body.key,
+      center: body.center.slice(), R, e1: basis.e1, e2: basis.e2,
+      omega, phase: Number(orbit.phase) || 0,
       pos: [0, 0, 0], vel: [0, 0, 0],
       quat: new Quaternion(),
-      static: isStation,          // 空间站固定在轨道上的一个位置，不随时间绕圈
+      static: false,
+      orbitLike: placement === 'orbit' || (placement === 'fixed' && !!def.fixed?.bodyKey),
+      patrol: null,
       dockedTo: def.dockedTo ?? null,
+      engaged: false,
     };
-    if (isStation) {
-      // 站体姿态：+Y 朝当地竖直，+Z 沿轨道切向（法线方向朝外）
-      let radial;
-      let tangent;
-      let pos;
-      if (orbit.aboveStart) {
-        const up = new Vector3(...env.up);
-        tangent = new Vector3(...env.initialEast).normalize();
-        if (Math.abs(tangent.dot(up)) > 0.999) tangent.set(1, 0, 0);
-        radial = up;
-        const lateral = (orbit.lateral_m ?? 0);
-        const base = new Vector3(...env.p).sub(new Vector3(...earth.center)).normalize()
-          .multiplyScalar(R).add(new Vector3(...earth.center));
-        pos = base.addScaledVector(tangent, lateral);
-      } else {
-        const th = orbit.phase;
-        const c = Math.cos(th), sn = Math.sin(th);
-        const rel = [
-          (e1[0] * c + e2[0] * sn) * R,
-          (e1[1] * c + e2[1] * sn) * R,
-          (e1[2] * c + e2[2] * sn) * R,
-        ];
-        pos = new Vector3(earth.center[0] + rel[0], earth.center[1] + rel[1], earth.center[2] + rel[2]);
-        radial = new Vector3(...rel).normalize();
-        tangent = new Vector3(-e1[0] * sn + e2[0] * c, -e1[1] * sn + e2[1] * c, -e1[2] * sn + e2[2] * c).normalize();
-      }
+
+    if (placement === 'patrol' && Array.isArray(def.patrol?.waypoints_helio_m)
+      && def.patrol.waypoints_helio_m.length >= 2) {
+      const pts = def.patrol.waypoints_helio_m.map((p) => helioToGame(p));
+      const first = pts[0];
+      const next = pts[1];
+      ent.patrol = {
+        pts, warpFactor: def.patrol.warpFactor ?? 0.5, i: 0, dir: 1, lastT: null,
+      };
+      ent.pos = first.slice();
+      ent.vel = [0, 0, 0];
+      const up = new Vector3(...env.up);
+      ent.quat.copy(aiFaceQuat(first, next, [up.x, up.y, up.z]));
+      ent.bodyKey = nearestBodyKeyHelio(def.patrol.waypoints_helio_m[0]);
+      ent.orbitLike = false;
+    } else if (placement === 'fixed' && !def.fixed?.bodyKey) {
+      // 深空定点：存档使用日心坐标
+      const hp = def.fixed?.position_helio_m ?? [0, 0, 0];
+      const gp = helioToGame(hp);
+      ent.pos = gp;
+      ent.vel = [0, 0, 0];
+      ent.bodyKey = nearestBodyKeyHelio(hp);
+      ent.center = bodyGamePos(ent.bodyKey);
+      ent.R = Math.hypot(gp[0] - ent.center[0], gp[1] - ent.center[1], gp[2] - ent.center[2]);
+      ent.quat.copy(aiFaceQuat(gp, ent.center));
+      ent.static = true;
+      ent.staticPos = ent.pos.slice();
+      ent.staticQuat = ent.quat.clone();
+      ent.orbitLike = false;
+    } else if (isStation && orbit.aboveStart && body.key === 'earth') {
+      // 旧存档：地球船坞停在玩家出生点正上方，保持不公转
+      let tangent = new Vector3(...env.initialEast).normalize();
+      const up = new Vector3(...env.up);
+      if (Math.abs(tangent.dot(up)) > 0.999) tangent.set(1, 0, 0);
+      const radial = up;
+      const lateral = (orbit.lateral_m ?? 0);
+      const base = new Vector3(...env.p).sub(new Vector3(...earth.center)).normalize()
+        .multiplyScalar(R).add(new Vector3(...earth.center));
+      const pos = base.addScaledVector(tangent, lateral);
+      ent.pos = [pos.x, pos.y, pos.z];
+      ent.vel = [0, 0, 0];
       const x = new Vector3().crossVectors(radial, tangent).normalize();
       const y = new Vector3().crossVectors(tangent, x).normalize();
       ent.quat.setFromRotationMatrix(_aiM.makeBasis(x, y, tangent));
-      ent.pos = [pos.x, pos.y, pos.z];
-      ent.vel = [0, 0, 0];
+      ent.static = true;
       ent.staticPos = ent.pos.slice();
       ent.staticQuat = ent.quat.clone();
+    } else {
+      const pose = aiOrbitPose(body, R, basis.e1, basis.e2, omega, ent.phase);
+      ent.pos = pose.pos;
+      ent.vel = [
+        (-basis.e1[0] * Math.sin(ent.phase) + basis.e2[0] * Math.cos(ent.phase)) * R * omega,
+        (-basis.e1[1] * Math.sin(ent.phase) + basis.e2[1] * Math.cos(ent.phase)) * R * omega,
+        (-basis.e1[2] * Math.sin(ent.phase) + basis.e2[2] * Math.cos(ent.phase)) * R * omega,
+      ];
+      ent.quat.copy(pose.quat);
+      ent.static = placement === 'fixed';
+      if (ent.static) {
+        ent.staticPos = ent.pos.slice();
+        ent.staticQuat = ent.quat.clone();
+        ent.orbitLike = true;
+      }
     }
     aiShips.push(ent);
   }
@@ -340,15 +424,90 @@ async function buildAiShips(otherDefs, playerModelGroup) {
   }
   refreshSmFocusUi();
   console.log('AI_SHIPS ' + JSON.stringify(aiShips.map((s) => ({
-    name: s.name, cls: s.def.classId, kind: s.def.kind, altKm: Math.round((s.R - 6371e3) / 1000),
+    name: s.name, cls: s.def.classId, kind: s.def.kind,
+    placement: s.placement, body: s.bodyKey,
+    orbitRkm: Math.round((s.R ?? 0) / 1000),
     dockedTo: s.dockedTo?.targetId ?? null,
   }))));
 }
 
-/** 轨道/固定位姿（不含停靠舰） */
+/** 巡逻航线：按设定曲速在两点之间往返；不使用玩家曲速的灰色条状飞星特效 */
+function updatePatrolPose(s, t) {
+  const p = s.patrol;
+  if (!p || p.pts.length < 2) return;
+  const dt = p.lastT == null ? 0 : Math.max(0, Math.min(600, t - p.lastT));
+  p.lastT = t;
+  const speed = warpSpeed(p.warpFactor);
+  let remain = speed * dt;
+  let guard = 0;
+  while (remain > 1e-6 && guard++ < 4000) {
+    let ti = p.i + p.dir;
+    if (ti < 0 || ti >= p.pts.length) {
+      p.dir *= -1;
+      ti = p.i + p.dir;
+    }
+    if (ti < 0 || ti >= p.pts.length) break;
+    const a = s.pos;
+    const b = p.pts[ti];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 1e-6) {
+      p.i = ti;
+      if (p.i === 0) p.dir = 1;
+      else if (p.i === p.pts.length - 1) p.dir = -1;
+      continue;
+    }
+    const step = Math.min(remain, len);
+    s.pos = [a[0] + (dx / len) * step, a[1] + (dy / len) * step, a[2] + (dz / len) * step];
+    remain -= step;
+    if (step >= len - 1e-6) {
+      p.i = ti;
+      if (p.i === 0) p.dir = 1;
+      else if (p.i === p.pts.length - 1) p.dir = -1;
+    }
+  }
+  const ti = Math.max(0, Math.min(p.pts.length - 1, p.i + p.dir));
+  const aim = p.pts[ti];
+  const dx = aim[0] - s.pos[0], dy = aim[1] - s.pos[1], dz = aim[2] - s.pos[2];
+  const len = Math.hypot(dx, dy, dz);
+  if (len > 1e-6) {
+    s.vel = [(dx / len) * speed, (dy / len) * speed, (dz / len) * speed];
+    const bodyKey = nearestBodyKeyHelio(gameToHelio(s.pos));
+    s.bodyKey = bodyKey;
+    const c = bodyGamePos(bodyKey);
+    const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
+    s.quat.copy(aiFaceQuat(s.pos, aim, up));
+  } else {
+    s.vel = [0, 0, 0];
+  }
+}
+
+/** 轨道/固定/巡逻位姿（不含停靠舰与正在交战的敌舰） */
 function updateAiPoses(t) {
   for (const s of aiShips) {
     if (s.dockedTo) continue;
+    if (s.engaged) continue;          // 敌舰交战移动由 npcCombat 接管
+    // 母舰侧解除对接后的子船：随动保持，相对母舰位置钉住（姿态不变）
+    if (s.holdTo) {
+      const h = s.holdTo;
+      const parent = h.targetId === playerDef.id
+        ? { pos: env.p, vel: env.v }
+        : aiShips.find((x) => x.id === h.targetId);
+      if (parent) {
+        s.pos = [parent.pos[0] + h.offset[0], parent.pos[1] + h.offset[1], parent.pos[2] + h.offset[2]];
+        s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
+        continue;
+      }
+      // 母舰已不存在：就地悬停在当前位置
+      s.holdTo = null;
+      s.static = true;
+      s.staticPos = s.pos.slice();
+      s.staticQuat = s.quat.clone();
+    }
+    if (s.patrol) {
+      updatePatrolPose(s, t);
+      continue;
+    }
     if (s.static) {
       s.pos = s.staticPos.slice();
       s.quat.copy(s.staticQuat);
@@ -368,7 +527,7 @@ function updateAiPoses(t) {
       (-s.e1[1] * sn + s.e2[1] * c) * s.R * s.omega,
       (-s.e1[2] * sn + s.e2[2] * c) * s.R * s.omega,
     ];
-    // 船头沿轨道切向，机腹朝地
+    // 船头沿轨道切向，机腹朝地（逆向公转时 omega 为负，切向自动反向）
     _aiZ.set(s.vel[0], s.vel[1], s.vel[2]).normalize();
     _aiY.set(rel[0], rel[1], rel[2]).normalize();
     _aiX.crossVectors(_aiY, _aiZ).normalize();
@@ -697,7 +856,7 @@ window.__dockInfo = () => ({
   docked: docking.docked ? { ...docking.docked } : null,
   options: docking.switchOptions(playerDef?.id),
   targetId: docking.targetId,
-  ap: docking.ap ? { leg: docking.ap.leg, n: docking.ap.waypoints.length, t: +docking.ap.t.toFixed(1) } : null,
+  ap: docking.ap ? { leg: docking.ap.leg, n: (docking.ap.detourSide ? 2 : 1), t: +docking.ap.t.toFixed(1) } : null,
   last: docking.last ?? null,
   ship: { p: env.p.map((v) => Math.round(v)), speed: +(env.speed ?? 0).toFixed(1) },
   menu: docking.menuState(),
@@ -870,6 +1029,20 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
   const cx = W / 2, cy = H / 2;
   const s = smFitScale();
 
+  // 各星球附近的舰船数量（用于低倍率下的「友 / 敌」徽标）
+  const shipCount = new Map();
+  for (const sh of aiShips) {
+    const key = sh.bodyKey;
+    const p = PROFILES[key];
+    if (!key || !p?.orbitPos_m) continue;
+    const d = Math.hypot(
+      sh.pos[0] - p.orbitPos_m[0], sh.pos[1] - p.orbitPos_m[1], sh.pos[2] - p.orbitPos_m[2]);
+    if (d > detectionRadiusM(key)) continue;
+    const c = shipCount.get(key) ?? { f: 0, e: 0 };
+    if (sh.def?.role === 'enemy') c.e++; else c.f++;
+    shipCount.set(key, c);
+  }
+
   // 轨道圈（以太阳为圆心，用日心坐标绘制）
   const [sunX, sunY] = smProj([0, 0, 0]);
   for (const k of Object.keys(PROFILES)) {
@@ -932,14 +1105,36 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
     ctx.lineWidth = isActive ? 2 : 1;
     ctx.stroke();
 
-    // 矮行星标签更淡，避免内圈拥挤
-    const isDwarf = p.type === 'dwarf' || p.solar?.type === 'dwarf';
-    ctx.fillStyle = isActive ? '#bfe4ff' : (isDwarf ? 'rgba(200,215,235,0.6)' : '#dfe9ff');
-    ctx.font = '13px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
-    ctx.fillText(p.name.split(' ')[0], x + rr + 6, y + 5);
-    ctx.fillStyle = 'rgba(140,170,200,0.7)';
-    ctx.font = '11px ui-monospace, Menlo, monospace';
-    ctx.fillText(isActive ? '当前' : fmtDist(distanceTo(k)), x + rr + 6, y + 20);
+    // 矮行星标签更淡，避免内圈拥挤；系统视图很小时只保留地球/有舰队的星球标签
+    const hasShips = shipCount.has(k);
+    const showLabel = smView.zoom > 1.8 || isActive || k === 'earth' || hasShips;
+    if (showLabel) {
+      const isDwarf = p.type === 'dwarf' || p.solar?.type === 'dwarf';
+      ctx.fillStyle = isActive ? '#bfe4ff' : (isDwarf ? 'rgba(200,215,235,0.6)' : '#dfe9ff');
+      ctx.font = '13px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
+      ctx.fillText(p.name.split(' ')[0], x + rr + 6, y + 5);
+      ctx.fillStyle = 'rgba(140,170,200,0.7)';
+      ctx.font = '11px ui-monospace, Menlo, monospace';
+      ctx.fillText(isActive ? '当前' : fmtDist(distanceTo(k)), x + rr + 6, y + 20);
+    }
+    const cnt = shipCount.get(k);
+    if (cnt) {
+      ctx.font = '10px ui-monospace, Menlo, monospace';
+      const txtF = `●${cnt.f}`;
+      const txtE = `●${cnt.e}`;
+      const w = ctx.measureText(txtF).width + (cnt.e ? ctx.measureText(txtE).width + 7 : 0);
+      const bx = x + rr + 6, by = y + 27;
+      ctx.fillStyle = 'rgba(4, 10, 20, 0.82)';
+      ctx.fillRect(bx - 3, by, w + 6, 14);
+      let ox = bx;
+      ctx.fillStyle = SHIP_FRIENDLY_COLOR;
+      ctx.fillText(txtF, ox, by + 11);
+      ox += ctx.measureText(txtF).width + 7;
+      if (cnt.e) {
+        ctx.fillStyle = SHIP_ENEMY_COLOR;
+        ctx.fillText(txtE, ox, by + 11);
+      }
+    }
 
     if (isActive) {
       ctx.strokeStyle = 'rgba(140,220,255,0.9)';
@@ -947,6 +1142,67 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       ctx.beginPath(); ctx.arc(x, y, rr + 4, 0, Math.PI * 2); ctx.stroke();
     }
     smHits.push({ kind: 'body', key: k, x, y, r: rr + 8 });
+  }
+
+  // 全域舰船：太阳系内所有舰船都显示为标记点（友绿 / 敌红）；
+  // 巡逻舰显示航线与移动标记，放大后显示名称标注。
+  const labelRects = [];
+  for (let i = 0; i < aiShips.length; i++) {
+    const sh = aiShips[i];
+    const col = shipRoleColor(sh);
+
+    if (sh.patrol?.pts?.length >= 2) {
+      ctx.setLineDash([4, 6]);
+      ctx.strokeStyle = sh.def.role === 'enemy' ? 'rgba(255,107,107,0.22)' : 'rgba(95,224,138,0.20)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let k = 0; k < sh.patrol.pts.length; k++) {
+        const [px, py] = smProj(gameToHelio(sh.patrol.pts[k]));
+        if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const [x, y] = smProj(gameToHelio(sh.pos));
+    if (x < -40 || x > W + 40 || y < -30 || y > H + 30) continue;
+    const on = i === smShipSel;
+    if (on) {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(x, y, on ? 5.5 : 4.2, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    // 巡逻舰加一段朝向短线，读起来像“正在移动”
+    if (sh.patrol) {
+      const sp = Math.hypot(sh.vel[0], sh.vel[2]) || 1;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + (sh.vel[0] / sp) * 10, y - (sh.vel[2] / sp) * 10);
+      ctx.stroke();
+    }
+    smHits.push({ kind: 'ship', idx: i, x, y, r: 10 });
+
+    if (on || smView.zoom > 6) {
+      ctx.font = '11px ui-monospace, Menlo, monospace';
+      const label = sh.short;
+      const w = ctx.measureText(label).width;
+      const lx = x + 8, ly = y - 7;
+      const hit = labelRects.some((r) => lx < r.x + r.w && lx + w > r.x && ly - 10 < r.y + r.h && ly > r.y);
+      if (on || !hit) {
+        labelRects.push({ x: lx - 2, y: ly - 11, w: w + 4, h: 14 });
+        ctx.fillStyle = col;
+        ctx.fillText(label, lx, ly);
+      }
+    }
   }
 }
 
@@ -960,23 +1216,41 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
   const ships = shipsAround(smFocus);
   const roots = ships.filter(({ s }) => !dockParentOf(s));   // 只画母舰/空间站，对接子舰折叠
   const pr_m = p.radius_m ?? 6e6;
+  const focusCenter = bodyGamePos(smFocus);
   let outerR = pr_m;
-  for (const { s: sh } of roots) outerR = Math.max(outerR, sh.R);
+  for (const { s: sh } of roots) {
+    if (sh.orbitLike && sh.R) {
+      outerR = Math.max(outerR, sh.R);
+    } else {
+      outerR = Math.max(outerR, Math.hypot(
+        sh.pos[0] - focusCenter[0], sh.pos[1] - focusCenter[1], sh.pos[2] - focusCenter[2]));
+    }
+  }
   // 真实轨道只比球面高一两千公里（贴着脸），星图上示意图放大到球面的 2.55 倍，便于分辨
   const kR = Math.max(1, (2.55 * pr_m) / outerR);
+  const detR = Math.min(detectionRadiusM(smFocus), outerR * 1.05);
 
-  // 轨道图（舰船/空间站的绕行轨道，俯视投影）
+  // 区域检测圈：以星球为中心，大范围检测附近舰船/物体
+  ctx.setLineDash([2, 7]);
+  ctx.strokeStyle = 'rgba(95,224,138,0.22)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(px, py, Math.max(10, pr_m * s * 1.2, detR * kR * s), 0, Math.PI * 2); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 轨道图（舰船/空间站的绕行轨道，俯视投影）；巡逻/深空单位只画当前位置
   for (const { s: sh } of roots) {
+    if (!sh.orbitLike || !sh.e1 || !sh.e2 || !sh.R) continue;
     ctx.setLineDash([3, 5]);
     ctx.strokeStyle = 'rgba(120,180,240,0.35)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     const N = 140;
+    const cg = gameToHelio(sh.center);
     for (let i = 0; i <= N; i++) {
       const th = (i / N) * Math.PI * 2;
       const c = Math.cos(th), sn = Math.sin(th);
-      const hx = EARTH_HELIO_POS_m[0] + sh.center[0] + (sh.e1[0] * c + sh.e2[0] * sn) * sh.R * kR;
-      const hz = EARTH_HELIO_POS_m[2] + sh.center[2] + (sh.e1[2] * c + sh.e2[2] * sn) * sh.R * kR;
+      const hx = cg[0] + (sh.e1[0] * c + sh.e2[0] * sn) * sh.R * kR;
+      const hz = cg[2] + (sh.e1[2] * c + sh.e2[2] * sn) * sh.R * kR;
       const [ox, oy] = smProj([hx, 0, hz]);
       if (i === 0) ctx.moveTo(ox, oy); else ctx.lineTo(ox, oy);
     }
@@ -1016,27 +1290,34 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
   ctx.fillText(p.name.split(' ')[0], px + pr + 12, py + 5);
   ctx.fillStyle = 'rgba(140,170,200,0.75)';
   ctx.font = '11px ui-monospace, Menlo, monospace';
-  ctx.fillText(`轨道 ${roots.length} 艘`, px + pr + 12, py + 21);
+  ctx.fillText(`区域识别 ${roots.length} 艘 · 友绿 / 敌红`, px + pr + 12, py + 21);
 
-  // 轨道上的舰船（与轨道线同一放大系数）；对接子舰收在母舰名下，展开时才列出
+  // 区域检测：轨道上的舰船 + 附近巡逻/深空单位；对接子舰收在母舰名下，展开时才列出
   for (const { s: sh, i } of roots) {
-    const relX = (sh.pos[0] - sh.center[0]) * kR;
-    const relZ = (sh.pos[2] - sh.center[2]) * kR;
+    let relX = sh.pos[0] - focusCenter[0];
+    let relZ = sh.pos[2] - focusCenter[2];
+    const rr = Math.hypot(relX, relZ);
+    const maxRel = Math.max(pr_m * 2.35, 1);
+    if (rr > maxRel) {
+      relX *= maxRel / rr;
+      relZ *= maxRel / rr;
+    }
     const [x, y] = smProj([
-      EARTH_HELIO_POS_m[0] + sh.center[0] + relX,
-      EARTH_HELIO_POS_m[1],
-      EARTH_HELIO_POS_m[2] + sh.center[2] + relZ,
+      pos[0] + relX * kR,
+      pos[1],
+      pos[2] + relZ * kR,
     ]);
     const on = i === smShipSel;
+    const roleCol = shipRoleColor(sh);
     if (on) {
-      ctx.strokeStyle = 'rgba(255,184,107,0.8)';
+      ctx.strokeStyle = roleCol;
       ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.arc(x, y, 10, 0, Math.PI * 2); ctx.stroke();
     }
     ctx.beginPath(); ctx.arc(x, y, on ? 5 : 4, 0, Math.PI * 2);
-    ctx.fillStyle = on ? '#ffb86b' : '#8fd0ff';
+    ctx.fillStyle = roleCol;
     ctx.fill();
-    ctx.fillStyle = on ? '#ffd9a8' : 'rgba(200,225,255,0.85)';
+    ctx.fillStyle = roleCol;
     ctx.font = '11px ui-monospace, Menlo, monospace';
     const kids = dockDescendants(sh.id);
     const expanded = kids.length > 0 && smDockExpanded === sh.id;
@@ -1058,10 +1339,10 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
         ctx.beginPath(); ctx.moveTo(x + 5, y + 6); ctx.lineTo(lx - 4, ty - 3); ctx.stroke();
         const con = ci === smShipSel;
         ctx.beginPath(); ctx.arc(lx, ty - 3, 2, 0, Math.PI * 2);
-        ctx.fillStyle = con ? '#ffb86b' : 'rgba(150,205,255,0.75)';
+        ctx.fillStyle = con ? '#ffb86b' : shipRoleColor(ch);
         ctx.fill();
         ctx.font = '10px ui-monospace, Menlo, monospace';
-        ctx.fillStyle = con ? '#ffd9a8' : 'rgba(190,220,255,0.8)';
+        ctx.fillStyle = con ? '#ffd9a8' : shipRoleColor(ch);
         ctx.fillText(ch.short, lx + 6, ty);
         const cw = ctx.measureText(ch.short).width;
         smHits.push({ kind: 'ship', idx: ci, x: lx + 8, y: ty - 3, r: 12 });
@@ -1122,6 +1403,7 @@ function onStarMapClick(ev) {
     if (h.kind === 'ship') {
       const s = aiShips[h.idx];
       const parent = s ? dockParentOf(s) : null;
+      if (!smFocus) { focusShip(h.idx); return; }   // 星系视图点舰船 → 聚焦其所在区域
       if (s && !parent) {
         // 点母舰/空间站：展开/收起它名下对接的舰船
         const kids = dockDescendants(s.id);
@@ -1254,8 +1536,8 @@ function selectTarget(key) {
 function updateStarStatus() {
   if (!nav.target) {
     smStatus.textContent = smFocus
-      ? `${PROFILES[smFocus]?.name ?? smFocus} · 轨道 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截，或点击曲速导航`
-      : '点击星球查看轨道与舰船';
+      ? `${PROFILES[smFocus]?.name ?? smFocus} · 区域识别 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截 / 曲速拦截`
+      : '点击星球查看区域舰船 · 放大后显示全舰标注（友绿 / 敌红）';
     return;
   }
   const p = PROFILES[nav.target];
@@ -1458,6 +1740,7 @@ function toggleWarp() {
   if (warpPending) {
     warpPending = false;
     warpFx.abortEngage();
+    combat?.cancelNacelles();
     refreshWarpUi();
     return;
   }
@@ -1543,8 +1826,21 @@ function startOrbitAtKm(km) {
 }
 
 // ---------------- 星图聚焦：轨道图 + 舰船列表 + 拦截 / 曲速导航
+const SHIP_FRIENDLY_COLOR = '#5fe08a';
+const SHIP_ENEMY_COLOR = '#ff6b6b';
+function shipRoleColor(s) {
+  return s?.def?.role === 'enemy' ? SHIP_ENEMY_COLOR : SHIP_FRIENDLY_COLOR;
+}
+/** 区域检测：以星球为中心的大范围区域内的所有舰船/物体（含巡逻/深空单位） */
 function shipsAround(key) {
-  return aiShips.map((s, i) => ({ s, i })).filter(({ s }) => s.bodyKey === key);
+  const c = bodyGamePos(key);
+  const r = detectionRadiusM(key);
+  return aiShips.map((s, i) => ({ s, i })).filter(({ s }) => {
+    // 轨道/星球旁定点：bodyKey 就代表在该星球附近；
+    // 巡逻/深空单位：bodyKey 只是“最近星球”，必须按实际距离判断区域检测
+    if (s.orbitLike && s.bodyKey === key) return true;
+    return Math.hypot(s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]) <= r;
+  });
 }
 
 // 停靠关系：对接子舰在星图上折叠到母舰/空间站名下，只显示母舰名
@@ -1596,8 +1892,11 @@ function refreshSmFocusUi() {
   if (countEl) countEl.textContent = String(roots.length);
 
   const sel = aiShips[smShipSel];
+  const inFocus = !!(sel && shipsAround(smFocus).some((x) => x.s === sel));
   const ic = document.getElementById('sm-focus-intercept');
-  if (ic) ic.disabled = !(sel && sel.bodyKey === smFocus);
+  if (ic) ic.disabled = !inFocus;
+  const wic = document.getElementById('sm-focus-warp-intercept');
+  if (wic) wic.disabled = !inFocus;
 
   const makeRow = (s, i, { child = false, depth = 0, caret = '' } = {}) => {
     const b = document.createElement('button');
@@ -1607,6 +1906,7 @@ function refreshSmFocusUi() {
     if (child) b.style.paddingLeft = `${8 + depth * 12}px`;
     const nm = document.createElement('b');
     nm.textContent = caret + s.short;
+    nm.style.color = shipRoleColor(s);
     const ds = document.createElement('span');
     const d = Math.hypot(s.pos[0] - env.p[0], s.pos[1] - env.p[1], s.pos[2] - env.p[2]);
     ds.textContent = fmtDist(d);
@@ -1692,6 +1992,20 @@ document.getElementById('sm-focus-intercept').addEventListener('click', () => {
   smPanel.classList.add('hidden');
   refreshSmFocusUi();
 });
+document.getElementById('sm-focus-warp-intercept').addEventListener('click', () => {
+  const s = aiShips[smShipSel];
+  if (!s) return;
+  nav.target = null;
+  nav.minDist = Infinity;
+  nav.state = 'idle';
+  updateStarStatus();
+  buildStarMap();
+  if (autopilot.startWarpIntercept(s)) {
+    flashBanner(`曲速拦截 · ${s.name}`);
+    smPanel.classList.add('hidden');
+  }
+  refreshSmFocusUi();
+});
 document.getElementById('sm-ships-toggle').addEventListener('click', () => {
   const wrap = document.getElementById('sm-ships');
   wrap.classList.toggle('hidden');
@@ -1766,6 +2080,19 @@ opsMenu = new OpsMenu({
       else autopilot.startIntercept(t);
       opsMenu.render();
     },
+    warpIntercept: () => {
+      const t = combat?.lock;
+      if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
+      else {
+        nav.target = null;
+        nav.minDist = Infinity;
+        nav.state = 'idle';
+        updateStarStatus();
+        buildStarMap();
+        if (autopilot.startWarpIntercept(t)) flashBanner(`曲速拦截 · ${t.name}`);
+      }
+      opsMenu.render();
+    },
     matchVel: () => { toggleVelSync(); },
     dockSelect: (id) => { docking.selectTarget(id); opsMenu.render(); },
     dockStart: (port) => {
@@ -1780,6 +2107,7 @@ opsMenu = new OpsMenu({
       if (docking.undock() && t) engageVelHold(t, '已解除对接 · 随动保持');
       opsMenu.render();
     },
+    undockChild: (id) => { docking.undockChild(id); opsMenu.render(); },
     switchTo: (id) => { switchPlayerTo(id); },
     time: (v) => setTimeScale(v),
     camReset: () => rig.reset(),
@@ -1859,7 +2187,7 @@ window.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (manualKey && autopilot.mode.startsWith('intercept')) {
+  if (manualKey && (autopilot.mode.startsWith('intercept') || autopilot.mode === 'warp-intercept')) {
     autopilot.cancel();
     refreshSmFocusUi();
   }
@@ -1873,6 +2201,14 @@ window.addEventListener('keydown', (e) => {
     opsMenu.render();
   }
   if (k === 'z') {
+    // 曲速拦截/伴飞中按 Z = 脱离，而不是再次启动曲速
+    if (autopilot.mode === 'warp-intercept') {
+      autopilot.cancel();
+      autopilot.stopOrbit();
+      flashBanner('已脱离曲速拦截');
+      refreshSmFocusUi();
+      return;
+    }
     if (autopilot.active) {
       autopilot.cancel();
       autopilot.stopOrbit();
@@ -2238,8 +2574,9 @@ function frame(now) {
   }
   perfAccum(pAcc, 'physics');
 
-  // AI 世界位姿 → 停靠跟随（玩家）→ 停靠链（AI）→ 相机
+  // AI 世界位姿 → 曲速伴飞跟随 → 停靠跟随（玩家）→ 停靠链（AI）→ 相机
   updateAiPoses(env.time);
+  autopilot.postUpdate();
   docking.syncDocked();
   resolveDockedPoses();
   placeCamera(raw);
@@ -2247,6 +2584,8 @@ function frame(now) {
   warpFx.holdCamera(camWorld, camera);
   shipRoot.position.set(env.p[0] - camWorld.x, env.p[1] - camWorld.y, env.p[2] - camWorld.z);
   shipRoot.quaternion.copy(controller.quaternion);
+  // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）
+  npcCombat?.update(raw, camWorld);
   // AI 舰（相机相对渲染）
   updateAiShips(camWorld);
   perfAccum(pAcc, 'aiCam');
@@ -2281,6 +2620,147 @@ function frame(now) {
   perfFinish(pAcc);
 }
 
+// ---------------- 开局位置：按场景编辑器里的部署方式出生
+/** 轨道/星球旁定点/深空/巡逻：不需要等 AI 舰构建，先放好玩家位姿 */
+function spawnPlayerFromScenario(def) {
+  if (!def || def.dockedTo) return false;
+  const placement = placementOf(def);
+  const setAttitude = (forward, up) => {
+    controller.setAttitude(
+      new Vector3(forward[0], forward[1], forward[2]).normalize(),
+      new Vector3(up[0], up[1], up[2]).normalize(),
+      0,
+    );
+    controller.position.set(env.p[0], env.p[1], env.p[2]);
+  };
+
+  if (placement === 'patrol' && def.patrol?.waypoints_helio_m?.length >= 2) {
+    const pts = def.patrol.waypoints_helio_m.map((p) => helioToGame(p));
+    env.p = pts[0].slice();
+    env.v = [0, 0, 0];
+    const key = nearestBodyKeyHelio(def.patrol.waypoints_helio_m[0]);
+    const center = bodyGamePos(key);
+    const up = [
+      env.p[0] - center[0], env.p[1] - center[1], env.p[2] - center[2],
+    ];
+    const fwd = [
+      pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2],
+    ];
+    setAttitude(fwd, up);
+    return true;
+  }
+
+  if (placement === 'fixed' && def.fixed) {
+    let gp;
+    if (def.fixed.bodyKey) {
+      const body = env.bodies.find((b) => b.key === def.fixed.bodyKey);
+      if (!body) return false;
+      const basis = orbitBasis(def.fixed.inc_deg ?? 28, def.fixed.node_deg ?? 20);
+      const R = body.R + (Number(def.fixed.alt_m)
+        || defaultOrbitKm(def.fixed.bodyKey) * 1000);
+      const th = Number(def.fixed.phase) || 0;
+      const c = Math.cos(th), s = Math.sin(th);
+      const rel = [
+        (basis.e1[0] * c + basis.e2[0] * s) * R,
+        (basis.e1[1] * c + basis.e2[1] * s) * R,
+        (basis.e1[2] * c + basis.e2[2] * s) * R,
+      ];
+      gp = [body.center[0] + rel[0], body.center[1] + rel[1], body.center[2] + rel[2]];
+      env.p = gp;
+      const dir = def.fixed.direction === 'retrograde' ? -1 : 1;
+      const tangent = [
+        -basis.e1[0] * s + basis.e2[0] * c,
+        -basis.e1[1] * s + basis.e2[1] * c,
+        -basis.e1[2] * s + basis.e2[2] * c,
+      ].map((v) => v * dir);
+      setAttitude(tangent, rel);
+    } else {
+      const hp = def.fixed.position_helio_m ?? [0, 0, 0];
+      gp = helioToGame(hp);
+      env.p = gp;
+      const key = nearestBodyKeyHelio(hp);
+      const center = bodyGamePos(key);
+      setAttitude(
+        [center[0] - gp[0], center[1] - gp[1], center[2] - gp[2]],
+        [0, 1, 0],
+      );
+    }
+    env.v = [0, 0, 0];
+    controller.position.set(env.p[0], env.p[1], env.p[2]);
+    return true;
+  }
+
+  if (placement === 'orbit' && def.orbit) {
+    const key = def.orbit.bodyKey ?? 'earth';
+    const body = env.bodies.find((b) => b.key === key);
+    if (!body) return false;
+    const R = body.R + (Number(def.orbit.alt_m) || defaultOrbitKm(key) * 1000);
+    // 旧空间站的 aboveStart：相对当前地面出生点上方停靠，保持旧行为
+    if (def.orbit.aboveStart && key === 'earth') {
+      const up = new Vector3(...env.up).normalize();
+      let tangent = new Vector3(...env.initialEast).normalize();
+      if (Math.abs(tangent.dot(up)) > 0.999) tangent.set(1, 0, 0);
+      const radial = up;
+      const base = new Vector3(...env.p).sub(new Vector3(...body.center)).normalize()
+        .multiplyScalar(R).add(new Vector3(...body.center));
+      const pos = base.addScaledVector(tangent, def.orbit.lateral_m ?? 0);
+      env.p = [pos.x, pos.y, pos.z];
+      env.v = [0, 0, 0];
+      setAttitude(
+        [tangent.x, tangent.y, tangent.z],
+        [radial.x, radial.y, radial.z],
+      );
+      return true;
+    }
+    const basis = orbitBasis(def.orbit.inc_deg ?? 28, def.orbit.node_deg ?? 20);
+    const dir = def.orbit.direction === 'retrograde' ? -1 : 1;
+    const omega = Math.sqrt((body.mu ?? EARTH_MU) / (R * R * R)) * dir;
+    const th = Number(def.orbit.phase) || 0;
+    const c = Math.cos(th), s = Math.sin(th);
+    const rel = [
+      (basis.e1[0] * c + basis.e2[0] * s) * R,
+      (basis.e1[1] * c + basis.e2[1] * s) * R,
+      (basis.e1[2] * c + basis.e2[2] * s) * R,
+    ];
+    env.p = [body.center[0] + rel[0], body.center[1] + rel[1], body.center[2] + rel[2]];
+    const tangent = [
+      (-basis.e1[0] * s + basis.e2[0] * c) * dir,
+      (-basis.e1[1] * s + basis.e2[1] * c) * dir,
+      (-basis.e1[2] * s + basis.e2[2] * c) * dir,
+    ];
+    const speed = R * Math.abs(omega);
+    env.v = [
+      (tangent[0] / (Math.hypot(...tangent) || 1)) * speed,
+      (tangent[1] / (Math.hypot(...tangent) || 1)) * speed,
+      (tangent[2] / (Math.hypot(...tangent) || 1)) * speed,
+    ];
+    setAttitude(tangent, rel);
+    return true;
+  }
+  return false;
+}
+
+/** 停靠出生：目标 AI 舰已构建后，直接放到目标对接口并进入停靠状态 */
+function spawnPlayerDocked(def) {
+  if (!def?.dockedTo) return false;
+  const t = aiShips.find((s) => s.id === def.dockedTo.targetId);
+  if (!t) return false;
+  const maxPort = Math.max(0, (t.def?.dockingPorts?.length ?? 1) - 1);
+  const idx = Math.max(0, Math.min(maxPort, Number(def.dockedTo.port) || 0));
+  const pose = dockingPose(t, idx, def);
+  if (!pose) return false;
+  env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
+  env.v = [t.vel[0], t.vel[1], t.vel[2]];
+  controller.setAttitude(pose.forward, pose.up, 0);
+  controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+  env.autoVel = null;
+  env.orbitHold = null;
+  env.impulseActive = false;
+  env.impulseBraking = false;
+  docking.setPlayerDocked({ targetId: t.id, portIndex: idx });
+  return true;
+}
+
 // ---------------- 启动
 async function boot() {
   // 先选船（--smoke / noinput 自动选第一艘；?ship=id 指定）
@@ -2292,6 +2772,8 @@ async function boot() {
   playerDef = selected;
   env.applyColliders(selected.colliders);
   env.initParked();
+  // 场景编辑器里配置了轨道/定点/巡逻的舰船：直接在该位置开局，而不是地面
+  spawnPlayerFromScenario(selected);
   // 进入游戏默认推进：常规（低速）脉冲，O/L 正/反推力；不是高速档
   env.setImpulseMode('normal');
   env.setImpulse(false, 0);
@@ -2316,6 +2798,19 @@ async function boot() {
   const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
   await buildAiShips(others, group);
 
+  // 停靠出生要等母舰/空间站构建完成：直接放到对接口并进入停靠状态
+  if (selected.dockedTo) {
+    if (spawnPlayerDocked(selected)) {
+      // 停靠开局时稍微拉远并抬高镜头，避免相机卡在空间站/舱壁内部
+      rig.distance = Math.max(rig.distance, 2600);
+      rig.pitch = Math.max(rig.pitch, 0.45);
+      placeCamera();
+      flashBanner(`开局停靠 · ${selected.dockedTo.targetId}`);
+    } else {
+      flashBanner('停靠目标不存在 · 已按默认位置开局');
+    }
+  }
+
   fxLayer.addHullProxy(group);
   combat = new CombatSystem({
     scene, camera, shipRoot,
@@ -2336,6 +2831,21 @@ async function boot() {
   });
   window.__combat = combat;
   window.__fxLayer = fxLayer;
+  npcCombat = new NpcCombat({
+    scene, camera, fx: fxLayer, aiShips,
+    getPlayer: () => ({
+      pos: env.p,
+      vel: env.v,
+      name: playerDef.shortName ?? playerDef.name,
+      def: playerDef,
+      alive: (combat?.playerHealth?.hull ?? 1) > 0,
+    }),
+    getCamWorld: () => camWorld,
+    damageShip: (t, sh, h) => combat?.damageShip(t, sh, h),
+    damagePlayer: (sh, h) => combat?.damagePlayer(sh, h),
+    hitShield: (t, p, k) => combat?.hitShield(t, p, k),
+    onBanner: (msg) => flashBanner(msg),
+  });
   await combat.prepareAudio();
 
   axisLine = ax;
@@ -2379,7 +2889,7 @@ async function boot() {
 
   window.__flight = {
     controller, env, planet, rig, CONFIG, keys, camera, scene, renderer, aiShips,
-    autopilot, combat, playerDef, shipRoot, docking, setTimeScale,
+    autopilot, combat, npcCombat, playerDef, shipRoot, docking, setTimeScale,
     setRcsGear,
     getRcsGear: () => rcsGear,
     getVelHold: () => velHold,

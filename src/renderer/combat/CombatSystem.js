@@ -153,6 +153,12 @@ export class CombatSystem {
     });
     this.playerShield.position.fromArray(this.def.shield.center);
     this.shipRoot.add(this.playerShield);
+    // 玩家护盾/舰体 HP（敌舰攻击时结算；绝对值，与最大血量无关）
+    this.playerHealth = {
+      shield: this.def.health?.shield ?? 10000,
+      hull: this.def.health?.hull ?? 10000,
+    };
+    this.playerMaxHealth = { ...this.playerHealth };
     this.aiShields = new Map();
     this.aiHealth = new Map();
     this.aiMaxHealth = new Map();
@@ -231,9 +237,14 @@ export class CombatSystem {
     this.hover = null;
   }
 
-  /** 曲速启动：引擎点闪一下（不持续发光） */
+  /** 曲速启动：两个引擎点快速亮起白色光球（持续到飞船飞走时淡出） */
   flashNacelles() {
     this.warpFlash.flash();
+  }
+
+  /** 取消启动：立刻熄灭引擎光球 */
+  cancelNacelles() {
+    this.warpFlash.cancel();
   }
 
   /** 开火/鱼雷飞行期间使用战斗过肩镜头 */
@@ -497,6 +508,39 @@ export class CombatSystem {
     if (this.impacts.length > 8) this.impacts.shift();
     // 固定伤害：每次脉冲扣固定 HP，不随目标最大血量缩放
     this._damage(this.lock, this.def.phaser.shieldDamage, this.def.phaser.hullDamage);
+  }
+
+  /** 供敌舰 AI 调用：对友舰/空间站结算伤害 */
+  damageShip(target, shieldDmg, hullDmg) {
+    this._damage(target, shieldDmg, hullDmg);
+  }
+
+  /** 供敌舰 AI 调用：目标护盾命中闪光（point 为场景坐标） */
+  hitShield(target, point, strength = 1) {
+    this.aiShields.get(target)?.impact(point, strength);
+  }
+
+  /** 敌舰攻击玩家：先扣护盾再扣舰体，护盾破时播盾破音 */
+  damagePlayer(shieldDmg, hullDmg) {
+    const h = this.playerHealth;
+    if (!h || h.hull <= 0) return;
+    this.playerShield.impact(this.playerShield.position, 1);
+    this.impacts.push({ t: 0 });
+    if (this.impacts.length > 8) this.impacts.shift();
+    const beforeShield = h.shield;
+    const sd = Math.min(h.shield, Math.max(0, shieldDmg));
+    h.shield -= sd;
+    const rest = Math.max(0, shieldDmg) - sd;
+    h.hull = Math.max(0, h.hull - (rest > 0 ? Math.max(0, hullDmg) + rest : 0));
+    if (beforeShield > 0 && h.shield <= 0) {
+      this.audio?.play('shieldDown', 0.9, 0.005);
+      this.playerShield.shell.visible = false;
+      this.onBanner?.('护盾已被击破 · 舰体直接受创');
+    }
+    if (h.hull <= 0) {
+      this.onBanner?.('舰体严重受损 · 立即脱离战斗');
+    }
+    this._refreshHud();
   }
 
   /** 先扣护盾，护盾破后扣舰体（绝对值 HP）；护盾归零播盾破音，舰体归零触发爆炸 */
@@ -882,6 +926,10 @@ export class CombatSystem {
       }
       el.pulse.textContent = txt;
     }
+    const ps = document.getElementById('hud-shield');
+    if (ps) ps.textContent = `${Math.round(Math.max(0, this.playerHealth.shield))} / ${Math.round(this.playerMaxHealth.shield)}`;
+    const ph = document.getElementById('hud-hull');
+    if (ph) ph.textContent = `${Math.round(Math.max(0, this.playerHealth.hull))} / ${Math.round(this.playerMaxHealth.hull)}`;
     this._refreshTargetPanel();
   }
 

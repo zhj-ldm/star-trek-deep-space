@@ -33,10 +33,11 @@ export class Autopilot {
     this.onStatus = onStatus;
     this.onFinish = onFinish;
     this.onMatchVel = onMatchVel;
-    this.mode = 'none';   // none | orbit-transfer | orbit-hold | intercept-* | match-vel
+    this.mode = 'none';   // none | orbit-transfer | orbit-hold | intercept-* | warp-intercept | match-vel
     this.orbit = null;
     this.ic = null;
     this.mv = null;
+    this.wi = null;
   }
 
   get active() { return this.mode !== 'none'; }
@@ -45,6 +46,12 @@ export class Autopilot {
     if (this.mode === 'orbit-transfer') return '轨道转移中';
     if (this.mode === 'orbit-hold') return '圆轨道盘旋';
     if (this.mode === 'match-vel') return '速度同步';
+    if (this.mode === 'warp-intercept' && this.wi?.target) {
+      const d = mag(sub(this.wi.target.pos, this.env.p));
+      return this.wi.phase === 'formation'
+        ? `曲速伴飞 · ${fmtDist(d)}`
+        : `曲速拦截 · ${fmtDist(d)}`;
+    }
     if (this.mode === 'intercept-direct' && this.ic?.target) {
       const d = mag(sub(this.ic.target.pos, this.env.p));
       return `直线接近 · ${fmtDist(d)}`;
@@ -67,6 +74,10 @@ export class Autopilot {
       this.env.setImpulseMode('normal');
     }
     if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
+    if (this.mode === 'warp-intercept') {
+      this.wi = null;
+      this.onWarpStop?.();
+    }
     this.env.autoVel = null;
     this.mode = 'none';
     this.ic = null;
@@ -76,6 +87,10 @@ export class Autopilot {
   /** 立刻放弃自动驾驶，但不触发任何曲速开关（用于切换推进方式） */
   abort() {
     if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
+    if (this.mode === 'warp-intercept') {
+      this.wi = null;
+      this.onWarpStop?.();
+    }
     this.env.autoVel = null;
     this.mode = 'none';
     this.ic = null;
@@ -144,9 +159,10 @@ export class Autopilot {
     this.env.setImpulse(true, maxGear);     // 追赶段默认最高档
     const cfg = CONFIG.intercept ?? {};
 
-    // 空间站是固定位姿、停靠舰被钉在母舰对接口上：它们并不沿自己的 e1/e2 轨道绕飞，
-    // 再走"插入圆轨道 → 相位追赶"永远追不上。直接按视线直线接近并停住。
-    if (target.static || target.dockedTo) {
+    // 空间站是固定位姿、停靠舰被钉在母舰对接口上、巡逻舰走自定义航线：
+    // 它们并不沿自己的 e1/e2 轨道绕飞，再走"插入圆轨道 → 相位追赶"永远追不上。
+    // 直接按视线直线接近并停住（曲速巡逻目标请用曲速拦截）。
+    if (target.static || target.dockedTo || target.patrol) {
       const tlen = Number(target.def?.length_m) || 0;
       this.ic = {
         target,
@@ -193,6 +209,87 @@ export class Autopilot {
     return true;
   }
 
+  // ---------------------------------------------------------------- 曲速拦截（以曲速追上目标舰）
+  /**
+   * 曲速拦截：先进入曲速，沿目标方向持续追击并按剩余距离自动减速。
+   * - 目标已低速/敌舰（会被 6000 m 交战逻辑减速）：退出曲速后转入速度匹配；
+   * - 目标仍在曲速巡航：保持曲速伴飞，按 Z 或手动输入脱离。
+   */
+  startWarpIntercept(target) {
+    if (!target?.pos) return false;
+    this.cancel();
+    if (this.env.orbitHold) this.env.stopOrbitHold();
+    if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
+    if (this.env.warpActive) this.onWarpStop?.();
+    this.wi = {
+      target,
+      phase: 'chase',
+      minDist: Infinity,
+      hold: Math.max(12000, (Number(target.def?.length_m) || 300) * 8),
+      waitT: 0,
+      formationOffset: null,
+    };
+    this.mode = 'warp-intercept';
+    this.onStatus?.(`曲速拦截 · ${target.name}`);
+    this.onWarpStart?.();
+    return true;
+  }
+
+  /** 主循环在 AI 位姿更新之后调用：曲速伴飞阶段把玩家钉在目标的相对位置上 */
+  postUpdate() {
+    const wi = this.wi;
+    if (this.mode !== 'warp-intercept' || wi?.phase !== 'formation') return;
+    const T = wi.target;
+    if (!T?.pos) return;
+    this.env.p = add(T.pos, wi.formationOffset);
+    this.env.v = (T.vel ?? [0, 0, 0]).slice();
+    this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
+  }
+
+  _updateWarpIntercept(dt) {
+    const wi = this.wi;
+    const T = wi?.target;
+    if (!wi || !T || T.dead || !T.pos) { this.cancel(); return; }
+    const rel = sub(T.pos, this.env.p);
+    const dist = mag(rel) || 1;
+    const targetSpeed = mag(T.vel ?? [0, 0, 0]);
+    this.controller.aimAt(n3(rel), (60 * DEG) * dt);
+
+    if (!this.env.warpActive) {
+      wi.waitT += dt;
+      // 曲速启动有 2 s 演出；超过 3 s 仍未进入曲速则放弃
+      if (wi.waitT > 3.5) {
+        this.onStatus?.('曲速启动失败');
+        this.cancel();
+      }
+      return;
+    }
+
+    // 与星图曲速导航相同的接近减速：剩余距离越短，允许速度越低
+    this.env.warpSpeedLimit = Math.max(1, (dist - wi.hold) / 0.6);
+    wi.minDist = Math.min(wi.minDist, dist);
+
+    const caught = dist <= wi.hold + 1000
+      || (dist > wi.minDist && wi.minDist < wi.hold * 1.6);
+    if (!caught || wi.phase === 'formation') return;
+
+    // 普通轨道速度约 6–8 km/s；只有真正的高速曲速巡航目标才进入伴飞
+    if (targetSpeed < 50e3 || T.def?.role === 'enemy') {
+      // 目标低速（或敌舰会主动停船交战）：退出曲速 → 速度匹配
+      this.onWarpStop?.();
+      this.mode = 'none';
+      this.wi = null;
+      this.startVelocityMatch(T, true);
+      this.onFinish?.('曲速拦截完成 · 已与目标同速');
+    } else {
+      // 目标仍在曲速：保持曲速伴飞，玩家可按 Z/手动输入脱离
+      wi.phase = 'formation';
+      wi.formationOffset = sub(this.env.p, T.pos);
+      this.env.warpSpeedLimit = 0;
+      this.onStatus?.('曲速伴飞 · 已追上目标（按 Z 脱离）');
+    }
+  }
+
   // ---------------------------------------------------------------- 速度同步（锁定后按 E）
   /** 与锁定舰同步速度：保持当前相对位置，2 秒内把相对速度降为 0；sync=true 时完成后进入持续同步 */
   startVelocityMatch(target, sync = false) {
@@ -210,6 +307,7 @@ export class Autopilot {
   update(dt) {
     if (this.mode === 'orbit-transfer') this._updateOrbitTransfer(dt);
     else if (this.mode === 'orbit-hold') this._updateOrbitHold();
+    else if (this.mode === 'warp-intercept') this._updateWarpIntercept(dt);
     else if (this.mode.startsWith('intercept')) this._updateIntercept(dt);
     else if (this.mode === 'match-vel') this._updateVelocityMatch(dt);
   }

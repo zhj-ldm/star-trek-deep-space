@@ -158,24 +158,42 @@ export class ShieldEffect extends Group {
   }
 }
 
-/** 曲速启动闪光：只在开始时亮一下，位置来自 ship.json 里手工标的引擎点 */
+const smooth01 = (x) => {
+  const k = Math.max(0, Math.min(1, x));
+  return k * k * (3 - 2 * k);
+};
+
+/**
+ * 曲速启动：两个引擎点亮起白热光球（位置来自 ship.json 手工标的引擎点）。
+ * 不是瞬间满亮：0.2 s 快速渐亮 → 保持 → 0.28 s 淡出，共 0.6 s；
+ * 这段时间船体不拉伸（与 CONFIG.warpFx.charge_s 对齐），闪完才开始拉长、飞走。
+ */
 export class WarpFlash extends Group {
   constructor(nacelles = []) {
     super();
     const tex = radialTexture([
-      [0, 'rgba(240,250,255,1)'],
-      [0.28, 'rgba(140,200,255,0.9)'],
-      [0.6, 'rgba(60,130,255,0.25)'],
-      [1, 'rgba(20,60,255,0)'],
+      [0, 'rgba(255,255,255,1)'],
+      [0.22, 'rgba(255,255,255,0.96)'],
+      [0.45, 'rgba(205,232,255,0.55)'],
+      [0.72, 'rgba(110,175,255,0.16)'],
+      [1, 'rgba(30,80,255,0)'],
     ]);
-    this.items = nacelles.map((n) => {
+    const mk = (color, hdr) => {
       const sprite = new Sprite(new SpriteMaterial({
-        map: tex, color: new Color(n.color), blending: AdditiveBlending,
-        transparent: true, depthWrite: false, depthTest: false, opacity: 0,
+        map: tex,
+        color: hdr ? new Color(1, 1, 1).multiplyScalar(hdr) : new Color(color),
+        blending: AdditiveBlending, transparent: true,
+        depthWrite: false, depthTest: false, opacity: 0, toneMapped: false,
       }));
       this.add(sprite);
-      return { sprite, local: new Vector3().fromArray(n.position), radius: n.radius_m };
-    });
+      return sprite;
+    };
+    this.items = nacelles.map((n) => ({
+      core: mk(0xffffff, 2.6),          // 白热核心
+      halo: mk(n.color ?? 0x6fb6ff, 0), // 引擎色外晕
+      local: new Vector3().fromArray(n.position),
+      radius: n.radius_m ?? 6,
+    }));
     this.t = 99;
     this.visible = false;
   }
@@ -184,16 +202,31 @@ export class WarpFlash extends Group {
     this.t = 0;
   }
 
+  /** 中止启动：立刻熄灭，避免两团光留在原地 */
+  cancel() {
+    this.t = 99;
+    this.visible = false;
+  }
+
   update(dt, shipRoot) {
     this.t += dt;
-    const k = this.t / 0.55;
-    const env = k < 1 ? (1 - k) * (1 - k) : 0;
+    const t = this.t;
+    // 0.6 s 内完成：快速渐亮 → 短保持 → 淡出；此时船体还没开始拉伸
+    const RISE = 0.2, HOLD = 0.12, FADE = 0.28;
+    let env = 0;
+    if (t < RISE) env = smooth01(t / RISE);
+    else if (t < RISE + HOLD) env = 1;
+    else if (t < RISE + HOLD + FADE) env = 1 - smooth01((t - RISE - HOLD) / FADE);
     this.visible = env > 0.002 && this.items.length > 0;
     if (!this.visible) return;
+    const grow = 0.6 + 0.4 * smooth01(t / RISE);   // 亮起时略微长大
     for (const it of this.items) {
-      it.sprite.position.copy(it.local).applyMatrix4(shipRoot.matrixWorld);
-      it.sprite.material.opacity = env;
-      it.sprite.scale.setScalar(it.radius * (2.4 + 1.8 * (1 - k)));
+      it.core.position.copy(it.local).applyMatrix4(shipRoot.matrixWorld);
+      it.halo.position.copy(it.core.position);
+      it.core.material.opacity = env;
+      it.halo.material.opacity = env * 0.5;
+      it.core.scale.setScalar(it.radius * 2.4 * grow);
+      it.halo.scale.setScalar(it.radius * 4.6 * grow);
     }
   }
 }

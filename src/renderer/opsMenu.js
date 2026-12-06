@@ -223,8 +223,9 @@ export class OpsMenu {
             input: { mode: 'int', confirm: '保存', def: s.orbitSetKm, commit: (v) => this.actions.orbitAlt(v) },
           },
           { k: '3', label: '脱离轨道', run: () => this.actions.orbitStop() },
-          { k: '4', label: '拦截锁定目标', run: () => this.actions.intercept() },
-          { k: '5', label: s.velSync ? `取消速度同步（M）· ${s.velSync.name}` : '速度同步（M）', on: !!s.velSync, run: () => this.actions.matchVel() },
+          { k: '4', label: '拦截锁定目标（高速脉冲）', run: () => this.actions.intercept() },
+          { k: '5', label: '曲速拦截锁定目标', run: () => this.actions.warpIntercept?.() },
+          { k: '6', label: s.velSync ? `取消速度同步（M）· ${s.velSync.name}` : '速度同步（M）', on: !!s.velSync, run: () => this.actions.matchVel() },
         ],
       },
       system: {
@@ -245,24 +246,30 @@ export class OpsMenu {
           const d = s.dock ?? {};
           if (d.docked) return `停靠于 ${d.docked.name} · ${d.docked.portIndex + 1}号口`;
           if (d.approaching) return '自动对接中 · 手动姿态键可中止';
+          if (d.children?.length) return `${d.children.length} 艘飞船停靠在本舰 · 可解除对接`;
           if (d.targets?.length) return `5000 m 内 ${d.targets.length} 个可对接目标`;
           if (d.nearest) return `5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`;
           return '5000 m 内无可对接目标';
         })(),
         items: (() => {
           const d = s.dock ?? {};
-          if (d.docked) {
-            return [
-              { k: '1', label: `解除对接（${d.docked.name}）`, run: () => this.actions.undock() },
-              ...(s.switchOptions?.length ? [{ k: '2', label: '切换飞船', to: 'switch' }] : []),
-            ];
+          const items = [];
+          // 对接双方都能解除：本舰停靠于母舰 → 解除自己；子船停靠在本舰（含空间站）→ 逐个放出
+          if (d.docked) items.push({ label: `解除对接（${d.docked.name}）`, run: () => this.actions.undock() });
+          for (const c of d.children ?? []) {
+            items.push({ label: `解除对接（${c.name}）`, run: () => this.actions.undockChild(c.id) });
           }
-          if (d.approaching) return [{ k: '1', label: '中止自动对接', run: () => this.actions.dockCancel() }];
-          return (d.targets ?? []).slice(0, 9).map((t, i) => ({
-            k: String(i + 1),
-            label: `${t.name} · ${fmtKm(t.dist)} · ${t.ports}口${t.kind === 'station' ? ' · 空间站' : ''}`,
-            to: () => { this.actions.dockSelect(t.id); return 'dockPorts'; },
-          }));
+          if (d.approaching) items.push({ label: '中止自动对接', run: () => this.actions.dockCancel() });
+          if (d.docked && s.switchOptions?.length) items.push({ label: '切换飞船', to: 'switch' });
+          if (!d.docked && !d.approaching) {
+            for (const t of d.targets ?? []) {
+              items.push({
+                label: `${t.name} · ${fmtKm(t.dist)} · ${t.ports}口${t.kind === 'station' ? ' · 空间站' : ''}`,
+                to: () => { this.actions.dockSelect(t.id); return 'dockPorts'; },
+              });
+            }
+          }
+          return items.slice(0, 9).map((it, i) => ({ ...it, k: String(i + 1) }));
         })(),
       },
       dockPorts: {

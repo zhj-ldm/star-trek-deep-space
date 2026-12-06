@@ -2,5 +2,6 @@ node_modules/
 dist/
 .screenshots/
 tests/output/
+ships/worlds/
 .DS_Store
 *.log

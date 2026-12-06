@@ -11,6 +11,8 @@
 //   +Z = 船头，+Y = 舰体上方，原点 = 模型包围盒中心。
 //   游戏与编辑器都会把模型按 length_m 缩放到这个坐标系后再对齐标记点。
 
+import { defaultOrbitKm } from '../scenario/scenario.js';
+
 export const SHIP_SCHEMA_VERSION = 1;
 
 export const DEFAULT_AUDIO_URLS = {
@@ -100,14 +102,40 @@ export function normalizeShipDef(raw = {}) {
     dockedTo: def.dockedTo?.targetId
       ? { targetId: String(def.dockedTo.targetId), port: Math.max(0, Math.round(num(def.dockedTo.port, 0))) }
       : null,
+    // 部署方式：orbit = 绕星球公转；fixed = 定点（星球旁或深空）；patrol = 巡逻航线
+    placement: ['orbit', 'fixed', 'patrol'].includes(def.placement)
+      ? def.placement
+      : (def.patrol ? 'patrol' : 'orbit'),
     orbit: def.orbit ? {
-      alt_m: num(def.orbit.alt_m, 1200e3),
+      // 绕哪颗星球（旧存档没有该字段，默认地球）
+      bodyKey: String(def.orbit.bodyKey ?? 'earth'),
+      // 高度未写时使用该星球的推荐默认高度
+      alt_m: num(def.orbit.alt_m, defaultOrbitKm(String(def.orbit.bodyKey ?? 'earth')) * 1000),
       inc_deg: num(def.orbit.inc_deg, 28),
       node_deg: num(def.orbit.node_deg, 20),
       phase: num(def.orbit.phase, 0),
+      // prograde = 正向公转；retrograde = 逆向公转
+      direction: def.orbit.direction === 'retrograde' ? 'retrograde' : 'prograde',
       // 仅空间站：在玩家起始点正上方（偏东 lateral_m 米）固定停靠，便于对接测试
       aboveStart: def.orbit.aboveStart === true,
       lateral_m: num(def.orbit.lateral_m, 0),
+    } : null,
+    // 定点：bodyKey 为空 = 深空任意坐标；position_helio_m 使用日心坐标（米）
+    fixed: def.fixed ? {
+      bodyKey: def.fixed.bodyKey ? String(def.fixed.bodyKey) : null,
+      alt_m: num(def.fixed.alt_m,
+        def.fixed.bodyKey ? defaultOrbitKm(String(def.fixed.bodyKey)) * 1000 : 1200e3),
+      inc_deg: num(def.fixed.inc_deg, 28),
+      node_deg: num(def.fixed.node_deg, 20),
+      phase: num(def.fixed.phase, 0),
+      direction: def.fixed.direction === 'retrograde' ? 'retrograde' : 'prograde',
+      position_helio_m: vec3(def.fixed.position_helio_m, [0, 0, 0]),
+    } : null,
+    // 巡逻航线：waypoints_helio_m 使用日心坐标（米）；到端点后往返
+    patrol: def.patrol ? {
+      waypoints_helio_m: (Array.isArray(def.patrol.waypoints_helio_m) ? def.patrol.waypoints_helio_m : [])
+        .map((p) => vec3(p, [0, 0, 0])),
+      warpFactor: Math.max(0.1, num(def.patrol.warpFactor, 0.5)),
     } : null,
     warp: {
       nacelles: (Array.isArray(def.warp?.nacelles) ? def.warp.nacelles : []).map((n) => ({

@@ -182,7 +182,12 @@ export class DockingSystem {
     const inRange = list.filter((t) => t.dist <= DETECT_R_m);
     const sel = this.menuTargetId ? list.find((t) => t.id === this.menuTargetId) : null;
     const dockedEnt = this.docked ? this.entityById(this.docked.targetId) : null;
+    // 停靠在本舰上的子船：母舰侧（含空间站）也能发起解除对接
+    const children = this.getEntities()
+      .filter((e) => e.dockedTo?.targetId === me)
+      .map((e) => ({ id: e.id, name: e.short ?? e.name ?? e.id, port: e.dockedTo.port ?? 0 }));
     return {
+      children,
       docked: this.docked
         ? {
           targetId: this.docked.targetId,
@@ -219,6 +224,13 @@ export class DockingSystem {
       return false;
     }
     if (this.isDocked) this.onBanner?.('已停靠，请先解除对接');
+    // 目标若处于解除对接后的随动保持，先转为静止悬停，避免与本舰互相跟随成环
+    if (t.holdTo) {
+      t.holdTo = null;
+      t.static = true;
+      t.staticPos = t.pos.slice();
+      t.staticQuat = t.quat.clone();
+    }
     this.onBeforeDock?.();
     const idx = clamp(portIndex, 0, t.def.dockingPorts.length - 1);
     const def = this.getPlayerDef();
@@ -227,22 +239,23 @@ export class DockingSystem {
 
     const p = new Vector3(...this.env.p);
     const stagingDist = Math.max(500, (def?.length_m ?? 100) * 0.8, (t.def.length_m ?? 100) * 0.45 + 250);
-    const staging = pose.portPos.clone().addScaledVector(pose.portDir, stagingDist);
     const toP = p.clone().sub(pose.portPos);
+    const movingTarget = Math.hypot(t.vel[0], t.vel[1], t.vel[2]) > 100;
     const behind = toP.dot(pose.portDir) < stagingDist * 0.2;
-    const waypoints = [];
-    if (behind) {
+    let detourSide = null;
+    // 移动目标不再绕侧向中转点（绕行会被目标甩开），直接追动态停靠点
+    if (behind && !movingTarget) {
       const perp = toP.clone().addScaledVector(pose.portDir, -toP.dot(pose.portDir));
       if (perp.lengthSq() < 1) perp.copy(pose.up);
-      waypoints.push(pose.portPos.clone().addScaledVector(perp.normalize(), stagingDist));
+      detourSide = perp.normalize();
     }
-    waypoints.push(staging);
 
     this.mode = 'approach';
     this.docked = null;
     this.targetId = targetId;
     this.portIndex = idx;
-    this.ap = { waypoints, leg: 0, t: 0 };
+    // 航点不再存世界坐标：目标移动/公转时每帧根据当前对接口位姿重新计算
+    this.ap = { stagingDist, detourSide, leg: 0, t: 0, fast: movingTarget };
     this.env.autoVel = [0, 0, 0];
     this.env.setImpulse(false, 0);
     this.env.setImpulseMode('normal');
@@ -281,6 +294,36 @@ export class DockingSystem {
     return true;
   }
 
+  /** 母舰侧解除对接：把停靠在本舰（含空间站）某口上的子船放出去 */
+  undockChild(childId) {
+    const me = this.playerId();
+    const child = this.entityById(childId);
+    if (!me || !child || child.dockedTo?.targetId !== me) return false;
+    const parent = {
+      id: me, def: this.getPlayerDef(),
+      pos: this.env.p, vel: this.env.v, quat: this.controller.quaternion,
+    };
+    const pose = dockingPose(parent, child.dockedTo.port ?? 0, child.def);
+    child.dockedTo = null;
+    if (pose) {
+      // 与子舰侧解除一致：沿口外向平移 60 m，速度与母舰完全同步
+      const p = pose.pos.clone().addScaledVector(pose.portDir, 60);
+      child.pos = [p.x, p.y, p.z];
+      child.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
+      child.quat.copy(pose.quat);
+      child.static = true;
+      child.staticPos = child.pos.slice();
+      child.staticQuat = child.quat.clone();
+      // 随动保持：解除后相对母舰位置不变，不被母舰的高速飞行甩开
+      child.holdTo = {
+        targetId: me,
+        offset: [p.x - parent.pos[0], p.y - parent.pos[1], p.z - parent.pos[2]],
+      };
+    }
+    this.onBanner?.(`已解除对接 · ${child.short ?? child.name ?? child.id}`);
+    return true;
+  }
+
   // ---------------------------------------------------------------- 每帧
   /** 接近段：航点 → 对正 → 低速贴靠 */
   updateApproach(dt) {
@@ -306,25 +349,40 @@ export class DockingSystem {
 
     // 航点段：船头指向航点；最终段：船头固定朝对接姿态（不再追着“指向对接口”转，
     // 否则越过接口附近时目标方向会瞬间翻转，飞船原地绕圈）。
-    const wp = ap.waypoints[ap.leg];
+    // 关键：停靠点/中转点始终跟随目标的“当前”对接口位姿，而不是 start() 时的快照。
+    // 否则目标在轨道上以数 km/s 移动时，飞船会飞向留在原地的旧航点，永远追不上。
+    const staging = pose.portPos.clone().addScaledVector(pose.portDir, ap.stagingDist);
+    const waypoints = [];
+    if (ap.detourSide) {
+      let side = ap.detourSide.clone();
+      side.addScaledVector(pose.portDir, -side.dot(pose.portDir));
+      if (side.lengthSq() < 1e-6) side.copy(pose.up);
+      waypoints.push(pose.portPos.clone().addScaledVector(side.normalize(), ap.stagingDist));
+    }
+    waypoints.push(staging);
+    const wp = waypoints[ap.leg];
     let aim;
     let velDir;
     let speed;
+    const fast = !!ap.fast;
     if (wp) {
       const toWp = wp.clone().sub(p);
       const dWp = toWp.length();
       aim = dWp > 1e-3 ? toWp.multiplyScalar(1 / dWp) : pose.forward.clone();
       velDir = aim;
-      const g = clamp((fwd.dot(aim) - 0.1) / 0.5, 0, 1);
-      speed = clamp(dWp / 4, 2, 600) * g;
-      if (dWp < 45) ap.leg++;
+      let g = clamp((fwd.dot(aim) - 0.1) / 0.5, 0, 1);
+      if (fast) g = Math.max(0.35, g);   // 移动目标：边转身边快速接近，不能一直等机头对准
+      speed = clamp(dWp / (fast ? 1.2 : 4), 2, fast ? 3000 : 600) * g;
+      if (dWp < (fast ? 80 : 45)) ap.leg++;
     } else {
       const toDock = pose.pos.clone().sub(p);
       const d = toDock.length();
       aim = pose.forward.clone();
-      const g = clamp((fwd.dot(aim) - 0.15) / 0.6, 0, 1);
-      // 指数收敛：速度 ≈ 0.9 × 剩余距离，越近越慢，避免贴到口上又弹开
-      speed = Math.min(150, d * 0.9) * (0.25 + 0.75 * g);
+      let g = clamp((fwd.dot(aim) - 0.15) / 0.6, 0, 1);
+      if (fast) g = Math.max(0.35, g);
+      // 指数收敛：速度 ≈ 剩余距离 × 系数，越近越慢，避免贴到口上又弹开
+      speed = Math.min(fast ? 1200 : 150, d * (fast ? 1.5 : 0.9))
+        * (0.25 + 0.75 * g);
       velDir = d > 1e-6 ? toDock.multiplyScalar(1 / d) : aim;
     }
 
@@ -349,10 +407,15 @@ export class DockingSystem {
       align: +noseDot.toFixed(3), upAlign: +upDot.toFixed(3),
       dv: +dv.toFixed(2), speed: +speed.toFixed(1),
     };
-    if (ap.leg >= ap.waypoints.length && dockDist < 1.6
-      && noseDot > Math.cos(5 * Math.PI / 180)
-      && upDot > Math.cos(12 * Math.PI / 180)
-      && dv < 3) {
+    // 目标在轨道上高速移动时，位置/速度跟踪会有几米的稳态误差；
+    // 判定阈值按本船长度给余量，避免一直贴在口边却因为 1–2 m 误差不吸合。
+    const snapDist = fast
+      ? Math.max(10, Math.min(30, (def?.length_m ?? 100) * 0.06))
+      : Math.max(6, Math.min(20, (def?.length_m ?? 100) * 0.05));
+    if (ap.leg >= waypoints.length && dockDist < snapDist
+      && noseDot > Math.cos(10 * Math.PI / 180)
+      && upDot > Math.cos(18 * Math.PI / 180)
+      && dv < (fast ? 100 : 30)) {
       this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
       this.env.v = [tvel[0], tvel[1], tvel[2]];
       this.controller.setAttitude(pose.forward, pose.up, 0);

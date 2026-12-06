@@ -183,6 +183,22 @@ export const CONFIG = {
     time_s: 2,
   },
 
+  // ---------------- 敌舰 AI（场景编辑器里的 enemy 单位）
+  // 进入射程后主动攻击友舰/玩家；速度刻意放慢，保证能看清完整船体外形。
+  aiCombat: {
+    detectRange_m: 6000,        // 发现友舰的距离
+    loseRange_m: 9000,          // 超出该距离放弃追击
+    approachSpeed_mps: 420,     // 缓慢接近速度
+    holdDistance_m: 2800,       // 停下开火的距离
+    phaserCooldown_s: 5.5,      // 相位炮间隔
+    torpedoCooldown_s: 20,      // 鱼雷间隔（不可连发）
+    phaserShieldDamage: 450,
+    phaserHullDamage: 350,
+    torpedoShieldDamage: 2200,
+    torpedoHullDamage: 1800,
+    torpedoSpeed_mps: 6000,
+  },
+
   // ---------------- 曲速（Warp）
   // 《星际迷航 TNG》技术手册标准曲速公式：v = w^(10/3) × c
   // 曲速 1 = 光速 c（299 792 458 m/s），其后每级严格按 10/3 次方外推。
@@ -199,10 +215,11 @@ export const CONFIG = {
   // ---------------- 曲速表现层（纯视觉/听觉，不含任何玩法逻辑）
   // 所有可调参数集中在此（等价 Unity Inspector）；运行中也可改 window.__warpFx.cfg 立即生效。
   warpFx: {
-    // 启动段卡点：charge 0.35 + stretch 1.2 + launch 0.45 = 2.0 s，
-    // 飞船正好在按下 Z 后第 2 秒"嗖"地飞走消失（与进入音效卡点对齐）
-    charge_s: 0.35,
-    stretch_s: 1.2,
+    // 启动段卡点：charge 0.6（两个引擎光球亮起，船体不拉伸）
+    // + stretch 0.95（快速拉长）+ launch 0.45 = 2.0 s，
+    // 飞船正好在按下 Z 后第 2 秒"嗖"地飞走消失（与进入音效卡点对齐，总时长不可改）
+    charge_s: 0.6,
+    stretch_s: 0.95,
     stretchScale: 8,                // 沿船头方向拉长倍率（宽度/高度不变，拉得很长）
     stretchPivot_m: 320,            // 船尾锚点：只向船头方向拉长
     pullForward_m: 45,              // 蓄力时轻微前拽的距离（米）

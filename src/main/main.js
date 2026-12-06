@@ -29,6 +29,11 @@ const SMAPSHOT = process.argv.includes('--smapshot');
 const EDITOR_TEST = process.argv.includes('--editor-test');
 const EDITOR_CLASS_ARG = (process.argv.find((a) => a.startsWith('--editor-class=')) || '').split('=')[1] || null;
 const EDITOR_MODE = EDITOR || EDITOR_TEST;
+const SCENE_EDITOR_TEST = process.argv.includes('--scene-editor-test');
+const SCENE_EDITOR_PERSIST_TEST = process.argv.includes('--scene-editor-persist-test');
+const NPCTEST = process.argv.includes('--npc-test');
+const MOVINGDOCKTEST = process.argv.includes('--movingdock-test');
+const WORLDSTEST = process.argv.includes('--worlds-test');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -81,6 +86,107 @@ const SAFE_ID = /^[a-z0-9][a-z0-9-_]{0,63}$/i;
 
 function ensureShipsDir() {
   fs.mkdirSync(SHIPS_DIR, { recursive: true });
+}
+
+// ---------------- 世界（一个世界 = 一整套完整场景部署）
+// 飞船类文件夹 ships/<classId>/ 全局共用（制作一艘飞船，所有世界都能部署）；
+// 每个世界只记录“场景里部署了哪些单位”。实时文件仍是 ships/index.json，
+// 游戏、开始界面、场景编辑器都读它；切换世界时先把当前场景写回
+// ships/worlds/<世界id>.json，再把目标世界的内容写入 index.json。
+const WORLDS_DIR = path.join(SHIPS_DIR, 'worlds');
+const WORLDS_REGISTRY = path.join(WORLDS_DIR, 'registry.json');
+
+function readJsonSafe(file, fallback = null) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+
+function writeJson(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+}
+
+function worldFile(id) { return path.join(WORLDS_DIR, `${id}.json`); }
+
+/** 世界清单；首次运行时把现有 index.json 存成「世界一」（原文件保留不动） */
+function readWorldRegistry() {
+  let reg = readJsonSafe(WORLDS_REGISTRY);
+  if (!reg || !Array.isArray(reg.worlds) || !reg.worlds.length) {
+    const now = new Date().toISOString();
+    const live = readJsonSafe(MANIFEST);
+    const ships = Array.isArray(live?.ships) ? live.ships : [];
+    if (!fs.existsSync(worldFile('world-1'))) writeJson(worldFile('world-1'), { schemaVersion: 1, ships });
+    reg = {
+      schemaVersion: 1,
+      activeWorldId: 'world-1',
+      worlds: [{ id: 'world-1', name: '世界一', createdAt: now, updatedAt: now }],
+    };
+    writeJson(WORLDS_REGISTRY, reg);
+  }
+  if (!reg.worlds.some((w) => w.id === reg.activeWorldId)) reg.activeWorldId = reg.worlds[0].id;
+  return reg;
+}
+
+function saveWorldRegistry(reg) { writeJson(WORLDS_REGISTRY, reg); }
+
+function readWorldShips(id) {
+  const j = readJsonSafe(worldFile(id));
+  return Array.isArray(j?.ships) ? j.ships : [];
+}
+
+function writeWorldShips(id, ships) {
+  writeJson(worldFile(id), { schemaVersion: 1, ships });
+}
+
+/** 把实时 index.json 里的场景写回当前世界文件（切走 / 新建前调用） */
+function syncActiveWorldFile() {
+  const reg = readWorldRegistry();
+  const live = readJsonSafe(MANIFEST);
+  writeWorldShips(reg.activeWorldId, Array.isArray(live?.ships) ? live.ships : []);
+}
+
+/** 把某个世界的内容装载为实时 index.json */
+function activateWorld(id, reg = readWorldRegistry()) {
+  syncActiveWorldFile();
+  writeJson(MANIFEST, { schemaVersion: 1, ships: readWorldShips(id) });
+  reg.activeWorldId = id;
+  const w = reg.worlds.find((x) => x.id === id);
+  if (w) w.updatedAt = new Date().toISOString();
+  saveWorldRegistry(reg);
+}
+
+function activeWorldInfo() {
+  const reg = readWorldRegistry();
+  const w = reg.worlds.find((x) => x.id === reg.activeWorldId);
+  return { id: reg.activeWorldId, name: w?.name ?? reg.activeWorldId };
+}
+
+/** 某飞船类在所有世界里的部署总数（删除共享飞船时保护其它世界的数据） */
+function classUsageAllWorlds(classId) {
+  const reg = readWorldRegistry();
+  const live = readJsonSafe(MANIFEST);
+  let count = 0;
+  for (const w of reg.worlds) {
+    const ships = w.id === reg.activeWorldId
+      ? (Array.isArray(live?.ships) ? live.ships : [])
+      : readWorldShips(w.id);
+    count += ships.filter((s) => String(s?.classId ?? s?.id ?? '') === String(classId)).length;
+  }
+  return count;
+}
+
+/** 从其它世界移除某飞船类的部署记录（删除共享飞船类时调用；当前世界由 writeManifest 处理） */
+function removeClassFromOtherWorlds(classId) {
+  const reg = readWorldRegistry();
+  for (const w of reg.worlds) {
+    if (w.id === reg.activeWorldId) continue;
+    const before = readWorldShips(w.id);
+    const after = before.filter((s) => String(s?.classId ?? s?.id ?? '') !== String(classId));
+    if (after.length !== before.length) {
+      writeWorldShips(w.id, after);
+      w.updatedAt = new Date().toISOString();
+    }
+  }
+  saveWorldRegistry(reg);
 }
 
 /** 读取实例列表；兼容旧格式（字符串 id） */
@@ -152,6 +258,12 @@ function writeManifest(instances) {
     out.push({ ...rest, id, classId });
   }
   fs.writeFileSync(MANIFEST, JSON.stringify({ schemaVersion: 1, ships: out }, null, 2));
+  // 同步写回当前世界：之后切换世界不会丢掉刚保存的场景
+  try {
+    writeWorldShips(readWorldRegistry().activeWorldId, out);
+  } catch (e) {
+    console.warn('WORLD_SYNC_FAIL ' + (e?.message || e));
+  }
 }
 
 function scanClassIds() {
@@ -330,22 +442,22 @@ ipcMain.handle('ships:delete-ship', async (e, payload = {}) => {
     if (!SAFE_ID.test(id) || !SAFE_ID.test(classId)) throw new Error('非法飞船 id');
     const list = readManifest();
     const inst = list.find((s) => s.id === id);
-    const classInstances = list.filter((s) => String(s.classId ?? s.id) === classId);
     const classDir = path.join(SHIPS_DIR, classId);
-    const removeClass = fs.existsSync(classDir) && classInstances.length <= 1;
+    // 飞船类在所有世界共用：只有所有世界都不再使用它时才删类文件夹
+    const removable = fs.existsSync(classDir) && classUsageAllWorlds(classId) <= 1;
     const name = String(payload.name ?? inst?.name ?? id);
     const win = BrowserWindow.fromWebContents(e.sender);
     const r = await dialog.showMessageBox(win, {
       type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
       message: `删除飞船 "${name}"？`,
-      detail: removeClass
-        ? `这是 ${classId} 类的最后一艘，ships/${classId}/ 整个文件夹（模型与贴图）也会删除，不可恢复。`
-        : '只删除这条飞船记录；同类的其它舰船和模型保留。',
+      detail: removable
+        ? `这是 ${classId} 类的最后一艘（所有世界都没有其它同级舰），ships/${classId}/ 整个文件夹（模型与贴图）也会删除，不可恢复。`
+        : '只删除当前世界里的这条记录；同类的其它舰船和模型保留（其它世界仍在使用的飞船类不会删除）。',
     });
     if (r.response !== 0) return { ok: false, canceled: true };
     if (inst) writeManifest(list.filter((s) => s.id !== id));
-    if (removeClass) fs.rmSync(classDir, { recursive: true, force: true });
-    return { ok: true, removedClass: removeClass };
+    if (removable) fs.rmSync(classDir, { recursive: true, force: true });
+    return { ok: true, removedClass: removable };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   }
@@ -355,14 +467,20 @@ ipcMain.handle('ships:delete-class', async (e, classId) => {
   try {
     if (!SAFE_ID.test(String(classId))) throw new Error('非法 classId');
     const win = BrowserWindow.fromWebContents(e.sender);
+    const live0 = readJsonSafe(MANIFEST);
+    const activeCount = (Array.isArray(live0?.ships) ? live0.ships : [])
+      .filter((s) => String(s?.classId ?? s?.id ?? '') === String(classId)).length;
+    const otherCount = Math.max(0, classUsageAllWorlds(classId) - activeCount);
     const r = await dialog.showMessageBox(win, {
       type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
       message: `删除飞船类 "${classId}"？`,
-      detail: '会删除 ships/<classId>/ 整个文件夹（模型与音效），并移除该类所有实例，不可恢复。',
+      detail: `会删除 ships/${classId}/ 整个文件夹（模型与音效），并从所有世界中移除该类的部署记录，不可恢复。`
+        + (otherCount ? `\n注意：其它世界里还有 ${otherCount} 艘该型飞船。` : ''),
     });
     if (r.response !== 0) return { ok: false, canceled: true };
     fs.rmSync(path.join(SHIPS_DIR, String(classId)), { recursive: true, force: true });
     writeManifest(readManifest().filter((s) => String(s.classId ?? s.id) !== String(classId)));
+    removeClassFromOtherWorlds(String(classId));
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
@@ -426,6 +544,157 @@ async function createEditorWindow(classId = null) {
 ipcMain.handle('editor:open', async (_e, classId = null) => {
   await createEditorWindow(classId ? String(classId) : null);
   return { ok: true };
+});
+
+// ---------------- 场景编辑器（星系单位部署）
+let sceneEditorWin = null;
+async function createSceneEditorWindow() {
+  const url = 'app://bundle/src/renderer/scene-editor/index.html';
+  if (sceneEditorWin && !sceneEditorWin.isDestroyed()) {
+    raiseWindow(sceneEditorWin);
+    await sceneEditorWin.loadURL(url);
+    return sceneEditorWin;
+  }
+  sceneEditorWin = new BrowserWindow({
+    width: 1440, height: 900, backgroundColor: '#04070d',
+    acceptFirstMouse: true,
+    title: 'Scene Editor',
+    webPreferences: {
+      contextIsolation: true, nodeIntegration: false,
+      preload: path.join(ROOT, 'src/main/preload.cjs'),
+    },
+  });
+  sceneEditorWin.webContents.on('console-message', (_e, level, message) => {
+    console.log(`[scene-editor] ${message}`);
+  });
+  await sceneEditorWin.loadURL(url);
+  sceneEditorWin.on('closed', () => { sceneEditorWin = null; });
+  return sceneEditorWin;
+}
+
+ipcMain.handle('scene:open-editor', async () => {
+  await createSceneEditorWindow();
+  return { ok: true };
+});
+
+/** 场景编辑器读取：已制作完成（含模型文件）的飞船类 + 当前 index.json 里的原始实例 */
+ipcMain.handle('scene:load', () => {
+  try {
+    const classes = scanClassIds().map((id) => {
+      try {
+        const def = readClassRaw(id);
+        if (!def.model || !fs.existsSync(path.join(SHIPS_DIR, id, String(def.model)))) return null;
+        return { classId: id, def };
+      } catch { return null; }
+    }).filter(Boolean);
+    return { ok: true, dir: SHIPS_DIR, world: activeWorldInfo(), classes, instances: readManifest() };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 场景编辑器保存：整表写回 index.json（保留实例上的任意扩展字段） */
+ipcMain.handle('scene:save', (_e, payload = {}) => {
+  try {
+    ensureShipsDir();
+    // 编辑器打开后开始界面可能切换了世界：拒绝写入错误的世界，避免覆盖别的场景
+    const active = activeWorldInfo();
+    if (payload.worldId && String(payload.worldId) !== active.id) {
+      return { ok: false, error: '当前世界已切换（现在是「' + active.name + '」），请点「重新载入」后再保存' };
+    }
+    const list = Array.isArray(payload.instances) ? payload.instances : [];
+    for (const s of list) {
+      if (!SAFE_ID.test(String(s?.id ?? '')) || !SAFE_ID.test(String(s?.classId ?? s?.id ?? ''))) {
+        throw new Error('非法飞船 id / classId');
+      }
+    }
+    writeManifest(list);
+    return { ok: true, count: list.length, dir: SHIPS_DIR, world: activeWorldInfo() };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+// ---------------- 世界（场景）管理
+ipcMain.handle('worlds:list', () => {
+  try {
+    const reg = readWorldRegistry();
+    const live = readJsonSafe(MANIFEST);
+    const activeShips = Array.isArray(live?.ships) ? live.ships : [];
+    return {
+      ok: true,
+      activeWorldId: reg.activeWorldId,
+      dir: WORLDS_DIR,
+      worlds: reg.worlds.map((w) => ({
+        id: w.id,
+        name: w.name,
+        createdAt: w.createdAt ?? null,
+        updatedAt: w.updatedAt ?? null,
+        count: (w.id === reg.activeWorldId ? activeShips : readWorldShips(w.id)).length,
+      })),
+    };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 新建世界：copyFrom 为空 = 从零创建；否则复制该世界的场景。创建后直接进入新世界 */
+ipcMain.handle('worlds:create', (_e, payload = {}) => {
+  try {
+    const name = String(payload.name ?? '').trim().slice(0, 40);
+    if (!name) throw new Error('请给新世界起个名字');
+    const reg = readWorldRegistry();
+    let n = reg.worlds.length + 1;
+    while (reg.worlds.some((w) => w.id === `world-${n}`) || fs.existsSync(worldFile(`world-${n}`))) n++;
+    const id = `world-${n}`;
+    const copyFrom = String(payload.copyFrom ?? '');
+    let ships = [];
+    if (copyFrom) {
+      if (!reg.worlds.some((w) => w.id === copyFrom)) throw new Error('要复制的世界不存在');
+      if (copyFrom === reg.activeWorldId) syncActiveWorldFile();
+      ships = readWorldShips(copyFrom);
+    }
+    syncActiveWorldFile();      // 先保住当前世界的场景，再切换
+    writeWorldShips(id, ships);
+    const now = new Date().toISOString();
+    reg.worlds.push({ id, name, createdAt: now, updatedAt: now });
+    reg.activeWorldId = id;
+    writeJson(MANIFEST, { schemaVersion: 1, ships });
+    saveWorldRegistry(reg);
+    return { ok: true, world: { id, name, count: ships.length }, activeWorldId: id };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 切换世界：当前场景先写回它自己的世界文件，再载入目标世界 */
+ipcMain.handle('worlds:activate', (_e, id) => {
+  try {
+    const reg = readWorldRegistry();
+    const w = reg.worlds.find((x) => x.id === String(id ?? ''));
+    if (!w) throw new Error('世界不存在');
+    if (w.id !== reg.activeWorldId) activateWorld(w.id, reg);
+    return { ok: true, activeWorldId: w.id, world: { id: w.id, name: w.name } };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+ipcMain.handle('worlds:rename', (_e, payload = {}) => {
+  try {
+    const id = String(payload.id ?? '');
+    const name = String(payload.name ?? '').trim().slice(0, 40);
+    if (!name) throw new Error('世界名称不能为空');
+    const reg = readWorldRegistry();
+    const w = reg.worlds.find((x) => x.id === id);
+    if (!w) throw new Error('世界不存在');
+    w.name = name;
+    w.updatedAt = new Date().toISOString();
+    saveWorldRegistry(reg);
+    return { ok: true, world: { id: w.id, name: w.name } };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
 });
 
 ipcMain.handle('window:close', (e) => {
@@ -721,6 +990,28 @@ async function runWarpDemo(win) {
     })()`);
     await sleep(400);
     await js('window.__warpToggle()');
+    // 曲速灯巡检：采样两个引擎点的渐亮曲线，并在峰值截一张（白光球应贴在引擎位置）
+    const lightProbe = js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const wf = window.__flight.combat.warpFlash;
+      const out = [];
+      for (let i = 0; i < 42; i++) {
+        await sleep(50);
+        const it = wf.items[0];
+        out.push({
+          t: +((i + 1) * 0.05).toFixed(2),
+          op: it ? +it.core.material.opacity.toFixed(3) : null,
+          s: it ? +it.core.scale.x.toFixed(1) : null,
+          p: it ? it.core.position.toArray().map((v) => +v.toFixed(1)) : null,
+          vis: wf.visible,
+          z: window.__warpState().scaleZ,   // 1 = 船体未拉伸
+        });
+      }
+      return out;
+    })()`);
+    await sleep(280);   // 闪光峰值（0.2–0.32 s）附近，此时船体还没拉伸
+    await shot('warp_nacelle_peak');
+    console.log('WARPLIGHT ' + JSON.stringify(await lightProbe));
     // 只为截图放慢拉伸（真实 2 s 节奏由 charge 0.35 + stretch 1.2 + launch 0.45 保证）
     await js('window.__warpFx.cfg.stretch_s = 6');
     await sleep(2200); await shot('warp_stretch');
@@ -1235,12 +1526,39 @@ async function runDockTest(win) {
     fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
     const img = await win.webContents.capturePage();
     fs.writeFileSync(path.join(ROOT, 'tests/output/dock_switch.png'), img.toPNG());
+    // 母舰侧解除对接：切到空间站后，把停靠在它上面的 enterprise-d 放出去
+    await step(sid, 'enterprise -> station (undock side)');
+    const undockSide = await js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const menuBefore = window.__dockInfo().menu;
+      window.__opsMenu.actions.undockChild('enterprise-d');
+      await sleep(300);
+      const f = window.__flight;
+      const e = f.aiShips.find((s) => s.id === 'enterprise-d');
+      const rel = () => Math.hypot(e.pos[0] - f.env.p[0], e.pos[1] - f.env.p[1], e.pos[2] - f.env.p[2]);
+      const d0 = rel();
+      let maxDrift = 0;
+      for (let i = 0; i < 16; i++) { await sleep(250); maxDrift = Math.max(maxDrift, Math.abs(rel() - d0)); }
+      const after = window.__dockInfo();
+      return {
+        menuChildren: (menuBefore.children ?? []).map((c) => c.id),
+        released: !e.dockedTo, hold: !!e.holdTo, dist0: +d0.toFixed(1),
+        maxDrift_m: +maxDrift.toFixed(2), mode: after.mode,
+        childrenLeft: (after.menu.children ?? []).map((c) => c.id),
+      };
+    })()`);
+    console.log('DOCK_UNDOCK_PARENT ' + JSON.stringify(undockSide));
     const okChain = begin.started
       && seq[0].ok && seq[0].mode === 'idle'
       && seq[1].ok && seq[1].mode === 'docked'
       && seq[2].ok === false
       && seq[3].ok && seq[3].mode === 'idle'
-      && seq[4].ok && seq[4].mode === 'docked';
+      && seq[4].ok && seq[4].mode === 'docked'
+      && seq[5].ok && seq[5].mode === 'idle'
+      && undockSide.menuChildren.includes('enterprise-d')
+      && undockSide.released && undockSide.hold
+      && undockSide.maxDrift_m < 5
+      && !undockSide.childrenLeft.includes('enterprise-d');
     console.log(okChain ? 'DOCKTEST_OK' : 'DOCKTEST_FAIL chain');
   } catch (err) {
     console.error('DOCKTEST_FAIL', err?.stack || err);
@@ -2144,6 +2462,215 @@ async function runStarMapShot(win) {
   app.exit(0);
 }
 
+// 移动目标自动对接巡检：让空间站沿轨道移动，再自动对接
+async function runMovingDockTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(2600);
+    const setup = await js(`(async () => {
+      const f = window.__flight;
+      const st = f.aiShips.find((s) => s.def.kind === 'station');
+      if (!st) return { error: 'no station' };
+      st.static = false;             // 让空间站沿自己的轨道移动
+      await new Promise((r) => setTimeout(r, 250));   // 等它先到当前轨道位置
+      const p = [st.pos[0] + 1200, st.pos[1], st.pos[2] + 1200];
+      f.env.p = p;
+      f.env.v = st.vel.slice();
+      f.controller.position.set(p[0], p[1], p[2]);
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.env.setWarp(false);
+      f.env.setImpulse(false, 0);
+      const ok = f.docking.start(st.id, 0);
+      return {
+        ok, station: st.id,
+        speed: +Math.hypot(st.vel[0], st.vel[1], st.vel[2]).toFixed(1),
+        dist: +Math.hypot(st.pos[0] - p[0], st.pos[1] - p[1], st.pos[2] - p[2]).toFixed(1),
+      };
+    })()`);
+    let state = null;
+    const samples = [];
+    for (let i = 0; i < 200; i++) {
+      await sleep(250);
+      state = await js(`(() => {
+        const f = window.__flight;
+        const st = f.aiShips.find((s) => s.def.kind === 'station');
+        return {
+          mode: f.docking.mode,
+          docked: f.docking.isDocked,
+          dist: st ? +Math.hypot(
+            st.pos[0] - f.env.p[0], st.pos[1] - f.env.p[1], st.pos[2] - f.env.p[2]).toFixed(1) : null,
+          last: f.docking.last ?? null,
+          targetSpeed: st ? +Math.hypot(st.vel[0], st.vel[1], st.vel[2]).toFixed(1) : null,
+          targetVel: st ? st.vel.map((v) => +v.toFixed(0)) : null,
+          playerVel: f.env.v.map((v) => +v.toFixed(0)),
+          autoVel: f.env.autoVel ? f.env.autoVel.map((v) => +v.toFixed(0)) : null,
+          time: +f.env.time.toFixed(1),
+        };
+      })()`);
+      if (i % 8 === 0) samples.push({
+        t: +(i * 0.25).toFixed(1), mode: state.mode,
+        dist: state.dist, dockDist: state.last?.dockDist, leg: state.last?.leg,
+        dv: state.last?.dv, speed: state.last?.speed,
+      });
+      if (state.mode === 'docked' || state.mode === 'idle') break;
+    }
+    console.log('MOVINGDOCKTEST ' + JSON.stringify({ setup, state, samples }));
+  } catch (e) {
+    console.error('MOVINGDOCKTEST_FAIL', e?.stack || e);
+  }
+  app.exit(0);
+}
+
+// 敌舰 AI / 曲速拦截巡检
+async function runNpcTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(2200);
+    const setup = await js(`(() => {
+      const f = window.__flight;
+      const e = f.aiShips.find((s) => s.def.role === 'enemy');
+      if (!e) return { error: 'no enemy' };
+      const p = [e.pos[0], e.pos[1], e.pos[2] + 3000];
+      f.env.p = p;
+      f.env.v = [0, 0, 0];
+      f.env.setWarp(false);
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.controller.position.set(p[0], p[1], p[2]);
+      return { enemy: e.id, role: e.def.role, hp0: { ...f.combat.playerHealth } };
+    })()`);
+    const st = await js(`(async () => {
+      const f = window.__flight;
+      const e = f.aiShips.find((s) => s.def.role === 'enemy');
+      const hp0 = { ...f.combat.playerHealth };
+      let engaged = false, beamFrames = 0, minDist = 1e9;
+      const t0 = performance.now();
+      while (performance.now() - t0 < 6500) {
+        await new Promise((r) => setTimeout(r, 100));
+        const cur = f.aiShips.find((s) => s.def.role === 'enemy');
+        if (cur?.engaged) engaged = true;
+        const stt = f.npcCombat?.states?.get(cur);
+        if (stt?.beam?.active > 0) beamFrames++;
+        if (cur) minDist = Math.min(minDist, Math.hypot(
+          cur.pos[0] - f.env.p[0], cur.pos[1] - f.env.p[1], cur.pos[2] - f.env.p[2]));
+      }
+      return {
+        engaged, beamFrames, minDist: +minDist.toFixed(0), hp0,
+        hp1: { ...f.combat.playerHealth },
+      };
+    })()`);
+    const warp = await js(`(async () => {
+      const f = window.__flight;
+      const e = f.aiShips.find((s) => s.def.role === 'enemy');
+      if (!e) return { error: 'no enemy' };
+      // 拉远到 5 万公里，确保曲速有真正启动/追击的窗口
+      f.env.p = [e.pos[0] + 5e7, e.pos[1], e.pos[2]];
+      f.env.v = [0, 0, 0];
+      f.controller.position.set(f.env.p[0], f.env.p[1], f.env.p[2]);
+      const ok = f.autopilot.startWarpIntercept(e);
+      await new Promise((r) => setTimeout(r, 4300));
+      const mid = {
+        ok, mode: f.autopilot.mode, warpActive: f.env.warpActive,
+        status: f.autopilot.statusText,
+        fx: window.__warpState?.() ?? null,
+      };
+      f.autopilot.cancel();
+      await new Promise((r) => setTimeout(r, 300));
+      return { ...mid, afterMode: f.autopilot.mode, afterWarp: f.env.warpActive };
+    })()`);
+    console.log('NPCTEST ' + JSON.stringify({ setup, st, warp }));
+  } catch (e) {
+    console.error('NPCTEST_FAIL', e?.stack || e);
+  }
+  app.exit(0);
+}
+
+// 世界巡检：验证首次迁移、复制世界、空白世界、来回切换都不丢当前场景
+async function runWorldsTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(3500);
+    const out = await js(`(async () => {
+      const api = window.shipAPI;
+      const ids = async () => {
+        const r = await api.loadScene();
+        return r.ok ? r.instances.map((s) => s.id).sort() : null;
+      };
+      const original = await ids();
+      const list0 = await api.worldsList();
+      const domBefore = [...document.querySelectorAll('#ss-world-select option')].map((o) => o.value);
+      const copy = await api.worldsCreate({ name: '世界二 · 复制测试', copyFrom: list0.activeWorldId });
+      const copied = await ids();
+      const list1 = await api.worldsList();
+      const blank = await api.worldsCreate({ name: '世界三 · 空白测试' });
+      const blankScene = await ids();
+      const back = await api.worldsActivate(list0.activeWorldId);
+      const restored = await ids();
+      const renamed = await api.worldsRename({ id: list0.activeWorldId, name: '世界一 · 主世界' });
+      const list2 = await api.worldsList();
+      // 开始界面重新获得焦点 → 世界下拉应按最新列表刷新
+      window.dispatchEvent(new Event('focus'));
+      await new Promise((r) => setTimeout(r, 900));
+      const domWorlds = [...document.querySelectorAll('#ss-world-select option')].map((o) => o.textContent);
+      const scene = await api.loadScene();
+      return {
+        original, copied, blankScene, restored, domBefore, domWorlds,
+        active0: list0.activeWorldId,
+        copyActive: copy.activeWorldId,
+        blankActive: blank.activeWorldId,
+        backActive: back.activeWorldId,
+        worldsAfterCreate: list1.worlds.map((w) => w.name),
+        countsAfterCreate: list1.worlds.map((w) => w.count),
+        worldsAfterRename: list2.worlds.map((w) => w.name),
+        countsAfterRename: list2.worlds.map((w) => w.count),
+        renamed: renamed.ok ? renamed.world.name : null,
+        sceneWorld: scene.world?.name ?? null,
+      };
+    })()`);
+    console.log('WORLDSTEST ' + JSON.stringify(out));
+    // 截图：新建世界面板（复制当前世界 / 从零创建）
+    try {
+      await js(`document.getElementById('ss-world-new')?.click()`);
+      await sleep(500);
+      const img = await win.webContents.capturePage();
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/worlds_create_panel.png'), img.toPNG());
+    } catch { /* ignore */ }
+    const eq = (a, b) => Array.isArray(a) && Array.isArray(b)
+      && a.length === b.length && a.every((v, i) => v === b[i]);
+    const idx1 = out.worldsAfterCreate.indexOf('世界二 · 复制测试');
+    const idx3 = out.worldsAfterRename.indexOf('世界三 · 空白测试');
+    const ok = out.original?.length > 0
+      && eq(out.copied, out.original)
+      && Array.isArray(out.blankScene) && out.blankScene.length === 0
+      && eq(out.restored, out.original)
+      && out.copyActive && out.copyActive !== out.active0
+      && out.blankActive && out.blankActive !== out.copyActive
+      && out.backActive === out.active0
+      && idx1 >= 0 && idx3 >= 0
+      && out.countsAfterCreate[idx1] === out.original.length
+      && out.countsAfterRename[idx3] === 0
+      && out.renamed === '世界一 · 主世界'
+      && out.domBefore.includes(out.active0)
+      && out.domWorlds.some((t) => t.includes('世界二 · 复制测试'))
+      && out.domWorlds.some((t) => t.includes('世界三 · 空白测试'))
+      && out.sceneWorld === '世界一 · 主世界'
+      && fs.existsSync(path.join(WORLDS_DIR, 'registry.json'))
+      && fs.existsSync(path.join(WORLDS_DIR, `${out.active0}.json`));
+    // app.exit 会直接结束进程，stdout 可能来不及刷出：结果同时落盘
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/worlds_test.json'),
+        JSON.stringify({ ok, ...out }, null, 2));
+    } catch { /* ignore */ }
+    console.log(ok ? 'WORLDSTEST_OK' : 'WORLDSTEST_FAIL');
+  } catch (e) {
+    console.error('WORLDSTEST_FAIL', e?.stack || e);
+  }
+  app.exit(0);
+}
+
 async function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
@@ -2186,6 +2713,8 @@ async function createWindow() {
       else if (CAMTEST) runCamTest(win);
       else if (STARTCLICK) runStartClick(win);
       else if (SMAPSHOT) runStarMapShot(win);
+      else if (MOVINGDOCKTEST) runMovingDockTest(win);
+      else if (NPCTEST) runNpcTest(win);
       else if (SMOKE) captureAndExit(win, logs, message.slice('SHIP_READY '.length));
     }
   });
@@ -2199,9 +2728,9 @@ async function createWindow() {
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
   const shipArg = (process.argv.find((a) => a.startsWith('--ship=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('noinput=1');
   if (COMBATTEST) q.push('combattest=1');
-  if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST) q.push('ship=enterprise-d');
+  if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('ship=enterprise-d');
   if (CAMTEST) q.push('ship=enterprise-d');   // 跳过开始界面，但保留真实鼠标输入
   if (process.argv.includes('--nocloud')) q.push('nocloud=1');
   if (process.argv.includes('--starmap') || SMAPSHOT || INTERCEPTTEST) q.push('starmap=1');
@@ -2224,6 +2753,112 @@ async function createWindow() {
 app.whenReady().then(async () => {
   ensureShipsDir();
   serveAppProtocol();
+  if (SCENE_EDITOR_TEST) {
+    const win = await createSceneEditorWindow();
+    await sleep(4500);
+    const out = await win.webContents.executeJavaScript(`(() => {
+      const q = (s) => document.querySelectorAll(s).length;
+      const classes = q('.class-item');
+      const instances = q('.inst-item');
+      document.querySelector('.class-item')?.click();
+      const classSelected = !!document.getElementById('btn-create');
+      const nameInput = document.getElementById('f-new-name');
+      if (nameInput) nameInput.value = 'NCC-4774656';
+      document.getElementById('btn-create')?.click();
+      const inspectorTitle = document.querySelector('.insp-title')?.textContent?.trim() ?? '';
+      const hasName = !!document.getElementById('f-name');
+      const customName = window.__sceneEditor?.state?.draft?.shortName ?? '';
+      // 对接：选择空间站作为目标，再解除
+      const dockSel = document.getElementById('f-dock-target');
+      const dockTargetAvailable = !!dockSel
+        && [...dockSel.options].some((o) => o.value === 'earth-space-dock');
+      let dockedTo = null;
+      if (dockTargetAvailable) {
+        dockSel.value = 'earth-space-dock';
+        dockSel.dispatchEvent(new Event('change', { bubbles: true }));
+        dockedTo = window.__sceneEditor?.state?.draft?.dockedTo?.targetId ?? null;
+        document.getElementById('btn-undock')?.click();
+      }
+      document.querySelector('.modes button[data-mode="patrol"]')?.click();
+      const hasWaypoints = !!document.getElementById('btn-add-wp');
+      const deleteBtn = document.getElementById('btn-delete-sel');
+      const deleteEnabled = !!deleteBtn && !deleteBtn.disabled;
+      deleteBtn?.click();
+      const deleteWorked = !window.__sceneEditor?.state?.draft
+        && !!document.getElementById('btn-create');
+      const status = document.getElementById('status')?.textContent ?? '';
+      return {
+        classes, instances, classSelected, customName, inspectorTitle, hasName, dockTargetAvailable, dockedTo,
+        hasWaypoints, deleteEnabled, deleteWorked, status,
+        worldTag: document.getElementById('world-tag')?.textContent ?? '',
+        canvas: [document.getElementById('view')?.width, document.getElementById('view')?.height],
+        labels: q('.lbl'),
+        cam: window.__sceneEditor ? {
+          dist: window.__sceneEditor.cam.dist,
+          target: window.__sceneEditor.cam.target.toArray().map((v) => +v.toFixed(1)),
+        } : null,
+      };
+    })()`);
+    console.log('SCENE_EDITOR_TEST ' + JSON.stringify(out));
+    if (!SCENE_EDITOR_PERSIST_TEST) {
+      await sleep(900);
+      try {
+        fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+        const img = await win.webContents.capturePage();
+        fs.writeFileSync(path.join(ROOT, 'tests/output/scene_editor.png'), img.toPNG());
+        // 再截一张「场景单位」列表：验证条目底部删除按钮
+        await win.webContents.executeJavaScript(`document.getElementById('tab-instances')?.click()`);
+        await sleep(400);
+        const img2 = await win.webContents.capturePage();
+        fs.writeFileSync(path.join(ROOT, 'tests/output/scene_editor_units.png'), img2.toPNG());
+      } catch { /* ignore */ }
+      app.exit(0);
+      return;
+    }
+    const persist = await win.webContents.executeJavaScript(`(async () => {
+      const api = window.shipAPI;
+      const before = await api.loadScene();
+      if (!before.ok) return { error: before.error };
+      const original = before.instances;
+      const testUnit = {
+        id: 'zz-scene-test', classId: 'galaxy', name: '场景测试舰', shortName: '测试舰',
+        role: 'enemy', placement: 'patrol',
+        patrol: {
+          waypoints_helio_m: [[0, 0, 0], [0.5 * 149597870700, 0, 0]],
+          warpFactor: 0.5,
+        },
+      };
+      const dockUnit = {
+        id: 'zz-dock-test', classId: 'galaxy', name: '对接测试舰', shortName: '对接测试',
+        role: 'friendly',
+        dockedTo: { targetId: 'earth-space-dock', port: 1 },
+      };
+      const w1 = await api.saveScene({ instances: [...original, testUnit, dockUnit] });
+      const mid = await api.loadScene();
+      const added = mid.instances.find((s) => s.id === 'zz-scene-test');
+      const docked = mid.instances.find((s) => s.id === 'zz-dock-test');
+      const w2 = await api.saveScene({ instances: original });
+      const after = await api.loadScene();
+      return {
+        save: w1.ok, midCount: mid.instances.length, added: !!added,
+        addedPlacement: added?.placement,
+        addedWaypoints: added?.patrol?.waypoints_helio_m?.length ?? 0,
+        dockedTarget: docked?.dockedTo?.targetId ?? null,
+        dockedPort: docked?.dockedTo?.port ?? null,
+        restore: w2.ok, finalCount: after.instances.length,
+        hasTest: after.instances.some((s) => s.id === 'zz-scene-test' || s.id === 'zz-dock-test'),
+      };
+    })()`);
+    console.log('SCENE_EDITOR_PERSIST ' + JSON.stringify(persist));
+    await sleep(900);
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/scene_editor.png'), img.toPNG());
+    } catch { /* ignore */ }
+    app.exit(0);
+    return;
+  }
   if (EDITOR_MODE) {
     const win = await createEditorWindow(EDITOR_CLASS_ARG);
     // 自动截图/自检期间屏蔽物理鼠标，避免真实点击污染页面状态；sendInputEvent 注入仍生效
@@ -2434,6 +3069,7 @@ app.whenReady().then(async () => {
     return;
   }
   await createWindow();
+  if (WORLDSTEST) { await runWorldsTest(BrowserWindow.getAllWindows()[0]); return; }
   if (STARTCLICK) runStartClick(BrowserWindow.getAllWindows()[0]);
   if (START_SHOT) {
     await sleep(5000);

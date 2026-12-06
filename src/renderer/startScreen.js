@@ -1,7 +1,55 @@
 // 开始界面：读取 ships/ 目录中的飞船，选择一艘进入游戏
 import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
+import { placementOf, defaultOrbitKm, nearestBodyKeyHelio } from '../shared/scenario/scenario.js';
+import { SOLAR_BY_KEY } from '../shared/solar/solarBodies.js';
 
 const FACTION_LABEL = { federation: '星际联邦', klingon: '克林贡帝国', romulan: '罗穆兰星际帝国' };
+const planetName = (key) => SOLAR_BY_KEY[key]?.name?.split(' ')[0] ?? String(key ?? '地球');
+
+/** 是否已在场景编辑器里部署（有轨道/定点/巡逻/停靠才算） */
+export function isDeployedDef(def) {
+  return !!(def?.dockedTo || def?.orbit || def?.fixed || def?.patrol);
+}
+
+/** 该飞船部署在哪颗星球：轨道/星球旁定点直接用 bodyKey，深空/巡逻按最近星球算 */
+function placementPlanet(def, byId, depth = 0) {
+  if (depth > 4) return 'earth';
+  if (def.dockedTo) {
+    const t = byId?.get(def.dockedTo.targetId);
+    return t ? placementPlanet(t, byId, depth + 1) : 'earth';
+  }
+  const p = placementOf(def);
+  if (p === 'patrol') {
+    const wp = def.patrol?.waypoints_helio_m?.[0];
+    return wp ? nearestBodyKeyHelio(wp) : 'earth';
+  }
+  if (p === 'fixed') {
+    if (def.fixed?.bodyKey) return def.fixed.bodyKey;
+    const pos = def.fixed?.position_helio_m;
+    return pos ? nearestBodyKeyHelio(pos) : 'earth';
+  }
+  return def.orbit?.bodyKey ?? 'earth';
+}
+
+function placementText(def, byId) {
+  const explicit = !!(def.dockedTo || def.orbit || def.fixed || def.patrol);
+  if (!explicit) return '地球 · 地面起飞（未部署到场景）';
+  const p = placementOf(def);
+  const planet = planetName(placementPlanet(def, byId));
+  if (def.dockedTo) {
+    const t = byId?.get(def.dockedTo.targetId);
+    return `${planet} · 停靠 ${t?.shortName ?? t?.name ?? def.dockedTo.targetId}`;
+  }
+  if (p === 'patrol') return `${planet}附近 · 曲速巡逻`;
+  if (p === 'fixed') {
+    return def.fixed?.bodyKey ? `${planet}附近 · 定点` : `深空定点 · 最近 ${planet}`;
+  }
+  const key = def.orbit?.bodyKey ?? 'earth';
+  const alt = Math.round((def.orbit?.alt_m ?? defaultOrbitKm(key) * 1000) / 1000);
+  if (def.orbit?.aboveStart) return `${planet}上方定点 · ${alt} km`;
+  const dir = def.orbit?.direction === 'retrograde' ? '逆向' : '正向';
+  return `${planet}轨道 · ${alt} km · ${dir}`;
+}
 
 /** 读取飞船列表：Electron 下走 IPC（能扫描目录），浏览器下走 manifest */
 export async function loadShipCatalog() {
@@ -38,22 +86,15 @@ export async function loadShipCatalog() {
   }
 }
 
-function cardHtml(def) {
-  const markers = [];
-  const rr = def.phaser.ring.radius_m;
-  markers.push(`相位环 R${Math.round(Array.isArray(rr) ? Math.max(...rr) : rr)}`);
-  markers.push(`鱼雷 ×${def.torpedo.launchers.length}`);
-  markers.push(`弹匣 ${def.torpedo.magazine}`);
-  if (def.warp.nacelles.length) markers.push(`曲速灯 ×${def.warp.nacelles.length}`);
+function cardHtml(def, byId) {
   return `
-    <div class="ss-name">${def.name}</div>
+    <div class="ss-name">${def.shortName ?? def.name}</div>
+    <div class="ss-place">${placementText(def, byId)}</div>
     <div class="ss-meta">
       <span>${def.class}</span>
       <span>${FACTION_LABEL[def.faction] ?? def.faction}</span>
-      <span class="ss-role">可驾驶</span>
+      <span class="ss-role">${def.playable ? '可驾驶' : '不可驾驶'}</span>
     </div>
-    <div class="ss-markers">${markers.map((m) => `<i>${m}</i>`).join('')}</div>
-    <div class="ss-id">ships/${def.classId} · ${def.id}</div>
   `;
 }
 
@@ -71,8 +112,23 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const editBtn = document.getElementById('ss-edit');
     const deleteBtn = document.getElementById('ss-delete');
     const newShipBtn = document.getElementById('ss-new-ship');
+    const sceneEditorBtn = document.getElementById('ss-scene-editor');
     const openShipsBtn = document.getElementById('ss-open-ships');
     const refreshBtn = document.getElementById('ss-refresh');
+    // 世界（场景）选择
+    const worldSelect = document.getElementById('ss-world-select');
+    const worldNewBtn = document.getElementById('ss-world-new');
+    const worldRenameBtn = document.getElementById('ss-world-rename');
+    const worldCreate = document.getElementById('ss-world-create');
+    const worldNameInput = document.getElementById('ss-world-name');
+    const worldBlankBtn = document.getElementById('ss-world-blank');
+    const worldCopyBtn = document.getElementById('ss-world-copy');
+    const worldNameSaveBtn = document.getElementById('ss-world-name-save');
+    const worldCancelBtn = document.getElementById('ss-world-cancel');
+    const worldApi = !!(window.shipAPI?.worldsList && window.shipAPI?.worldsCreate
+      && window.shipAPI?.worldsActivate && window.shipAPI?.worldsRename);
+    let worlds = [];
+    let activeWorldId = '';
     let shipsDir = '';
 
     if (!root || !list) {
@@ -81,16 +137,21 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       return;
     }
 
-    const autoId = auto === true ? (defs.find((d) => d.playable)?.id ?? defs[0]?.id) : auto;
+    let available = defs.filter(isDeployedDef);
+    // 显式 ?ship=id 仍允许（巡检/调试）；正常进入只从“已部署”的单位里选
+    const autoId = auto === true
+      ? (available.find((d) => d.playable)?.id ?? available[0]?.id)
+      : auto;
     if (autoId) {
-      const hit = defs.find((d) => d.id === autoId) ?? defs[0] ?? null;
+      const hit = defs.find((d) => d.id === autoId) ?? available[0] ?? null;
       root.style.display = 'none';
       resolve(hit);
       return;
     }
 
-    let selected = defs.find((d) => d.playable) ?? defs[0] ?? null;
+    let selected = available.find((d) => d.playable) ?? available[0] ?? null;
     let cards = [];
+    let byId = new Map(defs.map((d) => [d.id, d]));
 
     const syncButtons = () => {
       startBtn.disabled = !selected?.playable;
@@ -101,23 +162,34 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const render = () => {
       list.innerHTML = '';
       cards = [];
+      byId = new Map(defs.map((d) => [d.id, d]));
+      available = defs.filter(isDeployedDef);
       if (!defs.length) {
         selected = null;
-        list.innerHTML = `<div class="ss-empty">还没有可驾驶的飞船<br/>请把 ships 文件夹放到：<br/><b>${shipsDir || '（打开飞船文件夹查看位置）'}</b><br/>点下方「打开飞船文件夹」可直接打开</div>`;
+        list.innerHTML = `<div class="ss-empty">还没有飞船<br/>请把 ships 文件夹放到：<br/><b>${shipsDir || '（打开飞船文件夹查看位置）'}</b><br/>点下方「打开飞船文件夹」可直接打开</div>`;
         hint.textContent = '未找到飞船';
         startBtn.disabled = true;
         editBtn.disabled = true;
         deleteBtn.disabled = true;
         return;
       }
-      if (!defs.some((d) => d.id === selected?.id)) {
-        selected = defs.find((d) => d.playable) ?? defs[0];
+      if (!available.length) {
+        selected = null;
+        list.innerHTML = `<div class="ss-empty">场景里还没有部署可驾驶单位<br/>请先打开「场景编辑器」，把飞船/空间站放到星球轨道、定点或停靠位置。</div>`;
+        hint.textContent = '没有已部署单位 · 请使用场景编辑器';
+        startBtn.disabled = true;
+        editBtn.disabled = true;
+        deleteBtn.disabled = true;
+        return;
       }
-      for (const def of defs) {
+      if (!available.some((d) => d.id === selected?.id)) {
+        selected = available.find((d) => d.playable) ?? available[0] ?? null;
+      }
+      for (const def of available) {
         const card = document.createElement('button');
         card.type = 'button';
         card.className = 'ss-card' + (selected?.id === def.id ? ' on' : '');
-        card.innerHTML = cardHtml(def);
+        card.innerHTML = cardHtml(def, byId);
         card.addEventListener('click', () => {
           selected = def;
           for (const c of cards) c.classList.toggle('on', c === card);
@@ -139,12 +211,15 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       window.shipAPI?.focusWindow?.();
       resolve(selected);
     };
-    const onFocus = () => { /* 编辑器保存后返回：刷新列表 */ refresh(); };
+    const onFocus = () => { /* 编辑器保存后返回：刷新列表与各世界单位数 */ refresh(); refreshWorlds(); };
 
     async function refresh() {
       if (!root || root.style.display === 'none') return;
       defs = await loadShipCatalog();
-      if (!defs.some((d) => d.id === selected?.id)) selected = defs[0] ?? null;
+      available = defs.filter(isDeployedDef);
+      if (!available.some((d) => d.id === selected?.id)) {
+        selected = available.find((d) => d.playable) ?? available[0] ?? null;
+      }
       render();
     }
 
@@ -174,6 +249,94 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       }
     };
 
+    // ---------------- 世界（一个世界 = 一整套完整场景）
+    async function refreshWorlds() {
+      if (!worldApi || !worldSelect) return;
+      const r = await window.shipAPI.worldsList();
+      if (!r?.ok) { hint.textContent = '读取世界列表失败：' + (r?.error || '未知错误'); return; }
+      worlds = r.worlds || [];
+      activeWorldId = r.activeWorldId;
+      worldSelect.innerHTML = '';
+      for (const w of worlds) {
+        const opt = document.createElement('option');
+        opt.value = w.id;
+        opt.textContent = `${w.name} · ${w.count} 个单位`;
+        opt.selected = w.id === activeWorldId;
+        worldSelect.appendChild(opt);
+      }
+      worldSelect.disabled = !worlds.length;
+    }
+
+    function openWorldPanel(mode) {
+      if (!worldCreate) return;
+      worldCreate.classList.remove('hidden');
+      worldBlankBtn.classList.toggle('hidden', mode !== 'create');
+      worldCopyBtn.classList.toggle('hidden', mode !== 'create');
+      worldNameSaveBtn.classList.toggle('hidden', mode !== 'rename');
+      const cur = worlds.find((w) => w.id === activeWorldId);
+      worldNameInput.value = mode === 'rename' ? (cur?.name ?? '') : '';
+      worldNameInput.placeholder = mode === 'rename'
+        ? '新的世界名称'
+        : '世界名称，例如：世界二 · 联邦边境';
+      worldNameInput.focus();
+      worldNameInput.select();
+    }
+
+    /** 新建世界：copy=true 复制当前世界（在基础上改），false 从零创建 */
+    async function createWorld(copy) {
+      if (!worldApi) return;
+      const name = String(worldNameInput.value || '').trim();
+      if (!name) { hint.textContent = '请先给新世界起个名字'; worldNameInput.focus(); return; }
+      worldBlankBtn.disabled = true;
+      worldCopyBtn.disabled = true;
+      const r = await window.shipAPI.worldsCreate({ name, copyFrom: copy ? activeWorldId : null });
+      worldBlankBtn.disabled = false;
+      worldCopyBtn.disabled = false;
+      if (!r?.ok) { hint.textContent = '新建世界失败：' + (r?.error || '未知错误'); return; }
+      worldCreate.classList.add('hidden');
+      activeWorldId = r.activeWorldId;
+      await refresh();
+      await refreshWorlds();
+      hint.textContent = copy
+        ? `已复制原世界 →「${name}」；可在场景编辑器里继续修改`
+        : `已创建空白世界「${name}」；请用场景编辑器部署单位`;
+    }
+
+    async function renameWorld() {
+      if (!worldApi) return;
+      const name = String(worldNameInput.value || '').trim();
+      if (!name) { hint.textContent = '世界名称不能为空'; worldNameInput.focus(); return; }
+      const r = await window.shipAPI.worldsRename({ id: activeWorldId, name });
+      if (!r?.ok) { hint.textContent = '改名失败：' + (r?.error || '未知错误'); return; }
+      worldCreate.classList.add('hidden');
+      await refreshWorlds();
+      hint.textContent = `当前世界已命名为「${name}」`;
+    }
+
+    async function switchWorld(id) {
+      if (!worldApi || !id || id === activeWorldId) return;
+      worldSelect.disabled = true;
+      const r = await window.shipAPI.worldsActivate(id);
+      worldSelect.disabled = false;
+      if (!r?.ok) {
+        hint.textContent = '切换世界失败：' + (r?.error || '未知错误');
+        await refreshWorlds();
+        return;
+      }
+      activeWorldId = r.activeWorldId;
+      await refresh();
+      await refreshWorlds();
+      hint.textContent = `已进入「${r.world?.name ?? id}」· 原世界已保存`;
+    }
+
+    worldSelect?.addEventListener('change', () => switchWorld(worldSelect.value));
+    worldNewBtn?.addEventListener('click', () => openWorldPanel('create'));
+    worldRenameBtn?.addEventListener('click', () => openWorldPanel('rename'));
+    worldBlankBtn?.addEventListener('click', () => createWorld(false));
+    worldCopyBtn?.addEventListener('click', () => createWorld(true));
+    worldNameSaveBtn?.addEventListener('click', renameWorld);
+    worldCancelBtn?.addEventListener('click', () => worldCreate?.classList.add('hidden'));
+
     startBtn.addEventListener('click', enter);
     refreshBtn.addEventListener('click', refresh);
     openShipsBtn?.addEventListener('click', async () => {
@@ -183,8 +346,24 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     editBtn.addEventListener('click', () => { if (selected) openEditor(selected.classId); });
     deleteBtn.addEventListener('click', removeSelected);
     newShipBtn?.addEventListener('click', () => openEditor(null));
+    sceneEditorBtn?.addEventListener('click', async () => {
+      if (!window.shipAPI?.openSceneEditor) {
+        hint.textContent = '场景编辑器只能在 Electron 桌面版中打开';
+        return;
+      }
+      const r = await window.shipAPI.openSceneEditor();
+      if (!r?.ok) hint.textContent = '场景编辑器打开失败：' + (r?.error || '未知错误');
+    });
     window.addEventListener('focus', onFocus);
 
+    if (worldApi) {
+      refreshWorlds();
+    } else {
+      // 浏览器模式没有世界管理：隐藏世界栏
+      const bar = root.querySelector('.ss-world');
+      if (bar) bar.style.display = 'none';
+      if (worldCreate) worldCreate.style.display = 'none';
+    }
     if (window.shipAPI?.getShipsDir) {
       window.shipAPI.getShipsDir()
         .then((r) => { if (r?.ok) { shipsDir = r.dir; render(); } })

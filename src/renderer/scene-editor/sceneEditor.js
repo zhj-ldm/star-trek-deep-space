@@ -1,0 +1,1430 @@
+// 场景编辑器：真实比例太阳系视图 + 已完成飞船库 + 轨道/定点/巡逻部署。
+//
+// 坐标：编辑器显示日心坐标（太阳 = 原点），轨道距离按真实比例 1 AU = 100 场景单位。
+// 星球/单位标记为了可读性做了视觉放大（星球按真实半径等比放大）；保存的是米制轨道高度。
+// 单位标记 = 小型实体圆球：友舰绿色、敌舰红色，按相机距离缩放保证远视距仍清晰可见。
+import * as THREE from 'three';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+import { SOLAR_BODIES, SOLAR_BY_KEY, AU_m } from '../../shared/solar/solarBodies.js';
+import { warpSpeed } from '../../shared/config.js';
+import {
+  defaultOrbitKm, defaultOrbit, placementOf, orbitBasis,
+  bodyHelioPos, orbitPositionHelio, instanceScenePos,
+} from '../../shared/scenario/scenario.js';
+
+const SCALE = 100 / AU_m;            // 1 AU = 100 单位
+const PLANETS = SOLAR_BODIES.filter((b) => b.type !== 'star');
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  classes: [],
+  classMap: new Map(),
+  instances: [],
+  selectedId: null,
+  selectedClassId: null,           // 左侧飞船库选中的型号（右侧出现「新建飞船」按钮）
+  draft: null,
+  planetKey: 'earth',              // 当前部署目标星球（先在视图点星球，再点左侧飞船）
+  mode: 'select',                   // select | pick-body | pick-deep | patrol-add | dock-pick
+  dirty: false,
+  dir: '',
+  world: null,                     // 当前编辑的世界 { id, name }
+};
+const form = {};                    // 当前编辑对象
+const pickables = [];
+const labelRoot = $('labels');
+const inspector = $('inspector');
+const statusEl = $('status');
+const hintEl = $('hint');
+
+function setStatus(text, kind = '') {
+  statusEl.textContent = text;
+  statusEl.style.color = kind === 'err' ? '#ff9b8a' : (kind === 'ok' ? '#5fe08a' : '');
+}
+function setHint(text) { hintEl.textContent = text; }
+function markDirty() {
+  state.dirty = true;
+  setStatus(`未保存 · ${state.dir || 'ships/'}`, '');
+}
+
+// ---------------------------------------------------------------- 3D 场景
+const canvas = $('view');
+const viewport = $('viewport');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#04070d');
+const camera = new THREE.PerspectiveCamera(48, 1, 0.1, 200000);
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+renderer.setSize(viewport.clientWidth, viewport.clientHeight, false);
+const labelRenderer = new CSS2DRenderer();
+labelRenderer.domElement.style.position = 'absolute';
+labelRenderer.domElement.style.top = '0';
+labelRenderer.domElement.style.left = '0';
+labelRenderer.domElement.style.pointerEvents = 'none';
+labelRoot.appendChild(labelRenderer.domElement);
+
+const cam = {
+  target: new THREE.Vector3(0, 0, 0),
+  yaw: -0.9,
+  pitch: 0.82,
+  dist: 3000,
+};
+function updateCamera() {
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const x = cam.dist * cp * Math.cos(cam.yaw);
+  const y = cam.dist * sp;
+  const z = cam.dist * cp * Math.sin(cam.yaw);
+  camera.position.set(cam.target.x + x, cam.target.y + y, cam.target.z + z);
+  camera.lookAt(cam.target);
+}
+
+// 背景星点
+{
+  const N = 1600;
+  const pos = new Float32Array(N * 3);
+  let seed = 7;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  for (let i = 0; i < N; i++) {
+    const r = 5000 + rnd() * 5000;
+    const a = rnd() * Math.PI * 2;
+    const b = Math.acos(2 * rnd() - 1);
+    pos[i * 3] = r * Math.sin(b) * Math.cos(a);
+    pos[i * 3 + 1] = r * Math.cos(b);
+    pos[i * 3 + 2] = r * Math.sin(b) * Math.sin(a);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x9fc4e8, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0.55 })));
+}
+scene.add(new THREE.AmbientLight(0xffffff, 2.2));
+
+const sun = new THREE.Mesh(
+  new THREE.SphereGeometry(16, 32, 20),
+  new THREE.MeshBasicMaterial({ color: 0xffdf9a }),
+);
+scene.add(sun);
+{
+  const glow = new THREE.Mesh(
+    new THREE.SphereGeometry(23, 24, 16),
+    new THREE.MeshBasicMaterial({ color: 0xffbf5a, transparent: true, opacity: 0.16, depthWrite: false }),
+  );
+  scene.add(glow);
+  const sunLabel = makeLabel('太阳', 'planet');
+  sunLabel.position.set(0, 22, 0);
+  scene.add(sunLabel);
+}
+
+// 黄道面刻度圈 + 径向线
+const solarRoot = new THREE.Group();
+scene.add(solarRoot);
+for (let au = 1; au <= 31; au++) {
+  const r = au * 100;
+  const pts = [];
+  for (let i = 0; i <= 160; i++) {
+    const a = i / 160 * Math.PI * 2;
+    pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r));
+  }
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  solarRoot.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
+    color: 0x2a4a6a, transparent: true, opacity: au % 5 === 0 ? 0.35 : 0.14,
+  })));
+}
+{
+  const pts = [];
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2;
+    pts.push(new THREE.Vector3(Math.cos(a) * 3100, 0, Math.sin(a) * 3100));
+  }
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  solarRoot.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x2a4a6a, transparent: true, opacity: 0.12 })));
+}
+
+function makeLabel(text, cls = '') {
+  const div = document.createElement('div');
+  div.className = `lbl ${cls}`.trim();
+  div.textContent = text;
+  const o = new CSS2DObject(div);
+  o.center.set(0.5, 1.0);
+  return o;
+}
+
+const planetMeshes = [];
+const bodyVisual = new Map();
+const planetLabels = [];
+for (const b of PLANETS) {
+  const p = b.helioPos_m;
+  if (!p) continue;
+  const pos = new THREE.Vector3(p[0], p[1], p[2]).multiplyScalar(SCALE);
+  const rgb = b.mapColor ?? [0.6, 0.6, 0.6];
+  const color = new THREE.Color(rgb[0], rgb[1], rgb[2]);
+  // 星球尺寸 = 真实半径 × 统一放大倍数（相对大小保持真实比例），最小尺寸保证可见
+  const r = Math.max(0.85, b.radius_m * SCALE * 450);
+  // 月球真实距离仅 0.26 单位，会被地球视觉球体吞没：沿真实方向外推到地球旁边
+  if (b.key === 'moon') {
+    const e = bodyVisual.get('earth');
+    if (e) {
+      const dir = pos.clone().sub(e.pos);
+      const minDist = e.r + r + 5;
+      if (dir.length() < minDist) pos.copy(e.pos).add(dir.normalize().multiplyScalar(minDist));
+    }
+  }
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(r, 20, 14),
+    new THREE.MeshBasicMaterial({ color }),
+  );
+  mesh.position.copy(pos);
+  mesh.userData.bodyKey = b.key;
+  scene.add(mesh);
+  planetMeshes.push(mesh);
+
+  // 透明的大号拾取球，方便点选小星球
+  const pick = new THREE.Mesh(
+    new THREE.SphereGeometry(Math.max(7, r * 2.2), 12, 8),
+    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
+  );
+  pick.position.copy(pos);
+  pick.userData.bodyKey = b.key;
+  scene.add(pick);
+  planetMeshes.push(pick);
+
+  const label = makeLabel(b.name.split(' ')[0], 'planet');
+  label.position.copy(pos).add(new THREE.Vector3(0, r + 4, 0));
+  scene.add(label);
+  planetLabels.push({ key: b.key, label });
+  bodyVisual.set(b.key, { pos, r });
+}
+
+// 当前部署目标星球的选中环：先在视图点星球，再点左侧飞船即放入该星球
+const planetSelRing = new THREE.Mesh(
+  new THREE.TorusGeometry(1, 0.08, 8, 64),
+  new THREE.MeshBasicMaterial({ color: 0x7fc4ff, transparent: true, opacity: 0.9 }),
+);
+planetSelRing.rotation.x = Math.PI / 2;
+scene.add(planetSelRing);
+function updateSelectedPlanetUi() {
+  const b = bodyVisual.get(state.planetKey);
+  const name = bodyName(state.planetKey);
+  const el = $('selected-planet');
+  if (el) el.textContent = `部署星球：${name}`;
+  if (b) {
+    planetSelRing.visible = true;
+    planetSelRing.position.copy(b.pos);
+    planetSelRing.scale.setScalar(b.r + 3.2);
+  } else {
+    planetSelRing.visible = false;
+  }
+}
+
+// 默认聚焦地球附近（单位主要部署在这里）；「星系全景」可重新拉远
+{
+  const e = bodyVisual.get('earth');
+  if (e) {
+    cam.target.copy(e.pos);
+    cam.dist = 360;
+  }
+}
+updateSelectedPlanetUi();
+
+// 行星公转轨道圈
+for (const b of PLANETS) {
+  const p = b.helioPos_m;
+  if (!p || b.key === 'moon') continue;
+  const r = Math.hypot(p[0], p[2]) * SCALE;
+  if (r < 8) continue;
+  const pts = [];
+  for (let i = 0; i <= 220; i++) {
+    const a = i / 220 * Math.PI * 2;
+    pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r));
+  }
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  scene.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
+    color: 0x3a6a9a, transparent: true, opacity: b.key === 'earth' ? 0.38 : 0.18,
+  })));
+}
+
+const unitsRoot = new THREE.Group();
+scene.add(unitsRoot);
+
+// ---------------------------------------------------------------- 工具函数
+function roleOf(inst) {
+  const d = state.classMap.get(inst.classId)?.def ?? {};
+  return (inst.role ?? d.role ?? 'friendly') === 'enemy' ? 'enemy' : 'friendly';
+}
+function kindOf(inst) {
+  const d = state.classMap.get(inst.classId)?.def ?? {};
+  return (inst.kind ?? d.kind ?? 'ship') === 'station' ? 'station' : 'ship';
+}
+function roleColor(inst) { return roleOf(inst) === 'enemy' ? '#ff6b6b' : '#5fe08a'; }
+function roleName(inst) { return roleOf(inst) === 'enemy' ? '敌舰' : '友舰'; }
+function placementLabel(inst) {
+  if (inst.dockedTo) return '停靠';
+  const p = placementOf(inst);
+  if (p === 'patrol') return '巡逻';
+  if (p === 'fixed') return inst.fixed?.bodyKey ? '星球旁定点' : '深空定点';
+  return '轨道';
+}
+function placementMode(inst) {
+  if (inst.dockedTo) return 'docked';
+  if (inst.placement === 'patrol') return 'patrol';
+  if (inst.placement === 'fixed') return inst.fixed?.bodyKey ? 'fixed-near' : 'fixed-deep';
+  return 'orbit';
+}
+function bodyName(key) { return SOLAR_BY_KEY[key]?.name?.split(' ')[0] ?? key ?? '—'; }
+/** 单位当前所在位置（日心坐标）；停靠单位跟随母舰 */
+function unitHelioPosition(inst) {
+  if (inst.dockedTo) {
+    const parent = instanceById(inst.dockedTo.targetId);
+    return parent ? unitHelioPosition(parent) : [0, 0, 0];
+  }
+  return instanceScenePos(inst);
+}
+/** 离哪颗星球近就算哪颗（飞船、空间站、巡逻/深空单位都适用） */
+function nearestPlanetKeyOf(inst) {
+  const p = unitHelioPosition(inst);
+  let best = 'earth';
+  let bestD = Infinity;
+  for (const b of PLANETS) {
+    const q = b.helioPos_m;
+    if (!q) continue;
+    const d = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+    if (d < bestD) { bestD = d; best = b.key; }
+  }
+  return best;
+}
+function planetTagOf(inst) { return bodyName(nearestPlanetKeyOf(inst)); }
+function fmtAU(m) { return (m / AU_m).toFixed(3) + ' AU'; }
+function fmtSpeed(f) {
+  const v = warpSpeed(f);
+  if (v >= 299792458) return `${(v / 299792458).toFixed(2)} c`;
+  return `${(v / 1000).toFixed(0)} km/s`;
+}
+
+function classDefOf(inst) { return state.classMap.get(inst.classId)?.def ?? {}; }
+
+function instanceById(id) {
+  return state.instances.find((s) => s.id === id)
+    ?? (state.draft?.id === id ? state.draft : null);
+}
+function dockingPortsOf(id) {
+  const target = instanceById(id);
+  const def = target ? classDefOf(target) : {};
+  return Array.isArray(def.dockingPorts) ? def.dockingPorts : [];
+}
+/** 防止 A 停靠 B、B 又停靠 A 的循环 */
+function wouldDockCycle(inst, targetId) {
+  const seen = new Set([inst.id]);
+  let cur = instanceById(targetId);
+  let guard = 0;
+  while (cur && guard++ < 64) {
+    if (seen.has(cur.id)) return true;
+    seen.add(cur.id);
+    const nextId = cur.dockedTo?.targetId;
+    if (!nextId) return false;
+    cur = instanceById(nextId);
+  }
+  return false;
+}
+function dockCandidates(inst) {
+  return state.instances.filter((s) => s.id !== inst.id
+    && dockingPortsOf(s.id).length > 0
+    && !wouldDockCycle(inst, s.id));
+}
+function dockTargetName(id) {
+  const t = instanceById(id);
+  return t ? (t.shortName ?? t.name ?? id) : id;
+}
+function dockControlsHtml(inst) {
+  const current = inst.dockedTo?.targetId ?? '';
+  const cands = dockCandidates(inst).sort((a, b) => {
+    const ak = kindOf(a) === 'station' ? 0 : 1;
+    const bk = kindOf(b) === 'station' ? 0 : 1;
+    return ak - bk || String(a.shortName ?? a.name ?? a.id).localeCompare(String(b.shortName ?? b.name ?? b.id));
+  });
+  if (!current && !cands.length) {
+    return '<div class="note">场景里还没有带对接口的单位。<br/>先放一个空间站或带对接口的飞船，再回来设置对接。</div>';
+  }
+  const opts = ['<option value="">不进行对接</option>'];
+  for (const s of cands) {
+    opts.push(`<option value="${escapeAttr(s.id)}" ${s.id === current ? 'selected' : ''}>` +
+      `${escapeAttr(s.shortName ?? s.name ?? s.id)} · ${planetTagOf(s)} · ${kindOf(s) === 'station' ? '空间站' : '飞船'}</option>`);
+  }
+  if (current && !cands.some((s) => s.id === current)) {
+    opts.push(`<option value="${escapeAttr(current)}" selected>${escapeAttr(dockTargetName(current))}</option>`);
+  }
+  const ports = current ? dockingPortsOf(current) : [];
+  const portSel = current
+    ? `<div class="field"><label>对接口</label><select id="f-dock-port">` +
+      (ports.length
+        ? ports.map((p, i) => `<option value="${i}" ${Number(inst.dockedTo?.port) === i ? 'selected' : ''}>` +
+          `${i + 1} 号口${p.radius_m ? ` · R ${Math.round(p.radius_m)} m` : ''}</option>`).join('')
+        : `<option value="0" selected>默认对接口</option>`) +
+      '</select></div>' +
+      '<div class="btns" style="margin-top:0;margin-bottom:10px"><button id="btn-undock" type="button">解除对接</button></div>'
+    : '';
+  return `<div class="field"><label>停靠到</label><select id="f-dock-target">${opts.join('')}</select></div>${portSel}`;
+}
+
+/** 单位目录里的角色：类本身是 enemy，或场景里已有该类的敌舰实例 */
+function classRole(classId, def = {}) {
+  if (def.role === 'enemy') return 'enemy';
+  if (state.instances.some((s) => s.classId === classId && roleOf(s) === 'enemy')) return 'enemy';
+  return 'friendly';
+}
+
+function uniqueId(classId) {
+  const used = new Set(state.instances.map((s) => s.id));
+  if (state.draft) used.add(state.draft.id);
+  let n = 1;
+  let id = classId;
+  while (used.has(id)) { n++; id = `${classId}-${n}`; }
+  return id;
+}
+
+function makeDraft(classId) {
+  const cls = state.classMap.get(classId)?.def ?? {};
+  const id = uniqueId(classId);
+  const role = classRole(classId, cls);
+  // 同型号多艘：默认名自动加序号区分；用户可在创建时自定义命名
+  const count = state.instances.filter((s) => s.classId === classId).length;
+  const baseName = cls.name ?? classId;
+  const baseShort = cls.shortName ?? baseName;
+  const inst = {
+    id,
+    classId,
+    name: count ? `${baseName} ${count + 1}` : baseName,
+    shortName: count ? `${baseShort} ${count + 1}` : baseShort,
+    role,
+    kind: cls.kind === 'station' ? 'station' : 'ship',
+    placement: 'orbit',
+    orbit: defaultOrbit(state.planetKey, {
+      phase: (state.instances.length * 0.85) % (Math.PI * 2),
+    }),
+  };
+  return inst;
+}
+
+function ensurePlacement(inst) {
+  const cls = classDefOf(inst);
+  if (!inst.placement) inst.placement = placementOf(inst);
+  if (!inst.name) inst.name = inst.shortName ?? cls.name ?? inst.id;
+  if (!inst.shortName) inst.shortName = inst.name;
+  if (!inst.role) inst.role = cls.role ?? 'friendly';
+  if (!inst.kind) inst.kind = cls.kind === 'station' ? 'station' : 'ship';
+  if (inst.dockedTo) return inst;
+  if (inst.placement === 'orbit' && !inst.orbit) inst.orbit = defaultOrbit('earth');
+  if (inst.placement === 'fixed' && !inst.fixed) {
+    inst.fixed = { ...defaultOrbit('earth'), bodyKey: 'earth' };
+  }
+  if (inst.placement === 'fixed' && inst.fixed?.bodyKey) {
+    inst.fixed = { ...defaultOrbit(inst.fixed.bodyKey), ...inst.fixed };
+  }
+  if (inst.placement === 'fixed' && inst.fixed && !inst.fixed.bodyKey
+    && !Array.isArray(inst.fixed.position_helio_m)) {
+    inst.fixed.position_helio_m = [0, 0, 0];
+  }
+  if (inst.placement === 'patrol' && (!inst.patrol || !Array.isArray(inst.patrol.waypoints_helio_m)
+    || inst.patrol.waypoints_helio_m.length < 2)) {
+    const base = instanceScenePos(inst);
+    inst.patrol = {
+      waypoints_helio_m: [base.slice(), [base[0] + 0.4 * AU_m, base[1], base[2]]],
+      warpFactor: 0.5,
+    };
+    inst.placement = 'patrol';
+  }
+  return inst;
+}
+
+function selectedUnit() {
+  if (state.draft) return state.draft;
+  return state.instances.find((s) => s.id === state.selectedId) ?? null;
+}
+
+function unitScenePos(inst) {
+  if (inst.dockedTo) {
+    const parent = instanceById(inst.dockedTo.targetId);
+    if (!parent) return new THREE.Vector3();
+    // 编辑器里给停靠子舰一点侧向偏移，避免完全盖在母舰标记上
+    const port = Number(inst.dockedTo.port) || 0;
+    return unitScenePos(parent).add(new THREE.Vector3(
+      Math.cos(port * 1.3) * 3.5, 2.0, Math.sin(port * 1.3) * 3.5,
+    ));
+  }
+  const mode = placementMode(inst);
+  if (mode === 'fixed-deep') {
+    const p = inst.fixed?.position_helio_m ?? [0, 0, 0];
+    return new THREE.Vector3(p[0], p[1], p[2]).multiplyScalar(SCALE);
+  }
+  if (mode === 'patrol') {
+    const p = inst.patrol?.waypoints_helio_m?.[0] ?? bodyHelioPos('earth');
+    return new THREE.Vector3(p[0], p[1], p[2]).multiplyScalar(SCALE);
+  }
+  const key = mode === 'orbit' ? (inst.orbit?.bodyKey ?? 'earth') : (inst.fixed?.bodyKey ?? 'earth');
+  const body = SOLAR_BY_KEY[key] ?? SOLAR_BY_KEY.earth;
+  // 与星球显示位置一致（月球做了视觉外推）
+  const center = (bodyVisual.get(key)?.pos ?? new THREE.Vector3(...body.helioPos_m).multiplyScalar(SCALE)).clone();
+  const alt = mode === 'orbit' ? inst.orbit?.alt_m : inst.fixed?.alt_m;
+  const phase = mode === 'orbit' ? inst.orbit?.phase : inst.fixed?.phase;
+  const inc = mode === 'orbit' ? inst.orbit?.inc_deg : inst.fixed?.inc_deg;
+  const node = mode === 'orbit' ? inst.orbit?.node_deg : inst.fixed?.node_deg;
+  const { e1, e2 } = orbitBasis(inc ?? 28, node ?? 20);
+  const visR = orbitVisRadius(alt);
+  // 初始相位与游戏一致：direction 只影响公转方向，不改变相位位置
+  const th = Number(phase) || 0;
+  const c = Math.cos(th), s = Math.sin(th);
+  return center.add(new THREE.Vector3(
+    e1[0] * c + e2[0] * s,
+    e1[1] * c + e2[1] * s,
+    e1[2] * c + e2[2] * s,
+  ).multiplyScalar(visR));
+}
+
+// ---------------------------------------------------------------- 单位绘制
+const unitMarkers = [];   // 每帧按相机距离缩放，保证小球远视距仍清晰可见
+function clearUnits() {
+  while (unitsRoot.children.length) {
+    const c = unitsRoot.children.pop();
+    unitsRoot.remove(c);
+    c.traverse?.((o) => {
+      if (o.isCSS2DObject) o.element?.remove();
+      o.geometry?.dispose?.();
+      if (o.material && !Array.isArray(o.material)) o.material.dispose?.();
+    });
+  }
+  pickables.length = 0;
+  unitMarkers.length = 0;
+}
+
+function orbitVisRadius(alt_m) {
+  return 14 + Math.min(28, Math.log10(1 + Math.max(0, alt_m ?? 1200e3) / 1000) * 8);
+}
+
+function addOrbitRing(inst) {
+  const key = inst.orbit?.bodyKey ?? 'earth';
+  const body = SOLAR_BY_KEY[key] ?? SOLAR_BY_KEY.earth;
+  const center = (bodyVisual.get(key)?.pos ?? new THREE.Vector3(...body.helioPos_m).multiplyScalar(SCALE)).clone();
+  const alt = inst.orbit?.alt_m ?? defaultOrbitKm(key) * 1000;
+  const visR = orbitVisRadius(alt);
+  const { e1, e2 } = orbitBasis(inst.orbit?.inc_deg ?? 28, inst.orbit?.node_deg ?? 20);
+  const pts = [];
+  for (let i = 0; i <= 140; i++) {
+    const th = i / 140 * Math.PI * 2;
+    const c = Math.cos(th), s = Math.sin(th);
+    pts.push(new THREE.Vector3(
+      center.x + (e1[0] * c + e2[0] * s) * visR,
+      center.y + (e1[1] * c + e2[1] * s) * visR,
+      center.z + (e1[2] * c + e2[2] * s) * visR,
+    ));
+  }
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  const col = roleColor(inst);
+  unitsRoot.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
+    color: col, transparent: true, opacity: 0.28,
+  })));
+}
+
+function addUnitMarker(inst) {
+  const selected = state.draft === inst || state.selectedId === inst.id;
+  const pos = unitScenePos(inst);
+  // 小型实体圆球：友舰绿色、敌舰红色；选中用橙色环表示，不改阵营颜色
+  const color = new THREE.Color(roleColor(inst));
+  const isStation = kindOf(inst) === 'station';
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(isStation ? 1.35 : 1, 16, 12),
+    new THREE.MeshBasicMaterial({ color }),
+  );
+  mesh.position.copy(pos);
+  mesh.userData.unitId = inst.id;
+  mesh.userData.draft = state.draft === inst;
+  unitsRoot.add(mesh);
+  pickables.push(mesh);
+
+  // 透明拾取球：标记很小，但点击范围仍然友好
+  const pick = new THREE.Mesh(
+    new THREE.SphereGeometry(3.4, 10, 8),
+    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
+  );
+  pick.position.copy(pos);
+  pick.userData.unitId = inst.id;
+  pick.userData.draft = state.draft === inst;
+  unitsRoot.add(pick);
+  pickables.push(pick);
+
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(selected ? 2.6 : 2.2, selected ? 0.22 : 0.13, 8, 40),
+    new THREE.MeshBasicMaterial({ color: selected ? 0xffb86b : color, transparent: true, opacity: selected ? 0.95 : 0.55 }),
+  );
+  ring.position.copy(pos);
+  ring.rotation.x = Math.PI / 2;
+  unitsRoot.add(ring);
+
+  const label = makeLabel(
+    `${inst.shortName ?? inst.name} · ${planetTagOf(inst)}${inst.dockedTo ? ' · 停靠' : ''}`,
+    `${roleOf(inst)} unit${selected ? ' sel' : ''}`,
+  );
+  const li = state.instances.indexOf(inst);
+  const labelOffset = 5 + (Math.max(0, li) % 3) * 4;
+  label.position.copy(pos).add(new THREE.Vector3(0, labelOffset, 0));
+  label.userData.unitLabel = true;
+  label.userData.selected = selected;
+  unitsRoot.add(label);
+  unitMarkers.push({ pos, objs: [mesh, pick, ring], label, labelOffset });
+  return pos;
+}
+
+/** 标记保持约 9px 屏幕直径：无论拉近拉远都清晰可见 */
+function updateMarkerScales() {
+  for (const m of unitMarkers) {
+    const s = Math.max(1.6, Math.min(60, camera.position.distanceTo(m.pos) * 0.0045));
+    for (const o of m.objs) o.scale.setScalar(s);
+    m.label.position.set(m.pos.x, m.pos.y + m.labelOffset * s, m.pos.z);
+  }
+}
+
+function addPatrolRoute(inst) {
+  const pts = (inst.patrol?.waypoints_helio_m ?? []).map((p) => new THREE.Vector3(
+    p[0] * SCALE, p[1] * SCALE, p[2] * SCALE,
+  ));
+  if (pts.length < 2) return;
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  unitsRoot.add(new THREE.Line(g, new THREE.LineDashedMaterial({
+    color: roleColor(inst), transparent: true, opacity: 0.55, dashSize: 6, gapSize: 5,
+  })));
+  for (let i = 0; i < pts.length; i++) {
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(1.8, 8, 6),
+      new THREE.MeshBasicMaterial({ color: roleColor(inst) }),
+    );
+    dot.position.copy(pts[i]);
+    unitsRoot.add(dot);
+  }
+}
+
+function rebuildUnits() {
+  clearUnits();
+  for (const inst of state.instances) {
+    ensurePlacement(inst);
+    const mode = placementMode(inst);
+    if (!inst.dockedTo && mode === 'orbit') addOrbitRing(inst);
+    if (!inst.dockedTo && mode === 'patrol') addPatrolRoute(inst);
+    addUnitMarker(inst);
+  }
+  if (state.draft) {
+    ensurePlacement(state.draft);
+    if (placementMode(state.draft) === 'orbit') addOrbitRing(state.draft);
+    if (placementMode(state.draft) === 'patrol') addPatrolRoute(state.draft);
+    addUnitMarker(state.draft);
+  }
+}
+
+// ---------------------------------------------------------------- 左侧列表
+function renderClassList() {
+  const wrap = $('class-list');
+  wrap.innerHTML = '';
+  if (!state.classes.length) {
+    wrap.innerHTML = '<div class="empty-tip">没有可放置的飞船类。<br/>请先用「制作新飞船」创建 ship.json。</div>';
+    return;
+  }
+  const sorted = [...state.classes].sort((a, b) => {
+    const ak = (a.def.kind === 'station' ? 1 : 0) * 2 + (a.def.role === 'enemy' ? 1 : 0);
+    const bk = (b.def.kind === 'station' ? 1 : 0) * 2 + (b.def.role === 'enemy' ? 1 : 0);
+    return ak - bk || String(a.def.name ?? a.classId).localeCompare(String(b.def.name ?? b.classId));
+  });
+  for (const c of sorted) {
+    const role = classRole(c.classId, c.def);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'class-item' + (state.selectedClassId === c.classId ? ' on' : '');
+    const deployed = state.instances.filter((s) => s.classId === c.classId).length;
+    b.innerHTML = `
+      <b><span class="role-dot ${role}"></span>${c.def.name ?? c.classId}</b>
+      <span>${c.classId} · ${c.def.kind === 'station' ? '空间站' : '飞船'} · ${role === 'enemy' ? '敌舰' : '友舰'}${deployed ? ` · 已部署 ${deployed}` : ''}</span>
+    `;
+    // 点击只选中型号；右侧出现「新建飞船」按钮，点击后才真正创建
+    b.addEventListener('click', () => {
+      state.selectedClassId = c.classId;
+      state.draft = null;
+      state.selectedId = null;
+      state.mode = 'select';
+      renderAll();
+      setHint(`已选中「${c.def.name ?? c.classId}」。在右侧命名并点击「新建飞船」；同型号可创建多艘。`);
+    });
+    wrap.appendChild(b);
+  }
+}
+
+/** 右侧「新建飞船」：按选中型号 + 自定义命名创建一艘新飞船（草稿） */
+function createShip() {
+  const classId = state.selectedClassId;
+  if (!classId || !state.classMap.has(classId)) return;
+  const custom = ($('f-new-name')?.value ?? '').trim();
+  const inst = makeDraft(classId);
+  if (custom) {
+    inst.name = custom;
+    inst.shortName = custom;
+    // 命名可直接作为单位 ID（如 NCC-4774656），便于区分同型号飞船
+    const slug = custom.replace(/\s+/g, '-');
+    if (/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(slug) && !instanceById(slug)) inst.id = slug;
+  }
+  state.draft = inst;
+  state.selectedId = null;
+  state.mode = 'select';
+  renderAll();
+  markDirty();
+  setHint(`已新建「${inst.shortName}」→ ${bodyName(state.planetKey)}。设置对接/轨道/放置位置后点「保存场景」。`);
+  const p = bodyVisual.get(state.planetKey);
+  if (p) {
+    cam.target.copy(p.pos);
+    cam.dist = 360;
+    updateCamera();
+  }
+}
+
+function renderInstanceList() {
+  const wrap = $('instance-list');
+  wrap.innerHTML = '';
+  if (!state.instances.length) {
+    wrap.innerHTML = '<div class="empty-tip">场景里还没有单位。<br/>在「飞船库」选择飞船，点右侧「新建飞船」开始部署。</div>';
+    return;
+  }
+  const sorted = [...state.instances].sort((a, b) => {
+    const ar = roleOf(a) === 'enemy' ? 1 : 0;
+    const br = roleOf(b) === 'enemy' ? 1 : 0;
+    return ar - br || String(a.name).localeCompare(String(b.name));
+  });
+  for (const inst of sorted) {
+    const item = document.createElement('div');
+    item.className = 'inst-item' + (state.selectedId === inst.id ? ' on' : '');
+    item.innerHTML = `
+      <button type="button" class="inst-main">
+        <b><span class="role-dot ${roleOf(inst)}"></span>${escapeAttr(inst.shortName ?? inst.name)} · ${planetTagOf(inst)}</b>
+        <span>${placementLabel(inst)}${inst.dockedTo ? ` · ${escapeAttr(dockTargetName(inst.dockedTo.targetId))}` : ''} · ${kindOf(inst) === 'station' ? '空间站' : '舰船'}</span>
+      </button>
+      <div class="inst-actions"><button type="button" class="inst-del" title="从场景中删除该单位">删除</button></div>
+    `;
+    item.querySelector('.inst-main').addEventListener('click', () => {
+      state.draft = null;
+      state.selectedId = inst.id;
+      state.mode = 'select';
+      const pm = placementMode(inst);
+      const bk = pm === 'orbit' ? inst.orbit?.bodyKey
+        : (pm === 'fixed-near' ? inst.fixed?.bodyKey : null);
+      if (bk && bodyVisual.has(bk)) {
+        state.planetKey = bk;
+        updateSelectedPlanetUi();
+      }
+      renderAll();
+      focusOn(unitScenePos(inst));
+    });
+    item.querySelector('.inst-del').addEventListener('click', () => deleteInstance(inst.id));
+    wrap.appendChild(item);
+  }
+}
+
+function renderTabs() {
+  const classesOn = !$('class-panel').classList.contains('hidden');
+  $('tab-classes').classList.toggle('on', classesOn);
+  $('tab-instances').classList.toggle('on', !classesOn);
+}
+$('tab-classes').addEventListener('click', () => {
+  $('class-panel').classList.remove('hidden');
+  $('instance-panel').classList.add('hidden');
+  renderTabs();
+});
+$('tab-instances').addEventListener('click', () => {
+  $('class-panel').classList.add('hidden');
+  $('instance-panel').classList.remove('hidden');
+  renderTabs();
+});
+
+// ---------------------------------------------------------------- 右侧检查器
+const fieldHandlers = [];
+let fieldSeq = 0;
+function numberRow(label, value, onChange, opts = {}) {
+  const id = `nf-${fieldSeq++}`;
+  fieldHandlers.push({ id, onChange });
+  const attrs = [
+    opts.step != null ? `step="${opts.step}"` : '',
+    opts.min != null ? `min="${opts.min}"` : '',
+    opts.max != null ? `max="${opts.max}"` : '',
+  ].filter(Boolean).join(' ');
+  return `<div class="field"><label>${label}</label>` +
+    `<input id="${id}" type="number" value="${value}" ${attrs}></div>`;
+}
+
+function renderInspector() {
+  const inst = selectedUnit();
+  if (!inst) {
+    renderClassInspector();
+    return;
+  }
+  ensurePlacement(inst);
+  const cls = classDefOf(inst);
+  const docked = !!inst.dockedTo;
+  const mode = placementMode(inst);
+  const isPlayer = inst.role === 'player';
+  const bodyKey = mode === 'orbit' ? (inst.orbit?.bodyKey ?? 'earth')
+    : (inst.fixed?.bodyKey ?? 'earth');
+  const alt = mode === 'orbit' ? (inst.orbit?.alt_m ?? 0) : (inst.fixed?.alt_m ?? 0);
+  fieldHandlers.length = 0;
+  fieldSeq = 0;
+
+  const html = `
+    <div class="insp-title"><span class="role-dot ${roleOf(inst)}"></span>${inst.shortName ?? inst.name} · ${planetTagOf(inst)}</div>
+    <div class="insp-sub">${inst.id} · ${inst.classId} · ${kindOf(inst) === 'station' ? '空间站' : '飞船'} · <span class="badge ${roleOf(inst)}">${roleName(inst)}</span></div>
+
+    <div class="field"><label>显示名称</label><input id="f-name" value="${escapeAttr(inst.name ?? '')}"></div>
+    <div class="field"><label>所在星球（按最近距离）</label><input value="${escapeAttr(planetTagOf(inst))}" disabled></div>
+    <div class="row2">
+      <div class="field"><label>阵营</label>
+        <select id="f-role" ${isPlayer ? 'disabled' : ''}>
+          <option value="friendly" ${inst.role !== 'enemy' ? 'selected' : ''}>友舰（绿）</option>
+          <option value="enemy" ${inst.role === 'enemy' ? 'selected' : ''}>敌舰（红）</option>
+        </select>
+      </div>
+      <div class="field"><label>类型</label><input value="${kindOf(inst) === 'station' ? '空间站' : '飞船'}" disabled></div>
+    </div>
+
+    <div class="sect-title">对接</div>
+    ${dockControlsHtml(inst)}
+    ${docked ? `<div class="note">该单位已停靠于 <b>${escapeAttr(dockTargetName(inst.dockedTo.targetId))}</b> 的 ${Number(inst.dockedTo.port) + 1} 号对接口。<br/>位置由母舰决定；解除对接后可重新选择放置方式。</div>` : `
+    <div class="field"><label>放置方式</label></div>
+    <div class="modes">
+      <button type="button" data-mode="orbit" class="${mode === 'orbit' ? 'on' : ''}">轨道放置</button>
+      <button type="button" data-mode="fixed-near" class="${mode === 'fixed-near' ? 'on' : ''}">星球旁定点</button>
+      <button type="button" data-mode="fixed-deep" class="${mode === 'fixed-deep' ? 'on' : ''}">深空定点</button>
+      <button type="button" data-mode="patrol" class="${mode === 'patrol' ? 'on' : ''}" ${kindOf(inst) === 'station' ? 'disabled' : ''}>巡逻航线</button>
+    </div>
+    `}
+
+    ${(!docked && (mode === 'orbit' || mode === 'fixed-near')) ? `
+      <div class="field"><label>目标星球</label><select id="f-body">${planetOptions(bodyKey)}</select></div>
+      <div class="btns" style="margin-top:-4px;margin-bottom:8px"><button id="btn-pick-body" type="button">在视图中点选星球</button></div>
+      ${numberRow(`轨道高度（km）· 推荐 ${defaultOrbitKm(bodyKey)} km`,
+        Math.round(alt / 1000), (v) => {
+          if (mode === 'orbit') inst.orbit.alt_m = Math.max(50, v) * 1000;
+          else inst.fixed.alt_m = Math.max(50, v) * 1000;
+        }, { step: 50, min: 50 })}
+      <div class="row3">
+        ${numberRow('倾角°', mode === 'orbit' ? inst.orbit.inc_deg : inst.fixed.inc_deg, (v) => {
+          if (mode === 'orbit') inst.orbit.inc_deg = v; else inst.fixed.inc_deg = v;
+        }, { step: 1 })}
+        ${numberRow('升交点°', mode === 'orbit' ? inst.orbit.node_deg : inst.fixed.node_deg, (v) => {
+          if (mode === 'orbit') inst.orbit.node_deg = v; else inst.fixed.node_deg = v;
+        }, { step: 1 })}
+        ${numberRow('相位°', mode === 'orbit' ? phaseDeg(inst.orbit?.phase) : phaseDeg(inst.fixed?.phase), (v) => {
+          if (mode === 'orbit') inst.orbit.phase = v * Math.PI / 180;
+          else inst.fixed.phase = v * Math.PI / 180;
+        }, { step: 5 })}
+      </div>
+      <div class="field"><label>公转方向</label>
+        <select id="f-direction">
+          <option value="prograde" ${(mode === 'orbit' ? inst.orbit.direction : inst.fixed.direction) !== 'retrograde' ? 'selected' : ''}>正向轨道</option>
+          <option value="retrograde" ${(mode === 'orbit' ? inst.orbit.direction : inst.fixed.direction) === 'retrograde' ? 'selected' : ''}>逆向轨道</option>
+        </select>
+      </div>
+      ${mode === 'fixed-near' ? '<div class="note">星球旁定点：位置与轨道一致，但不绕星球公转。</div>' : ''}
+    ` : ''}
+
+    ${(!docked && mode === 'fixed-deep') ? `
+      <div class="note">深空定点：使用日心坐标。可在视图中点击黄道面取点，或直接输入 AU 坐标。</div>
+      <div class="row3">
+        ${numberRow('X (AU)', (inst.fixed.position_helio_m[0] / AU_m).toFixed(3), (v) => { inst.fixed.position_helio_m[0] = v * AU_m; }, { step: 0.1 })}
+        ${numberRow('Y (AU)', (inst.fixed.position_helio_m[1] / AU_m).toFixed(3), (v) => { inst.fixed.position_helio_m[1] = v * AU_m; }, { step: 0.1 })}
+        ${numberRow('Z (AU)', (inst.fixed.position_helio_m[2] / AU_m).toFixed(3), (v) => { inst.fixed.position_helio_m[2] = v * AU_m; }, { step: 0.1 })}
+      </div>
+      <div class="btns"><button id="btn-pick-deep" type="button">在视图中点击取点</button></div>
+    ` : ''}
+
+    ${(!docked && mode === 'patrol') ? `
+      <div class="note">巡逻航线：曲速在航点之间往返。点击「添加航点」后在黄道面点击位置。</div>
+      <div class="wp-list" id="wp-list">${patrolRows(inst)}</div>
+      <div class="btns">
+        <button id="btn-add-wp" type="button">添加航点</button>
+        <button id="btn-clear-wp" type="button">清空航点</button>
+      </div>
+      <div class="row2" style="margin-top:10px">
+        ${numberRow('曲速因子', inst.patrol.warpFactor, (v) => { inst.patrol.warpFactor = Math.max(0.1, Math.min(9.9, v)); }, { step: 0.1, min: 0.1, max: 9.9 })}
+        <div class="field"><label>巡航速度</label><input value="${fmtSpeed(inst.patrol.warpFactor)}" disabled></div>
+      </div>
+    ` : ''}
+
+    <div class="btns">
+      <button id="btn-save-one" class="primary" type="button">保存场景</button>
+      ${state.draft ? '<button id="btn-discard" type="button">取消新建</button>' : '<button id="btn-delete" class="danger" type="button">删除单位</button>'}
+    </div>
+    ${state.draft ? '<div class="note" style="margin-top:10px">这是尚未保存的新单位。</div>' : ''}
+  `;
+  inspector.innerHTML = html;
+
+  // 数值字段：输入即更新场景（保持焦点，不整页重绘）
+  for (const h of fieldHandlers) {
+    const input = document.getElementById(h.id);
+    input?.addEventListener('input', () => {
+      const v = Number(input.value);
+      if (!Number.isFinite(v)) return;
+      h.onChange(v);
+      rebuildUnits();
+      markDirty();
+    });
+  }
+
+  // 名称 / 阵营
+  $('f-name')?.addEventListener('input', (e) => {
+    inst.name = e.target.value;
+    inst.shortName = e.target.value;
+    renderInstanceList();
+    rebuildUnits();
+    markDirty();
+  });
+  $('f-role')?.addEventListener('change', (e) => {
+    inst.role = e.target.value;
+    renderAll();
+    markDirty();
+  });
+
+  // 对接：选择目标 / 对接口 / 解除
+  $('f-dock-target')?.addEventListener('change', (e) => {
+    const targetId = e.target.value;
+    if (!targetId) {
+      delete inst.dockedTo;
+    } else {
+      inst.dockedTo = { targetId, port: 0 };
+    }
+    renderAll();
+    markDirty();
+  });
+  $('f-dock-port')?.addEventListener('change', (e) => {
+    if (!inst.dockedTo) return;
+    inst.dockedTo.port = Math.max(0, Number(e.target.value) || 0);
+    rebuildUnits();
+    markDirty();
+  });
+  $('btn-undock')?.addEventListener('click', () => {
+    delete inst.dockedTo;
+    renderAll();
+    markDirty();
+  });
+
+  // 放置方式
+  inspector.querySelectorAll('.modes button').forEach((b) => {
+    b.addEventListener('click', () => {
+      setPlacement(inst, b.dataset.mode);
+      renderAll();
+      markDirty();
+    });
+  });
+
+  // 星球 / 方向
+  $('f-body')?.addEventListener('change', (e) => {
+    const key = e.target.value;
+    if (mode === 'orbit') {
+      inst.orbit.bodyKey = key;
+      inst.orbit.alt_m = defaultOrbitKm(key) * 1000;
+    } else {
+      inst.fixed.bodyKey = key;
+      inst.fixed.alt_m = defaultOrbitKm(key) * 1000;
+    }
+    state.planetKey = key;
+    updateSelectedPlanetUi();
+    renderAll();
+    markDirty();
+  });
+  $('f-direction')?.addEventListener('change', (e) => {
+    if (mode === 'orbit') inst.orbit.direction = e.target.value;
+    else inst.fixed.direction = e.target.value;
+    rebuildUnits();
+    markDirty();
+  });
+  $('btn-pick-body')?.addEventListener('click', () => {
+    state.mode = 'pick-body';
+    setHint('在视图中点击一颗星球，设置该单位的轨道/定点目标。');
+  });
+
+  // 深空取点
+  $('btn-pick-deep')?.addEventListener('click', () => {
+    state.mode = 'pick-deep';
+    setHint('在视图中点击黄道面，设置深空定点位置。');
+  });
+
+  // 巡逻
+  $('btn-add-wp')?.addEventListener('click', () => {
+    state.mode = 'patrol-add';
+    setHint('在视图中点击黄道面，添加巡逻航点。');
+  });
+  $('btn-clear-wp')?.addEventListener('click', () => {
+    inst.patrol.waypoints_helio_m = [];
+    renderAll();
+    markDirty();
+  });
+  inspector.querySelectorAll('.wp-del').forEach((b) => {
+    b.addEventListener('click', () => {
+      inst.patrol.waypoints_helio_m.splice(Number(b.dataset.i), 1);
+      renderAll();
+      markDirty();
+    });
+  });
+
+  // 保存 / 删除 / 取消
+  $('btn-save-one')?.addEventListener('click', () => saveScene());
+  $('btn-delete')?.addEventListener('click', () => deleteSelected());
+  $('btn-discard')?.addEventListener('click', () => {
+    state.draft = null;
+    state.selectedId = null;
+    state.mode = 'select';
+    renderAll();
+    setHint('已取消新建。');
+  });
+}
+
+/** 未选中单位时：显示左侧选中型号的「新建飞船」面板 */
+function renderClassInspector() {
+  const c = state.classMap.get(state.selectedClassId);
+  if (!c) {
+    inspector.innerHTML = '<div class="empty-tip">尚未选择飞船。<br/>在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮；或在「场景单位」里选择已有单位。</div>';
+    return;
+  }
+  const role = classRole(c.classId, c.def);
+  const deployed = state.instances.filter((s) => s.classId === c.classId).length;
+  const isStation = c.def.kind === 'station';
+  inspector.innerHTML = `
+    <div class="insp-title"><span class="role-dot ${role}"></span>${escapeAttr(c.def.name ?? c.classId)}</div>
+    <div class="insp-sub">${c.classId} · ${isStation ? '空间站' : '飞船'} · <span class="badge ${role}">${role === 'enemy' ? '敌舰' : '友舰'}</span> · 已部署 ${deployed} 艘</div>
+    <div class="field"><label>新飞船命名（可自定义，用于区分同型号）</label>
+      <input id="f-new-name" placeholder="例如 NCC-4774656" value=""></div>
+    <div class="field"><label>部署星球</label><select id="f-new-body">${planetOptions(state.planetKey)}</select></div>
+    <div class="btns" style="margin-top:4px">
+      <button id="btn-create" class="primary" type="button">新建飞船</button>
+    </div>
+    <div class="note" style="margin-top:10px">同型号可创建多艘。创建后可设置<b>对接、轨道、放置位置</b>，点「保存场景」写入；不想要了点条目底部的「删除」。</div>
+  `;
+  $('f-new-body')?.addEventListener('change', (e) => {
+    state.planetKey = e.target.value;
+    updateSelectedPlanetUi();
+    const p = bodyVisual.get(state.planetKey);
+    if (p) { cam.target.copy(p.pos); cam.dist = Math.min(cam.dist, 360); updateCamera(); }
+    setStatus(`部署星球：${bodyName(state.planetKey)}`);
+  });
+  $('btn-create')?.addEventListener('click', () => createShip());
+  $('f-new-name')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') createShip();
+  });
+}
+
+function escapeAttr(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+function phaseDeg(rad) { return +(((Number(rad) || 0) * 180 / Math.PI) % 360).toFixed(1); }
+function planetOptions(selected) {
+  return PLANETS.map((b) => `<option value="${b.key}" ${b.key === selected ? 'selected' : ''}>${b.name.split(' ')[0]} · 推荐 ${defaultOrbitKm(b.key)} km</option>`).join('');
+}
+function patrolRows(inst) {
+  const pts = inst.patrol?.waypoints_helio_m ?? [];
+  if (!pts.length) return '<div class="empty-tip">还没有航点，至少需要 2 个。</div>';
+  return pts.map((p, i) => `
+    <div class="wp-row"><b>${i + 1}</b><span>${fmtAU(p[0])}, ${fmtAU(p[2])}</span>
+      <button class="wp-del" data-i="${i}" type="button" title="删除">×</button></div>
+  `).join('');
+}
+
+function setPlacement(inst, mode) {
+  if (mode === 'patrol' && kindOf(inst) === 'station') return;   // 空间站不参与巡逻
+  if (mode === 'orbit') {
+    inst.placement = 'orbit';
+    if (!inst.orbit) inst.orbit = defaultOrbit('earth');
+    delete inst.fixed;
+    delete inst.patrol;
+  } else if (mode === 'fixed-near') {
+    inst.placement = 'fixed';
+    const key = inst.orbit?.bodyKey ?? inst.fixed?.bodyKey ?? 'earth';
+    inst.fixed = {
+      bodyKey: key,
+      ...defaultOrbit(key),
+      ...(inst.fixed ?? {}),
+      bodyKey: key,
+    };
+    delete inst.orbit;
+    delete inst.patrol;
+  } else if (mode === 'fixed-deep') {
+    inst.placement = 'fixed';
+    const p = inst.fixed?.bodyKey ? orbitPositionHelio(inst.fixed.bodyKey, inst.fixed) : (inst.fixed?.position_helio_m ?? instanceScenePos(inst));
+    inst.fixed = { bodyKey: null, position_helio_m: p.slice() };
+    delete inst.orbit;
+    delete inst.patrol;
+  } else if (mode === 'patrol') {
+    inst.placement = 'patrol';
+    if (!inst.patrol?.waypoints_helio_m?.length) {
+      const base = instanceScenePos(inst);
+      inst.patrol = {
+        waypoints_helio_m: [base.slice(), [base[0] + 0.4 * AU_m, base[1], base[2]]],
+        warpFactor: 0.5,
+      };
+    }
+    delete inst.orbit;
+    delete inst.fixed;
+  }
+}
+
+// ---------------------------------------------------------------- 保存 / 删除
+function validate() {
+  const all = [...state.instances, ...(state.draft ? [state.draft] : [])];
+  for (const inst of all) {
+    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(String(inst.id ?? ''))) {
+      return `非法单位 ID：${inst.id}`;
+    }
+    if (inst.dockedTo) {
+      const target = all.find((s) => s.id === inst.dockedTo.targetId);
+      if (!target) return `${inst.shortName ?? inst.id} 的对接目标不存在`;
+      if (wouldDockCycle(inst, target.id)) return `${inst.shortName ?? inst.id} 的对接关系出现循环`;
+    }
+    if (inst.placement === 'patrol' && kindOf(inst) === 'station') {
+      return `${inst.shortName ?? inst.id} 是空间站，不能设置巡逻航线`;
+    }
+    if (inst.placement === 'patrol' && (inst.patrol?.waypoints_helio_m?.length ?? 0) < 2) {
+      return `${inst.shortName ?? inst.id} 的巡逻航线至少需要 2 个航点`;
+    }
+  }
+  return null;
+}
+
+async function saveScene() {
+  if (state.draft) {
+    const inst = state.draft;
+    if (!inst.name) inst.name = inst.shortName = inst.id;
+    if (!inst.shortName) inst.shortName = inst.name;
+    state.instances.push(inst);
+  }
+  const err = validate();
+  if (err) {
+    setStatus(err, 'err');
+    if (state.draft) state.instances.pop();
+    return;
+  }
+  const r = await window.shipAPI?.saveScene?.({ instances: state.instances, worldId: state.world?.id });
+  if (!r?.ok) {
+    setStatus('保存失败：' + (r?.error || '未知错误'), 'err');
+    return;
+  }
+  state.selectedId = state.draft?.id ?? state.selectedId;
+  state.draft = null;
+  state.dirty = false;
+  state.world = r.world ?? state.world;
+  setStatus(`已保存 ${r.count} 个单位 → 「${state.world?.name ?? '默认'}」`, 'ok');
+  await load({ keepSelection: true });
+}
+
+/** 删除一个场景单位（条目底部/右侧/顶栏共用）；其余单位保留在场景内 */
+async function deleteInstance(id) {
+  const inst = state.instances.find((s) => s.id === id);
+  if (!inst) return;
+  if (!confirm(`从场景中删除「${inst.shortName ?? inst.name}」？\n只会删除 index.json 里的这条部署记录，不会删除飞船类文件夹；其他单位保留。`)) return;
+  // 删除只针对已有单位：未保存的新建草稿先搁置，避免被顺带写入场景
+  const pendingDraft = state.draft;
+  state.draft = null;
+  state.instances = state.instances.filter((s) => s.id !== id);
+  // 被删单位若是停靠母舰：子舰解除对接后继续留在场景里
+  for (const s of state.instances) {
+    if (s.dockedTo?.targetId === id) {
+      delete s.dockedTo;
+      ensurePlacement(s);
+    }
+  }
+  if (state.selectedId === id) state.selectedId = null;
+  renderAll();
+  await saveScene();
+  if (pendingDraft) {
+    state.draft = pendingDraft;
+    renderAll();
+    markDirty();
+  }
+}
+
+async function deleteSelected() {
+  if (state.selectedId) await deleteInstance(state.selectedId);
+}
+
+/** 顶栏/Delete 键共用：有草稿则丢弃草稿，否则删除选中实例 */
+function deleteCurrent() {
+  if (state.draft) {
+    state.draft = null;
+    state.selectedId = null;
+    state.mode = 'select';
+    renderAll();
+    setHint('已取消新建单位。');
+    setStatus('已取消新建 · 未写入场景');
+    return;
+  }
+  if (state.selectedId) deleteSelected();
+}
+
+function refreshDeleteButton() {
+  const b = $('btn-delete-sel');
+  if (b) b.disabled = !selectedUnit();
+}
+
+// ---------------------------------------------------------------- 3D 交互
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+let drag = null;
+let downAt = null;
+let moved = 0;
+
+function setPointer(ev) {
+  const r = canvas.getBoundingClientRect();
+  pointer.x = ((ev.clientX - r.left) / r.width) * 2 - 1;
+  pointer.y = -((ev.clientY - r.top) / r.height) * 2 + 1;
+}
+
+function pick(ev) {
+  setPointer(ev);
+  raycaster.setFromCamera(pointer, camera);
+  const units = raycaster.intersectObjects(pickables, false);
+  if (units.length) return { type: 'unit', obj: units[0].object };
+  const planets = raycaster.intersectObjects(planetMeshes, false);
+  if (planets.length) return { type: 'planet', key: planets[0].object.userData.bodyKey };
+  const hit = new THREE.Vector3();
+  if (raycaster.ray.intersectPlane(plane, hit)) return { type: 'plane', point: hit };
+  return null;
+}
+
+function planeHelio(p) {
+  return [p.x / SCALE, p.y / SCALE, p.z / SCALE];
+}
+
+canvas.addEventListener('pointerdown', (ev) => {
+  if (ev.button !== 0) return;
+  canvas.setPointerCapture(ev.pointerId);
+  drag = { x: ev.clientX, y: ev.clientY };
+  downAt = { x: ev.clientX, y: ev.clientY };
+  moved = 0;
+});
+canvas.addEventListener('pointermove', (ev) => {
+  if (!drag) return;
+  const dx = ev.clientX - drag.x;
+  const dy = ev.clientY - drag.y;
+  drag.x = ev.clientX;
+  drag.y = ev.clientY;
+  moved += Math.abs(dx) + Math.abs(dy);
+  // 与之前相反：向右拖动 → 视角向右转（用户反馈原来左右是反的）
+  cam.yaw += dx * 0.006;
+  cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.005));
+  updateCamera();
+});
+canvas.addEventListener('pointerup', (ev) => {
+  if (!drag) return;
+  const wasDrag = moved > 6;
+  drag = null;
+  if (wasDrag) return;
+  handleClick(ev);
+});
+canvas.addEventListener('pointercancel', () => { drag = null; });
+
+canvas.addEventListener('wheel', (ev) => {
+  ev.preventDefault();
+  cam.dist = Math.max(12, Math.min(9000, cam.dist * Math.exp(ev.deltaY * 0.0012)));
+  updateCamera();
+}, { passive: false });
+
+canvas.addEventListener('dblclick', (ev) => {
+  const h = pick(ev);
+  if (h?.type === 'planet') focusBody(h.key);
+});
+
+function handleClick(ev) {
+  const hit = pick(ev);
+  const inst = selectedUnit();
+
+  if (state.mode === 'pick-body' && inst && hit?.type === 'planet') {
+    if (placementMode(inst) === 'orbit') {
+      inst.orbit.bodyKey = hit.key;
+      inst.orbit.alt_m = defaultOrbitKm(hit.key) * 1000;
+    } else if (placementMode(inst) === 'fixed-near') {
+      inst.fixed.bodyKey = hit.key;
+      inst.fixed.alt_m = defaultOrbitKm(hit.key) * 1000;
+    }
+    state.planetKey = hit.key;
+    updateSelectedPlanetUi();
+    state.mode = 'select';
+    renderAll();
+    markDirty();
+    setHint('已选择星球：' + bodyName(hit.key));
+    return;
+  }
+
+  if (state.mode === 'pick-deep' && inst && hit?.type === 'plane') {
+    inst.fixed = { bodyKey: null, position_helio_m: planeHelio(hit.point) };
+    inst.placement = 'fixed';
+    state.mode = 'select';
+    renderAll();
+    markDirty();
+    setHint('已设置深空定点：' + fmtAU(inst.fixed.position_helio_m[0]) + ', ' + fmtAU(inst.fixed.position_helio_m[2]));
+    return;
+  }
+
+  if (state.mode === 'patrol-add' && inst && hit?.type === 'plane') {
+    inst.patrol.waypoints_helio_m.push(planeHelio(hit.point));
+    state.mode = 'select';
+    renderAll();
+    markDirty();
+    setHint(`已添加航点 ${inst.patrol.waypoints_helio_m.length}`);
+    return;
+  }
+
+  if (hit?.type === 'unit') {
+    const id = hit.obj.userData.unitId;
+    if (hit.obj.userData.draft && state.draft) {
+      state.selectedId = null;
+    } else {
+      state.draft = null;
+      state.selectedId = id;
+      const si = state.instances.find((s) => s.id === id);
+      const pm = si ? placementMode(si) : null;
+      const bk = pm === 'orbit' ? si?.orbit?.bodyKey
+        : (pm === 'fixed-near' ? si?.fixed?.bodyKey : null);
+      if (bk && bodyVisual.has(bk)) {
+        state.planetKey = bk;
+        updateSelectedPlanetUi();
+      }
+    }
+    state.mode = 'select';
+    renderAll();
+    return;
+  }
+  if (hit?.type === 'planet') {
+    // 选择星球作为部署目标：之后点左侧飞船直接放到这颗星球
+    focusBody(hit.key);
+    return;
+  }
+}
+
+function focusBody(key) {
+  const b = bodyVisual.get(key);
+  if (!b) return;
+  state.planetKey = key;
+  updateSelectedPlanetUi();
+  cam.target.copy(b.pos);
+  cam.dist = Math.min(cam.dist, 220);
+  updateCamera();
+  setStatus(`部署星球：${bodyName(key)} · 左侧选飞船 → 右侧「新建飞船」`);
+}
+function focusOn(pos) {
+  cam.target.copy(pos);
+  cam.dist = Math.min(Math.max(cam.dist, 120), 700);
+  updateCamera();
+}
+$('btn-focus')?.addEventListener('click', () => {
+  const inst = selectedUnit();
+  if (inst) focusOn(unitScenePos(inst));
+});
+$('btn-delete-sel')?.addEventListener('click', () => deleteCurrent());
+window.addEventListener('keydown', (e) => {
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (e.key === 'Delete' || e.key === 'Backspace') {
+    e.preventDefault();
+    deleteCurrent();
+  }
+});
+$('btn-overview')?.addEventListener('click', () => {
+  cam.target.set(0, 0, 0);
+  cam.dist = 3300;
+  updateCamera();
+  setStatus('星系全景 · 滚轮缩放 / 双击星球聚焦');
+});
+
+// ---------------------------------------------------------------- 载入 / 全局
+async function load({ keepSelection = false } = {}) {
+  if (!window.shipAPI?.loadScene) {
+    setStatus('只能在 Electron 桌面版中编辑场景', 'err');
+    return;
+  }
+  const r = await window.shipAPI.loadScene();
+  if (!r?.ok) {
+    setStatus('读取场景失败：' + (r?.error || '未知错误'), 'err');
+    return;
+  }
+  const keepId = keepSelection ? state.selectedId : null;
+  state.dir = r.dir;
+  state.world = r.world ?? null;
+  {
+    const tag = $('world-tag');
+    if (tag) tag.textContent = `世界：${state.world?.name ?? '—'}`;
+  }
+  state.classes = r.classes || [];
+  state.classMap.clear();
+  for (const c of state.classes) state.classMap.set(c.classId, c);
+  state.instances = (r.instances || []).map((s, i) => {
+    const inst = ensurePlacement({ ...s });
+    // 旧存档里没有 orbit 的实例：按序号错开默认相位，避免叠在一起
+    if (!s.orbit && inst.placement === 'orbit' && inst.orbit) {
+      inst.orbit.phase = (i * 0.85) % (Math.PI * 2);
+    }
+    return inst;
+  });
+  state.draft = null;
+  state.selectedId = state.instances.some((s) => s.id === keepId) ? keepId : null;
+  if (!state.classMap.has(state.selectedClassId)) state.selectedClassId = null;
+  state.mode = 'select';
+  state.dirty = false;
+  if (!bodyVisual.has(state.planetKey)) state.planetKey = 'earth';
+  updateSelectedPlanetUi();
+  renderAll();
+  setStatus(`已读取 ${state.instances.length} 个场景单位 · ${state.dir}`, 'ok');
+  setHint('左键拖动旋转视角，滚轮缩放；双击星球聚焦。');
+}
+
+function renderAll() {
+  renderClassList();
+  renderInstanceList();
+  renderInspector();
+  rebuildUnits();
+  renderTabs();
+  refreshDeleteButton();
+}
+
+function resize() {
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  camera.aspect = w / Math.max(1, h);
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h, false);
+  labelRenderer.setSize(w, h);
+}
+window.addEventListener('resize', resize);
+
+$('btn-save')?.addEventListener('click', () => saveScene());
+$('btn-reload')?.addEventListener('click', async () => {
+  if (state.dirty && !confirm('有未保存的修改，重新载入会丢失。继续？')) return;
+  await load();
+});
+$('btn-close')?.addEventListener('click', () => window.shipAPI?.closeWindow?.());
+
+function updateLabelVisibility() {
+  const overview = cam.dist > 480;
+  for (const { key, label } of planetLabels) {
+    // CSS2DRenderer 每帧按 object.visible 管理 display，必须改 visible 而不是 style
+    label.visible = !(overview && key !== 'earth');
+  }
+  unitsRoot.traverse((o) => {
+    if (!o.isCSS2DObject || !o.userData.unitLabel) return;
+    // 单位标签（名称·所在星球）：选中时常显；默认视距内也显示，拉远到全景才隐藏
+    o.visible = o.userData.selected || cam.dist <= 420;
+  });
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  updateMarkerScales();
+  updateLabelVisibility();
+  renderer.render(scene, camera);
+  labelRenderer.render(scene, camera);
+}
+
+updateCamera();
+resize();
+loop();
+load();
+
+// 测试/调试入口（不影响正常编辑）
+window.__sceneEditor = {
+  state, load, saveScene, renderAll, rebuildUnits,
+  unitScenePos, setPlacement, cam, camera,
+};
