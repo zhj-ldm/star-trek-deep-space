@@ -1,8 +1,11 @@
 // GLB 结构/包围盒/切片剖面检查工具（无第三方依赖，仅支持未压缩 POSITION）
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const path = process.argv[2] || '/Users/zhj/Desktop/enterprise_ncc_1701_d.glb';
-const buf = fs.readFileSync(path);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const glbPath = process.argv[2] || path.join(REPO_ROOT, 'ships/galaxy/enterprise.glb');
+const buf = fs.readFileSync(glbPath);
 const jsonLen = buf.readUInt32LE(12);
 const json = JSON.parse(buf.subarray(20, 20 + jsonLen).toString('utf8'));
 const binStart = 20 + jsonLen + 8;

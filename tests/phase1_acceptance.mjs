@@ -1,6 +1,8 @@
 // 阶段 1 验收（新版操作逻辑）：A1 模型 / A2 俯仰 / A3 滚转 / A4 偏航 / A5 档位 / A6 相机
 // 运行：npm run test:phase1
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Vector3 } from 'three';
 import { CONFIG } from '../src/shared/config.js';
 import { detectNoseAxis, noseAxisToYaw } from '../src/shared/noseDetect.js';
@@ -10,7 +12,8 @@ import { OrbitCameraRig } from '../src/shared/cameraRig.js';
 import { collidersOverflowMeters } from '../src/shared/colliders.js';
 import { loadGlbPoints } from '../tools/glbPoints.mjs';
 
-const GLB = process.env.GLB_PATH || '/Users/zhj/Desktop/enterprise_ncc_1701_d.glb';
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const GLB = process.env.GLB_PATH || path.join(REPO_ROOT, 'ships/galaxy/enterprise.glb');
 const DT = CONFIG.sim.fixedStep_s;
 const UP = new Vector3(0, 1, 0);
 const results = [];
