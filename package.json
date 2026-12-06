@@ -1,7 +1,7 @@
 {
   "name": "enterprise-d-flight",
   "productName": "Enterprise-D Flight",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Star Trek: Deep Space — WebGPU space flight, orbital combat and a built-in ship editor.",
   "author": "zhj-ldm",

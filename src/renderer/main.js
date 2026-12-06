@@ -815,9 +815,16 @@ function switchPlayerTo(id) {
   if (opt.role === 'parent') {
     // 我停靠在 target 上 → 换成控制 target；旧舰钉在原对接口
     oldEnt.dockedTo = { targetId: target.id, port: docking.docked?.portIndex ?? 0 };
-    docking.setPlayerDocked(null);
+    // target 自己可能也停靠在空间站/母舰上（多级停靠）：切过去后要保留这层关系
+    docking.setPlayerDocked(target.dockedTo
+      ? { targetId: target.dockedTo.targetId, portIndex: target.dockedTo.port ?? 0 }
+      : null);
   } else {
     // target 停靠在我上面 → 换成控制 target；我留在原位当母舰
+    // 若本舰此刻也停靠在母舰/空间站上，旧舰要保持原停靠关系，否则切换后会漂走
+    if (docking.docked) {
+      oldEnt.dockedTo = { targetId: docking.docked.targetId, port: docking.docked.portIndex };
+    }
     const rel = target.dockedTo ?? { port: 0 };
     docking.setPlayerDocked({ targetId: oldDef.id, portIndex: rel.port ?? 0 });
   }
@@ -2095,6 +2102,7 @@ opsMenu = new OpsMenu({
     },
     matchVel: () => { toggleVelSync(); },
     dockSelect: (id) => { docking.selectTarget(id); opsMenu.render(); },
+    dockPickMyPort: (index) => { docking.pickMyPort(index); opsMenu.render(); },
     dockStart: (port) => {
       const ok = docking.start(docking.menuTargetId, port);
       opsMenu.stack = ['main', 'dock'];
@@ -2104,8 +2112,10 @@ opsMenu = new OpsMenu({
     dockCancel: () => { docking.cancelApproach(); opsMenu.render(); },
     undock: () => {
       const t = docking.docked ? aiShips.find((s) => s.id === docking.docked.targetId) : null;
-      if (docking.undock() && t) engageVelHold(t, '已解除对接 · 随动保持');
+      const ok = docking.undock();
+      if (ok && t) engageVelHold(t, '已解除对接 · 随动保持');
       opsMenu.render();
+      return ok;
     },
     undockChild: (id) => { docking.undockChild(id); opsMenu.render(); },
     switchTo: (id) => { switchPlayerTo(id); },

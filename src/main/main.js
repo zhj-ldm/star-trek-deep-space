@@ -34,6 +34,8 @@ const SCENE_EDITOR_PERSIST_TEST = process.argv.includes('--scene-editor-persist-
 const NPCTEST = process.argv.includes('--npc-test');
 const MOVINGDOCKTEST = process.argv.includes('--movingdock-test');
 const WORLDSTEST = process.argv.includes('--worlds-test');
+const DOCKPORTTEST = process.argv.includes('--dockport-test');
+const DOCKSTERNTEST = process.argv.includes('--dockstern-test');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1571,6 +1573,154 @@ async function runDockTest(win) {
   app.exit(0);
 }
 
+// 对接口菜单巡检：先选本舰接口 → 选目标 → 选对方口；停靠后仍能切到停靠在本舰上的子船
+async function runDockPortTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(2500);
+    const before = await js(`(() => {
+      const d = window.__dockInfo();
+      return {
+        player: d.playerId,
+        myPorts: d.menu.myPorts,
+        options: d.options.map((o) => o.id + ':' + o.role),
+      };
+    })()`);
+    const started = await js(`(() => {
+      window.__dockTest.goto('earth-space-dock', 900, 1);
+      const m = window.__opsMenu;
+      m.actions.dockPickMyPort(0);      // 本舰 1 号口（空闲）
+      m.actions.dockSelect('earth-space-dock');
+      return m.actions.dockStart(1);    // 对方 2 号口
+    })()`);
+    let st = null;
+    for (let i = 0; i < 240; i++) {
+      await sleep(250);
+      st = await js('window.__dockInfo()');
+      if (st.mode === 'docked') break;
+    }
+    const docked = await js(`(() => {
+      const d = window.__dockInfo();
+      return {
+        mode: d.mode, docked: d.docked,
+        myPortName: d.menu.docked?.myPortName ?? null,
+        children: (d.menu.children ?? []).map((c) => c.id + ':' + c.portName),
+        options: d.options.map((o) => o.id + ':' + o.role),
+      };
+    })()`);
+    // 带着子船停靠空间站后，切去驾驶子船
+    const switched = await js('window.__switchShip("ncc-785856")');
+    await sleep(700);
+    const afterSwitch = await js(`(() => {
+      const d = window.__dockInfo();
+      const akira = d.ai.find((s) => s.id === 'akira');
+      return {
+        player: d.playerId, mode: d.mode, docked: d.docked,
+        akiraDockedTo: akira?.dockedTo ?? null,
+        options: d.options.map((o) => o.id + ':' + o.role),
+      };
+    })()`);
+    // 再切回母舰：母舰与空间站的停靠关系应保留
+    const backToShip = await js('window.__switchShip("akira")');
+    await sleep(500);
+    const backState = await js(`(() => {
+      const d = window.__dockInfo();
+      const shuttle = d.ai.find((s) => s.id === 'ncc-785856');
+      return {
+        player: d.playerId, mode: d.mode, docked: d.docked,
+        shuttleDockedTo: shuttle?.dockedTo ?? null,
+      };
+    })()`);
+    const undocked = await js(`(() => {
+      const ok = window.__opsMenu.actions.undock();
+      const d = window.__dockInfo();
+      return { ok, player: d.playerId, mode: d.mode };
+    })()`);
+    const occupied = (before.myPorts ?? []).some((p) => p.occupied?.id === 'ncc-785856');
+    const ok = before.player === 'akira'
+      && (before.myPorts?.length ?? 0) >= 2
+      && occupied
+      && before.options.some((o) => o.startsWith('ncc-785856:'))
+      && started === true
+      && docked.mode === 'docked' && docked.docked?.targetId === 'earth-space-dock'
+      && docked.myPortName === '1号口'
+      && docked.children.some((c) => c.startsWith('ncc-785856:'))
+      && switched === true
+      && afterSwitch.player === 'ncc-785856'
+      && afterSwitch.mode === 'docked'
+      && afterSwitch.docked?.targetId === 'akira'
+      && afterSwitch.akiraDockedTo === 'earth-space-dock'
+      && afterSwitch.options.includes('akira:parent')
+      && backToShip === true
+      && backState.player === 'akira'
+      && backState.mode === 'docked'
+      && backState.docked?.targetId === 'earth-space-dock'
+      && backState.shuttleDockedTo === 'akira'
+      && undocked.ok && undocked.mode === 'idle';
+    // 结果落盘（app.exit 可能来不及刷 stdout）
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/dockport_test.json'),
+        JSON.stringify({ ok, before, started, docked, switched, afterSwitch, backToShip, backState, undocked }, null, 2));
+    } catch { /* ignore */ }
+    console.log('DOCKPORTTEST ' + JSON.stringify({ before, started, docked, switched, afterSwitch, backToShip, backState, undocked }));
+    console.log(ok ? 'DOCKPORTTEST_OK' : 'DOCKPORTTEST_FAIL');
+  } catch (err) {
+    console.error('DOCKPORTTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 船尾对接口停靠巡检：必须贴合（0.6 m），且船头朝外（倒车入位），不能偏出一段距离
+async function runDockSternTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(2500);
+    const started = await js(`(() => {
+      window.__dockTest.goto('earth-space-dock', 900, 1);
+      const m = window.__opsMenu;
+      m.actions.dockPickMyPort(1);      // 本舰 2 号口（船尾，-Z）
+      m.actions.dockSelect('earth-space-dock');
+      return m.actions.dockStart(1);
+    })()`);
+    for (let i = 0; i < 240; i++) {
+      await sleep(250);
+      if ((await js('window.__dockInfo().mode')) === 'docked') break;
+    }
+    const out = await js(`(() => {
+      const f = window.__flight;
+      const d = window.__dockInfo();
+      const V = f.camera.position.constructor;
+      const t = f.aiShips.find((s) => s.id === 'earth-space-dock');
+      const p = f.playerDef.dockingPorts[1];
+      const tp = t.def.dockingPorts[1];
+      const own = new V(...p.position).applyQuaternion(f.controller.quaternion)
+        .add(new V(...f.env.p));
+      const tw = new V(...tp.position).applyQuaternion(t.quat).add(new V(...t.pos));
+      const nose = new V(0, 0, 1).applyQuaternion(f.controller.quaternion);
+      const outN = new V(...tp.direction).applyQuaternion(t.quat).normalize();
+      return {
+        mode: d.mode, targetPort: d.docked?.portIndex ?? null,
+        myPortName: d.menu.docked?.myPortName ?? null,
+        gap_m: +own.distanceTo(tw).toFixed(3),
+        noseDotOut: +nose.dot(outN).toFixed(3),
+      };
+    })()`);
+    const ok = started === true && out.mode === 'docked' && out.targetPort === 1
+      && out.myPortName === '2号口' && out.gap_m < 1.5 && out.noseDotOut > 0.99;
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/dockstern_test.json'),
+        JSON.stringify({ ok, started, ...out }, null, 2));
+    } catch { /* ignore */ }
+    console.log('DOCKSTERNTEST ' + JSON.stringify({ started, ...out }));
+    console.log(ok ? 'DOCKSTERNTEST_OK' : 'DOCKSTERNTEST_FAIL');
+  } catch (err) {
+    console.error('DOCKSTERNTEST_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
 // 拦截航线巡检：空间站（固定）/ 停靠舰（固定）/ 在轨舰（追轨道）三条路径都要真正飞到
 async function runInterceptTest(win) {
   const js = (code) => win.webContents.executeJavaScript(code);
@@ -2714,6 +2864,8 @@ async function createWindow() {
       else if (STARTCLICK) runStartClick(win);
       else if (SMAPSHOT) runStarMapShot(win);
       else if (MOVINGDOCKTEST) runMovingDockTest(win);
+      else if (DOCKPORTTEST) runDockPortTest(win);
+      else if (DOCKSTERNTEST) runDockSternTest(win);
       else if (NPCTEST) runNpcTest(win);
       else if (SMOKE) captureAndExit(win, logs, message.slice('SHIP_READY '.length));
     }
@@ -2728,9 +2880,11 @@ async function createWindow() {
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
   const shipArg = (process.argv.find((a) => a.startsWith('--ship=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST) q.push('noinput=1');
   if (COMBATTEST) q.push('combattest=1');
   if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('ship=enterprise-d');
+  if (DOCKPORTTEST) q.push('ship=akira');
+  if (DOCKSTERNTEST) q.push('ship=excelsior-orbit');
   if (CAMTEST) q.push('ship=enterprise-d');   // 跳过开始界面，但保留真实鼠标输入
   if (process.argv.includes('--nocloud')) q.push('nocloud=1');
   if (process.argv.includes('--starmap') || SMAPSHOT || INTERCEPTTEST) q.push('starmap=1');

@@ -153,6 +153,11 @@ export class OpsMenu {
     const warpNow = s.warpActive
       ? '航行中'
       : (s.warpPending ? '蓄力 / 拉长中' : '待命');
+    // 目标条目（选择后进入对方对接口选择）
+    const targetItem = (t) => ({
+      label: `${t.name} · ${fmtKm(t.dist)} · ${t.ports}口${t.kind === 'station' ? ' · 空间站' : ''}`,
+      to: () => { this.actions.dockSelect(t.id); return 'dockPorts'; },
+    });
     return {
       main: {
         title: '主菜单',
@@ -244,51 +249,95 @@ export class OpsMenu {
         title: '对接',
         note: (() => {
           const d = s.dock ?? {};
-          if (d.docked) return `停靠于 ${d.docked.name} · ${d.docked.portIndex + 1}号口`;
+          if (d.docked) {
+            return `停靠于 ${d.docked.name} · 对方 ${d.docked.portIndex + 1}号口`
+              + (d.docked.myPortName ? ` · 本舰 ${d.docked.myPortName}` : '');
+          }
           if (d.approaching) return '自动对接中 · 手动姿态键可中止';
-          if (d.children?.length) return `${d.children.length} 艘飞船停靠在本舰 · 可解除对接`;
-          if (d.targets?.length) return `5000 m 内 ${d.targets.length} 个可对接目标`;
+          const ports = d.myPorts ?? [];
+          if (ports.length) {
+            const used = ports.filter((p) => p.occupied).length;
+            return `本舰 ${ports.length} 个对接口 · 已用 ${used} · 先选本舰接口，再选对接目标`;
+          }
+          if (d.targets?.length) return `本舰无对接口 · 船头贴靠 · 5000 m 内 ${d.targets.length} 个目标`;
           if (d.nearest) return `5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`;
           return '5000 m 内无可对接目标';
         })(),
         items: (() => {
           const d = s.dock ?? {};
           const items = [];
-          // 对接双方都能解除：本舰停靠于母舰 → 解除自己；子船停靠在本舰（含空间站）→ 逐个放出
-          if (d.docked) items.push({ label: `解除对接（${d.docked.name}）`, run: () => this.actions.undock() });
+          // 对接双方都能解除：本舰停靠于母舰 → 解除自己；子船停靠在本舰（含空间站）→ 按口逐个放出
+          if (d.docked) {
+            items.push({
+              label: `解除对接（${d.docked.name}${d.docked.myPortName ? ` · 本舰${d.docked.myPortName}` : ''}）`,
+              run: () => this.actions.undock(),
+            });
+          }
           for (const c of d.children ?? []) {
-            items.push({ label: `解除对接（${c.name}）`, run: () => this.actions.undockChild(c.id) });
+            items.push({
+              label: `${c.portName} · 解除对接（${c.name}）`,
+              run: () => this.actions.undockChild(c.id),
+            });
           }
           if (d.approaching) items.push({ label: '中止自动对接', run: () => this.actions.dockCancel() });
-          if (d.docked && s.switchOptions?.length) items.push({ label: '切换飞船', to: 'switch' });
           if (!d.docked && !d.approaching) {
-            for (const t of d.targets ?? []) {
-              items.push({
-                label: `${t.name} · ${fmtKm(t.dist)} · ${t.ports}口${t.kind === 'station' ? ' · 空间站' : ''}`,
-                to: () => { this.actions.dockSelect(t.id); return 'dockPorts'; },
-              });
+            const ports = d.myPorts ?? [];
+            if (ports.length) {
+              // 先选本舰用哪个口：空闲 → 选目标；被子船占用 → 可直接解除
+              for (const p of ports) {
+                if (p.occupied) {
+                  items.push({
+                    label: `${p.name} · 已停靠 ${p.occupied.name} → 解除对接`,
+                    run: () => this.actions.undockChild(p.occupied.id),
+                  });
+                } else {
+                  items.push({
+                    label: `${p.name} · 空闲 → 选择对接目标`,
+                    to: () => { this.actions.dockPickMyPort(p.index); return 'dockTargets'; },
+                  });
+                }
+              }
+            } else {
+              for (const t of d.targets ?? []) items.push(targetItem(t));
             }
           }
+          if (s.switchOptions?.length && !d.approaching) items.push({ label: '切换飞船', to: 'switch' });
           return items.slice(0, 9).map((it, i) => ({ ...it, k: String(i + 1) }));
         })(),
+      },
+      dockTargets: {
+        title: `对接目标 · 本舰 ${s.dock?.myPort?.name ?? '船头'}`,
+        note: (() => {
+          const d = s.dock ?? {};
+          if (d.targets?.length) return `5000 m 内 ${d.targets.length} 个目标 · 选目标后再选对方对接口`;
+          if (d.nearest) return `5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`;
+          return '5000 m 内无可对接目标';
+        })(),
+        items: (s.dock?.targets ?? []).slice(0, 9).map((t, i) => ({
+          ...targetItem(t),
+          k: String(i + 1),
+        })),
       },
       dockPorts: {
         title: `对接口 · ${s.dock?.selected?.name ?? '—'}`,
         note: s.dock?.selected
-          ? `${fmtKm(s.dock.selected.dist)} · 选择接口后自动以船头朝向平滑接近`
+          ? `本舰 ${s.dock?.myPort?.name ?? '船头'} → ${fmtKm(s.dock.selected.dist)} · 选择对方接口后自动平滑接近`
           : '返回上一级重新选择目标',
         items: (s.dock?.selected?.ports ?? []).slice(0, 9).map((p, i) => ({
           k: String(i + 1),
-          label: `${p.name} · 半径 ${Math.round(p.radius_m ?? 0)} m`,
+          label: `${p.name} · ${p.occupied
+            ? `已停靠 ${p.occupied.name}（不可用）`
+            : `半径 ${Math.round(p.radius_m ?? 0)} m`}`,
           run: () => this.actions.dockStart(p.index),
         })),
       },
       switch: {
         title: '切换飞船',
-        note: '只能沿停靠关系切换：当前船 ↔ 母船 / 已停靠的子船',
+        note: '可切到母船，以及停靠在本舰上的子船',
         items: (s.switchOptions ?? []).slice(0, 9).map((o, i) => ({
           k: String(i + 1),
-          label: `${o.role === 'parent' ? '母船' : '子船'} · ${o.name}`,
+          label: `${o.role === 'parent' ? '母船' : '子船'} · ${o.name}`
+            + (o.role === 'child' ? `（${(o.port ?? 0) + 1}号口）` : ''),
           run: () => this.actions.switchTo(o.id),
         })),
       },

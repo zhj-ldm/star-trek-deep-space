@@ -76,17 +76,20 @@ function quatFromVectors(a, b) {
  * 在本船应该停成的姿态：本船对接口（优先船头方向的口）贴合目标口，
  * 本船 +Z（船头）朝向目标口内侧。没有对接口的船用船头直接贴靠。
  */
-export function dockingPose(target, portIndex, shipDef) {
+export function dockingPose(target, portIndex, shipDef, myPortIndex = null) {
   const pw = portWorld(target, portIndex);
   if (!pw) return null;
   const F = pw.Dw.clone().multiplyScalar(-1);   // 停靠后船头方向
   const ports = shipDef?.dockingPorts ?? [];
   let myPort = null;
   if (ports.length) {
-    myPort = ports.reduce((best, p) => {
-      const d = p.direction[2];                  // 与本地 +Z（船头）的夹角余弦
-      return d > best.d ? { p, d } : best;
-    }, { p: ports[0], d: -Infinity }).p;
+    // 指定了本舰对接口就用它；否则自动挑最接近船头的口
+    myPort = (myPortIndex != null && ports[myPortIndex])
+      ? ports[myPortIndex]
+      : ports.reduce((best, p) => {
+        const d = p.direction[2];                  // 与本地 +Z（船头）的夹角余弦
+        return d > best.d ? { p, d } : best;
+      }, { p: ports[0], d: -Infinity }).p;
   }
   const up = new Vector3(0, 1, 0);
   let quat;
@@ -115,7 +118,11 @@ export function dockingPose(target, portIndex, shipDef) {
     pos = pw.Pw.clone().addScaledVector(pw.Dw, (shipDef?.length_m ?? 100) * 0.5 + DOCK_GAP_m);
   }
   const upV = up.applyQuaternion(quat);
-  return { pos, quat, forward: F, up: upV, portPos: pw.Pw, portDir: pw.Dw };
+  // pose.forward 必须是"停靠后的船头方向"：局部 +Z 经 quat 转过去。
+  // 只有船头对接口 (+Z) 才恰好等于停靠轴 F；船尾/侧面口时不能用 F，
+  // 否则姿态与位置会各按一套方向摆放，船体会离对接口一段距离。
+  const noseV = new Vector3(0, 0, 1).applyQuaternion(quat);
+  return { pos, quat, forward: noseV, up: upV, portPos: pw.Pw, portDir: pw.Dw, dockAxis: F };
 }
 
 export class DockingSystem {
@@ -133,6 +140,8 @@ export class DockingSystem {
     this.portIndex = 0;
     this.ap = null;
     this.menuTargetId = null;
+    this.myPortIndex = null;        // 菜单里选中的本舰对接口（未选 = 自动挑船头方向的口）
+    this.dockMyPortIndex = null;    // 本次停靠实际使用的本舰对接口（保持在整个停靠期间）
   }
 
   get isDocked() { return this.mode === 'docked' && !!this.docked; }
@@ -159,6 +168,45 @@ export class DockingSystem {
     }
     this.ap = null;
     this.targetId = null;
+    this.myPortIndex = null;
+    this.dockMyPortIndex = null;
+  }
+
+  /** 本舰的对接口清单（含占用的子船），菜单用来先选“用哪个口对接/解除” */
+  myPorts() {
+    const me = this.playerId();
+    const def = this.getPlayerDef();
+    const children = this.getEntities()
+      .filter((e) => e.id !== me && e.dockedTo?.targetId === me);
+    return (def?.dockingPorts ?? []).map((p, i) => {
+      const child = children.find((c) => (c.dockedTo.port ?? 0) === i);
+      return {
+        index: i,
+        name: `${i + 1}号口`,
+        radius_m: p.radius_m,
+        occupied: child ? { id: child.id, name: child.short ?? child.name ?? child.id } : null,
+      };
+    });
+  }
+
+  /** 停靠时本舰实际使用的口（与 dockingPose 的自动选择规则一致，用于菜单标注） */
+  myDockedPortIndex() {
+    if (this.dockMyPortIndex != null) return this.dockMyPortIndex;
+    const ports = this.getPlayerDef()?.dockingPorts ?? [];
+    if (!ports.length) return null;
+    let best = 0;
+    let bestD = -Infinity;
+    ports.forEach((p, i) => {
+      const d = p.direction?.[2] ?? 0;   // 与本地 +Z（船头）的夹角余弦
+      if (d > bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+
+  /** 菜单选择本舰对接口（对接前调用） */
+  pickMyPort(index) {
+    const n = this.getPlayerDef()?.dockingPorts?.length ?? 0;
+    this.myPortIndex = index != null && index >= 0 && index < n ? index : null;
   }
 
   // ---------------------------------------------------------------- 菜单数据
@@ -184,15 +232,25 @@ export class DockingSystem {
     const dockedEnt = this.docked ? this.entityById(this.docked.targetId) : null;
     // 停靠在本舰上的子船：母舰侧（含空间站）也能发起解除对接
     const children = this.getEntities()
-      .filter((e) => e.dockedTo?.targetId === me)
-      .map((e) => ({ id: e.id, name: e.short ?? e.name ?? e.id, port: e.dockedTo.port ?? 0 }));
+      .filter((e) => e.id !== me && e.dockedTo?.targetId === me)
+      .map((e) => {
+        const port = e.dockedTo.port ?? 0;
+        return { id: e.id, name: e.short ?? e.name ?? e.id, port, portName: `${port + 1}号口` };
+      });
+    const myPorts = this.myPorts();
+    const dockedMy = this.isDocked ? this.myDockedPortIndex() : null;
     return {
+      myPorts,
+      myPort: this.myPortIndex != null && myPorts[this.myPortIndex]
+        ? { index: this.myPortIndex, name: myPorts[this.myPortIndex].name }
+        : null,
       children,
       docked: this.docked
         ? {
           targetId: this.docked.targetId,
           portIndex: this.docked.portIndex,
           name: dockedEnt?.short ?? dockedEnt?.name ?? this.docked.targetId,
+          myPortName: dockedMy == null ? null : `${dockedMy + 1}号口`,
         }
         : null,
       approaching: this.isApproaching,
@@ -209,11 +267,18 @@ export class DockingSystem {
   portOptions(targetId) {
     const t = this.entityById(targetId);
     if (!t) return [];
-    return (t.def?.dockingPorts ?? []).map((p, i) => ({
-      index: i,
-      name: `${i + 1}号口`,
-      radius_m: p.radius_m,
-    }));
+    const me = this.playerId();
+    const occupants = this.getEntities()
+      .filter((e) => e.id !== me && e.dockedTo?.targetId === t.id);
+    return (t.def?.dockingPorts ?? []).map((p, i) => {
+      const o = occupants.find((e) => (e.dockedTo.port ?? 0) === i);
+      return {
+        index: i,
+        name: `${i + 1}号口`,
+        radius_m: p.radius_m,
+        occupied: o ? { id: o.id, name: o.short ?? o.name ?? o.id } : null,
+      };
+    });
   }
 
   // ---------------------------------------------------------------- 对接动作
@@ -224,6 +289,15 @@ export class DockingSystem {
       return false;
     }
     if (this.isDocked) this.onBanner?.('已停靠，请先解除对接');
+    // 先选的本舰对接口若已被子船占用，不能重复使用
+    if (this.myPortIndex != null) {
+      const used = this.getEntities().some((e) => e.id !== this.playerId()
+        && e.dockedTo?.targetId === this.playerId() && (e.dockedTo.port ?? 0) === this.myPortIndex);
+      if (used) {
+        this.onBanner?.(`本舰 ${this.myPortIndex + 1}号口已被占用 · 请选择其它对接口`);
+        return false;
+      }
+    }
     // 目标若处于解除对接后的随动保持，先转为静止悬停，避免与本舰互相跟随成环
     if (t.holdTo) {
       t.holdTo = null;
@@ -231,10 +305,18 @@ export class DockingSystem {
       t.staticPos = t.pos.slice();
       t.staticQuat = t.quat.clone();
     }
-    this.onBeforeDock?.();
     const idx = clamp(portIndex, 0, t.def.dockingPorts.length - 1);
+    // 对方这个口已经停着别的船：不能占用
+    const occupant = this.getEntities().find((e) => e.id !== this.playerId()
+      && e.dockedTo?.targetId === t.id && (e.dockedTo.port ?? 0) === idx);
+    if (occupant) {
+      this.onBanner?.(`${t.short ?? t.name} ${idx + 1}号口已停靠 ${occupant.short ?? occupant.name} · 请选择其它口`);
+      return false;
+    }
+    this.onBeforeDock?.();
     const def = this.getPlayerDef();
-    const pose = dockingPose(t, idx, def);
+    this.dockMyPortIndex = this.myPortIndex;
+    const pose = dockingPose(t, idx, def, this.dockMyPortIndex);
     if (!pose) return false;
 
     const p = new Vector3(...this.env.p);
@@ -259,7 +341,9 @@ export class DockingSystem {
     this.env.autoVel = [0, 0, 0];
     this.env.setImpulse(false, 0);
     this.env.setImpulseMode('normal');
-    this.onBanner?.(`对接 ${t.short ?? t.name} · ${idx + 1}号口`);
+    this.onBanner?.(this.dockMyPortIndex == null
+      ? `对接 ${t.short ?? t.name} · ${idx + 1}号口`
+      : `本舰 ${this.dockMyPortIndex + 1}号口 → ${t.short ?? t.name} · ${idx + 1}号口`);
     return true;
   }
 
@@ -269,6 +353,7 @@ export class DockingSystem {
     this.mode = 'idle';
     this.ap = null;
     this.targetId = null;
+    this.dockMyPortIndex = null;
     this.onBanner?.('已中止对接');
     return true;
   }
@@ -276,7 +361,7 @@ export class DockingSystem {
   undock() {
     if (!this.isDocked) return false;
     const t = this.entityById(this.docked.targetId);
-    const pose = t ? dockingPose(t, this.docked.portIndex, this.getPlayerDef()) : null;
+    const pose = t ? dockingPose(t, this.docked.portIndex, this.getPlayerDef(), this.dockMyPortIndex) : null;
     // 解除对接 = 平移让开 60 m，但速度仍与母船/空间站完全同步（不额外加减速）
     this.env.autoVel = null;
     this.env.impulseActive = false;
@@ -290,6 +375,8 @@ export class DockingSystem {
     }
     this.docked = null;
     this.mode = 'idle';
+    this.dockMyPortIndex = null;
+    this.myPortIndex = null;
     this.onBanner?.('已解除对接');
     return true;
   }
@@ -330,7 +417,7 @@ export class DockingSystem {
     if (this.mode !== 'approach') return;
     const t = this.entityById(this.targetId);
     const def = this.getPlayerDef();
-    const pose = t ? dockingPose(t, this.portIndex, def) : null;
+    const pose = t ? dockingPose(t, this.portIndex, def, this.dockMyPortIndex) : null;
     if (!t || !pose) { this.cancelApproach(); return; }
     const ap = this.ap;
     ap.t += dt;
@@ -426,7 +513,8 @@ export class DockingSystem {
       this.ap = null;
       this.targetId = null;
       this.onDocked?.(t, this.docked.portIndex);
-      this.onBanner?.(`已对接 ${t.short ?? t.name} · ${this.docked.portIndex + 1}号口`);
+      this.onBanner?.(`已对接 ${t.short ?? t.name} · ${this.docked.portIndex + 1}号口`
+        + (this.dockMyPortIndex == null ? '' : `（本舰 ${this.dockMyPortIndex + 1}号口）`));
     }
   }
 
@@ -440,7 +528,7 @@ export class DockingSystem {
       this.env.autoVel = null;
       return;
     }
-    const pose = dockingPose(t, this.docked.portIndex, this.getPlayerDef());
+    const pose = dockingPose(t, this.docked.portIndex, this.getPlayerDef(), this.dockMyPortIndex);
     if (!pose) return;
     this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
     this.env.v = [t.vel[0], t.vel[1], t.vel[2]];
@@ -451,16 +539,21 @@ export class DockingSystem {
 
   // ---------------------------------------------------------------- 切换飞船
   /**
-   * 切换关系：停靠时只能切到母船；控制母船时只能切到停靠在它上面的子船。
-   * 这样 Exocet → 空间站 → Odyssey 可行，Exocet → Odyssey 不可行。
+   * 可切换的飞船：母船（本舰停靠在它上面时）+ 停靠在本舰上的子船。
+   * 停靠中也能切到自己的子船（例如带着穿梭艇对接空间站后，切去驾驶穿梭艇）。
    */
   switchOptions(playerId = this.playerId()) {
+    const out = [];
     if (this.docked) {
       const p = this.entityById(this.docked.targetId);
-      return p ? [{ id: p.id, name: p.short ?? p.name, role: 'parent' }] : [];
+      if (p) out.push({ id: p.id, name: p.short ?? p.name, role: 'parent' });
     }
-    return this.getEntities()
-      .filter((e) => e.id !== playerId && e.dockedTo?.targetId === playerId)
-      .map((e) => ({ id: e.id, name: e.short ?? e.name, role: 'child' }));
+    for (const e of this.getEntities()) {
+      if (e.id === playerId) continue;
+      if (e.dockedTo?.targetId === playerId) {
+        out.push({ id: e.id, name: e.short ?? e.name, role: 'child', port: e.dockedTo.port ?? 0 });
+      }
+    }
+    return out;
   }
 }
