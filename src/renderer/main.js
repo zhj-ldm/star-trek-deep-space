@@ -38,6 +38,11 @@ const el = {
   banner: document.getElementById('hud-msg'),
 };
 let opsMenu = null;
+let cameraMode = 'rigid';               // rigid = 旧/默认刚性跟随；lag = 相机姿态慢半拍
+try {
+  const savedCamMode = localStorage.getItem('cameraMode');
+  if (savedCamMode === 'lag' || savedCamMode === 'rigid') cameraMode = savedCamMode;
+} catch { /* localStorage 不可用时保持默认 */ }
 
 // ---------------- 性能采样（仅 ?perf=1 开启，不影响正常游戏）
 const PERF = new URLSearchParams(location.search).has('perf');
@@ -421,7 +426,10 @@ const autopilot = new Autopilot({
   },
   onStatus: (msg) => flashBanner(msg),
   onFinish: (msg) => flashBanner(msg),
-  onMatchVel: (t) => engageVelHold(t, '速度同步完成 · 随动保持'),
+  onMatchVel: (t, sync) => {
+    if (sync) engageVelSync(t, '速度同步 · 长期锁定（再按 M 取消）');
+    else engageVelHold(t, '速度同步完成 · 随动保持');
+  },
 });
 window.__autopilot = autopilot;
 
@@ -439,6 +447,7 @@ const docking = new DockingSystem({
     if (env.warpActive || warpPending) toggleWarp();
     env.setImpulse(false, 0);
     env.setImpulseMode('normal');
+    releaseVelSync();
     setRcsGear(0, true);
     Object.assign(keys, {
       pitchDown: false, pitchUp: false, rollLeft: false, rollRight: false,
@@ -470,6 +479,57 @@ function releaseVelHold(msg) {
   if (msg) flashBanner(msg);
 }
 
+// ---------------- 持续速度同步（M）
+// 与"随动保持"不同：同步一直保持，期间 O/L 低速档位只改变相对目标的速度；
+// 档位回 0 就自动回到目标速度。再按一次 M 取消。
+let velSync = null;            // { id, name }
+function engageVelSync(ent, msg) {
+  if (!ent?.id) return;
+  velSync = { id: ent.id, name: ent.short ?? ent.name ?? ent.id };
+  if (msg) flashBanner(msg);
+}
+function releaseVelSync(msg) {
+  env.syncFrameVel = null;
+  velSync = null;
+  if (msg) flashBanner(msg);
+}
+function updateVelSync() {
+  if (!velSync) { env.syncFrameVel = null; return; }
+  const ent = velSync.id === playerDef.id ? null : aiShips.find((s) => s.id === velSync.id);
+  const blocked = !ent
+    || env.warpActive || warpPending
+    || env.orbitHold
+    || env.groundContact
+    || docking.busy
+    || autopilot.mode !== 'none';
+  if (blocked) {
+    releaseVelSync();
+    return;
+  }
+  // 低速 RCS 档位与高速脉冲都叠加在目标速度之上；档位 0 保持同速
+  const f = env.syncFrameVel ?? (env.syncFrameVel = [0, 0, 0]);
+  f[0] = ent.vel[0]; f[1] = ent.vel[1]; f[2] = ent.vel[2];
+}
+/** E：锁定目标后开启持续速度同步；同步中再按一次取消 */
+function toggleVelSync() {
+  const t = combat?.lock;
+  if (velSync || autopilot.mode === 'match-vel') {
+    autopilot.cancel();
+    releaseVelSync('速度同步已取消');
+    setRcsGear(0, true);
+    opsMenu?.render();
+    return true;
+  }
+  if (!t) { flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定'); return false; }
+  if (env.groundContact) { flashBanner('离地后才能速度同步'); return false; }
+  if (docking.busy) { flashBanner('对接过程中无法速度同步'); return false; }
+  releaseVelHold();
+  setRcsGear(0, true);
+  autopilot.startVelocityMatch(t, true);
+  opsMenu?.render();
+  return true;
+}
+
 // ---------------- 低速度档位（O/L 脉冲）：前进 6 档 + 后退 6 档，锁存
 let rcsGear = 0;
 function setRcsGear(g, silent = false) {
@@ -480,7 +540,7 @@ function setRcsGear(g, silent = false) {
   rcsGear = next;
   if (!silent) {
     flashBanner(next === 0
-      ? '脉冲 0 档 · 平滑刹停'
+      ? (velSync ? `脉冲 0 档 · 与 ${velSync.name} 同速` : '脉冲 0 档 · 平滑刹停')
       : `脉冲 ${next > 0 ? '前进' : '后退'} ${Math.abs(next)} 档 · ${speeds[Math.abs(next) - 1]} m/s`);
   }
 }
@@ -548,10 +608,15 @@ function rebuildCombat() {
     def: playerDef,
     getCamWorld: () => camWorld,
     getShipQuat: () => controller.quaternion,
+    getShipVel: () => env.v,
     aiShips,
     audio: shipAudio,
     onBanner: (msg) => flashBanner(msg),
     canFire: () => !env.warpActive && !warpPending,
+    onTargetDestroyed: (t) => {
+      if (autopilot.ic?.target === t || autopilot.mv?.target === t) autopilot.cancel();
+      if (docking.menuTargetId && docking.menuTargetId === t.id) docking.cancelApproach();
+    },
   });
   window.__combat = combat;
   combat.prepareAudio().catch(() => {});
@@ -575,6 +640,7 @@ function switchPlayerTo(id) {
   if (env.warpActive || warpPending) toggleWarp();
   env.setImpulse(false, 0);
   releaseVelHold();
+  releaseVelSync();
   setRcsGear(0, true);
   Object.assign(keys, {
     pitchDown: false, pitchUp: false, rollLeft: false, rollRight: false,
@@ -1700,13 +1766,7 @@ opsMenu = new OpsMenu({
       else autopilot.startIntercept(t);
       opsMenu.render();
     },
-    matchVel: () => {
-      const t = combat?.lock;
-      if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
-      else if (env.groundContact) flashBanner('离地后才能速度同步');
-      else autopilot.startVelocityMatch(t);
-      opsMenu.render();
-    },
+    matchVel: () => { toggleVelSync(); },
     dockSelect: (id) => { docking.selectTarget(id); opsMenu.render(); },
     dockStart: (port) => {
       const ok = docking.start(docking.menuTargetId, port);
@@ -1723,6 +1783,7 @@ opsMenu = new OpsMenu({
     switchTo: (id) => { switchPlayerTo(id); },
     time: (v) => setTimeScale(v),
     camReset: () => rig.reset(),
+    cameraMode: () => toggleCameraMode(),
     colliders: () => { if (colliderGroup) colliderGroup.visible = !colliderGroup.visible; },
     noseAxis: () => { if (axisLine) axisLine.visible = !axisLine.visible; },
     sound: () => { opsSoundOn = !opsSoundOn; },
@@ -1740,6 +1801,9 @@ opsMenu = new OpsMenu({
       pulseState: combat?.pulseState ?? 'idle',
       pulseEnergy: combat ? Math.round(combat.pulseEnergy) : 0,
       pulseCd: combat ? Math.max(0, combat.pulseCd) : 0,
+      hasPhaser: combat?.hasPhaser ?? false,
+      hasTorpedo: combat?.hasTorpedo ?? false,
+      hasPulse: combat?.hasPulse ?? false,
       warpActive: env.warpActive,
       warpPending,
       warpFactor: env.warpFactor,
@@ -1755,7 +1819,9 @@ opsMenu = new OpsMenu({
         const nb = env.nearestBody();
         return String(nb.body?.profile?.name ?? nb.body?.key ?? '星球').split(' ')[0];
       })(),
-      autoText: autopilot.statusText,
+      autoText: velSync ? `速度同步 · ${velSync.name}` : autopilot.statusText,
+      velSync: velSync ? { id: velSync.id, name: velSync.name } : null,
+      cameraMode,
       dock: docking.menuState(),
       switchOptions: docking.switchOptions(playerDef?.id),
       soundOn: opsSoundOn,
@@ -1816,24 +1882,15 @@ window.addEventListener('keydown', (e) => {
   }
   else if (k === 'b') setImpulseMode(env.impulseMode === 'high' ? 'normal' : 'high');
   else if (k === 'e') {
-    // 锁定后：与目标舰同步速度（保持当前相对位置，2 秒内完成）
-    const t = combat?.lock;
-    if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
-    else if (env.groundContact) flashBanner('离地后才能速度同步');
-    else {
-      setRcsGear(0, true);
-      autopilot.startVelocityMatch(t);
-    }
+    e.preventDefault();
+    combat?.onTorpedoDown();
   }
   else if (k === 'v') setImpulseLevel(env.impulseActive || env.impulseBraking ? 0 : (env.impulseLevel > 0 ? env.impulseLevel : 1));
   else if (e.code === 'Space' || k === ' ') {
     e.preventDefault();
     combat?.firePhaser();
   }
-  else if (k === 'm') {
-    e.preventDefault();
-    combat?.onTorpedoDown();
-  }
+  else if (k === 'm') toggleVelSync();
   else if (k === '`' || k === '·') {
     combat?.clearLock(true);
   }
@@ -1851,10 +1908,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'd') keys.rollRight = true;
   else if (k === 'k') keys.yawLeft = true;
   else if (k === 'p') keys.yawRight = true;
-  else if (k === 'q') {
-    const on = combat?.toggleTargeting();
-    flashBanner(`锁定标识 · ${on ? '开' : '关'}`);
-  }
+  else if (k === 'q') combat?.firePulse();
   else if (k === 'arrowup') { e.preventDefault(); keys.rcsUp = true; }
   else if (k === 'arrowdown') { e.preventDefault(); keys.rcsDown = true; }
   else if (k === 'arrowleft') { e.preventDefault(); keys.rcsLeft = true; }
@@ -1862,7 +1916,10 @@ window.addEventListener('keydown', (e) => {
   else if (k === '[' || e.code === 'BracketLeft') { e.preventDefault(); keys.rcsFwd = true; }
   else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
   else if (k === '/' || e.code === 'Slash') rig.reset();
-  else if (k === 'n') combat?.firePulse();
+  else if (k === 'n') {
+    const on = combat?.toggleTargeting();
+    flashBanner(`锁定标识 · ${on ? '开' : '关'}`);
+  }
   else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'c') {
     // 曲速中按 C 直接停止（非曲速时保留碰撞代理显示开关）
@@ -1875,7 +1932,7 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
   const k = e.key.toLowerCase();
-  if (k === 'm') combat?.onTorpedoUp();
+  if (k === 'e') combat?.onTorpedoUp();
   else if (k === 'w') keys.pitchDown = false;
   else if (k === 's') keys.pitchUp = false;
   else if (k === 'a') keys.rollLeft = false;
@@ -1957,6 +2014,8 @@ const camUp = new Vector3();
 const camUpW = new Vector3();
 const shakeQ = new Quaternion();
 const shakeAxis = new Vector3();
+const camFollowQ = new Quaternion();    // 延迟跟随模式下的相机姿态
+let camFollowInit = false;
 let camFovDeg = CONFIG.camera.fovDeg;
 let camGroundT = 1;                 // 贴地时相机沿视线段的可用比例（平滑，避免来回闪）
 const guardP = new Vector3();
@@ -1965,16 +2024,25 @@ const _camTmp = new Vector3();
 
 function placeCamera(dt = 0) {
   const shipPos = _camShipPos.set(env.p[0], env.p[1], env.p[2]);
-  // 刚性追尾：相机位置/朝向由飞船四元数直接驱动，滚转、俯仰、翻转都会连续跟随
+  // 刚性追尾：相机位置/朝向由飞船四元数直接驱动，滚转、俯仰、翻转都会连续跟随。
+  // 延迟跟随：相机姿态用四元数 slerp 慢慢追飞船，转弯时能看到飞船在画面里先转过去。
   const shipQ = controller.quaternion;
+  if (!camFollowInit) { camFollowQ.copy(shipQ); camFollowInit = true; }
+  if (cameraMode === 'lag' && dt > 0) {
+    const tau = Math.max(0.05, CONFIG.camera.followLagTau_s ?? 0.5);
+    camFollowQ.slerp(shipQ, 1 - Math.exp(-dt / tau));
+  } else {
+    camFollowQ.copy(shipQ);
+  }
+  const camQ = camFollowQ;
   // 贴地保护用最近天体（不写死地球，否则在别的星球会钻地）
   const nb = env.nearestBody();
   const bc = nb.body.center;
 
   const build = () => {
     const local = rig.getLocalFrame();
-    camWorld.copy(shipPos).add(_camTmp.copy(local.dir).applyQuaternion(shipQ).multiplyScalar(rig.distance));
-    camUpW.copy(local.up).applyQuaternion(shipQ).normalize();
+    camWorld.copy(shipPos).add(_camTmp.copy(local.dir).applyQuaternion(camQ).multiplyScalar(rig.distance));
+    camUpW.copy(local.up).applyQuaternion(camQ).normalize();
   };
   build();
 
@@ -2034,13 +2102,17 @@ function placeCamera(dt = 0) {
 
   // 速度感 FOV：随速率从 fovDeg 张到 fovMaxDeg（平滑插值，避免突变）
   // 曲速表现层接管 FOV 时保持同步，交接瞬间不会突然缩放（避免"弹一下"）
+  // 高速脉冲不参与速度 FOV：启动/结束时不产生镜头前后伸缩
   const spd = Math.abs(env.speed);
   if (warpFx.active) {
     camFovDeg = camera.fov;
   } else {
-    const fovTarget = CONFIG.camera.fovDeg
-      + (CONFIG.camera.fovMaxDeg - CONFIG.camera.fovDeg)
-      * Math.min(1, spd / (CONFIG.camera.fovSpeedRef_mps || CONFIG.throttle.Vmax_mps));
+    const highDrive = env.impulseMode === 'high' || env.impulseActive || env.impulseBraking;
+    const fovTarget = highDrive
+      ? CONFIG.camera.fovDeg
+      : CONFIG.camera.fovDeg
+        + (CONFIG.camera.fovMaxDeg - CONFIG.camera.fovDeg)
+        * Math.min(1, spd / (CONFIG.camera.fovSpeedRef_mps || CONFIG.throttle.Vmax_mps));
     const k = dt > 0 ? Math.min(1, dt * 3.2) : 1;
     camFovDeg += (fovTarget - camFovDeg) * k;
     if (Math.abs(camera.fov - camFovDeg) > 1e-3) {
@@ -2061,6 +2133,19 @@ function placeCamera(dt = 0) {
     camera.quaternion.multiply(shakeQ);
     camera.updateMatrixWorld();
   }
+}
+
+/** 视角模式：rigid = 旧/默认刚性跟随；lag = 相机姿态延迟跟随 */
+function setCameraMode(mode) {
+  cameraMode = mode === 'lag' ? 'lag' : 'rigid';
+  try { localStorage.setItem('cameraMode', cameraMode); } catch { /* 忽略存储失败 */ }
+  camFollowQ.copy(controller.quaternion);
+  camFollowInit = true;
+  flashBanner(cameraMode === 'lag' ? '视角模式 · 柔性跟随' : '视角模式 · 刚性跟随');
+  opsMenu?.render();
+}
+function toggleCameraMode() {
+  setCameraMode(cameraMode === 'lag' ? 'rigid' : 'lag');
 }
 
 // ---------------- HUD
@@ -2143,6 +2228,7 @@ function frame(now) {
     && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked;
   env.rcsGear = gearAllowed ? rcsGear : null;
   updateVelHold();
+  updateVelSync();
 
   let steps = 0;
   while (acc >= DT && steps < 8) {
@@ -2238,10 +2324,15 @@ async function boot() {
     def: selected,
     getCamWorld: () => camWorld,
     getShipQuat: () => controller.quaternion,
+    getShipVel: () => env.v,
     aiShips,
     audio: shipAudio,
     onBanner: (msg) => flashBanner(msg),
     canFire: () => !env.warpActive && !warpPending,
+    onTargetDestroyed: (t) => {
+      if (autopilot.ic?.target === t || autopilot.mv?.target === t) autopilot.cancel();
+      if (docking.menuTargetId && docking.menuTargetId === t.id) docking.cancelApproach();
+    },
   });
   window.__combat = combat;
   window.__fxLayer = fxLayer;
@@ -2292,6 +2383,10 @@ async function boot() {
     setRcsGear,
     getRcsGear: () => rcsGear,
     getVelHold: () => velHold,
+    getVelSync: () => velSync,
+    toggleVelSync,
+    toggleCameraMode,
+    getCameraMode: () => cameraMode,
   };
   window.__warpToggle = toggleWarp;      // 调试/巡检入口（--warpdemo）
   window.__warpState = () => ({ state: warpFx.state, fov: camera.fov, far: camera.far, scaleZ: +shipRoot.scale.z.toFixed(3) });

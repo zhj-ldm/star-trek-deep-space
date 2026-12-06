@@ -34,6 +34,7 @@ import { collidersLocalAABB } from '../colliders.js';
 import { selectChunks } from './lod.js';
 
 const UP = new Vector3(0, 1, 0);
+const ZERO3 = [0, 0, 0];
 
 export class PlanetFlight {
   constructor(controller, config = CONFIG) {
@@ -73,6 +74,8 @@ export class PlanetFlight {
     this.rcsInput = [0, 0, 0];  // [右, 上, 前] RCS 平移（-1..1，按住生效）
     // 低速档位（RCS 家族）：null = 不接管；整数 -4..4 = 后退/前进档
     this.rcsGear = null;
+    // 速度同步参考系：低速 RCS 档位与高速脉冲都叠加在这个速度之上
+    this.syncFrameVel = null;
     // 自动驾驶速度指令（世界系，m/s）：非 null 时接管推进（轨道转移 / 拦截接近）
     this.autoVel = null;
     // 圆轨道运动学保持（自动驾驶进入轨道后）
@@ -264,14 +267,15 @@ export class PlanetFlight {
       this.mode = 'auto';
       this.inKepler = false;
     } else if (this.rcsGear !== null) {
-      // 低速档位推进（RCS 家族）：目标速度 = 船头 × 档位速度。
-      // 加/减速都受加速度上限约束（刹停需要几秒，不会瞬停）；本分支跳过重力，
-      // 档位 0 时速度收敛到 0 并保持，因此不会"自己往下漂"。
+      // 低速档位推进（RCS 家族）：目标速度 = 参考系速度 + 船头 × 档位速度。
+      // 参考系为 0 时是普通飞行；速度同步时 = 目标舰速度，0 档就自动保持与目标同速。
       const rg = this.cfg.rcsGear ?? {};
       const speeds = rg.speeds_mps ?? [80, 120, 180, 280];
+      const frame = this.syncFrameVel ?? ZERO3;
       const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear)));
       const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
-      const cur = dot(this.v, fwd);
+      const relV = sub(this.v, frame);
+      const cur = dot(relV, fwd);
       const speeding = target !== 0
         && (Math.abs(cur) < 1e-9 || (Math.sign(cur) === Math.sign(target) && Math.abs(target) > Math.abs(cur)));
       // 常规加减速有固定加速度上限；速度差很大时（如刚脱离速度同步）按
@@ -285,7 +289,7 @@ export class PlanetFlight {
       const right = n3(cross(fwd, upC));   // 屏幕右侧（追尾视角的“右”）
       const rcsA = rg.lateralAccel_mps2 ?? 40;
       const rcsFwd = rcs[2] || 0;
-      let vPerp = sub(this.v, scale(fwd, cur));
+      let vPerp = sub(relV, scale(fwd, cur));
       if (!rcsFwd) {
         if (rcs[0] !== 0) vPerp = add(vPerp, scale(right, rcs[0] * rcsA * dt));
         if (rcs[1] !== 0) vPerp = add(vPerp, scale(upC, rcs[1] * rcsA * dt));
@@ -294,7 +298,7 @@ export class PlanetFlight {
       vPerp = scale(vPerp, Math.exp(-dt / Math.max(rg.lateralTau_s ?? 0.6, 1e-4)));
       // [ ] 前后微调时直接沿船头加减速，不跟档位目标；松开后回到档位速度
       const curNext = rcsFwd ? cur + rcsFwd * rcsA * dt : cur + stepN;
-      this.v = add(scale(fwd, curNext), vPerp);
+      this.v = add(frame, add(scale(fwd, curNext), vPerp));
       this.p = add(this.p, scale(this.v, dt));
       this.thrustAccel = (curNext - cur) / Math.max(dt, 1e-6);
       this.dragAccel = 0;
@@ -302,15 +306,17 @@ export class PlanetFlight {
       this.mode = 'rcs';
       this.inKepler = false;
     } else if (this.impulseBraking) {
-      // 停档：以恒定强减速在极短时间内把速度刹到 0（几十毫秒到零点几秒）
+      // 停档：以恒定强减速把相对参考系的速度刹到 0（同步时 = 保持目标速度）
       const ip = this.cfg.impulse ?? {};
-      const dec = ip.brakeAccel_mps2 ?? 6e6;
-      const spd = mag(this.v);
+      const dec = ip.brakeAccel_mps2 ?? 150e3;
+      const frame = this.syncFrameVel ?? ZERO3;
+      const rel = sub(this.v, frame);
+      const spd = mag(rel);
       if (spd > dec * dt) {
-        this.v = scale(this.v, (spd - dec * dt) / spd);
+        this.v = add(frame, scale(rel, (spd - dec * dt) / spd));
         this.thrustAccel = -dec;
       } else {
-        this.v = [0, 0, 0];
+        this.v = frame.slice();
         this.impulseBraking = false;
         this.thrustAccel = 0;
       }
@@ -319,11 +325,14 @@ export class PlanetFlight {
       this.vNose = dot(this.v, fwd);
       this.mode = 'impulse';
       this.inKepler = false;
-    } else if (this.impulseActive) {
-      // 高速脉冲：沿船头速度按档位目标快速建立，侧向惯性快速衰减；不受重力/阻力
+    } else if (this.impulseActive || (this.syncFrameVel && this.impulseMode === 'high')) {
+      // 高速脉冲：沿船头速度按档位目标快速建立，侧向惯性快速衰减；不受重力/阻力。
+      // 有速度同步参考系时，档位速度是“相对目标”的速度；0 档保持与目标同速。
       const ip = this.cfg.impulse ?? {};
-      const cmdI = this._impulseCmd();
-      const vNose = dot(this.v, fwd);
+      const frame = this.syncFrameVel ?? ZERO3;
+      let rel = sub(this.v, frame);
+      const cmdI = this.impulseActive ? this._impulseCmd() : 0;   // 无档位 = 相对速度为 0
+      const vNose = dot(rel, fwd);
       const tau = ip.responseTime_s ?? 0.4;
       const maxA = ip.maxAccel_mps2 ?? 4e6;
       const aMag = clamp((cmdI - vNose) / Math.max(tau, 1e-4), -maxA, maxA);
@@ -332,13 +341,13 @@ export class PlanetFlight {
         const upC = [this.controller.up.x, this.controller.up.y, this.controller.up.z];
         const right = n3(cross(fwd, upC));   // 屏幕右侧
         const rcsA = ip.manualThrustAccel_mps2 ?? 40;
-        this.v = add(this.v, scale(
+        rel = add(rel, scale(
           add(scale(right, rcs[0]), scale(upC, rcs[1])), rcsA * dt,
         ));
       }
-      const vPerp = sub(this.v, scale(fwd, vNose));
+      const vPerp = sub(rel, scale(fwd, vNose));
       const latK = rcsOn ? 0 : 1 - Math.exp(-dt / Math.max(ip.lateralTau_s ?? 0.35, 1e-4));
-      this.v = add(add(this.v, scale(fwd, aMag * dt)), scale(vPerp, -latK));
+      this.v = add(frame, add(add(rel, scale(fwd, aMag * dt)), scale(vPerp, -latK)));
       this.p = add(this.p, scale(this.v, dt));
       this.thrustAccel = aMag;
       this.dragAccel = 0;

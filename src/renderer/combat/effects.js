@@ -58,10 +58,10 @@ export function hexTexture() {
  * 行为保持一致：出生在同一点、速度随机、每帧阻尼衰减、超过寿命后隐藏。
  */
 export class SparkSwarm extends Group {
-  constructor({ count, size, texture, color }) {
+  constructor({ count, size, texture, color, blending = AdditiveBlending }) {
     super();
     this.material = new SpriteMaterial({
-      map: texture, color, blending: AdditiveBlending, transparent: true,
+      map: texture, color, blending, transparent: true,
       depthWrite: false, opacity: 0,
     });
     this.size = size;

@@ -187,6 +187,7 @@
         </select>
       </div>
       <div class="prop-row"><label>长度（米）</label><input id="ship-length" type="number" step="1" min="1" /></div>
+      <div class="prop-row"><label>护盾血量 HP</label><input id="shield-hp2" type="number" step="10" min="1" /></div>
       <div class="prop-row"><label>舰体血量 HP</label><input id="hull-hp" type="number" step="10" min="1" /></div>
       <div class="prop-row"><label>船头</label>
         <div class="modes" id="nose-btns">
@@ -277,7 +278,7 @@
   <section class="page" data-page="shield">
     <div class="section">
       <div class="prop-row"><label>护盾血量 HP</label><input id="shield-hp" type="number" step="10" min="1" /></div>
-      <div class="hint">护盾/舰体血量按绝对值结算：相位炮每次脉冲打掉最大护盾的 2.5%，鱼雷打掉 35%，脉冲炮按“单发伤害 HP”扣。锁定目标后右上角会显示当前/最大血量。</div>
+      <div class="hint">护盾/舰体血量按绝对值结算。相位炮和鱼雷按各自武器页里配置的固定伤害扣除，不随最大血量缩放；脉冲炮按“单发伤害 HP”扣。锁定目标后右上角会显示当前/最大血量。</div>
       <div class="hint tight">护盾在编辑器里显示为半透明椭球；游戏中平时不可见，只有被命中时闪六边形能量膜。</div>
     </div>
   </section>
@@ -297,8 +298,11 @@
   <section class="page" data-page="phaser">
     <div class="section">
       <div class="prop-row"><label>装填（秒）</label><input id="phaser-reload" type="number" step="0.1" min="0.1" /></div>
+      <div class="prop-row"><label>脉冲护盾伤害</label><input id="phaser-shield-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label>脉冲舰体伤害</label><input id="phaser-hull-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label>精度系数 k（米）</label><input id="phaser-accuracy" type="number" step="500" min="100" /></div>
       <div class="prop-row"><label>相位炮颜色</label><input id="phaser-color2" type="color" /></div>
-      <div class="hint">光束时长固定 = 相位炮音效长度（无音效 6 秒），不在这里调。发射阵列在“相位发射（环/点）”页里编辑。</div>
+      <div class="hint">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。命中距离内必中；瞄准散布随距离线性增大，默认 k=50000 约 50 km 开始明显偏离。光束时长固定 3 秒。发射阵列在“相位发射（环/点）”页里编辑。</div>
     </div>
   </section>
 
@@ -306,27 +310,29 @@
   <section class="page" data-page="torpedoParams">
     <div class="section">
       <div class="prop-row"><label>装填（秒）</label><input id="torp-reload" type="number" step="0.5" min="0.5" /></div>
+      <div class="prop-row"><label>护盾伤害</label><input id="torp-shield-dmg" type="number" step="10" min="0" /></div>
+      <div class="prop-row"><label>舰体伤害</label><input id="torp-hull-dmg" type="number" step="10" min="0" /></div>
       <div class="prop-row"><label>弹匣容量</label><input id="torp-mag" type="number" step="1" min="1" /></div>
       <div class="prop-row"><label>连发间隔</label><input id="torp-interval" type="number" step="0.1" min="0.1" /></div>
       <div class="prop-row"><label>备弹总量</label><input id="torp-reserve" type="number" step="1" min="0" /></div>
       <div class="prop-row"><label>鱼雷颜色</label><input id="torp-color" type="color" /></div>
-      <div class="hint">发射点在“鱼雷点”页里标。默认黄色相位炮、红色鱼雷，都可改。</div>
+      <div class="hint">固定伤害：每发鱼雷命中时扣“护盾伤害/舰体伤害”，与目标最大血量无关。发射点在“鱼雷点”页里标。默认黄色相位炮、红色鱼雷，都可改。</div>
     </div>
   </section>
 
   <!-- 脉冲炮参数 -->
   <section class="page" data-page="pulseParams">
     <div class="section">
-      <div class="hint tight">N 键打一轮点射：每 0.2 秒一组、每组左右两发平行光弹；一轮时长 = 音效长度，结束后整轮冷却。发射口成对出现，点击舰体或下面按钮添加。</div>
+      <div class="hint tight">Q 键打一轮前向点射：每 0.2 秒一组、每组左右两发平行光弹，只沿飞船正前方发射，不需要锁定。伤害按下方固定的护盾/舰体伤害扣除。发射口成对出现，点击舰体或下面按钮添加。</div>
       <div class="row"><button id="pulse-add" class="primary">添加发射口（一对）</button></div>
       <div class="prop-row"><label>左右间距 m</label><input id="pulse-spacing" type="number" step="0.1" min="0.02" /></div>
       <div class="prop-row"><label>弹体颜色</label><input id="pulse-color" type="color" /></div>
       <div class="prop-row"><label>弹体大小 m</label><input id="pulse-size" type="number" step="0.1" min="0.1" /></div>
       <div class="prop-row"><label>速度 m/s</label><input id="pulse-speed" type="number" step="10" min="10" /></div>
-      <div class="prop-row"><label>单发伤害</label><input id="pulse-damage" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label>护盾伤害</label><input id="pulse-shield-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label>舰体伤害</label><input id="pulse-hull-dmg" type="number" step="1" min="0" /></div>
       <div class="prop-row"><label>每组间隔 s</label><input id="pulse-interval" type="number" step="0.05" min="0.05" /></div>
       <div class="prop-row"><label>整轮冷却 s</label><input id="pulse-cooldown" type="number" step="0.5" min="0" /></div>
-      <div class="prop-row"><label>命中判定 m</label><input id="pulse-hit" type="number" step="1" min="1" /></div>
       <div class="prop-row"><label>每发能量</label><input id="pulse-energy" type="number" step="0.1" min="0.1" /></div>
       <div class="hint">一轮时长取该武器音效长度（未选音效时用默认 1.28 秒）；音效在“音频”页选择。</div>
     </div>

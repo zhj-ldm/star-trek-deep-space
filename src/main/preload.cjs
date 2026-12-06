@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('shipAPI', {
   openEditor: (classId) => ipcRenderer.invoke('editor:open', classId || null),
   deleteShip: (payload) => ipcRenderer.invoke('ships:delete-ship', payload || {}),
   openShipsFolder: () => ipcRenderer.invoke('ships:open-folder'),
+  getShipsDir: () => ipcRenderer.invoke('ships:dir'),
   closeWindow: () => ipcRenderer.invoke('window:close'),
   focusWindow: () => ipcRenderer.invoke('window:focus'),
 });

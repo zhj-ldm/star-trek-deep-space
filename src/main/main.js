@@ -43,14 +43,39 @@ app.commandLine.appendSwitch('ignore-gpu-blocklist');
 function serveAppProtocol() {
   protocol.handle('app', (request) => {
     const url = new URL(request.url);
-    const filePath = path.join(ROOT, decodeURIComponent(url.pathname));
-    return net.fetch(pathToFileURL(filePath).toString());
+    const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+    // 打包版：ships/ 指向用户数据目录，安装包本身不带飞船文件
+    const isShips = rel === 'ships' || rel.startsWith('ships/');
+    const base = path.resolve(isShips ? SHIPS_DIR : ROOT);
+    const tail = rel.startsWith('ships/') ? rel.slice('ships/'.length) : rel;
+    const filePath = path.resolve(base, tail);
+    if (filePath !== base && !filePath.startsWith(base + path.sep)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return net.fetch(pathToFileURL(filePath).toString())
+      .catch((err) => {
+        console.error('APP_PROTO_FAIL ' + request.url + ' :: ' + (err?.message || err));
+        throw err;
+      });
   });
 }
 
 // ---------------- 飞船文件夹（同级舰共享一个类文件夹）
 // ships/<classId>/ship.json + 模型 + 音效；ships/index.json 存同级舰实例。
-const SHIPS_DIR = path.join(ROOT, 'ships');
+// 开发时直接读项目里的 ships/；打包后读用户数据目录，方便单独分发飞船包。
+// ENTERPRISE_SHIPS_DIR 可强制指定飞船目录（便携版/测试用）。
+const DEV_SHIPS_DIR = path.join(ROOT, 'ships');
+const USER_SHIPS_DIR = path.join(app.getPath('userData'), 'ships');
+function hasShips(dir) {
+  try {
+    if (fs.existsSync(path.join(dir, 'index.json'))) return true;
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .some((d) => d.isDirectory() && fs.existsSync(path.join(dir, d.name, 'ship.json')));
+  } catch { return false; }
+}
+const SHIPS_DIR = process.env.ENTERPRISE_SHIPS_DIR
+  ? path.resolve(process.env.ENTERPRISE_SHIPS_DIR)
+  : (hasShips(DEV_SHIPS_DIR) ? DEV_SHIPS_DIR : USER_SHIPS_DIR);
 const MANIFEST = path.join(SHIPS_DIR, 'index.json');
 const SAFE_ID = /^[a-z0-9][a-z0-9-_]{0,63}$/i;
 
@@ -367,6 +392,7 @@ ipcMain.handle('dialog:pick-file', async (e, options = {}) => {
 });
 
 ipcMain.handle('ships:open-folder', () => { ensureShipsDir(); shell.openPath(SHIPS_DIR); return { ok: true }; });
+ipcMain.handle('ships:dir', () => ({ ok: true, dir: SHIPS_DIR }));
 
 let editorWin = null;
 async function createEditorWindow(classId = null) {
@@ -903,6 +929,8 @@ async function runCombatTest(win, logs) {
       const dir = new V(s.pos[0] - p[0], s.pos[1] - p[1], s.pos[2] - p[2]).normalize();
       f.controller.setAttitude(dir, new V(...f.env.up), 0);
       f.combat.lock = s;
+      // 几何巡检固定为高精度，避免随机散布影响逐帧断言
+      f.combat.def.phaser.accuracy_k_m = 1e12;
       // 从斜上方看环面，便于看清两颗球沿环滑动
       f.rig.reset();
       f.rig.yaw = 0.55;
@@ -960,7 +988,7 @@ async function runCombatTest(win, logs) {
       requestAnimationFrame(tick);
     })()`);
 
-    // ---- 第一次开火：真实 1.5 秒汇聚，逐帧核对几何 ----
+    // ---- 第一次开火：真实 1 秒汇聚，逐帧核对几何 ----
     await js('window.__combat.firePhaser()');
     await sleep(700);
     const chargeFx = await js('({ fxActive: window.__fxLayer.hasActiveContent(), balls: window.__combat.balls.visible, phase: window.__combat.phase })');
@@ -1058,7 +1086,7 @@ async function runCombatTest(win, logs) {
       };
     })()`);
     console.log('BEAM_ROOT_SLIDE ' + JSON.stringify(slide));
-    await js('window.__combat.chargeDuration = 1.5');
+    await js('window.__combat.chargeDuration = 1');
     await sleep(4500);
     await shot('combat_cooldown');
 
@@ -1791,7 +1819,7 @@ async function runFlickerTest(win) {
   app.exit(0);
 }
 
-// 随动保持巡检：速度同步（E）/解除对接后，相对母舰位置 8 秒内不得漂移；
+// 随动保持巡检：速度同步（M）/解除对接后，相对母舰位置 8 秒内不得漂移；
 // 手动推力必须立刻解除保持。
 async function runNoDriftTest(win) {
   const js = (code) => win.webContents.executeJavaScript(code);
@@ -2194,6 +2222,7 @@ async function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  ensureShipsDir();
   serveAppProtocol();
   if (EDITOR_MODE) {
     const win = await createEditorWindow(EDITOR_CLASS_ARG);

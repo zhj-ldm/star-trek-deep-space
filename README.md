@@ -1,0 +1,171 @@
+# Enterprise-D Flight · Star Trek: Deep Space
+
+一个基于 **Electron + three.js（WebGPU / WebGL2）** 的《星际迷航》风格太空飞行 / 轨道战斗 / 飞船编辑器项目。
+
+玩家可以驾驶星舰从地面起飞、进入行星轨道、曲速航行、拦截目标、与 AI 舰船交战；也可以使用内置编辑器导入自己的 GLB/GLTF/FBX/OBJ/STL 模型，标定相位炮、鱼雷、脉冲炮、护盾、曲速灯、对接口等位置并保存为可驾驶的飞船。
+
+> 本项目是非商业的粉丝作品。Star Trek 及相关设定的版权归 Paramount / CBS 所有；仓库中的 Apache-2.0 许可证只覆盖本项目的代码与自制内容，不覆盖第三方 IP、模型、贴图和音效素材。
+
+---
+
+## 功能概览
+
+- **飞行**：姿态惯性、低速 RCS 档位、高速脉冲（6 档，最高 400 km/s）、曲速（TNG 公式）、圆轨道保持、自动拦截、速度同步。
+- **行星**：真实比例地球、地形 LOD、海洋/大陆、云层、大气散射、月球及太阳系天体。
+- **战斗**：锁定、相位炮（环/点发射阵列、精度散布）、光子鱼雷、前向手动瞄准脉冲炮、护盾/舰体 HP、护盾击破音效、舰体爆炸碎片。
+- **摄像机**：刚性追尾 / 柔性延迟跟随（设置在本地持久化），鼠标环绕与滚轮缩放。
+- **飞船编辑器**：模型导入、尺寸/船头/血量、发射环或发射点、鱼雷/脉冲炮发射口、护盾椭球、曲速灯、对接口、音频、武器伤害、同级舰实例与单舰覆盖。
+- **外部飞船包**：安装包不带飞船，飞船以独立的 `ships/` 文件夹分发，放入用户数据目录即可识别。
+
+---
+
+## 下载与安装
+
+在 GitHub **Releases** 页面下载：
+
+| 资产 | 说明 |
+| --- | --- |
+| `Enterprise-D-Flight-<版本>-mac-arm64.dmg` | macOS（Apple Silicon）安装镜像 |
+| `Enterprise-D-Flight-<版本>-mac-arm64.zip` | macOS 便携压缩包 |
+| `Enterprise-D-Flight-<版本>-win-x64-setup.exe` | Windows 安装包（由 GitHub Actions 构建） |
+| `Enterprise-D-Flight-ships-<版本>.zip` | 独立飞船包（必须另外放置） |
+
+### 1. 安装程序
+
+- **macOS**：打开 DMG，把 `Enterprise-D Flight.app` 拖入「应用程序」。首次打开若被 Gatekeeper 拦截，右键 →「打开」，或在终端执行：
+  ```bash
+  xattr -dr com.apple.quarantine "/Applications/Enterprise-D Flight.app"
+  ```
+- **Windows**：运行 `...-setup.exe`，按向导安装。
+
+### 2. 放置飞船文件（重要）
+
+安装包**不包含**飞船文件。首次启动开始界面会提示“未找到飞船”，并显示当前飞船目录。
+
+1. 在开始界面点 **打开飞船文件夹**（或进入编辑器点「打开 ships/」）。
+2. 解压 `Enterprise-D-Flight-ships-<版本>.zip`，把里面的 **index.json 和各个飞船类文件夹** 直接放进这个目录。
+3. 回到开始界面点 **刷新列表**。
+
+飞船目录位置：
+
+| 系统 | 路径 |
+| --- | --- |
+| macOS | `~/Library/Application Support/Enterprise-D Flight/ships/` |
+| Windows | `%APPDATA%\Enterprise-D Flight\ships\` |
+| 开发模式（源码运行） | 项目根目录的 `ships/` |
+
+也可以设置环境变量 `ENTERPRISE_SHIPS_DIR` 强制指定飞船目录（便携版/测试用）。
+
+放置完成后目录结构应类似：
+
+```
+ships/
+  index.json
+  galaxy/
+    ship.json
+    enterprise.glb
+    audio/
+  Defiant/
+    ship.json
+    ...
+  akira/
+  danube/
+  dderidex/
+  ds9/
+  earth-space-dock/
+  excelsior-1/
+```
+
+---
+
+## 快速按键
+
+| 按键 | 功能 |
+| --- | --- |
+| `W / S` | 俯仰（船头下压 / 上抬） |
+| `A / D` | 左 / 右滚转 |
+| `K / P` | 左 / 右偏航 |
+| `O / L` | 低速脉冲档位加 / 减；高速脉冲模式下为高速档位 |
+| `B` | 切换低速脉冲 / 高速脉冲模式 |
+| `V` | 高速脉冲：升档 / 停档 |
+| `Z` | 曲速进入 / 退出 |
+| `Space` | 相位炮 |
+| `E` | 光子鱼雷（按住连发） |
+| `Q` | 脉冲炮，前向手动瞄准 |
+| `N` | 开关悬停 / 锁定标识 |
+| `M` | 与锁定目标开启 / 取消长期速度同步 |
+| `↑ ↓ ← →` | RCS 上 / 下 / 左 / 右平移 |
+| `[ / ]` | RCS 前进 / 后退微调 |
+| 鼠标左键拖动 / 滚轮 | 环绕视角 / 缩放 |
+| `/` | 相机复位 |
+| `1–9 / 0` | 顶部数字菜单（0 = 返回上级） |
+| `C` | 碰撞代理显示开关 |
+| `G` | 船头调试轴线 |
+| `= / -` | 时间倍率加 / 减 |
+
+完整键位、操作流程、HUD、菜单、编辑器教学、飞船文件格式与故障排查见：
+
+**[docs/操作指南.md](docs/操作指南.md)**
+
+---
+
+## 从源码运行
+
+需要 Node.js 20+。
+
+```bash
+npm install
+npm start
+```
+
+其他命令：
+
+```bash
+npm run smoke          # Electron 实机加载 + 截图
+npm run check          # 关键文件语法检查
+npm run test:phase1    # 飞行/相机/物理验收
+npm run test:phase2    # 行星/轨道/大气/LOD 验收
+npm run selftest       # 真实键鼠事件端到端
+bash tools/build_mac_app.sh             # 本地构建 macOS .app / DMG / ZIP
+npx electron-builder --win nsis        # 构建 Windows 安装包（建议在 Windows/CI）
+```
+
+Windows 安装包由 GitHub Actions 自动构建并附加到 Release，见
+[.github/workflows/build-windows.yml](.github/workflows/build-windows.yml)。
+
+---
+
+## 项目结构
+
+```
+src/
+  main/           Electron 主进程、app:// 协议、飞船文件读写、打包入口
+  preload.cjs     IPC 桥
+  renderer/       游戏渲染、飞行、战斗、行星、开始界面、飞船编辑器
+  shared/         飞行控制、飞船配置、星球/地形等共享逻辑
+assets/           游戏内置音频与行星贴图
+ships/            飞船文件夹（类级 ship.json + 模型 + 音频 + index.json）
+docs/             操作指南与设计文档
+tests/            验收脚本
+tools/            构建与模型检查工具
+```
+
+### 飞船文件夹标准
+
+每艘飞船是一个类文件夹，包含：
+
+- `ship.json`：类级参数（模型、长度、朝向、标记点、武器、血量等）
+- 模型文件（GLB/GLTF/FBX/OBJ/STL）
+- 可选 `audio/`：该类自己的武器音效
+
+`ships/index.json` 保存场景里的同级舰实例（名字、阵营、轨道、单舰覆盖参数）。
+
+新建飞船的推荐方式：游戏开始界面 →「＋ 制作新飞船」→ 导入模型 → 在编辑器里标点/调参 →「保存类文件夹」。详细步骤见操作指南。
+
+---
+
+## 许可证
+
+本项目使用 **Apache License 2.0**，见 [LICENSE](LICENSE)。
+
+第三方模型、贴图、音效素材的版权归各自作者/权利方所有；Star Trek 相关名称与设定归 Paramount / CBS。

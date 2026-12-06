@@ -222,7 +222,8 @@ export class PhotonTorpedo extends Group {
     this._buildCurve();
 
     const dist = this.from.distanceTo(this.to);
-    this.flightTime = Math.max(0.7, Math.min(4.2, dist / Math.max(10, speed)));
+    // 速度固定：飞行时间只由距离/速度决定，不再按远近夹紧时间
+    this.flightTime = Math.max(0.02, dist / Math.max(10, speed));
     this.startTime = this.time;
     this.state = 'flying';
     this.burstAt = -1;

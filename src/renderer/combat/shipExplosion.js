@@ -1,0 +1,313 @@
+// 飞船被摧毁：按空间聚类把模型网格拆成若干碎片，短暂停顿后向四周炸开，带舰体尘，飞远淡出。
+// 碎片保留原始材质与几何（只克隆网格节点与材质），位置用世界坐标保存，渲染时换算成相机相对坐标。
+import {
+  Group, Sprite, SpriteMaterial, AdditiveBlending, NormalBlending, Color,
+  Vector3, Quaternion, Matrix4,
+} from 'three';
+import { SparkSwarm, radialTexture } from './effects.js';
+
+const _tmp = new Vector3();
+
+function fireTexture() {
+  return radialTexture([
+    [0.0, 'rgba(255,255,235,1)'],
+    [0.18, 'rgba(255,220,150,0.95)'],
+    [0.45, 'rgba(255,130,45,0.55)'],
+    [1.0, 'rgba(255,60,0,0)'],
+  ]);
+}
+
+function dustTexture() {
+  return radialTexture([
+    [0.0, 'rgba(188,180,168,0.55)'],
+    [0.45, 'rgba(140,132,122,0.30)'],
+    [1.0, 'rgba(90,84,78,0)'],
+  ]);
+}
+
+export class ShipExplosion {
+  /**
+   * @param {object} o
+   * @param {import('three').Scene} o.scene 主场景（相机相对坐标）
+   * @param {import('three').Group} o.shipGroup 被摧毁飞船的模型组
+   * @param {number[]} o.worldVel 飞船世界速度（碎片作为基础速度继承）
+   * @param {{x:number,y:number,z:number}} o.camWorld 当前相机世界坐标
+   * @param {number} o.length_m 船长（用于碎片速度、火光/尘雾尺寸）
+   */
+  constructor({ scene, shipGroup, worldVel = [0, 0, 0], camWorld, length_m = 300 }) {
+    this.scene = scene;
+    this.time = 0;
+    this.life = 6;
+    this.burstT = 0.1;            // 先炸开停留一瞬，再向外爆开
+    this.burst = false;
+    this.dead = false;
+    this.roots = [];
+    this.frags = [];
+    this.vel0 = new Vector3(worldVel[0] ?? 0, worldVel[1] ?? 0, worldVel[2] ?? 0);
+
+    this.centerWorld = new Vector3(
+      shipGroup.position.x + camWorld.x,
+      shipGroup.position.y + camWorld.y,
+      shipGroup.position.z + camWorld.z,
+    );
+
+    shipGroup.updateWorldMatrix(true, true);
+    const invGroup = new Matrix4().copy(shipGroup.matrixWorld).invert();
+    const shipQuat = new Quaternion();
+    const shipScale = new Vector3();
+    shipGroup.matrixWorld.decompose(new Vector3(), shipQuat, shipScale);
+
+    // 收集所有可见网格在飞船局部空间中的变换与中心
+    const meshes = [];
+    shipGroup.traverse((o) => {
+      if (!o.isMesh || !o.geometry || !o.visible) return;
+      for (let p = o; p && p !== shipGroup; p = p.parent) {
+        if (p.name === 'colliderDebug') return;
+      }
+      const local = new Matrix4().multiplyMatrices(invGroup, o.matrixWorld);
+      const geo = o.geometry;
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      const center = (geo.boundingSphere?.center ?? _tmp.set(0, 0, 0)).clone().applyMatrix4(local);
+      meshes.push({ mesh: o, local, center });
+    });
+    if (!meshes.length) { this.dead = true; return; }
+
+    // 最远点采样出碎片种子，再按最近种子把网格分成空间簇
+    const nFrag = Math.min(16, meshes.length);
+    const seeds = [meshes[Math.floor(Math.random() * meshes.length)].center.clone()];
+    while (seeds.length < nFrag) {
+      let best = null;
+      let bestD = -1;
+      for (const m of meshes) {
+        let d = Infinity;
+        for (const s of seeds) d = Math.min(d, s.distanceToSquared(m.center));
+        if (d > bestD) { bestD = d; best = m; }
+      }
+      if (!best || bestD < 1e-6) break;
+      seeds.push(best.center.clone());
+    }
+    const clusters = seeds.map(() => []);
+    for (const m of meshes) {
+      let bi = 0;
+      let bd = Infinity;
+      for (let i = 0; i < seeds.length; i++) {
+        const d = seeds[i].distanceToSquared(m.center);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      clusters[bi].push(m);
+    }
+
+    this.fireTex = fireTexture();
+    this.fireMat = new SpriteMaterial({
+      map: this.fireTex,
+      color: new Color(2.1, 0.95, 0.42),
+      blending: AdditiveBlending,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.9,
+    });
+    this.dustTex = dustTexture();
+    this.dustHazeMat = new SpriteMaterial({
+      map: this.dustTex,
+      color: new Color(0.78, 0.73, 0.66),
+      blending: NormalBlending,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.34,
+    });
+    const fireSize = Math.max(8, length_m * 0.055);
+    const dustSize = Math.max(12, length_m * 0.085);
+
+    for (const cluster of clusters) {
+      if (!cluster.length) continue;
+      const center = new Vector3();
+      for (const m of cluster) center.add(m.center);
+      center.multiplyScalar(1 / cluster.length);
+
+      const sceneCenter = center.clone().applyMatrix4(shipGroup.matrixWorld);
+      const worldCenter = sceneCenter.clone().add(new Vector3(camWorld.x, camWorld.y, camWorld.z));
+
+      const root = new Group();
+      root.position.copy(sceneCenter);
+      root.quaternion.copy(shipQuat);
+      root.scale.copy(shipScale);
+      const mats = [];
+      for (const m of cluster) {
+        const clone = m.mesh.clone(false);
+        clone.matrixAutoUpdate = false;
+        clone.matrix.copy(new Matrix4().makeTranslation(-center.x, -center.y, -center.z).multiply(m.local));
+        clone.matrixWorldNeedsUpdate = true;
+        // 克隆材质，最后让整块碎片整体淡出，而不是缩小消失
+        const src = Array.isArray(clone.material) ? clone.material : [clone.material];
+        const cloned = src.map((mat) => {
+          const c = mat.clone();
+          c.transparent = true;
+          c.opacity = mat.opacity ?? 1;
+          return c;
+        });
+        clone.material = Array.isArray(clone.material) ? cloned : cloned[0];
+        mats.push({ list: cloned, base: cloned.map((c) => c.opacity) });
+        root.add(clone);
+      }
+      const fire = new Sprite(this.fireMat);
+      fire.scale.setScalar(fireSize * (0.55 + Math.random() * 0.7));
+      root.add(fire);
+      const haze = new Sprite(this.dustHazeMat);
+      haze.scale.setScalar(dustSize * (0.7 + Math.random() * 0.8));
+      root.add(haze);
+      scene.add(root);
+      this.roots.push(root);
+
+      // 爆开方向：从飞船中心指向碎片中心；速度按船长缩放，确保能飞到远处
+      const out = center.lengthSq() > 1e-6 ? center.clone().normalize() : new Vector3(
+        Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5,
+      ).normalize();
+      out.applyQuaternion(shipQuat);
+      const speed = Math.max(50, length_m * (0.25 + Math.random() * 0.35));
+      const vel = this.vel0.clone()
+        .addScaledVector(out, speed)
+        .add(new Vector3(
+          (Math.random() - 0.5) * length_m * 0.02,
+          (Math.random() - 0.5) * length_m * 0.02,
+          (Math.random() - 0.5) * length_m * 0.02,
+        ));
+      const axis = new Vector3(
+        Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5,
+      ).normalize();
+      // 爆开前先裂开一点点，避免看起来像整船瞬移
+      const jitter = out.clone().multiplyScalar(length_m * (0.006 + Math.random() * 0.014));
+      root.position.add(jitter);
+      worldCenter.add(jitter);
+      this.frags.push({
+        root,
+        mats,
+        worldPos: worldCenter,
+        worldQuat: shipQuat.clone(),
+        vel,
+        axis,
+        spin: 0.12 + Math.random() * 0.55,
+      });
+    }
+
+    // 中心爆闪
+    this.flashTex = fireTexture();
+    this.flash = new Sprite(new SpriteMaterial({
+      map: this.flashTex,
+      color: new Color(2.3, 1.15, 0.55),
+      blending: AdditiveBlending,
+      transparent: true,
+      depthWrite: false,
+      depthTest: false,
+      opacity: 0,
+    }));
+    this.flashBase = Math.max(20, length_m * 0.45);
+    this.flash.scale.setScalar(this.flashBase);
+    this.flash.position.copy(this.centerWorld).sub(camWorld);
+    scene.add(this.flash);
+
+    // 中心爆炸火花
+    this.sparks = new SparkSwarm({
+      count: 120,
+      size: Math.max(2, length_m * 0.012),
+      texture: this.flashTex,
+      color: new Color(2.0, 0.9, 0.4),
+    });
+    this.sparks.position.copy(this.flash.position);
+    scene.add(this.sparks);
+    this.sparks.spawn(new Vector3(), () => new Vector3(
+      Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5,
+    ).normalize().multiplyScalar(Math.max(20, length_m * 0.05) + Math.random() * length_m * 0.14), 0.12);
+    this.sparks.material.opacity = 1;
+
+    // 舰体尘：从爆炸中心向外缓慢扩散的灰褐色尘雾
+    this.dust = new SparkSwarm({
+      count: 150,
+      size: Math.max(4, length_m * 0.035),
+      texture: this.dustTex,
+      color: new Color(0.72, 0.67, 0.60),
+      blending: NormalBlending,
+    });
+    this.dust.position.copy(this.flash.position);
+    scene.add(this.dust);
+    this.dust.spawn(new Vector3(), () => new Vector3(
+      Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5,
+    ).normalize().multiplyScalar(Math.max(8, length_m * 0.015) + Math.random() * length_m * 0.05), 0.4);
+    this.dust.material.opacity = 0.38;
+  }
+
+  /** 返回 false 表示已结束（调用方负责从列表移除） */
+  update(dt, camWorld) {
+    if (this.dead) return false;
+    this.time += dt;
+    this.centerWorld.addScaledVector(this.vel0, dt);
+    if (!this.burst && this.time >= this.burstT) this.burst = true;
+
+    const fade = Math.max(0, Math.min(1, (this.life - this.time) / 1.3));
+    for (const f of this.frags) {
+      if (this.burst) {
+        f.worldPos.addScaledVector(f.vel, dt);
+        f.worldQuat.multiply(new Quaternion().setFromAxisAngle(f.axis, f.spin * dt));
+      }
+      f.root.position.set(
+        f.worldPos.x - camWorld.x,
+        f.worldPos.y - camWorld.y,
+        f.worldPos.z - camWorld.z,
+      );
+      f.root.quaternion.copy(f.worldQuat);
+      for (const m of f.mats) {
+        for (let i = 0; i < m.list.length; i++) m.list[i].opacity = m.base[i] * fade;
+      }
+    }
+
+    this.fireMat.opacity = Math.max(0, 1 - this.time / 2.6) * 0.9;
+    this.dustHazeMat.opacity = Math.max(0, 1 - this.time / 3.2) * 0.34;
+
+    const t = this.time;
+    const ft = t - this.burstT;
+    this.flash.position.set(
+      this.centerWorld.x - camWorld.x,
+      this.centerWorld.y - camWorld.y,
+      this.centerWorld.z - camWorld.z,
+    );
+    this.flash.material.opacity = ft < 0
+      ? 0.5 * (t / this.burstT)
+      : Math.max(0, 1 - ft / 0.9);
+    this.flash.scale.setScalar(this.flashBase * (1 + Math.max(0, ft) * 1.8));
+
+    this.sparks.position.copy(this.flash.position);
+    this.sparks.material.opacity = Math.max(0, 1 - t / 1.3);
+    this.sparks.update(dt, 1.3, 0.93);
+
+    this.dust.position.copy(this.flash.position);
+    this.dust.material.opacity = Math.max(0, 1 - t / 4.5) * 0.38;
+    this.dust.update(dt, 4.5, 0.985);
+
+    if (t >= this.life) {
+      this.dispose();
+      return false;
+    }
+    return true;
+  }
+
+  dispose() {
+    if (this.dead) return;
+    this.dead = true;
+    for (const r of this.roots) this.scene.remove(r);
+    this.roots.length = 0;
+    for (const f of this.frags) {
+      for (const m of f.mats) for (const mat of m.list) mat.dispose();
+    }
+    this.frags.length = 0;
+    if (this.flash) this.scene.remove(this.flash);
+    if (this.sparks) this.scene.remove(this.sparks);
+    if (this.dust) this.scene.remove(this.dust);
+    this.fireMat?.dispose();
+    this.fireTex?.dispose();
+    this.dustHazeMat?.dispose();
+    this.dustTex?.dispose();
+    this.flash?.material?.dispose();
+    this.flashTex?.dispose();
+    this.sparks?.material?.dispose();
+    this.dust?.material?.dispose();
+  }
+}

@@ -58,13 +58,13 @@ export class ShipAudio {
     if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
   }
 
-  /** 一次性音效（进入/退出）：淡入后自然播完，不截断 */
-  play(name) {
+  /** 一次性音效（进入/退出）：淡入后自然播完，不截断；可覆盖音量/起音时间 */
+  play(name, volOverride = null, fadeOverride = null) {
     if (!this.ctx || !this.buffers.has(name)) return;
     this.resume();
     const buf = this.buffers.get(name);
-    const vol = this.cfg.volume?.[name] ?? 0.8;
-    const fade = this.cfg.fade?.oneShotIn_s ?? 0.12;
+    const vol = volOverride ?? this.cfg.volume?.[name] ?? 0.8;
+    const fade = fadeOverride ?? this.cfg.fade?.oneShotIn_s ?? 0.12;
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     const g = this.ctx.createGain();

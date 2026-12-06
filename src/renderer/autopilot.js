@@ -194,13 +194,13 @@ export class Autopilot {
   }
 
   // ---------------------------------------------------------------- 速度同步（锁定后按 E）
-  /** 与锁定舰同步速度：保持当前相对位置，2 秒内把相对速度降为 0 */
-  startVelocityMatch(target) {
+  /** 与锁定舰同步速度：保持当前相对位置，2 秒内把相对速度降为 0；sync=true 时完成后进入持续同步 */
+  startVelocityMatch(target, sync = false) {
     this.cancel();
     if (this.env.orbitHold) this.env.stopOrbitHold();
     if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
     if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
-    this.mv = { target, t: 0 };
+    this.mv = { target, t: 0, sync };
     this.mode = 'match-vel';
     this.onStatus?.(`速度同步 · ${target.name}`);
     return true;
@@ -257,11 +257,12 @@ export class Autopilot {
     env.autoVel = T.vel.slice();
     this.mv.t += dt;
     if (this.mv.t >= (CONFIG.velocityMatch?.time_s ?? 2)) {
+      const sync = this.mv.sync;
       env.autoVel = null;
       env.v = T.vel.slice();       // 2 秒内必然完成：直接对齐，相对速度归零
       this.mode = 'none';
       this.mv = null;
-      this.onMatchVel?.(T);        // 交给随动保持，避免松开后受重力漂走
+      this.onMatchVel?.(T, sync);  // sync=true：保持持续速度同步；false：交给随动保持
       this.onFinish?.('已与目标同速');
     }
   }
@@ -307,7 +308,8 @@ export class Autopilot {
       env.setImpulseMode('normal');
       this.mode = 'none';
       this.ic = null;
-      this.onFinish?.('已抵达目标附近 · 交还手动控制');
+      this.onMatchVel?.(T, true);          // 拦截完成 → 自动进入长期速度同步
+      this.onFinish?.('已抵达目标附近 · 速度同步保持');
     }
   }
 
@@ -459,8 +461,8 @@ export class Autopilot {
       env.setImpulseMode('normal');        // 交还后 O/L 回到常规（低速）脉冲
       this.mode = 'none';
       this.ic = null;
-      this.onMatchVel?.(T);
-      this.onFinish?.('已与目标同速 · 交还手动控制');
+      this.onMatchVel?.(T, true);          // 拦截完成 → 自动进入长期速度同步
+      this.onFinish?.('已与目标同速 · 速度同步保持');
     }
   }
 }

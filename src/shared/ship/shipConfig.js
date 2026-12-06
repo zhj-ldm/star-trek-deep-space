@@ -133,6 +133,11 @@ export function normalizeShipDef(raw = {}) {
         color: String(phaser.ring?.color ?? phaser.color ?? '#ffd66b'),
       },
       reload_s: Math.max(0.05, num(phaser.reload_s, 2.0)),
+      // 相位炮每次脉冲命中的固定伤害（绝对值 HP，与最大血量无关）
+      shieldDamage: Math.max(0, num(phaser.shieldDamage, 25)),
+      hullDamage: Math.max(0, num(phaser.hullDamage, 20)),
+      // 相位炮精度系数 k（米）：瞄准散布随距离线性增大，k 越大越准；默认 50000
+      accuracy_k_m: Math.max(100, num(phaser.accuracy_k_m, 50000)),
     },
     torpedo: {
       launchers: (Array.isArray(torpedo.launchers) ? torpedo.launchers : []).map((l) => ({
@@ -144,7 +149,10 @@ export function normalizeShipDef(raw = {}) {
       magazine: Math.max(1, Math.round(num(torpedo.magazine, 5))),
       burstInterval_s: Math.max(0.05, num(torpedo.burstInterval_s, 1.0)),
       reserve: Math.max(0, Math.round(num(torpedo.reserve, 100))),
-      speed_mps: Math.max(10, num(torpedo.speed_mps, 24000)),
+      speed_mps: Math.max(10, num(torpedo.speed_mps, 6000)),
+      // 每发鱼雷命中的固定伤害（绝对值 HP，与最大血量无关）
+      shieldDamage: Math.max(0, num(torpedo.shieldDamage, 350)),
+      hullDamage: Math.max(0, num(torpedo.hullDamage, 300)),
     },
     shield: {
       center: vec3(shield.center, [0, 0, 0]),
@@ -153,10 +161,10 @@ export function normalizeShipDef(raw = {}) {
     },
     // 护盾 / 舰体血量（HP）：游戏里的伤害按绝对值扣除
     health: {
-      shield: Math.max(1, num(def.health?.shield, 1000)),
-      hull: Math.max(1, num(def.health?.hull, 1000)),
+      shield: Math.max(1, num(def.health?.shield, 10000)),
+      hull: Math.max(1, num(def.health?.hull, 10000)),
     },
-    // 脉冲炮（N）：一轮点射，每 interval_s 发射一对并排平行光弹；
+    // 脉冲炮（Q）：一轮点射，每 interval_s 发射一对并排平行光弹；
     // 一轮持续时间 = 音效长度（无音效用 duration_s 兜底），结束后整轮冷却。
     pulse: {
       pairs: (Array.isArray(def.pulse?.pairs) ? def.pulse.pairs : []).map((p) => ({
@@ -167,9 +175,11 @@ export function normalizeShipDef(raw = {}) {
       size_m: Math.max(0.1, num(def.pulse?.size_m, 3)),
       speed_mps: Math.max(10, num(def.pulse?.speed_mps, 1500)),
       damage: Math.max(0, num(def.pulse?.damage, 50)),
+      // 单发固定伤害（护盾 / 舰体分别结算）；旧配置只有一个 damage 时两边都用它
+      shieldDamage: Math.max(0, num(def.pulse?.shieldDamage, num(def.pulse?.damage, 50))),
+      hullDamage: Math.max(0, num(def.pulse?.hullDamage, num(def.pulse?.damage, 50))),
       interval_s: Math.max(0.05, num(def.pulse?.interval_s, 0.2)),
       cooldown_s: Math.max(0, num(def.pulse?.cooldown_s, 4)),
-      hitRadius_m: Math.max(1, num(def.pulse?.hitRadius_m, 60)),
       energyPerShot: Math.max(0.1, num(def.pulse?.energyPerShot, 1)),
       energyMax: Math.max(10, num(def.pulse?.energyMax, 100)),
       energyRegen: Math.max(0, num(def.pulse?.energyRegen, 5)),

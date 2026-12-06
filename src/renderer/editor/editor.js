@@ -1012,7 +1012,7 @@ const PAGES = {
   dock: { title: '对接口', sub: '可停靠的接口位置与朝外方向。编辑器里两个短圆柱：粗=舰体侧，细=对接面；游戏中不可见。', mode: 'dock', kind: 'dock' },
   phaser: { title: '相位炮', sub: '相位炮的类级参数与颜色。', mode: 'view' },
   torpedoParams: { title: '鱼雷', sub: '鱼雷的类级参数与颜色。', mode: 'view' },
-  pulseParams: { title: '脉冲炮', sub: 'N 键一轮点射：成对发射口、颜色与命中参数。', mode: 'pulse', kind: 'pulse' },
+  pulseParams: { title: '脉冲炮', sub: 'Q 键一轮前向点射：成对发射口、颜色与命中参数。', mode: 'pulse', kind: 'pulse' },
   audio: { title: '音频', sub: '这一类飞船用的音效。', mode: 'view' },
 };
 
@@ -1495,10 +1495,10 @@ function syncPulseFields() {
   if ($('pulse-color')) $('pulse-color').value = p.color;
   setV('pulse-size', p.size_m);
   setV('pulse-speed', p.speed_mps);
-  setV('pulse-damage', p.damage);
+  setV('pulse-shield-dmg', p.shieldDamage);
+  setV('pulse-hull-dmg', p.hullDamage);
   setV('pulse-interval', p.interval_s);
   setV('pulse-cooldown', p.cooldown_s);
-  setV('pulse-hit', p.hitRadius_m);
   setV('pulse-energy', p.energyPerShot);
 }
 
@@ -1508,12 +1508,18 @@ function syncClassFields() {
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
   $('phaser-reload').value = String(state.def.phaser.reload_s);
-  if ($('shield-hp')) $('shield-hp').value = String(round(state.def.health?.shield ?? 1000, 0));
-  if ($('hull-hp')) $('hull-hp').value = String(round(state.def.health?.hull ?? 1000, 0));
+  if ($('phaser-accuracy')) $('phaser-accuracy').value = String(round(state.def.phaser.accuracy_k_m ?? 50000, 0));
+  if ($('phaser-shield-dmg')) $('phaser-shield-dmg').value = String(round(state.def.phaser.shieldDamage, 0));
+  if ($('phaser-hull-dmg')) $('phaser-hull-dmg').value = String(round(state.def.phaser.hullDamage, 0));
+  if ($('shield-hp')) $('shield-hp').value = String(round(state.def.health?.shield ?? 10000, 0));
+  if ($('shield-hp2')) $('shield-hp2').value = String(round(state.def.health?.shield ?? 10000, 0));
+  if ($('hull-hp')) $('hull-hp').value = String(round(state.def.health?.hull ?? 10000, 0));
   $('torp-reload').value = String(state.def.torpedo.reload_s);
   $('torp-mag').value = String(state.def.torpedo.magazine);
   $('torp-interval').value = String(state.def.torpedo.burstInterval_s);
   $('torp-reserve').value = String(state.def.torpedo.reserve);
+  if ($('torp-shield-dmg')) $('torp-shield-dmg').value = String(round(state.def.torpedo.shieldDamage, 0));
+  if ($('torp-hull-dmg')) $('torp-hull-dmg').value = String(round(state.def.torpedo.hullDamage, 0));
   if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || '#ff5a3c';
   syncEmitterFields();
   syncPulseFields();
@@ -1551,15 +1557,34 @@ function bindClassFields() {
     state.def.phaser.reload_s = Math.max(0.1, Number($('phaser-reload').value) || 2);
     markDirty();
   });
+  $('phaser-accuracy')?.addEventListener('change', () => {
+    state.def.phaser.accuracy_k_m = Math.max(100, Math.round(Number($('phaser-accuracy').value) || 50000));
+    syncClassFields();
+    markDirty();
+  });
+  $('phaser-shield-dmg')?.addEventListener('change', () => {
+    state.def.phaser.shieldDamage = Math.max(0, Math.round(Number($('phaser-shield-dmg').value) || 0));
+    markDirty();
+  });
+  $('phaser-hull-dmg')?.addEventListener('change', () => {
+    state.def.phaser.hullDamage = Math.max(0, Math.round(Number($('phaser-hull-dmg').value) || 0));
+    markDirty();
+  });
   $('shield-hp')?.addEventListener('change', () => {
-    state.def.health = state.def.health ?? { shield: 1000, hull: 1000 };
-    state.def.health.shield = Math.max(1, Math.round(Number($('shield-hp').value) || 1000));
+    state.def.health = state.def.health ?? { shield: 10000, hull: 10000 };
+    state.def.health.shield = Math.max(1, Math.round(Number($('shield-hp').value) || 10000));
+    syncClassFields();
+    markDirty();
+  });
+  $('shield-hp2')?.addEventListener('change', () => {
+    state.def.health = state.def.health ?? { shield: 10000, hull: 10000 };
+    state.def.health.shield = Math.max(1, Math.round(Number($('shield-hp2').value) || 10000));
     syncClassFields();
     markDirty();
   });
   $('hull-hp')?.addEventListener('change', () => {
-    state.def.health = state.def.health ?? { shield: 1000, hull: 1000 };
-    state.def.health.hull = Math.max(1, Math.round(Number($('hull-hp').value) || 1000));
+    state.def.health = state.def.health ?? { shield: 10000, hull: 10000 };
+    state.def.health.hull = Math.max(1, Math.round(Number($('hull-hp').value) || 10000));
     syncClassFields();
     markDirty();
   });
@@ -1567,6 +1592,14 @@ function bindClassFields() {
   $('torp-mag').addEventListener('change', () => { state.def.torpedo.magazine = Math.max(1, Math.round(Number($('torp-mag').value) || 5)); markDirty(); });
   $('torp-interval').addEventListener('change', () => { state.def.torpedo.burstInterval_s = Math.max(0.05, Number($('torp-interval').value) || 1); markDirty(); });
   $('torp-reserve').addEventListener('change', () => { state.def.torpedo.reserve = Math.max(0, Math.round(Number($('torp-reserve').value) || 0)); markDirty(); });
+  $('torp-shield-dmg')?.addEventListener('change', () => {
+    state.def.torpedo.shieldDamage = Math.max(0, Math.round(Number($('torp-shield-dmg').value) || 0));
+    markDirty();
+  });
+  $('torp-hull-dmg')?.addEventListener('change', () => {
+    state.def.torpedo.hullDamage = Math.max(0, Math.round(Number($('torp-hull-dmg').value) || 0));
+    markDirty();
+  });
   $('torp-color')?.addEventListener('change', () => {
     state.def.torpedo.color = $('torp-color').value || '#ff5a3c';
     markDirty();
@@ -1651,10 +1684,10 @@ function bindClassFields() {
   };
   bindNum('pulse-size', 'size_m', 0.1);
   bindNum('pulse-speed', 'speed_mps', 10);
-  bindNum('pulse-damage', 'damage', 0);
+  bindNum('pulse-shield-dmg', 'shieldDamage', 0);
+  bindNum('pulse-hull-dmg', 'hullDamage', 0);
   bindNum('pulse-interval', 'interval_s', 0.05);
   bindNum('pulse-cooldown', 'cooldown_s', 0);
-  bindNum('pulse-hit', 'hitRadius_m', 1);
   bindNum('pulse-energy', 'energyPerShot', 0.1);
 }
 
@@ -1742,10 +1775,18 @@ function renderInstanceFields() {
     <div class="divider"></div>
     <div class="hint" style="margin:0 0 6px">单舰覆盖（留空/等于类默认 = 不覆盖）</div>
     <div class="prop-row"><label>相位装填</label><input id="ie-phaser" type="number" step="0.1" value="${round(eff.phaser.reload_s)}" /></div>
+    <div class="prop-row"><label>相位护盾伤害</label><input id="ie-phaser-shield-dmg" type="number" step="1" value="${round(eff.phaser.shieldDamage, 0)}" /></div>
+    <div class="prop-row"><label>相位舰体伤害</label><input id="ie-phaser-hull-dmg" type="number" step="1" value="${round(eff.phaser.hullDamage, 0)}" /></div>
     <div class="prop-row"><label>鱼雷装填</label><input id="ie-torp-reload" type="number" step="0.5" value="${round(eff.torpedo.reload_s)}" /></div>
     <div class="prop-row"><label>弹匣容量</label><input id="ie-torp-mag" type="number" step="1" value="${round(eff.torpedo.magazine, 0)}" /></div>
     <div class="prop-row"><label>连发间隔</label><input id="ie-torp-int" type="number" step="0.1" value="${round(eff.torpedo.burstInterval_s)}" /></div>
     <div class="prop-row"><label>备弹总量</label><input id="ie-torp-res" type="number" step="1" value="${round(eff.torpedo.reserve, 0)}" /></div>
+    <div class="prop-row"><label>鱼雷护盾伤害</label><input id="ie-torp-shield-dmg" type="number" step="1" value="${round(eff.torpedo.shieldDamage, 0)}" /></div>
+    <div class="prop-row"><label>鱼雷舰体伤害</label><input id="ie-torp-hull-dmg" type="number" step="1" value="${round(eff.torpedo.hullDamage, 0)}" /></div>
+    <div class="prop-row"><label>脉冲护盾伤害</label><input id="ie-pulse-shield-dmg" type="number" step="1" value="${round(eff.pulse.shieldDamage, 0)}" /></div>
+    <div class="prop-row"><label>脉冲舰体伤害</label><input id="ie-pulse-hull-dmg" type="number" step="1" value="${round(eff.pulse.hullDamage, 0)}" /></div>
+    <div class="prop-row"><label>护盾 HP</label><input id="ie-shield" type="number" step="100" value="${round(eff.health.shield, 0)}" /></div>
+    <div class="prop-row"><label>舰体 HP</label><input id="ie-hull" type="number" step="100" value="${round(eff.health.hull, 0)}" /></div>
   `;
   $('inst-hint').textContent = `当前：${eff.name} · classId=${eff.classId} · 实例只保存差异，不改动其它同级舰。`;
 }
@@ -1770,17 +1811,42 @@ async function saveCurrentInstance() {
   };
   const ov = {};
   const pr = Number($('ie-phaser')?.value);
-  if (Number.isFinite(pr) && Math.abs(pr - state.def.phaser.reload_s) > 1e-6) ov.phaser = { reload_s: pr };
+  const psd = Number($('ie-phaser-shield-dmg')?.value);
+  const phd = Number($('ie-phaser-hull-dmg')?.value);
+  const ph = {};
+  if (Number.isFinite(pr) && Math.abs(pr - state.def.phaser.reload_s) > 1e-6) ph.reload_s = pr;
+  if (Number.isFinite(psd) && Math.round(psd) !== state.def.phaser.shieldDamage) ph.shieldDamage = Math.max(0, Math.round(psd));
+  if (Number.isFinite(phd) && Math.round(phd) !== state.def.phaser.hullDamage) ph.hullDamage = Math.max(0, Math.round(phd));
+  if (Object.keys(ph).length) ov.phaser = ph;
+
   const tr = Number($('ie-torp-reload')?.value);
   const tm = Number($('ie-torp-mag')?.value);
   const ti = Number($('ie-torp-int')?.value);
   const ts = Number($('ie-torp-res')?.value);
+  const tsd = Number($('ie-torp-shield-dmg')?.value);
+  const thd = Number($('ie-torp-hull-dmg')?.value);
   const to = {};
   if (Number.isFinite(tr) && Math.abs(tr - state.def.torpedo.reload_s) > 1e-6) to.reload_s = tr;
   if (Number.isFinite(tm) && Math.round(tm) !== state.def.torpedo.magazine) to.magazine = Math.round(tm);
   if (Number.isFinite(ti) && Math.abs(ti - state.def.torpedo.burstInterval_s) > 1e-6) to.burstInterval_s = ti;
   if (Number.isFinite(ts) && Math.round(ts) !== state.def.torpedo.reserve) to.reserve = Math.round(ts);
+  if (Number.isFinite(tsd) && Math.round(tsd) !== state.def.torpedo.shieldDamage) to.shieldDamage = Math.max(0, Math.round(tsd));
+  if (Number.isFinite(thd) && Math.round(thd) !== state.def.torpedo.hullDamage) to.hullDamage = Math.max(0, Math.round(thd));
   if (Object.keys(to).length) ov.torpedo = to;
+
+  const plsd = Number($('ie-pulse-shield-dmg')?.value);
+  const plhd = Number($('ie-pulse-hull-dmg')?.value);
+  const pu = {};
+  if (Number.isFinite(plsd) && Math.round(plsd) !== state.def.pulse.shieldDamage) pu.shieldDamage = Math.max(0, Math.round(plsd));
+  if (Number.isFinite(plhd) && Math.round(plhd) !== state.def.pulse.hullDamage) pu.hullDamage = Math.max(0, Math.round(plhd));
+  if (Object.keys(pu).length) ov.pulse = pu;
+
+  const shp = Number($('ie-shield')?.value);
+  const hhp = Number($('ie-hull')?.value);
+  const health = {};
+  if (Number.isFinite(shp) && Math.round(shp) !== state.def.health.shield) health.shield = Math.max(1, Math.round(shp));
+  if (Number.isFinite(hhp) && Math.round(hhp) !== state.def.health.hull) health.hull = Math.max(1, Math.round(hhp));
+  if (Object.keys(health).length) ov.health = health;
   if (Object.keys(ov).length) next.overrides = ov;
   else next.overrides = null;
 
@@ -1971,7 +2037,7 @@ function bindNewClass() {
       orientation: { nose: '+Z', up: '+Y' },
       warp: { nacelles: [] },
       phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: '#ffd66b' }, reload_s: 2 },
-      torpedo: { launchers: [], reload_s: 8, magazine: 5, burstInterval_s: 1, reserve: 100, speed_mps: 24000 },
+      torpedo: { launchers: [], reload_s: 8, magazine: 5, burstInterval_s: 1, reserve: 100, speed_mps: 6000 },
       shield: { center: [0, 0, 0], radius: [255, 105, 348], color: '#4d8dff' },
       audio: {}, colliders: [],
     });

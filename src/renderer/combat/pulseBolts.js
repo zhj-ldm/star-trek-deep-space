@@ -45,13 +45,15 @@ class Bolt extends Group {
     this.visible = false;
   }
 
-  fire(pos, dir, speed, maxLife = 6) {
+  fire(pos, dir, speed, maxLife = 6, baseVel = null) {
     this.worldPos.copy(pos);
     this.vel.copy(dir).normalize().multiplyScalar(speed);
+    if (baseVel) this.vel.add(baseVel);       // 继承母舰速度：相对母舰仍是 speed
     this.life = 0;
     this.maxLife = maxLife;
     this.state = 'flying';
-    this.quaternion.setFromUnitVectors(_zAxis, this.vel.clone().normalize());
+    // 视觉朝向按母舰参考系里的飞行方向（实际世界速度含母舰速度）
+    this.quaternion.setFromUnitVectors(_zAxis, dir.clone().normalize());
     this.visible = true;
   }
 
@@ -146,9 +148,9 @@ export class PulseBolts extends Group {
     this._expIdx = 0;
   }
 
-  fire(pos, dir, speed, maxLife) {
+  fire(pos, dir, speed, maxLife, baseVel) {
     const u = this.units.find((b) => b.state === 'idle') ?? this.units[0];
-    u.fire(pos, dir, speed, maxLife);
+    u.fire(pos, dir, speed, maxLife, baseVel);
     return u;
   }
 

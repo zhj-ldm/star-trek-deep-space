@@ -71,7 +71,9 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const editBtn = document.getElementById('ss-edit');
     const deleteBtn = document.getElementById('ss-delete');
     const newShipBtn = document.getElementById('ss-new-ship');
+    const openShipsBtn = document.getElementById('ss-open-ships');
     const refreshBtn = document.getElementById('ss-refresh');
+    let shipsDir = '';
 
     if (!root || !list) {
       // 没有开始界面 DOM（旧页面）：直接选第一艘可玩船
@@ -101,7 +103,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       cards = [];
       if (!defs.length) {
         selected = null;
-        list.innerHTML = '<div class="ss-empty">还没有可驾驶的飞船<br/>点右上角 <b>＋ 制作新飞船</b> 导入模型创建</div>';
+        list.innerHTML = `<div class="ss-empty">还没有可驾驶的飞船<br/>请把 ships 文件夹放到：<br/><b>${shipsDir || '（打开飞船文件夹查看位置）'}</b><br/>点下方「打开飞船文件夹」可直接打开</div>`;
         hint.textContent = '未找到飞船';
         startBtn.disabled = true;
         editBtn.disabled = true;
@@ -174,11 +176,20 @@ export function presentStartScreen(defs, { auto = null } = {}) {
 
     startBtn.addEventListener('click', enter);
     refreshBtn.addEventListener('click', refresh);
+    openShipsBtn?.addEventListener('click', async () => {
+      if (!window.shipAPI?.openShipsFolder) { hint.textContent = '只能在 Electron 桌面版中打开'; return; }
+      await window.shipAPI.openShipsFolder();
+    });
     editBtn.addEventListener('click', () => { if (selected) openEditor(selected.classId); });
     deleteBtn.addEventListener('click', removeSelected);
     newShipBtn?.addEventListener('click', () => openEditor(null));
     window.addEventListener('focus', onFocus);
 
+    if (window.shipAPI?.getShipsDir) {
+      window.shipAPI.getShipsDir()
+        .then((r) => { if (r?.ok) { shipsDir = r.dir; render(); } })
+        .catch(() => { /* 浏览器模式没有目录 */ });
+    }
     render();
     root.style.display = '';
   });

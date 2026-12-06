@@ -1,23 +1,84 @@
 {
   "name": "enterprise-d-flight",
-  "version": "0.1.0",
+  "productName": "Enterprise-D Flight",
+  "version": "1.0.0",
   "private": true,
+  "description": "Star Trek: Deep Space — WebGPU space flight, orbital combat and a built-in ship editor.",
+  "author": "zhj-ldm",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhj-ldm/star-trek-deep-space.git"
+  },
   "type": "module",
   "main": "src/main/main.js",
   "scripts": {
     "start": "electron .",
     "start:moon": "electron . --planet=moon",
     "planet": "electron . --planet",
-    "test:phase1": "node tests/phase1_acceptance.mjs",
-    "inspect:glb": "node tools/inspect_glb.mjs",
     "smoke": "electron . --smoke",
     "selftest": "electron . --selftest",
     "shots": "electron . --shots",
+    "test:phase1": "node tests/phase1_acceptance.mjs",
     "test:phase2": "node tests/phase2_acceptance.mjs",
-    "test:ring": "node tests/phaser_ring.mjs"
+    "test:ring": "node tests/phaser_ring.mjs",
+    "check": "node --check src/main/main.js && node --check src/main/preload.cjs && node --check src/renderer/main.js && node --check src/renderer/startScreen.js && node --check src/renderer/combat/CombatSystem.js && node --check src/renderer/combat/shipExplosion.js && node --check src/renderer/editor/editor.js",
+    "dist:mac": "electron-builder --mac --arm64 --publish never",
+    "dist:win": "electron-builder --win nsis --publish never"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "electron": "^33.2.0",
-    "three": "^0.187.0"
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.zhjldm.enterprisedflight",
+    "productName": "Enterprise-D Flight",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      "!ships/**/*",
+      "!docs/**/*",
+      "!tests/**/*",
+      "!tools/**/*"
+    ],
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
+      ],
+      "category": "public.app-category.games",
+      "identity": null
+    },
+    "dmg": {
+      "title": "Enterprise-D Flight ${version}"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "Enterprise-D-Flight-${version}-win-${arch}-setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
   }
 }

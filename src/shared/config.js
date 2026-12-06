@@ -14,7 +14,7 @@ export const CONFIG = {
     noseAxis: null,             // '+Z' | '-Z' | '+X' | '-X'（自动探测结果）
     noseAxisOverride: null,     // 配置级覆盖，用于人工修正
     noseConfidence: null,       // 探测置信度 0..1
-    debugNoseAxis: false,       // 调试开关：船头 200 m 红色轴线（默认关闭，N 键切换）
+    debugNoseAxis: false,       // 调试开关：船头 200 m 红色轴线（默认关闭，G 键切换）
     debugNoseAxisLength_m: 200,
     // 碰撞近似体：5 个代理（不使用整船凸包），单位：米，
     // 基于"居中 + 船头为 +Z + 上方为 +Y"的局部坐标系，数值由模型实测分块得到。
@@ -52,6 +52,8 @@ export const CONFIG = {
     maxWheelDeltaPerEvent: 240,
     dragYawSensitivity_degPerPx: 0.35,
     dragPitchSensitivity_degPerPx: 0.28,
+    // 延迟跟随视角：相机姿态以该时间常数向飞船姿态收敛（秒，越大越慢）
+    followLagTau_s: 0.5,
     maxOrbitYaw_deg: null,
     minOrbitPitch_deg: null,
     maxOrbitPitch_deg: null,
@@ -105,16 +107,16 @@ export const CONFIG = {
   },
 
   // ---------------- 高速脉冲（非曲速推进）
-  // 6 档线性：第 6 档 = 1/8 个地球直径/秒，其余档位按比例递减。
+  // 6 档线性：最高档速度已减半，其余档位按比例递减。
   // 有惯性，但侧向速度会快速衰减、沿船头方向推进（不是曲速，不是无惯性）。
   impulse: {
     levels: 6,
-    Vmax_mps: 796.375e3,
+    Vmax_mps: 400e3,            // 第 6 档 = 400 km/s，其余档位按比例递减
     reverseFraction: 0.5,       // 倒档速度 = 第 6 档的一半（反方向）
     responseTime_s: 0.4,        // 沿船头速度建立时间常数
     maxAccel_mps2: 4e6,         // 推力加速度上限
     lateralTau_s: 0.35,         // 侧向惯性衰减时间常数（越快越"跟船头"）
-    brakeAccel_mps2: 6e6,       // 停档制动减速度（最高档约 0.27 s 刹停）
+    brakeAccel_mps2: 150e3,     // 停档制动减速度（最高档约 2.7 s 平滑降速刹停）
     autoTau_s: 0.45,            // 自动驾驶速度跟踪时间常数
     autoMaxAccel_mps2: 6e6,     // 自动驾驶加速度上限
     // 常规脉冲（默认推进）：按住 O 正向全推力 / L 反向全推力，松手滑行（Orbiter 式微调）
@@ -176,7 +178,7 @@ export const CONFIG = {
     directHoldMargin: 0.8,      // 保持距离 ≥ 目标长度 × 该系数（空间站用）
   },
 
-  // 锁定后速度同步（E）：保持相对位置，限时把相对速度降为 0
+  // 锁定后速度同步（M）：保持相对位置，限时把相对速度降为 0
   velocityMatch: {
     time_s: 2,
   },
@@ -278,8 +280,13 @@ export const CONFIG = {
       engine: 'app://bundle/assets/audio/tng_engine.mp3',
       rcs: 'app://bundle/assets/audio/RCS_Sustain.wav',
       opsButton: 'app://bundle/assets/audio/ds9_ops_button_1.mp3',
+      shieldDown: 'app://bundle/assets/audio/TNGShieldHit.wav',
+      shipExplode: 'app://bundle/assets/audio/Explo5aTNG.wav',
     },
-    volume: { warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42, opsButton: 0.55 },
+    volume: {
+      warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42, opsButton: 0.55,
+      shieldDown: 0.9, shipExplode: 1.0,
+    },
     fade: { oneShotIn_s: 0.12, loopIn_s: 0.3, loopOut_s: 0.25 },
   },
 

@@ -202,11 +202,11 @@ export class OpsMenu {
       weapons: {
         title: '武器',
         note: `${s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（鼠标悬停飞船后点击锁定）'}`
-          + ` · 脉冲${s.pulseState === 'burst' ? '点射中' : (s.pulseState === 'cooldown' ? `冷却 ${s.pulseCd.toFixed(1)}s` : `能量 ${s.pulseEnergy}`)}`,
+          + ` · 脉冲${!s.hasPulse ? '未安装' : (s.pulseState === 'burst' ? '点射中' : (s.pulseState === 'cooldown' ? `冷却 ${s.pulseCd.toFixed(1)}s` : `能量 ${s.pulseEnergy}`))}`,
         items: [
-          { k: '1', label: '相位炮（Space）', run: () => this.actions.phaser() },
-          { k: '2', label: '鱼雷（M）', run: () => this.actions.torpedo() },
-          { k: '3', label: '脉冲炮（N）· 一轮点射', run: () => this.actions.pulse() },
+          { k: '1', label: s.hasPhaser ? '相位炮（Space）' : '相位炮 · 未安装', run: () => this.actions.phaser() },
+          { k: '2', label: s.hasTorpedo ? '鱼雷（E）' : '鱼雷 · 未安装', run: () => this.actions.torpedo() },
+          { k: '3', label: s.hasPulse ? '脉冲炮（Q）· 前向点射' : '脉冲炮 · 未安装', run: () => this.actions.pulse() },
           { k: '4', label: '解除锁定（`）', run: () => this.actions.clearLock() },
         ],
       },
@@ -224,7 +224,7 @@ export class OpsMenu {
           },
           { k: '3', label: '脱离轨道', run: () => this.actions.orbitStop() },
           { k: '4', label: '拦截锁定目标', run: () => this.actions.intercept() },
-          { k: '5', label: '速度同步（E）', run: () => this.actions.matchVel() },
+          { k: '5', label: s.velSync ? `取消速度同步（M）· ${s.velSync.name}` : '速度同步（M）', on: !!s.velSync, run: () => this.actions.matchVel() },
         ],
       },
       system: {
@@ -234,8 +234,9 @@ export class OpsMenu {
           { k: '1', label: '时间倍率（= / -）', input: { mode: 'int', commit: (v) => this.actions.time(v) } },
           { k: '2', label: '相机复位（/）', run: () => this.actions.camReset() },
           { k: '3', label: `碰撞代理 ${s.colliders ? '开' : '关'}（C）`, on: s.colliders, run: () => this.actions.colliders() },
-          { k: '4', label: `船头轴线 ${s.noseAxis ? '开' : '关'}（N）`, on: s.noseAxis, run: () => this.actions.noseAxis() },
+          { k: '4', label: `船头轴线 ${s.noseAxis ? '开' : '关'}（G）`, on: s.noseAxis, run: () => this.actions.noseAxis() },
           { k: '5', label: `按键音效 ${s.soundOn ? '开' : '关'}`, on: s.soundOn, run: () => this.actions.sound() },
+          { k: '6', label: `视角 · ${s.cameraMode === 'lag' ? '柔性跟随' : '刚性跟随'}`, on: s.cameraMode === 'lag', run: () => this.actions.cameraMode() },
         ],
       },
       dock: {
