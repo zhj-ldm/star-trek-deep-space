@@ -8,6 +8,14 @@
 
 ---
 
+## 演示视频
+
+https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
+
+> 如果上方播放器没有显示，可以直接下载仓库中的 [demo.mp4](docs/media/demo.mp4)（H.264，约 8.3 MB）。
+
+---
+
 ## 功能概览
 
 - **飞行**：姿态惯性、低速 RCS 档位、高速脉冲（6 档，最高 400 km/s）、曲速（TNG 公式）、圆轨道保持、自动拦截、速度同步。
