@@ -4,6 +4,12 @@ import {
   Sprite, SpriteMaterial, CanvasTexture, SRGBColorSpace, Vector3, Color,
   RepeatWrapping,
 } from 'three';
+import { NodeMaterial } from 'three/webgpu';
+import {
+  Fn, uniform, positionGeometry, positionLocal, normalWorld, positionWorld, cameraPosition,
+  vec3, vec4, float, mix, clamp, dot, normalize, length, distance, exp, pow,
+  floor, fract, max, smoothstep, abs, fwidth, sqrt, select, sin,
+} from 'three/tsl';
 
 /** 径向辉光贴图 */
 export function radialTexture(stops, size = 128) {
@@ -108,7 +114,127 @@ export class SparkSwarm extends Group {
   }
 }
 
-/** 护盾椭球：平时几乎不可见，被击中时局部闪烁六边形能量膜 */
+// ============================================================
+//  护盾颗粒层：按 /Users/zhj/Desktop/临时文件/WebGPU护盾/shield.wgsl
+//  的逻辑 1:1 移植到 TSL（哈希点阵颗粒 / 局部圆帽 / 尘云 / 鼓包）。
+//  亮斑的角半径固定，与护盾尺寸无关 → 打在椭圆空间站上也是标准圆形。
+// ============================================================
+
+const shieldHash13 = Fn(([p0]) => {
+  const p1 = fract(p0.mul(0.1031));
+  const p2 = p1.add(dot(p1, vec3(p1.y, p1.z, p1.x).add(33.33)));
+  return fract(p2.x.add(p2.y).mul(p2.z));
+});
+
+const shieldHash33 = Fn(([p0]) => {
+  const hx = dot(p0, vec3(127.1, 311.7, 74.7));
+  const hy = dot(p0, vec3(269.5, 183.3, 246.1));
+  const hz = dot(p0, vec3(113.5, 271.9, 124.6));
+  return fract(sin(vec3(hx, hy, hz)).mul(43758.5453));
+});
+
+/** 三维抖动点阵：每个小立方体里一颗随机颗粒，取最近一颗的距离 */
+const shieldGrain = Fn(([q, r]) => {
+  const gi = floor(q);
+  const gf = fract(q);
+  const md = float(9.0).toVar();
+  const hb = vec3(0, 0, 0).toVar();
+  for (let x = -1; x <= 1; x++) {
+    for (let y = -1; y <= 1; y++) {
+      for (let z = -1; z <= 1; z++) {
+        const o = vec3(x, y, z);
+        const h = shieldHash33(gi.add(o));
+        const c = o.add(h).sub(gf);
+        const dd = dot(c, c);
+        const closer = dd.lessThan(md);
+        md.assign(select(closer, dd, md));
+        hb.assign(select(closer, h, hb));
+      }
+    }
+  }
+  const dist = sqrt(md);
+  const aa = fwidth(dist).mul(1.2).add(1e-4);
+  const soft = exp(dist.mul(dist).div(r.mul(r).mul(0.55)).negate());
+  const core = float(1.0).sub(smoothstep(float(0.0), r.mul(0.30).add(aa), dist));
+  const dotV = soft.add(core.mul(0.30));
+  const dust = exp(dist.mul(dist).div(r.mul(r).mul(6.0)).negate());
+  return dotV.mul(hb.x.mul(0.40).add(0.80)).add(dust.mul(0.05));
+});
+
+let _shieldBubbleGeo = null;
+function shieldBubbleGeometry() {
+  if (!_shieldBubbleGeo) _shieldBubbleGeo = new SphereGeometry(1, 96, 64);
+  return _shieldBubbleGeo;
+}
+
+function makeShieldBubble() {
+  const uHit = uniform(new Vector3(0, 1, 0));
+  const uTime = uniform(0);
+  const uFlash = uniform(0);
+  const uPoke = uniform(0);
+  const uBase = uniform(0);
+  const uColA = uniform(new Color(0.18, 0.46, 1.0));   // 远处：淡蓝
+  const uColB = uniform(new Color(0.55, 0.82, 1.0));   // 命中：更白
+  const px = float(3.0);
+
+  const mat = new NodeMaterial();
+  mat.transparent = true;
+  mat.blending = AdditiveBlending;
+  mat.depthWrite = false;
+  mat.depthTest = true;
+  mat.side = DoubleSide;
+
+  // 撞击鼓包：命中点附近沿法线微微鼓起
+  mat.positionNode = Fn(() => {
+    const d = distance(positionGeometry, uHit);
+    return positionGeometry.add(
+      normalize(positionGeometry).mul(exp(d.mul(d).mul(-2.2)).mul(uPoke)),
+    );
+  })();
+
+  mat.colorNode = Fn(() => {
+    const n = normalize(normalWorld);
+    const v = normalize(cameraPosition.sub(positionWorld));
+    const ndv = abs(dot(n, v));
+    const fres = pow(float(1.0).sub(ndv), 2.0);
+
+    // 到命中点的球面距离（单位球，比例固定）
+    const dn = clamp(distance(positionLocal, uHit), float(0.0), float(2.0));
+
+    // 颗粒尺寸按像素反算：护盾多大、镜头多近，颗粒屏幕大小都不变
+    const worldPerPx = max(length(fwidth(positionLocal)), float(1e-5));
+    const cellW = worldPerPx.mul(px);
+    const g = shieldGrain(positionLocal.div(cellW), float(0.50));
+
+    const fq = floor(uTime.mul(22.0).add(shieldHash13(uHit.mul(7.3)).mul(9.0)));
+    const twinkle = float(0.75).add(
+      float(0.40).mul(shieldHash13(vec3(fq, float(3.7), float(1.1)))),
+    );
+
+    // 受击区：角半径固定且比原示例更小，保证是"一小片圆斑"而不是大半个护盾
+    const cap = exp(dn.mul(dn).mul(-8.0));
+    const edge = float(1.0).sub(smoothstep(float(0.05), float(0.42), dn));
+
+    // 大尺度尘云，让亮斑浓淡不均
+    const clouds = clamp(
+      shieldGrain(positionLocal.div(cellW.mul(26.0)), float(0.95)),
+      float(0.0), float(1.6),
+    );
+    const fall = cap.mul(edge).mul(float(0.45).add(clouds.mul(0.95)));
+
+    let a = uFlash.mul(g).mul(fall).mul(1.05).mul(twinkle);
+    a = a.add(uFlash.mul(pow(cap, float(2.4))).mul(0.30).mul(twinkle));
+    a = a.add(uBase.mul(fres.mul(0.75).add(0.25)).mul(0.5));
+    a = a.mul(mix(float(0.45), float(1.0), smoothstep(float(0.0), float(0.30), ndv)));
+
+    const hot = clamp(cap.mul(1.15).sub(0.28), float(0.0), float(1.0));
+    return vec4(mix(uColA, uColB, hot).mul(a), float(1.0));
+  })();
+
+  return { mat, u: { uHit, uTime, uFlash, uPoke, uBase } };
+}
+
+/** 护盾：平时不可见，被击中时只在命中一侧出现原版颗粒圆斑 */
 export class ShieldEffect extends Group {
   constructor({ radius = [200, 100, 300], color = '#4d8dff', base = 0.0 } = {}) {
     super();
@@ -116,6 +242,8 @@ export class ShieldEffect extends Group {
     this.flash = 0;
     this.time = 0;
     this.radius = radius.slice();
+
+    // 旧六边形壳保留对象但不再参与显示（原版没有整圈亮）
     this.shell = new Mesh(
       new SphereGeometry(1, 48, 32),
       new MeshBasicMaterial({
@@ -130,31 +258,90 @@ export class ShieldEffect extends Group {
     );
     this.shell.scale.set(radius[0], radius[1], radius[2]);
     this.shell.renderOrder = 8;
+    this.shell.visible = false;
     this.add(this.shell);
+
+    // 颗粒护盾材质较重：第一次被击中时才创建，舰队里没挨打的船不付这份开销
+    this.bubble = null;
+    this.bubbleU = null;
+
     this._t = 99;
+    this._strength = 1;
+    this._beamHold = 0;        // 光束持续命中的保持时间（秒）
+    this._beamStrength = 1;
   }
 
-  /** worldPoint 用的是"场景坐标"（相机相对渲染坐标系）；只让护盾表面局部变亮 */
+  /** 把亮斑放到命中的护盾表面：命中点 → 单位球参数方向（之后按椭球半径缩放） */
+  _placeHit(worldPoint) {
+    if (!this.bubble) {
+      const b = makeShieldBubble();
+      this.bubbleU = b.u;
+      this.bubble = new Mesh(shieldBubbleGeometry(), b.mat);
+      // 特效就长在这层护盾椭球上：与 ship.json 的护盾同尺寸，包住飞船
+      this.bubble.scale.set(this.radius[0], this.radius[1], this.radius[2]);
+      this.bubble.renderOrder = 9;
+      this.bubble.visible = false;
+      this.add(this.bubble);
+    }
+    this.updateWorldMatrix(true, false);
+    const p = this.worldToLocal(worldPoint.clone());
+    const r = this.radius;
+    // 除以椭球半径得到单位球方向：亮斑边界就是护盾表面上的圆，整圆正好包住飞船
+    const d = new Vector3(
+      p.x / Math.max(1e-6, r[0]),
+      p.y / Math.max(1e-6, r[1]),
+      p.z / Math.max(1e-6, r[2]),
+    );
+    if (d.lengthSq() < 1e-9) d.set(0, 1, 0);
+    else d.normalize();
+    this.bubbleU.uHit.value.set(d.x, d.y, d.z);
+    this.bubble.visible = true;
+  }
+
+  /** 一次性命中（鱼雷 / 脉冲弹）：亮起后自然衰减 */
   impact(worldPoint, strength = 1) {
     this._t = 0;
     this._strength = strength;
     this.flash = Math.max(this.flash, strength);
+    this._placeHit(worldPoint);
+  }
+
+  /**
+   * 光束持续命中：每帧调用一次，亮斑保持连续明亮；
+   * 击中停止后 0.15 秒内淡出，不会中途闪烁。
+   */
+  beamHit(worldPoint, strength = 1) {
+    this._beamHold = 0.15;
+    this._beamStrength = strength;
+    this._placeHit(worldPoint);
   }
 
   update(dt) {
     this.time += dt;
     this._t += dt;
+    this._beamHold = Math.max(0, this._beamHold - dt);
+    if (!this.bubble) return;
     const t = this._t;
     let env = 0;
-    if (t < 1.5) {
-      const decay = Math.exp(-t * 1.6);
-      const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(t * 64))
-        * (0.5 + 0.5 * Math.sin(t * 21 + 1.3));
-      env = (this._strength || 1) * decay * (0.35 + 0.55 * flick);
+    if (this._beamHold > 0) {
+      // 持续命中：稳定亮度 + 轻微闪烁（不会熄）
+      const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(this.time * 43))
+        * (0.5 + 0.5 * Math.sin(this.time * 17 + 1.1));
+      const fade = Math.min(1, this._beamHold / 0.15);
+      env = this._beamStrength * (0.82 + 0.18 * flick) * fade;
+    } else if (t < 1.5) {
+      const decay = Math.exp(-t * 1.9);
+      const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(t * 61))
+        * (0.5 + 0.5 * Math.sin(t * 23 + 1.1));
+      env = (this._strength || 1) * decay * (0.55 + 0.5 * flick);
     }
     this.flash = env;
-    const mesh = this.shell.material;
-    mesh.opacity = this.base + env * (0.10 + 0.22 * Math.pow(1 - Math.min(1, t / 1.5), 2));
+    const u = this.bubbleU;
+    u.uTime.value = this.time;
+    u.uFlash.value = env;
+    u.uPoke.value = 0.05 * Math.max(0, 1 - t);
+    u.uBase.value = this.base;
+    if (this._beamHold <= 0 && t >= 1.5) this.bubble.visible = false;
   }
 }
 

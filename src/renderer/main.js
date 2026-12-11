@@ -9,6 +9,7 @@ import { CONFIG, warpSpeed } from '../shared/config.js';
 import { FlightController } from '../shared/flightController.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
 import { loadShip } from './ship/shipModel.js';
+import { ShipInstancer } from './ship/shipInstancing.js';
 import { PlanetSystem } from './planet/planetSystem.js';
 import { PlanetFlight } from '../shared/planet/flightEnv.js';
 import { R_PLANET, SUN_DIR, AIRLESS, PROFILE, PLANET_KEY } from '../shared/planet/constants.js';
@@ -24,6 +25,7 @@ import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { CombatSystem } from './combat/CombatSystem.js';
 import { NpcCombat } from './combat/npcCombat.js';
 import { FxLayer } from './combat/fxLayer.js';
+import { ShipExplosion } from './combat/shipExplosion.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
 import {
   placementOf, defaultOrbitKm, orbitBasis, bodyGamePos,
@@ -42,6 +44,18 @@ const el = {
   time: document.getElementById('hud-time'),
   banner: document.getElementById('hud-msg'),
 };
+// ---------------- 本舰被摧毁：爆炸 → 10 秒后接管其他飞船（保留当前世界）或退出
+const deathEl = {
+  root: document.getElementById('death-screen'),
+  hint: document.getElementById('ds-hint'),
+  ships: document.getElementById('ds-ships'),
+  exit: document.getElementById('ds-exit'),
+};
+let playerDead = false;
+let deathShownAt = 0;
+let deathReady = false;
+const deathExplosions = [];
+deathEl.exit?.addEventListener('click', () => location.reload());
 let opsMenu = null;
 let cameraMode = 'rigid';               // rigid = 旧/默认刚性跟随；lag = 相机姿态慢半拍
 try {
@@ -183,6 +197,57 @@ async function createRenderer() {
   renderer.toneMappingExposure = 1.0;
 }
 
+/**
+ * 预编译 / 预热：加载阶段把全场景的材质管线、贴图与顶点缓冲先提交给 GPU。
+ * 否则飞行中第一次看到星球表面、空间站或其他舰级时，WebGPU 会在渲染帧内
+ * 临时编译管线/上传贴图，出现 100~300 ms 的一次性掉帧。
+ */
+async function warmupGpu() {
+  if (!renderer?.compileAsync) return;
+  const t0 = performance.now();
+  const restore = [];
+  scene.traverse((o) => {
+    if ((o.isMesh || o.isSprite || o.isPoints || o.isLine) && o.frustumCulled) {
+      o.frustumCulled = false;
+      restore.push(o);
+    }
+  });
+  try {
+    await renderer.compileAsync(scene, camera, null, (e) => {
+      if (!e?.total) return;
+      el.banner.style.display = 'block';
+      el.banner.textContent = `预编译渲染管线… ${e.loaded}/${e.total}`;
+    });
+  } catch (err) {
+    console.warn('GPU_WARMUP_FAIL ' + (err?.message || err));
+  } finally {
+    for (const o of restore) o.frustumCulled = true;
+  }
+  // 武器特效层：临时让所有特效对象参与编译（不画到主画面），
+  // 再渲染一张空特效图，把 bloom / 合成分辨率目标与管线也提前建好
+  if (fxLayer) {
+    const restoreFx = [];
+    fxLayer.scene.traverse((o) => {
+      if (o.isMesh || o.isSprite || o.isPoints || o.isLine) {
+        restoreFx.push([o, o.visible, o.frustumCulled]);
+        o.visible = true;
+        o.frustumCulled = false;
+      }
+    });
+    try {
+      await renderer.compileAsync(fxLayer.scene, camera);
+      fxLayer.render();
+    } catch (err) {
+      console.warn('FX_WARMUP_FAIL ' + (err?.message || err));
+    } finally {
+      for (const [o, v, f] of restoreFx) { o.visible = v; o.frustumCulled = f; }
+    }
+  }
+  console.log('GPU_WARMUP ' + JSON.stringify({
+    ms: Math.round(performance.now() - t0), objects: restore.length,
+  }));
+}
+
 // ---------------- 光照（太阳方向与大气散射一致；强度可在 profile.lighting 覆盖）
 const sunDir = new Vector3(...SUN_DIR).normalize();
 const LIGHT = PROFILE.lighting ?? {};
@@ -240,6 +305,7 @@ warpFx.onEngaged = () => {
 
 // ---------------- AI 舰船（同级舰共享一个类文件夹，实例来自 ships/index.json）
 const aiShips = [];
+const shipInstancer = new ShipInstancer(scene);
 let playerDef = null;
 let playerGroup = null;
 let combat = null;
@@ -293,26 +359,54 @@ function aiOrbitPose(body, R, e1, e2, omega, phase) {
   return { pos, quat };
 }
 
+// 同型舰模型模板缓存：每个舰级/尺寸只解析一次 GLB，实例全部克隆共享几何与材质
+const shipModelTemplates = new Map();
+const templateKeyOf = (def) => `${resolveShipModelUrl(def)}|${def.length_m ?? ''}`;
+
 async function buildAiShips(otherDefs, playerModelGroup) {
   const earth = env.bodies.find((b) => b.key === 'earth');
   if (!earth) return;
+  const playerUrl = resolveShipModelUrl(playerDef);
+  // 预加载所有非玩家舰级（并行），后面实例只做轻量克隆
+  const preload = new Map();
+  for (const def of otherDefs) {
+    if (resolveShipModelUrl(def) === playerUrl) continue;
+    const key = templateKeyOf(def);
+    if (!shipModelTemplates.has(key) && !preload.has(key)) preload.set(key, def);
+  }
+  await Promise.all([...preload.entries()].map(async ([key, def]) => {
+    try {
+      const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
+      shipModelTemplates.set(key, { group: r.group, metrics: r.metrics });
+    } catch (e) {
+      console.warn('SHIP_TEMPLATE_FAIL ' + (def.id ?? def.classId) + ' :: ' + (e?.message || e));
+    }
+  }));
+
   let idx = 0;
   for (const def of otherDefs) {
     let g;
     let metrics = null;
-    if (resolveShipModelUrl(def) === resolveShipModelUrl(playerDef)) {
+    if (resolveShipModelUrl(def) === playerUrl) {
       // 同级舰：直接克隆玩家模型（几何/材质共享，省内存）
       g = playerModelGroup.clone(true);
-      const drop = [];
-      g.traverse((o) => {
-        if (o.name === 'noseAxisDebug' || o.name === 'colliderDebug') drop.push(o);
-      });
-      for (const o of drop) o.parent?.remove(o);
     } else {
-      const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
-      g = r.group;
-      metrics = r.metrics;
+      const tpl = shipModelTemplates.get(templateKeyOf(def));
+      if (tpl) {
+        g = tpl.group.clone(true);
+        metrics = tpl.metrics;
+      } else {
+        const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
+        g = r.group;
+        metrics = r.metrics;
+      }
     }
+    // 调试辅助节点不参与 AI 渲染，也避免克隆后 Box3Helper 丢失 box 引用
+    const drop = [];
+    g.traverse((o) => {
+      if (o.name === 'noseAxisDebug' || o.name === 'colliderDebug') drop.push(o);
+    });
+    for (const o of drop) o.parent?.remove(o);
     scene.add(g);
 
     const placement = placementOf(def);
@@ -679,7 +773,7 @@ function toggleVelSync() {
     opsMenu?.render();
     return true;
   }
-  if (!t) { flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定'); return false; }
+  if (!t) { flashBanner('未锁定目标 · 在视野中点击飞船即可锁定'); return false; }
   if (env.groundContact) { flashBanner('离地后才能速度同步'); return false; }
   if (docking.busy) { flashBanner('对接过程中无法速度同步'); return false; }
   releaseVelHold();
@@ -757,6 +851,9 @@ function setPlayerPose(ent) {
 }
 
 function rebuildCombat() {
+  // 换舰重建战斗系统时保留所有 AI 舰的当前血量/护盾（世界进度不重置）
+  const prevHealth = combat ? new Map([...combat.aiHealth].map(([s, h]) => [s, { ...h }])) : null;
+  const prevMax = combat ? new Map(combat.aiMaxHealth) : null;
   combat?.dispose();
   fxLayer?.clearHullProxies();
   fxLayer?.addHullProxy(playerGroup);
@@ -771,12 +868,21 @@ function rebuildCombat() {
     aiShips,
     audio: shipAudio,
     onBanner: (msg) => flashBanner(msg),
-    canFire: () => !env.warpActive && !warpPending,
+    canFire: () => !playerDead && !env.warpActive && !warpPending,
+    onBeforeExplode: (t) => shipInstancer.destroyed(t),
+    onPlayerDestroyed: () => onPlayerShipDestroyed(),
     onTargetDestroyed: (t) => {
       if (autopilot.ic?.target === t || autopilot.mv?.target === t) autopilot.cancel();
       if (docking.menuTargetId && docking.menuTargetId === t.id) docking.cancelApproach();
     },
   });
+  if (prevHealth) {
+    for (const [s, h] of prevHealth) {
+      if (!combat.aiHealth.has(s)) continue;
+      combat.aiHealth.set(s, { ...h });
+      if (prevMax?.has(s)) combat.aiMaxHealth.set(s, { ...prevMax.get(s) });
+    }
+  }
   window.__combat = combat;
   combat.prepareAudio().catch(() => {});
 }
@@ -832,6 +938,8 @@ function switchPlayerTo(id) {
   shipRoot.remove(oldGroup);
   scene.add(oldGroup);
   aiShips.splice(aiShips.indexOf(target), 1);
+  // 该舰要变成玩家舰：从实例批次摘出并恢复模型网格
+  shipInstancer.detach(target);
   scene.remove(target.group);
   target.group.position.set(0, 0, 0);
   target.group.quaternion.identity();
@@ -856,6 +964,168 @@ function switchPlayerTo(id) {
   return true;
 }
 window.__switchShip = switchPlayerTo;
+
+/**
+ * 本舰被摧毁：先播放本舰爆炸，界面立刻显示"本舰已被摧毁"；
+ * 10 秒后才开放接管其他飞船（当前世界状态原样保留）或退出到主界面。
+ */
+function onPlayerShipDestroyed() {
+  if (playerDead) return;
+  playerDead = true;
+  deathShownAt = performance.now();
+  deathReady = false;
+
+  // 停止一切控制/自动驾驶/曲速
+  autopilot.cancel();
+  autopilot.stopOrbit();
+  if (env.orbitHold) env.stopOrbitHold();
+  if (env.warpActive || warpPending) toggleWarp();
+  env.setImpulse(false, 0);
+  releaseVelHold();
+  releaseVelSync();
+  setRcsGear(0, true);
+  docking.cancelApproach();
+  docking.setPlayerDocked(null);
+  // 原停靠在本舰上的子船：就地悬停，不再跟随已毁的本舰
+  const deadId = playerDef?.id;
+  for (const s of aiShips) {
+    if (s.dockedTo?.targetId !== deadId) continue;
+    s.dockedTo = null;
+    s.static = true;
+    s.staticPos = s.pos.slice();
+    s.staticQuat = s.quat.clone();
+  }
+  combat?.onTorpedoUp();
+  Object.assign(keys, {
+    pitchDown: false, pitchUp: false, rollLeft: false, rollRight: false,
+    yawLeft: false, yawRight: false, rcsUp: false, rcsDown: false,
+    rcsLeft: false, rcsRight: false, rcsFwd: false, rcsBack: false,
+  });
+
+  // 收起玩家舰的武器/护盾表现；AI 的血量与护盾状态保留，接管后继续
+  combat?.onPlayerDied();
+  fxLayer?.clearHullProxies();
+
+  // 本舰爆炸：拆成碎片散开
+  if (playerGroup) {
+    shipRoot.updateMatrixWorld(true);
+    deathExplosions.push(new ShipExplosion({
+      scene,
+      shipGroup: playerGroup,
+      worldVel: env.v,
+      camWorld,
+      length_m: playerDef?.length_m ?? 300,
+    }));
+    playerGroup.parent?.remove(playerGroup);
+    playerGroup = null;
+  }
+  shipAudio.play('shipExplode', 1.0, 0.005);
+
+  // 10 秒内不弹任何界面：安静看完本舰爆炸；到点后才显示死亡/接管界面
+  el.banner.style.display = 'none';
+  clearTimeout(bannerTimer);
+  deathEl.root?.classList.remove('show', 'ready');
+  if (deathEl.ships) deathEl.ships.innerHTML = '';
+}
+
+/** 死亡界面：列出当前世界可接管的飞船（按距离排序） */
+function buildDeathShipList() {
+  const list = deathEl.ships;
+  if (!list) return;
+  list.innerHTML = '';
+  const distOf = (s) => Math.hypot(
+    (s.pos?.[0] ?? 0) - env.p[0],
+    (s.pos?.[1] ?? 0) - env.p[1],
+    (s.pos?.[2] ?? 0) - env.p[2],
+  );
+  const candidates = aiShips.filter((s) => s?.group && !s.dead).sort((a, b) => distOf(a) - distOf(b));
+  if (!candidates.length) {
+    const empty = document.createElement('div');
+    empty.className = 'ds-empty';
+    empty.textContent = '当前世界已没有可接管的飞船';
+    list.appendChild(empty);
+    return;
+  }
+  for (const s of candidates) {
+    const d = distOf(s);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ds-ship';
+    const name = document.createElement('b');
+    name.textContent = s.short ?? s.name ?? s.id;
+    const meta = document.createElement('span');
+    meta.textContent = `${s.def?.kind === 'station' ? '空间站' : '飞船'} · ${d >= 1000 ? `${Math.round(d / 1000)} km` : `${Math.round(d)} m`}`;
+    btn.append(name, meta);
+    btn.addEventListener('click', () => { takeOverShipAfterDeath(s.id); });
+    list.appendChild(btn);
+  }
+}
+
+/** 接管一艘现有飞船继续玩：只换玩家舰，AI 位置/血量/护盾等世界状态不动 */
+function takeOverShipAfterDeath(id) {
+  if (!playerDead) return false;
+  const target = aiShips.find((s) => s.id === id);
+  if (!target) { flashBanner('该舰已不存在'); return false; }
+
+  autopilot.cancel();
+  autopilot.stopOrbit();
+  if (env.orbitHold) env.stopOrbitHold();
+  if (env.warpActive || warpPending) toggleWarp();
+  env.setImpulse(false, 0);
+  releaseVelHold();
+  releaseVelSync();
+  setRcsGear(0, true);
+  Object.assign(keys, {
+    pitchDown: false, pitchUp: false, rollLeft: false, rollRight: false,
+    yawLeft: false, yawRight: false, rcsUp: false, rcsDown: false,
+    rcsLeft: false, rcsRight: false, rcsFwd: false, rcsBack: false,
+  });
+
+  // 旧舰已毁：清掉与它/新舰相关的停靠关系
+  const oldId = playerDef?.id;
+  for (const s of aiShips) {
+    if (s.dockedTo && (s.dockedTo.targetId === oldId || s.dockedTo.targetId === target.id)) {
+      s.dockedTo = null;
+    }
+  }
+  target.dockedTo = null;
+  docking.cancelApproach();
+  docking.selectTarget(null);
+  docking.setPlayerDocked(null);
+
+  // 新舰从场景/实例批次移入玩家舰容器
+  aiShips.splice(aiShips.indexOf(target), 1);
+  shipInstancer.detach(target);
+  scene.remove(target.group);
+  target.group.position.set(0, 0, 0);
+  target.group.quaternion.identity();
+  target.group.visible = true;
+  shipRoot.add(target.group);
+
+  playerDef = target.def;
+  playerGroup = target.group;
+  shipMetrics = target.metrics ?? null;
+  env.applyColliders(playerDef.colliders);
+  setPlayerPose(target);
+  axisLine = null;
+  colliderGroup = null;
+
+  // 结束死亡状态
+  playerDead = false;
+  deathReady = false;
+  deathEl.root?.classList.remove('show', 'ready');
+  if (deathEl.ships) deathEl.ships.innerHTML = '';
+
+  rebuildCombat();
+  if (window.__flight) {
+    window.__flight.playerDef = playerDef;
+    window.__flight.combat = combat;
+  }
+  opsMenu.render();
+  flashBanner(`已接管 ${playerDef.shortName ?? playerDef.name} · 当前世界状态保留`);
+  return true;
+}
+
 
 window.__dockInfo = () => ({
   playerId: playerDef?.id ?? null,
@@ -1722,6 +1992,7 @@ window.addEventListener('resize', () => {
 let bannerTimer = 0;
 /** 短暂提示：只显示在菜单面板内，不覆盖游戏画面 */
 function flashBanner(text) {
+  if (playerDead) return;          // 本舰被毁后的 10 秒安静期不弹任何提示
   el.banner.textContent = text;
   el.banner.style.display = 'block';
   clearTimeout(bannerTimer);
@@ -2074,6 +2345,7 @@ opsMenu = new OpsMenu({
     pulse: () => combat?.firePulse(),
     torpedo: () => { combat?.onTorpedoDown(); combat?.onTorpedoUp(); },
     clearLock: () => combat?.clearLock(true),
+    manualAim: () => combat?.toggleManualAim(),
     orbitStart: () => startOrbitAtKm(orbitSetKm),
     orbitAlt: (km) => {
       const o = CONFIG.orbit;
@@ -2083,13 +2355,13 @@ opsMenu = new OpsMenu({
     orbitStop: () => { autopilot.stopOrbit(); opsMenu.render(); },
     intercept: () => {
       const t = combat?.lock;
-      if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
+      if (!t) flashBanner('未锁定目标 · 在视野中点击飞船即可锁定');
       else autopilot.startIntercept(t);
       opsMenu.render();
     },
     warpIntercept: () => {
       const t = combat?.lock;
-      if (!t) flashBanner('未锁定目标 · 鼠标悬停飞船后点击锁定');
+      if (!t) flashBanner('未锁定目标 · 在视野中点击飞船即可锁定');
       else {
         nav.target = null;
         nav.minDist = Infinity;
@@ -2149,6 +2421,7 @@ opsMenu = new OpsMenu({
       lock: t ?? null,
       lockName: t?.name,
       lockDist: d,
+      manualAim: combat?.manualAim ?? false,
       orbitHold: !!env.orbitHold,
       orbitAltKm: env.orbitHold
         ? (env.orbitHold.R - (env.orbitHold.bodyR ?? R_PLANET)) / 1000 : 0,
@@ -2173,6 +2446,7 @@ window.__opsMenu = opsMenu;
 const NO_INPUT = location.search.includes('noinput');
 window.addEventListener('keydown', (e) => {
   if (NO_INPUT || e.repeat) return;
+  if (playerDead) return;                    // 本舰已被摧毁：等待接管/退出
   // 输入框内不拦截按键（星图搜索）
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA') return;
@@ -2237,6 +2511,12 @@ window.addEventListener('keydown', (e) => {
     combat?.firePhaser();
   }
   else if (k === 'm') toggleVelSync();
+  else if (k === 'n') {
+    if (combat) {
+      const on = combat.toggleManualAim();
+      flashBanner(on ? '手动瞄准 · 开启 · 武器朝光标方向射击' : '手动瞄准 · 关闭');
+    }
+  }
   else if (k === '`' || k === '·') {
     combat?.clearLock(true);
   }
@@ -2262,10 +2542,6 @@ window.addEventListener('keydown', (e) => {
   else if (k === '[' || e.code === 'BracketLeft') { e.preventDefault(); keys.rcsFwd = true; }
   else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
   else if (k === '/' || e.code === 'Slash') rig.reset();
-  else if (k === 'n') {
-    const on = combat?.toggleTargeting();
-    flashBanner(`锁定标识 · ${on ? '开' : '关'}`);
-  }
   else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'c') {
     // 曲速中按 C 直接停止（非曲速时保留碰撞代理显示开关）
@@ -2302,13 +2578,13 @@ window.addEventListener('blur', () => {
 
 // 左键拖动 = 环绕相机（不影响飞船）；滚轮 = 调距
 // 星图 / HUD 面板上的鼠标操作不传给 3D 相机（拖动星图时飞船视角保持不动）
-const isUiEvent = (e) => !!(e.target && e.target.closest && e.target.closest('#starmap, #ops-menu, #ops-col, #start-screen'));
+const isUiEvent = (e) => !!(e.target && e.target.closest && e.target.closest('#starmap, #ops-menu, #ops-col, #start-screen, #death-screen'));
 let dragging = false;
 let pressAt = null;
 let sawPressed = false;
 let lastMouse = { x: 0, y: 0 };
 window.addEventListener('mousedown', (e) => {
-  if (NO_INPUT || e.button !== 0 || isUiEvent(e)) return;
+  if (NO_INPUT || playerDead || e.button !== 0 || isUiEvent(e)) return;
   shipAudio.resume();
   dragging = true;
   pressAt = { x: e.clientX, y: e.clientY };
@@ -2576,10 +2852,13 @@ function frame(now) {
   updateVelHold();
   updateVelSync();
 
+  // 固定步长累加器。rAF 的帧间隔常常是 16.6 ms（略小于 DT=16.667 ms），
+  // 若严格按 acc >= DT 判定，60 Hz 下会频繁出现"这一帧 0 步、下一帧 2 步"的交替，
+  // 飞船姿态就一顿一顿地抖。给 1 ms 容差并夹住残余时间，让 60 Hz 稳定一帧一步。
   let steps = 0;
-  while (acc >= DT && steps < 8) {
+  while (acc >= DT - 0.001 && steps < 8) {
     env.advance(DT, timeAccel, { pitchDir, rollDir, yawDir, rcs: env.rcsInput });
-    acc -= DT;
+    acc = Math.max(0, acc - DT);
     steps++;
   }
   perfAccum(pAcc, 'physics');
@@ -2594,13 +2873,37 @@ function frame(now) {
   warpFx.holdCamera(camWorld, camera);
   shipRoot.position.set(env.p[0] - camWorld.x, env.p[1] - camWorld.y, env.p[2] - camWorld.z);
   shipRoot.quaternion.copy(controller.quaternion);
+  // 近地视觉保护：物理中心只按机腹高度限制，大俯仰/俯冲时机头或翼尖会低于地表。
+  // 按当前姿态算船体真实最低点，若低于地表就把整船沿天顶方向抬起来（只影响表现，不改物理）。
+  {
+    const nbv = env.nearestBody();
+    const upv = env.up;
+    const surfR = env.surfaceRadiusOf(nbv.body, upv);
+    const lift = env.orientedRestHeight(upv) - (nbv.dist - surfR);
+    if (lift > 0) {
+      shipRoot.position.x += upv[0] * lift;
+      shipRoot.position.y += upv[1] * lift;
+      shipRoot.position.z += upv[2] * lift;
+    }
+  }
   // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）
   npcCombat?.update(raw, camWorld);
   // AI 舰（相机相对渲染）
   updateAiShips(camWorld);
+  shipInstancer.update();
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
   combat?.update(raw);
+  // 本舰被摧毁：爆炸碎片；10 秒安静期结束后才弹出死亡/接管界面
+  for (let i = deathExplosions.length - 1; i >= 0; i--) {
+    if (!deathExplosions[i].update(raw, camWorld)) deathExplosions.splice(i, 1);
+  }
+  if (playerDead && !deathReady && performance.now() - deathShownAt >= 10000) {
+    deathReady = true;
+    buildDeathShipList();
+    deathEl.root?.classList.add('show', 'ready');
+    if (deathEl.hint) deathEl.hint.textContent = '选择一艘飞船继续当前世界（当前进度保留），或退出到主界面';
+  }
   for (const p of planets.values()) p.update(camWorld, [camForward.x, camForward.y, camForward.z]);
   updatePlanetStreaming(camWorld);
   solarView.update(camWorld, env.time, env.up, env.altitude);
@@ -2807,6 +3110,8 @@ async function boot() {
   // 场景只放 index.json 里显式配置的舰；未配置的类只在开始列表里可选，不自动刷进场景
   const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
   await buildAiShips(others, group);
+  // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
+  shipInstancer.build(aiShips);
 
   // 停靠出生要等母舰/空间站构建完成：直接放到对接口并进入停靠状态
   if (selected.dockedTo) {
@@ -2833,7 +3138,9 @@ async function boot() {
     aiShips,
     audio: shipAudio,
     onBanner: (msg) => flashBanner(msg),
-    canFire: () => !env.warpActive && !warpPending,
+    canFire: () => !playerDead && !env.warpActive && !warpPending,
+    onBeforeExplode: (t) => shipInstancer.destroyed(t),
+    onPlayerDestroyed: () => onPlayerShipDestroyed(),
     onTargetDestroyed: (t) => {
       if (autopilot.ic?.target === t || autopilot.mv?.target === t) autopilot.cancel();
       if (docking.menuTargetId && docking.menuTargetId === t.id) docking.cancelApproach();
@@ -2852,7 +3159,7 @@ async function boot() {
     }),
     getCamWorld: () => camWorld,
     damageShip: (t, sh, h) => combat?.damageShip(t, sh, h),
-    damagePlayer: (sh, h) => combat?.damagePlayer(sh, h),
+    damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
     onBanner: (msg) => flashBanner(msg),
   });
@@ -2872,6 +3179,14 @@ async function boot() {
     .filter(([k]) => eager.has(k))
     .map(([k, p]) => p.init(k === PLANET_KEY ? 4 : 1)));
   await solarView.init();
+
+  // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
+  renderer.setAnimationLoop(null);
+  el.banner.style.display = 'block';
+  el.banner.textContent = '预编译渲染管线…';
+  await warmupGpu();
+  renderer.setAnimationLoop(frame);
+
   planetReady = true;
   el.banner.style.display = 'none';
   buildStarMap();

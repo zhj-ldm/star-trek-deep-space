@@ -105,7 +105,8 @@ export class OpsMenu {
 
     for (const it of page.items) {
       const row = document.createElement('div');
-      row.className = 'ops-item' + (it.on ? ' on' : '');
+      row.className = 'ops-item' + (it.on ? ' on' : '') + (it.dot ? ' dot' : '');
+      if (it.title) row.title = it.title;
       const k = document.createElement('b');
       k.textContent = it.k;
       const t = document.createElement('span');
@@ -206,13 +207,14 @@ export class OpsMenu {
       },
       weapons: {
         title: '武器',
-        note: `${s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（鼠标悬停飞船后点击锁定）'}`
+        note: `${s.manualAim ? '手动瞄准 · 鼠标指向即射向' : (s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（在视野中点击飞船即可锁定）')}`
           + ` · 脉冲${!s.hasPulse ? '未安装' : (s.pulseState === 'burst' ? '点射中' : (s.pulseState === 'cooldown' ? `冷却 ${s.pulseCd.toFixed(1)}s` : `能量 ${s.pulseEnergy}`))}`,
         items: [
           { k: '1', label: s.hasPhaser ? '相位炮（Space）' : '相位炮 · 未安装', run: () => this.actions.phaser() },
           { k: '2', label: s.hasTorpedo ? '鱼雷（E）' : '鱼雷 · 未安装', run: () => this.actions.torpedo() },
           { k: '3', label: s.hasPulse ? '脉冲炮（Q）· 前向点射' : '脉冲炮 · 未安装', run: () => this.actions.pulse() },
           { k: '4', label: '解除锁定（`）', run: () => this.actions.clearLock() },
+          { k: '5', label: s.manualAim ? '关闭手动瞄准（N）' : '开启手动瞄准（N）', on: s.manualAim, run: () => this.actions.manualAim() },
         ],
       },
       nav: {
@@ -286,8 +288,11 @@ export class OpsMenu {
               // 先选本舰用哪个口：空闲 → 选目标；被子船占用 → 可直接解除
               for (const p of ports) {
                 if (p.occupied) {
+                  // 不可用口只显示一个灯，避免对接口太多把顶栏挤爆
                   items.push({
-                    label: `${p.name} · 已停靠 ${p.occupied.name} → 解除对接`,
+                    label: `${p.name} ●`,
+                    dot: true,
+                    title: `${p.name} · 已停靠 ${p.occupied.name}（数字键解除对接）`,
                     run: () => this.actions.undockChild(p.occupied.id),
                   });
                 } else {
@@ -325,9 +330,10 @@ export class OpsMenu {
           : '返回上一级重新选择目标',
         items: (s.dock?.selected?.ports ?? []).slice(0, 9).map((p, i) => ({
           k: String(i + 1),
-          label: `${p.name} · ${p.occupied
-            ? `已停靠 ${p.occupied.name}（不可用）`
-            : `半径 ${Math.round(p.radius_m ?? 0)} m`}`,
+          // 被占用的口压缩成一个灯，空闲口才显示半径
+          label: p.occupied ? `${p.name} ●` : `${p.name} · 半径 ${Math.round(p.radius_m ?? 0)} m`,
+          dot: !!p.occupied,
+          title: p.occupied ? `${p.name} · 已停靠 ${p.occupied.name}（不可用）` : undefined,
           run: () => this.actions.dockStart(p.index),
         })),
       },

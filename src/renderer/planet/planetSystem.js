@@ -5,8 +5,8 @@ import {
   TextureLoader, RepeatWrapping, ClampToEdgeWrapping, SRGBColorSpace,
 } from 'three';
 import {
-  Fn, vec3, vec2, float, uniform, normalize, dot, max, min, exp, length, clamp, smoothstep,
-  positionWorld, mix, equirectUV, oneMinus,
+  Fn, vec3, vec2, vec4, float, uniform, normalize, dot, max, min, exp, length, clamp, smoothstep,
+  positionWorld, mix, equirectUV, oneMinus, fwidth, normalMap, modelWorldMatrix,
 } from 'three/tsl';
 import { selectChunks } from '../../shared/planet/lod.js';
 import { chunkKey } from '../../shared/planet/cubesphere.js';
@@ -28,6 +28,17 @@ function loadSharedTexture(url) {
     }));
   }
   return SHARED_TEX.get(url);
+}
+
+// CDLOD 几何渐变：顶点按"到相机距离"从自身高度渐变到父级插值高度。
+// 相机相对渲染下相机恒在原点，modelWorldMatrix 变换后的长度即视距。
+// 层级切换瞬间子块表面已完全等于父块表面 → 无跳动；层级边界高度连续 → 无台阶。
+function attachMorph(mat) {
+  const pos = attribute('position', 'vec3');
+  const dist = length(modelWorldMatrix.mul(vec4(pos, 1.0)).xyz);
+  const range = attribute('morphRange', 'vec2');
+  const m = smoothstep(range.x, range.y, dist);
+  mat.positionNode = mix(pos, attribute('morphPos', 'vec3'), m);
 }
 
 function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
@@ -254,6 +265,7 @@ export class PlanetSystem {
       // 无贴图的天体（月球等）：用节点材质 + 顶点色，保证与地球走同一条光照路径
       const mat = new MeshStandardNodeMaterial({ roughness: 0.95, metalness: 0, side: DoubleSide });
       mat.colorNode = attribute('color', 'vec3');
+      attachMorph(mat);
       this.material = mat;
       console.log('PLANET_TEX none (vertex color only)');
       return;
@@ -272,29 +284,35 @@ export class PlanetSystem {
     }
     if (!diff && !global && !nor) { console.warn('PLANET_TEX 无可用贴图，使用顶点色'); return; }
 
+    // 各向异性拉满：掠射角（贴地平线看）下尽量保留纹理，减少闪烁
+    const maxAniso = Math.min(16, this.renderer?.capabilities?.getMaxAnisotropy?.() ?? 8);
     if (diff) {
       diff.colorSpace = SRGBColorSpace;
       diff.wrapS = diff.wrapT = RepeatWrapping;
-      diff.anisotropy = 8;
+      diff.anisotropy = maxAniso;
     }
     if (global) {
       global.colorSpace = SRGBColorSpace;
       global.wrapS = RepeatWrapping;
       global.wrapT = ClampToEdgeWrapping;
-      global.anisotropy = 8;
+      global.anisotropy = maxAniso;
     }
     if (nor) {
       nor.wrapS = nor.wrapT = RepeatWrapping;
-      nor.anisotropy = 8;
+      nor.anisotropy = maxAniso;
     }
-
     // 双图层材质：全球 8K 提供大陆/海洋色相，4K 细节提供近地高频亮度
     const mat = new MeshStandardNodeMaterial({ roughness: 0.92, metalness: 0, side: DoubleSide });
     // 行星中心在"相机相对坐标"中的位置（= -cam），每帧更新；用于逐像素等距圆柱采样
     this.uCenter = uniform(new Vector3(1e12, 1e12, 1e12));
-    const detail = diff ? texture(diff, uv()) : null;
+    const duv = uv();
+    // 屏幕空间 UV 足迹：平铺细节贴图在远距离/掠射角会被严重缩小，
+    // 采样混叠成来回闪的条带。按足迹把细节淡出到宏观贴图（全球图是逐像素采样，稳定）。
+    const footprint = length(fwidth(duv));
+    const detailFade = smoothstep(0.015, 0.35, footprint);
+    const detail = diff ? texture(diff, duv) : null;
     const lum = detail
-      ? detail.r.mul(0.299).add(detail.g.mul(0.587)).add(detail.b.mul(0.114))
+      ? mix(detail.r.mul(0.299).add(detail.g.mul(0.587)).add(detail.b.mul(0.114)), float(1), detailFade)
       : float(1);
     const tint = attribute('color', 'vec3');
     const w = cfg.tintWeight ?? 0.3;
@@ -312,7 +330,8 @@ export class PlanetSystem {
       // 海洋遮罩：蓝色明显强于红/绿 → 降低粗糙度，形成太阳镜面反光
       ocean = clamp(macro.b.sub(max(macro.r, macro.g)).mul(6.0), 0.0, 1.0);
     } else {
-      albedo = detail ? detail.rgb.mul(tintSoft) : tint;
+      // 无全球图的天体（月球等）：远处淡出到顶点色，避免细节贴图缩小时闪烁
+      albedo = detail ? mix(detail.rgb, tint, detailFade).mul(tintSoft) : tint;
     }
     mat.roughnessNode = mix(float(0.92), float(0.2), ocean);
     mat.metalnessNode = ocean.mul(0.05);
@@ -335,9 +354,11 @@ export class PlanetSystem {
       mat.colorNode = mix(albedo, vec3(0.44, 0.60, 0.90), hazeN);
     }
     if (nor) {
-      mat.normalMap = nor;
-      mat.normalScale.set(cfg.normalScale ?? 0.8, cfg.normalScale ?? 0.8);
+      // 法线扰动同样按足迹淡出：远距离/掠射角不参与高频光照，消除"亮暗条带闪"
+      const ns = float(cfg.normalScale ?? 0.8).mul(oneMinus(detailFade));
+      mat.normalNode = normalMap(texture(nor, duv), vec2(ns, ns));
     }
+    attachMorph(mat);
     this.material = mat;
     console.log('PLANET_TEX loaded ' + JSON.stringify({
       global: global ? global.image?.width + 'x' + global.image?.height : 'none',
@@ -356,7 +377,7 @@ export class PlanetSystem {
       id: chunk.key, key: chunk.key, face: chunk.face, level: chunk.level,
       ix: chunk.ix, iy: chunk.iy,
       grid: this.baseKeys.has(chunk.key) ? (this.lodCfg.baseGrid ?? 64) : this.lodCfg.grid,
-      uvTiles: this.profile.textures?.tilesPerFace ?? 2500,
+      uvTiles: this.profile.textures?.tilesPerFace ?? 2048,
       uvOffsetU: this.profile.textures?.globalUOffset ?? 0,
       planet: this.planetName ?? 'earth',
       // 基础层内缩量（沿用旧版公式：保持地球原来的地表观感与流式表现）
@@ -377,6 +398,8 @@ export class PlanetSystem {
     geo.setAttribute('normal', new BufferAttribute(data.normals, 3));
     if (data.uvs) geo.setAttribute('uv', new BufferAttribute(data.uvs, 2));
     if (data.uvGs) geo.setAttribute('uvG', new BufferAttribute(data.uvGs, 2));
+    if (data.morphPos) geo.setAttribute('morphPos', new BufferAttribute(data.morphPos, 3));
+    if (data.morphRange) geo.setAttribute('morphRange', new BufferAttribute(data.morphRange, 2));
     geo.setAttribute('color', new BufferAttribute(data.colors, 3));
     geo.setIndex(new BufferAttribute(data.indices, 1));
     geo.computeBoundingSphere();
@@ -385,6 +408,11 @@ export class PlanetSystem {
     mesh.userData.origin = data.origin;
     mesh.userData.minH = data.minH;
     mesh.userData.maxH = data.maxH;
+    // 记录四叉树信息，便于新块出现时立即隐藏被它覆盖的旧父块
+    mesh.userData.face = data.face;
+    mesh.userData.level = data.level;
+    mesh.userData.ix = data.ix;
+    mesh.userData.iy = data.iy;
     mesh.visible = false; // 等 update() 定位/选中后再显示
     mesh.frustumCulled = true;
     this.cache.set(data.key, mesh);
@@ -433,6 +461,7 @@ export class PlanetSystem {
         maxLevel: this.lodCfg.maxLevel,
         threshold: this.lodCfg.threshold,
         maxChunks: this.lodCfg.maxChunks,
+        radius: this.R,
       });
       this.perfSelMax = Math.max(this.perfSelMax, performance.now() - tSel);
       this._sel = sel;
@@ -440,6 +469,16 @@ export class PlanetSystem {
       this.maxLevel = sel.maxLevel;
       this.selection = new Set(sel.chunks.map(c => c.key));
       this.chunkCount = sel.chunks.length;
+      // 预计算每个选中区块的祖先 key 链（分组就绪/覆盖判断每帧复用，避免每帧大量字符串分配）
+      this._anc = new Map();
+      for (const c of sel.chunks) {
+        const ks = [];
+        for (let l = c.level - 1; l >= 0; l--) {
+          const d = c.level - l;
+          ks.push(chunkKey(c.face, l, c.ix >> d, c.iy >> d));
+        }
+        this._anc.set(c.key, ks);
+      }
     }
 
     // 请求缺失区块（限频选择后配额可小一些，避免单帧生成过多区块造成卡顿）
@@ -460,25 +499,75 @@ export class PlanetSystem {
 
     const now = performance.now();
     const staleMs = this.lodCfg.staleKeep_ms ?? 1200;
+    // 四叉树分组就绪：新细节块必须等"父级区域下所有选中块都建好"才整组显现，
+    // 与旧父块同帧交接 → 既不重叠（z-fighting 闪烁）也不留洞。
+    const total = new Map();    // 祖先 key -> 其下选中叶子数
+    const ready = new Map();    // 祖先 key -> 其中已建好的数量
+    const visUnder = new Map(); // 祖先 key -> 其中已可见的数量
+    const anc = this._anc ?? new Map();
+    for (const c of sel.chunks) {
+      const has = this.cache.has(c.key);
+      for (const ak of anc.get(c.key) ?? []) {
+        total.set(ak, (total.get(ak) ?? 0) + 1);
+        if (has) ready.set(ak, (ready.get(ak) ?? 0) + 1);
+      }
+    }
     // 新显现区块限量：已经可见的不变；本帧只让少量新块首次渲染（GPU 上传分摊到多帧）
-    let revealBudget = this.lodCfg.chunkRevealPerFrame ?? 12;
+    let revealBudget = this.lodCfg.chunkRevealPerFrame ?? 24;
+    const visSel = new Set();
     for (const c of sel.chunks) {
       const mesh = this.cache.get(c.key);
       if (!mesh) continue;
       if (!mesh.visible) {
-        if (revealBudget <= 0) continue;
+        const pk = c.level > 0 ? chunkKey(c.face, c.level - 1, c.ix >> 1, c.iy >> 1) : null;
+        const groupReady = !pk || (ready.get(pk) ?? 0) === (total.get(pk) ?? 0);
+        if (!groupReady || revealBudget <= 0) continue;
         revealBudget--;
         mesh.visible = true;
       }
+      if (mesh.visible) {
+        visSel.add(c.key);
+        for (const ak of anc.get(c.key) ?? []) visUnder.set(ak, (visUnder.get(ak) ?? 0) + 1);
+      }
       mesh.userData.keepUntil = now + staleMs; // 过渡期：被替换后仍保留，填补 LOD 缺口
     }
-    // 基础覆盖层常驻可见（内缩，只在缺口处露出）
+    // 隐藏被新块覆盖的旧块（基础覆盖层除外）：
+    // 1) 祖先块：其下所有选中叶子都已可见 → 整组交接完成，隐藏它
+    // 2) 后代块：某个已可见的选中祖先覆盖了它 → 隐藏（远离时粗块接手）
+    for (const [key, mesh] of this.cache) {
+      if (this.baseKeys.has(key) || !mesh.visible || this.selection.has(key)) continue;
+      const t = total.get(key) ?? 0;
+      if (t > 0 && (visUnder.get(key) ?? 0) === t) { mesh.visible = false; continue; }
+      const ud = mesh.userData;
+      for (let l = ud.level - 1; l >= 0; l--) {
+        const d = ud.level - l;
+        if (visSel.has(chunkKey(ud.face, l, ud.ix >> d, ud.iy >> d))) { mesh.visible = false; break; }
+      }
+    }
+    // 基础覆盖层只作为"兜底"：细节区块齐了（无缺失/无排队/未截断）就整体隐藏，
+    // 避免粗基础层与细节层在同片地表上重叠 z-fighting（贴地时来回闪的根源之一）。
+    let baseNeeded = this.pending.size > 0 || this.inQueue.length > 0
+      || sel.chunks.length >= (this.lodCfg.maxChunks ?? 880);
+    if (!baseNeeded) {
+      for (const c of sel.chunks) {
+        // 基础层区块被选中时由下方强制可见（它就是该区域的兜底覆盖），不算缺口
+        if (this.baseKeys.has(c.key)) continue;
+        const m = this.cache.get(c.key);
+        if (!m || !m.visible) { baseNeeded = true; break; }
+      }
+    }
     for (const key of this.baseKeys) {
       const mesh = this.cache.get(key);
-      if (mesh) {
+      if (!mesh) continue;
+      if (this.selection.has(key)) {
+        // 该粗块同时是当前选中块：恒可见，不能随兜底层开关，
+        // 否则"隐藏→判定缺口→再显示"每帧自激振荡 → 地表来回闪。
         mesh.visible = true;
-        mesh.userData.keepUntil = now + 1e9;
+        mesh.userData.keepUntil = now + staleMs;
+        continue;
       }
+      mesh.visible = baseNeeded;
+      mesh.userData.keepUntil = baseNeeded ? now + 1e9 : 0;
     }
     // 非选中区块：过渡期内继续显示，超时隐藏（避免长期叠加）
     for (const [key, mesh] of this.cache) {

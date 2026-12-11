@@ -38,9 +38,9 @@ export const PROFILES = {
       speed_rad_s: 0.0008,
     },
     terrain: {
-      // 地球保持原始地形公式（不改贴图/云层观感）
-      continentAmp: 1600, ridgeBias: 0.28, mountainAmp: 7200,
-      detailAmp: 90, seed: 0, craterAmp: 0,
+      // 星球 = 光滑圆球均匀贴贴图：不做高度场起伏（起伏是 LOD 台阶/贴地闪的根源）
+      continentAmp: 0, ridgeBias: 0.28, mountainAmp: 0,
+      detailAmp: 0, seed: 0, craterAmp: 0,
     },
     palette: [
       { h: -200, rgb: [0.42, 0.60, 0.92] },   // 深水
@@ -53,7 +53,7 @@ export const PROFILES = {
       global: 'app://bundle/assets/textures/earth_day_8k.jpg',
       detail: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
       normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-      tilesPerFace: 2500,
+      tilesPerFace: 2048, // 2 的幂：区块局部 UV 的块偏移为整数瓦片（无缝前提）
       globalUOffset: 0,            // 全球贴图不做经度偏移（保证大陆落在真实经纬度上）
       detailContrast: 0.45,
       detailBase: 0.78,
@@ -86,13 +86,13 @@ export const PROFILES = {
     // 世界坐标位置（地月平均距离 384 400 km）
     orbitPos_m: [3.19e8, 0.88e8, 1.96e8],
     terrain: {
-      // 月球沿用原始公式（避免与地球云层/贴图观感一起变化）
-      continentAmp: 350,
+      // 光滑球面：月面起伏只留在贴图里，不做几何高度
+      continentAmp: 0,
       ridgeBias: 0.34,
-      mountainAmp: 900,
-      detailAmp: 28,
+      mountainAmp: 0,
+      detailAmp: 0,
       seed: 17,
-      craterAmp: 160,
+      craterAmp: 0,
     },
     palette: [
       { h: -200, rgb: [0.44, 0.44, 0.46] },   // 月海（较暗的玄武岩）
@@ -107,7 +107,7 @@ export const PROFILES = {
       detail: null,
       normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
       procedural: 'craters',
-      tilesPerFace: 700,
+      tilesPerFace: 512, // 2 的幂（同上）
       detailContrast: 0.4,
       detailBase: 0.8,
       tintWeight: 0.85,
@@ -137,11 +137,8 @@ function makeBodyProfile(b) {
   const isIcy = b.type === 'dwarf' && b.radius_m < 1.5e6;
   const airlessRocky = b.key === 'mercury' || b.key === 'ceres'
     || b.key === 'haumea' || b.key === 'makemake' || b.key === 'eris';
-  const terrain = isGas
-    ? { continentAmp: 0, ridgeBias: 0.30, mountainAmp: 0, detailAmp: 0, seed: 0, craterAmp: 0 }
-    : isIcy
-      ? { continentAmp: 420, ridgeBias: 0.30, mountainAmp: 1200, detailAmp: 18, seed: 31, craterAmp: 160 }
-      : { continentAmp: 1800, ridgeBias: 0.30, mountainAmp: 5200, detailAmp: 40, seed: 7, craterAmp: 140 };
+  // 所有天体统一光滑球面：细节全靠贴图，几何只保留球面曲率
+  const terrain = { continentAmp: 0, ridgeBias: 0.30, mountainAmp: 0, detailAmp: 0, seed: 7, craterAmp: 0 };
   return {
     name: b.name,
     radius_m: b.radius_m,
@@ -164,15 +161,16 @@ function makeBodyProfile(b) {
       detail: isGas ? null : 'app://bundle/assets/textures/terrain_diff_4k.jpg',
       normal: isGas ? null : 'app://bundle/assets/textures/terrain_nor_4k.jpg',
       procedural: airlessRocky ? 'craters' : null,
-      tilesPerFace: 900,
+      tilesPerFace: 1024, // 2 的幂（同上）
       globalUOffset: 0,
       detailContrast: 0.52,
       detailBase: 0.76,
       tintWeight: isGas ? 0 : 0.35,
       normalScale: 0.75,
     } : undefined,
-    // 远景天体按需初始化：基础覆盖层 1 级（24 块，缺口有球体兜底）→ 省内存
-    lod: { baseLevel: 1, baseGrid: 64, maxLevel: 12, maxChunks: 480, cacheMax: 700 },
+    // 光滑球面下几何只需解析球面曲率：level 8 的网格弦高已 < 0.1 m，
+    // 再细没有视觉收益；区块数因此很小，不会截断 → 无兜底补丁闪烁
+    lod: { baseLevel: 1, baseGrid: 64, maxLevel: 8, maxChunks: 1200, cacheMax: 2000 },
     mapColor: b.mapColor,
     solar: b,
     detailed: false,
@@ -195,6 +193,26 @@ for (const b of SOLAR_BODIES) {
 
 export function getProfile(name) {
   return PROFILES[name] || PROFILES.earth;
+}
+
+// 各天体的卡门线（米）：有大气才有限制，气态巨行星没有固体表面不限制。
+// 地球按大气标高 12.5 倍算得 100 km；火星/金星取公认近似值。
+const KARMAN_BY_KEY = {
+  earth: 100e3,
+  mars: 100e3,
+  venus: 250e3,
+};
+
+/** 该天体自己的卡门线高度（米）；0 = 无大气 / 不做限制 */
+export function karmanAltitudeOf(profile) {
+  if (!profile) return 0;
+  if (Number.isFinite(profile.karman_m)) return Math.max(0, profile.karman_m);
+  const key = profile.solar?.key;
+  if (key && Object.hasOwn(KARMAN_BY_KEY, key)) return KARMAN_BY_KEY[key];
+  const top = profile.atmo?.top_m ?? 0;
+  if (top <= 0) return 0;
+  const hR = profile.atmo?.hR_m ?? 8e3;
+  return Math.min(top, Math.max(20e3, hR * 12.5));
 }/** 渲染层读 ?planet=xxx；Node 侧读 PLANET=moon 环境变量；默认地球 */
 export function resolveProfileName() {
   try {

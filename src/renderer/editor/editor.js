@@ -385,20 +385,11 @@ function buildMarkers() {
   state.def.torpedo.launchers.forEach((l, i) => {
     const proxy = new THREE.Group();
     proxy.position.fromArray(l.position);
-    const dir = new THREE.Vector3(...l.direction).normalize();
-    const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
-    const base = markerMesh({ kind: 'torpedo', index: i },
-      new THREE.SphereGeometry(12, 12, 10),
+    // 发射点只用一个标准圆球标记：位置仍是编辑好的坐标，不再画方向锥
+    const ball = markerMesh({ kind: 'torpedo', index: i },
+      new THREE.SphereGeometry(12, 18, 14),
       new THREE.MeshBasicMaterial({ color: 0xffb86b, depthTest: false }), new THREE.Vector3());
-    const cone = markerMesh({ kind: 'torpedo', index: i },
-      new THREE.ConeGeometry(14, 44, 12),
-      new THREE.MeshBasicMaterial({ color: 0xffd08a, transparent: true, opacity: 0.95, depthTest: false }),
-      new THREE.Vector3(0, 22, 0));
-    cone.quaternion.copy(q);
-    const arrow = new THREE.Group();
-    arrow.quaternion.copy(q);
-    arrow.add(cone);
-    proxy.add(base, arrow);
+    proxy.add(ball);
     g.add(proxy);
     state.markerProxies.push({ kind: 'torpedo', index: i, proxy });
   });
@@ -1508,7 +1499,7 @@ function syncClassFields() {
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
   $('phaser-reload').value = String(state.def.phaser.reload_s);
-  if ($('phaser-accuracy')) $('phaser-accuracy').value = String(round(state.def.phaser.accuracy_k_m ?? 50000, 0));
+  if ($('phaser-aim-slew')) $('phaser-aim-slew').value = String(round(state.def.phaser.aimSlewDeg_s ?? 90, 0));
   if ($('phaser-shield-dmg')) $('phaser-shield-dmg').value = String(round(state.def.phaser.shieldDamage, 0));
   if ($('phaser-hull-dmg')) $('phaser-hull-dmg').value = String(round(state.def.phaser.hullDamage, 0));
   if ($('shield-hp')) $('shield-hp').value = String(round(state.def.health?.shield ?? 10000, 0));
@@ -1557,8 +1548,8 @@ function bindClassFields() {
     state.def.phaser.reload_s = Math.max(0.1, Number($('phaser-reload').value) || 2);
     markDirty();
   });
-  $('phaser-accuracy')?.addEventListener('change', () => {
-    state.def.phaser.accuracy_k_m = Math.max(100, Math.round(Number($('phaser-accuracy').value) || 50000));
+  $('phaser-aim-slew')?.addEventListener('change', () => {
+    state.def.phaser.aimSlewDeg_s = Math.max(1, Math.round(Number($('phaser-aim-slew').value) || 90));
     syncClassFields();
     markDirty();
   });

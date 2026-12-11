@@ -24,17 +24,18 @@ import { CONFIG, warpSpeed } from '../config.js';
 import {
   R_PLANET, PAD, START_ALTITUDE_m, PROFILE, PLANET_KEY,
 } from './constants.js';
-import { PROFILES } from './profiles.js';
+import { PROFILES, karmanAltitudeOf } from './profiles.js';
 import { terrainHeight } from './terrain.js';
 import {
   altitudeOf, gravityAt, integrateGravity, keplerPropagate, keplerHandoff,
   mag, normalize as n3, scale, add, dot, sub, cross,
 } from './orbit.js';
-import { collidersLocalAABB } from '../colliders.js';
+import { collidersLocalAABB, colliderSamplePoints } from '../colliders.js';
 import { selectChunks } from './lod.js';
 
 const UP = new Vector3(0, 1, 0);
 const ZERO3 = [0, 0, 0];
+const _cp = new Vector3();   // 姿态化船体代理采样点的临时向量
 
 export class PlanetFlight {
   constructor(controller, config = CONFIG) {
@@ -66,8 +67,10 @@ export class PlanetFlight {
     // 高速脉冲（6 档，最高 = 半个地球直径/秒）
     this.impulseActive = false;
     this.impulseLevel = 0;
-    // 停档制动：高速模式下把速度在极短时间内刹到 0
+    // 停档制动：高速模式下按固定时长（太空 4s / 地面 10s）平滑刹到 0
     this.impulseBraking = false;
+    this.brakeTime = 4;
+    this.brakeSpeed0 = 0;
     // 脉冲引擎模式：high = 高速 6 档；normal = 低速 RCS 档位推进（↑/↓ 锁存档）
     this.impulseMode = 'normal';
     this.thrustInput = 0;       // 保留字段：历史 O/L 按住推力（现已由 rcsGear 接管）
@@ -81,6 +84,11 @@ export class PlanetFlight {
     // 圆轨道运动学保持（自动驾驶进入轨道后）
     this.orbitHold = null;
     this.restHeight = -collidersLocalAABB(config.ship.colliders).min[1]; // 中心到最低点（米）
+    // 船体代理采样点（局部坐标）+ 胶囊半径：用于按当前姿态算"朝地面"的真实伸出距离
+    this._colliderPts = (config.ship.colliders ?? []).flatMap((c) => {
+      const r = c.type === 'obb' ? 0 : (c.radius ?? 0);
+      return colliderSamplePoints(c).map((p) => ({ p, r }));
+    });
 
     // 多天体：所有星球同时存在，p 是"星系世界坐标"（地球中心 = 原点）
     this.bodies = Object.keys(PROFILES).map((key) => {
@@ -140,7 +148,20 @@ export class PlanetFlight {
     const ip = this.cfg.impulse ?? {};
     const L = ip.levels ?? 6;
     const f = this.impulseLevel < 0 ? -(ip.reverseFraction ?? 0.5) : this.impulseLevel / L;
-    return f * (ip.Vmax_mps ?? 6371e3);
+    // 卡门线以下：所有档位按同一比例降速（默认最高档降到 1/4）；
+    // 边界用 5% 高度带平滑过渡，避免贴线飞行时速度来回跳。
+    const near = this.nearestBody();
+    const karman = karmanAltitudeOf(near.body.profile);
+    let scale = 1;
+    if (karman > 0) {
+      const alt = near.dist - near.body.R;
+      const lo = karman * 0.95;
+      const hi = karman * 1.05;
+      const t = Math.min(1, Math.max(0, (alt - lo) / (hi - lo)));
+      const low = Math.max(0.01, Math.min(1, ip.karmanSpeedScale ?? 0.25));
+      scale = low + (1 - low) * t;
+    }
+    return f * (ip.Vmax_mps ?? 6371e3) * scale;
   }
 
   /** 初始姿态：船头沿东向水平，up=当地径向 */
@@ -306,12 +327,11 @@ export class PlanetFlight {
       this.mode = 'rcs';
       this.inKepler = false;
     } else if (this.impulseBraking) {
-      // 停档：以恒定强减速把相对参考系的速度刹到 0（同步时 = 保持目标速度）
-      const ip = this.cfg.impulse ?? {};
-      const dec = ip.brakeAccel_mps2 ?? 150e3;
+      // 停档：按“入档速度 / 目标时长”算恒定减速度，保证 4s（太空）/10s（地面）停稳
       const frame = this.syncFrameVel ?? ZERO3;
       const rel = sub(this.v, frame);
       const spd = mag(rel);
+      const dec = Math.max(1e-3, this.brakeSpeed0 / Math.max(0.1, this.brakeTime ?? 4));
       if (spd > dec * dt) {
         this.v = add(frame, scale(rel, (spd - dec * dt) / spd));
         this.thrustAccel = -dec;
@@ -528,12 +548,24 @@ export class PlanetFlight {
     }
   }
 
-  /** 停档：高速模式下把速度在很短时间内刹到 0（档位停在 0） */
+  /** 停档：高速模式下用固定时长把速度平滑刹到 0（太空 4s / 地面 10s） */
   stopImpulse() {
     this.impulseLevel = 0;
     this.impulseActive = false;
     this.autoVel = null;
     this.impulseBraking = this.impulseMode === 'high' && !this.warpActive && this.speed > 1;
+    if (this.impulseBraking) {
+      const ip = this.cfg.impulse ?? {};
+      const near = this.nearestBody();
+      const karman = karmanAltitudeOf(near.body.profile);
+      const alt = near.dist - near.body.R;
+      // 地面/卡门线以下用 10 秒，太空 4 秒
+      const onGround = this.groundContact || (karman > 0 && alt < karman);
+      this.brakeTime = Math.max(0.1,
+        onGround ? (ip.stopTimeGround_s ?? 10) : (ip.stopTimeSpace_s ?? 4));
+      const frame = this.syncFrameVel ?? ZERO3;
+      this.brakeSpeed0 = Math.max(1, mag(sub(this.v, frame)));
+    }
   }
 
   /** 脉冲引擎模式：'high'（高速 6 档）/ 'normal'（常规脉冲：O/L 全推力） */
@@ -548,6 +580,26 @@ export class PlanetFlight {
     if (!Array.isArray(colliders) || !colliders.length) return;
     this.cfg.ship.colliders = colliders;
     this.restHeight = -collidersLocalAABB(colliders).min[1];
+    this._colliderPts = colliders.flatMap((c) => {
+      const r = c.type === 'obb' ? 0 : (c.radius ?? 0);
+      return colliderSamplePoints(c).map((p) => ({ p, r }));
+    });
+  }
+
+  /**
+   * 当前姿态下，船体代理点沿 up 反方向相对中心的最大伸出距离（米）。
+   * 平飞时等于 restHeight；俯冲/上仰时按真实姿态算，
+   * 避免固定用机腹高度导致机头/翼尖先钻进地表（贴地蹭行）。
+   */
+  orientedRestHeight(upArr) {
+    const q = this.controller.quaternion;
+    let m = 0;
+    for (const it of this._colliderPts) {
+      _cp.copy(it.p).applyQuaternion(q);
+      const d = -(_cp.x * upArr[0] + _cp.y * upArr[1] + _cp.z * upArr[2]) + it.r;
+      if (d > m) m = d;
+    }
+    return m > 0 ? m : this.restHeight;
   }
 
   /** 进入圆轨道运动学保持 */
@@ -605,6 +657,7 @@ export class PlanetFlight {
       maxLevel: this.cfg.planetLod?.maxLevel ?? 13,
       threshold: this.cfg.planetLod?.threshold ?? 0.7,
       maxChunks: this.cfg.planetLod?.maxChunks ?? 700,
+      radius: this.nearestBody(camPos).body.R,
     });
     this.lodLevel = r.maxLevel;
     this.chunkCount = r.count;

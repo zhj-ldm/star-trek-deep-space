@@ -112,11 +112,13 @@ export const CONFIG = {
   impulse: {
     levels: 6,
     Vmax_mps: 400e3,            // 第 6 档 = 400 km/s，其余档位按比例递减
+    karmanSpeedScale: 0.25,     // 卡门线以下所有档位统一降到 1/4
     reverseFraction: 0.5,       // 倒档速度 = 第 6 档的一半（反方向）
     responseTime_s: 0.4,        // 沿船头速度建立时间常数
     maxAccel_mps2: 4e6,         // 推力加速度上限
     lateralTau_s: 0.35,         // 侧向惯性衰减时间常数（越快越"跟船头"）
-    brakeAccel_mps2: 150e3,     // 停档制动减速度（最高档约 2.7 s 平滑降速刹停）
+    stopTimeSpace_s: 4,         // 太空停档：从当前速度平滑刹停的总时长
+    stopTimeGround_s: 10,       // 地面/卡门线以下停档时长
     autoTau_s: 0.45,            // 自动驾驶速度跟踪时间常数
     autoMaxAccel_mps2: 6e6,     // 自动驾驶加速度上限
     // 常规脉冲（默认推进）：按住 O 正向全推力 / L 反向全推力，松手滑行（Orbiter 式微调）
@@ -328,14 +330,17 @@ export const CONFIG = {
   },
 
   planetLod: {
-    maxLevel: 13,
-    threshold: 0.7,     // 区块角尺寸阈值（越大区块越少）
-    maxChunks: 700,
+    // 光滑球面：几何只需解析球面曲率，level 8 网格弦高 < 0.1 m，再细无视觉收益
+    maxLevel: 8,
+    threshold: 0.85,    // 区块角尺寸阈值（越大区块越少）
+    // 配额必须盖住贴地峰值需求，否则截断 → 地平线空洞靠基础层补丁 → 闪烁
+    maxChunks: 1200,
     grid: 32,           // 每区块网格段数（32 → 33×33 顶点 + 裙边）
     workers: 4,
     chunkBudgetPerFrame: 48,
     // 新选中区块每帧最多显现多少个（分批上传 GPU，避免一帧里几百个区块同时上传造成卡顿）
-    chunkRevealPerFrame: 12,
+    // 需容纳一个父级区域的整组子块（最多 16 个），保证同帧原子交接
+    chunkRevealPerFrame: 24,
     cacheMax: 1800,
     staleKeep_ms: 1200,   // 被替换的区块保留时间（填补 LOD 缺口；太短会出现云层透出的空洞感）
     // 基础覆盖层：常驻的粗区块（内缩 baseDrop_m），保证任何 LOD 缺口都不会露出天空
@@ -356,7 +361,7 @@ export const CONFIG = {
     globalPath: 'app://bundle/assets/textures/earth_day_8k.jpg',
     diffusePath: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
     normalPath: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-    tilesPerFace: 2500,         // 每个立方体面平铺次数（面弧长约 10000 km → 每瓦片约 4 km）
+    tilesPerFace: 2048,         // 每个立方体面平铺次数；必须 2 的幂（区块局部 UV 无缝前提）
     globalUOffset: 0.1,         // 全球地图经度偏移：让着陆点（+X）落在陆地上而不是大洋
     normalScale: 0.8,
     detailContrast: 0.85,       // 细节亮度对宏观色的调制幅度

@@ -320,24 +320,36 @@ export class DockingSystem {
     if (!pose) return false;
 
     const p = new Vector3(...this.env.p);
-    const stagingDist = Math.max(500, (def?.length_m ?? 100) * 0.8, (t.def.length_m ?? 100) * 0.45 + 250);
+    const farDist = Math.max(500, (def?.length_m ?? 100) * 0.8, (t.def.length_m ?? 100) * 0.45 + 250);
+    const minDist = Math.max(60, (def?.length_m ?? 100) * 0.15);   // 最小走廊长度
     const toP = p.clone().sub(pose.portPos);
+    const dPort = toP.length();
+    const axial = toP.dot(pose.portDir);                            // >0 = 在接口外侧
+    const lateral = toP.clone().addScaledVector(pose.portDir, -axial).length();
     const movingTarget = Math.hypot(t.vel[0], t.vel[1], t.vel[2]) > 100;
-    const behind = toP.dot(pose.portDir) < stagingDist * 0.2;
+    // 只有"确实在接口平面内侧、而且离得还远"才需要绕到走廊上；
+    // 已经很近（用户常见情况）或本来就在外侧时直接进最终段，绝不先飞远再回来。
+    const behind = axial < 0;
+    const needStaging = behind && !movingTarget && dPort > Math.max(minDist * 3, 240);
+    let stagingDist = farDist;
     let detourSide = null;
-    // 移动目标不再绕侧向中转点（绕行会被目标甩开），直接追动态停靠点
-    if (behind && !movingTarget) {
-      const perp = toP.clone().addScaledVector(pose.portDir, -toP.dot(pose.portDir));
-      if (perp.lengthSq() < 1) perp.copy(pose.up);
-      detourSide = perp.normalize();
+    if (needStaging) {
+      // 中转半径不超过当前到接口的距离，保证路径始终向内（最短路径）
+      stagingDist = clamp(
+        Math.min(farDist, Math.max(minDist, Math.min(dPort * 0.9, lateral * 1.1 + minDist))),
+        minDist, farDist,
+      );
+      const perp = toP.clone().addScaledVector(pose.portDir, -axial);
+      detourSide = perp.lengthSq() > 1e-6 ? perp.normalize() : pose.up.clone();
     }
 
     this.mode = 'approach';
     this.docked = null;
     this.targetId = targetId;
     this.portIndex = idx;
-    // 航点不再存世界坐标：目标移动/公转时每帧根据当前对接口位姿重新计算
-    this.ap = { stagingDist, detourSide, leg: 0, t: 0, fast: movingTarget };
+    // 航点不再存世界坐标：目标移动/公转时每帧根据当前对接口位姿重新计算。
+    // v = 平滑后的接近速度（限制加/减速度，避免指令速度突变）。
+    this.ap = { stagingDist, detourSide, direct: !needStaging, leg: 0, t: 0, fast: movingTarget, v: 0 };
     this.env.autoVel = [0, 0, 0];
     this.env.setImpulse(false, 0);
     this.env.setImpulseMode('normal');
@@ -434,8 +446,7 @@ export class DockingSystem {
     const fwd = this.controller.forward;
     const turn = TURN_DEG_S * Math.PI / 180 * dt;
 
-    // 航点段：船头指向航点；最终段：船头固定朝对接姿态（不再追着“指向对接口”转，
-    // 否则越过接口附近时目标方向会瞬间翻转，飞船原地绕圈）。
+    // 航点段：船头指向航点；最终段：船头平滑过渡到对接姿态。
     // 关键：停靠点/中转点始终跟随目标的“当前”对接口位姿，而不是 start() 时的快照。
     // 否则目标在轨道上以数 km/s 移动时，飞船会飞向留在原地的旧航点，永远追不上。
     const staging = pose.portPos.clone().addScaledVector(pose.portDir, ap.stagingDist);
@@ -446,11 +457,11 @@ export class DockingSystem {
       if (side.lengthSq() < 1e-6) side.copy(pose.up);
       waypoints.push(pose.portPos.clone().addScaledVector(side.normalize(), ap.stagingDist));
     }
-    waypoints.push(staging);
+    if (!ap.direct) waypoints.push(staging);
     const wp = waypoints[ap.leg];
     let aim;
     let velDir;
-    let speed;
+    let speedTarget;
     const fast = !!ap.fast;
     if (wp) {
       const toWp = wp.clone().sub(p);
@@ -459,19 +470,31 @@ export class DockingSystem {
       velDir = aim;
       let g = clamp((fwd.dot(aim) - 0.1) / 0.5, 0, 1);
       if (fast) g = Math.max(0.35, g);   // 移动目标：边转身边快速接近，不能一直等机头对准
-      speed = clamp(dWp / (fast ? 1.2 : 4), 2, fast ? 3000 : 600) * g;
+      speedTarget = Math.min(fast ? 3000 : 600, Math.max(2, dWp * 0.5)) * g;
       if (dWp < (fast ? 80 : 45)) ap.leg++;
     } else {
       const toDock = pose.pos.clone().sub(p);
       const d = toDock.length();
-      aim = pose.forward.clone();
-      let g = clamp((fwd.dot(aim) - 0.15) / 0.6, 0, 1);
+      // 距离越近速度越低：v ≈ 剩余距离 × 0.5，远段限速巡航，全程无阶跃。
+      const cap = fast ? 1200 : (d > 250 ? 400 : 150);
+      let g = clamp((fwd.dot(pose.forward) - 0.15) / 0.6, 0, 1);
       if (fast) g = Math.max(0.35, g);
-      // 指数收敛：速度 ≈ 剩余距离 × 系数，越近越慢，避免贴到口上又弹开
-      speed = Math.min(fast ? 1200 : 150, d * (fast ? 1.5 : 0.9))
-        * (0.25 + 0.75 * g);
-      velDir = d > 1e-6 ? toDock.multiplyScalar(1 / d) : aim;
+      speedTarget = Math.min(cap, d * (fast ? 1.5 : 0.5)) * (0.25 + 0.75 * g);
+      // 姿态：远距离先朝飞行方向，接近接口时平滑过渡到停靠朝向
+      const travelDir = d > 1e-6 ? toDock.multiplyScalar(1 / d) : pose.forward.clone();
+      const blendDist = Math.max(120, (def?.length_m ?? 100) * 1.2);
+      const blend = clamp(1 - d / blendDist, 0, 1);
+      aim = travelDir.clone().multiplyScalar(1 - blend).addScaledVector(pose.forward, blend);
+      if (aim.lengthSq() < 1e-8) aim.copy(pose.forward);
+      else aim.normalize();
+      velDir = travelDir;
     }
+
+    // 速度指令平滑：限制加/减速度，避免自动对接时速度突变（仍足以跟踪减速曲线）
+    const dvMaxUp = (fast ? 300 : 100) * dt;
+    const dvMaxDown = (fast ? 600 : 200) * dt;
+    ap.v += clamp(speedTarget - ap.v, -dvMaxDown, dvMaxUp);
+    const speed = ap.v;
 
     // 全程按"目标上方"为基准对齐姿态（含滚转），平着飞进口，不在贴口瞬间掰正
     this.controller.aimAttitude(aim, pose.up, turn, pose.forward);

@@ -17,6 +17,8 @@ export const SHIP_SCHEMA_VERSION = 1;
 
 export const DEFAULT_AUDIO_URLS = {
   phaser: 'app://bundle/assets/audio/PhaserFire.mp3',
+  // 发射点模式（emitter）用的相位炮音效；相位阵列环仍用上面的 phaser
+  phaserEmitter: 'app://bundle/assets/audio/PhaserFireEmitter.mp3',
   torpedoLaunch: 'app://bundle/assets/audio/TorpedoLaunch.mp3',
   torpedoHit: 'app://bundle/assets/audio/TorpedoHit.mp3',
   pulse: 'app://bundle/assets/audio/PulseCannon.wav',
@@ -24,6 +26,7 @@ export const DEFAULT_AUDIO_URLS = {
 
 export const DEFAULT_AUDIO_VOLUMES = {
   phaser: 0.4,
+  phaserEmitter: 0.4,
   torpedoLaunch: 2.4,
   torpedoHit: 0.5,
   pulse: 0.55,
@@ -164,8 +167,8 @@ export function normalizeShipDef(raw = {}) {
       // 相位炮每次脉冲命中的固定伤害（绝对值 HP，与最大血量无关）
       shieldDamage: Math.max(0, num(phaser.shieldDamage, 25)),
       hullDamage: Math.max(0, num(phaser.hullDamage, 20)),
-      // 相位炮精度系数 k（米）：瞄准散布随距离线性增大，k 越大越准；默认 50000
-      accuracy_k_m: Math.max(100, num(phaser.accuracy_k_m, 50000)),
+      // 相位炮瞄准点最大转速（度/秒）：敌舰角速度超过它就会跟不上；默认 90
+      aimSlewDeg_s: Math.max(1, num(phaser.aimSlewDeg_s, 90)),
     },
     torpedo: {
       launchers: (Array.isArray(torpedo.launchers) ? torpedo.launchers : []).map((l) => ({

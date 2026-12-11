@@ -27,15 +27,15 @@ export function chunkCenterDir(faceIndex, level, ix, iy) {
   return faceDir(faceIndex, s, t);
 }
 
-/** 区块中心点（基准半径 R，米） */
-export function chunkOrigin(faceIndex, level, ix, iy) {
+/** 区块中心点（米）；radius 默认地球，非地球天体必须传自身半径 */
+export function chunkOrigin(faceIndex, level, ix, iy, radius = R_PLANET) {
   const d = chunkCenterDir(faceIndex, level, ix, iy);
-  return [d[0] * R_PLANET, d[1] * R_PLANET, d[2] * R_PLANET];
+  return [d[0] * radius, d[1] * radius, d[2] * radius];
 }
 
-/** 区块近似尺寸（米，沿球面，取立方体边长 R*2/2^level 的 1.35 倍近似） */
-export function chunkSize(level) {
-  return (2 * R_PLANET / 2 ** level) * 1.35;
+/** 区块近似尺寸（米）；radius 默认地球，非地球天体必须传自身半径 */
+export function chunkSize(level, radius = R_PLANET) {
+  return (2 * radius / 2 ** level) * 1.35;
 }
 
 export function chunkKey(faceIndex, level, ix, iy) {

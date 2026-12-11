@@ -139,7 +139,7 @@ export class ShipAudio {
   /** 按飞船配置预载武器音效；失败/为空时静默回退，但只提示一次 */
   async prepareCombat(def, resolveUrl) {
     if (!this.ctx) return;
-    const keys = ['phaser', 'torpedoLaunch', 'torpedoHit', 'pulse'];
+    const keys = ['phaser', 'phaserEmitter', 'torpedoLaunch', 'torpedoHit', 'pulse'];
     await Promise.all(keys.map(async (key) => {
       const url = resolveUrl(def, key, (msg) => this._warnOnce(key, msg));
       try {
@@ -158,9 +158,13 @@ export class ShipAudio {
     return this.combat.get('phaser')?.duration ?? 6;
   }
 
-  /** 开始相位炮音效（播放/停止方式，和光束严格同长） */
-  startPhaser() {
-    const buf = this.combat.get('phaser');
+  /**
+   * 开始相位炮音效（播放/停止方式，和光束严格同长）。
+   * variant：'ring' = 相位阵列环（默认），'emitter' = 发射点模式（专用音效）。
+   */
+  startPhaser(variant = 'ring') {
+    const key = variant === 'emitter' ? 'phaserEmitter' : 'phaser';
+    const buf = this.combat.get(key) ?? this.combat.get('phaser');
     if (!this.ctx || !buf) return this.phaserDuration();
     this.resume();
     this.stopPhaser();

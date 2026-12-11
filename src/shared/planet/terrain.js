@@ -9,9 +9,14 @@ const smoothstep = (a, b, x) => {
   return t * t * (3 - 2 * t);
 };
 
+// 光滑球面判定：所有振幅为 0 → 高度恒 0，省掉全部噪声采样（Worker 吞吐大幅提升）
+const isFlat = (t) => !(t.continentAmp ?? 1600) && !(t.mountainAmp ?? 7200)
+  && !(t.detailAmp ?? 90) && !(t.craterAmp ?? 0) && PAD.radius_m <= 0;
+
 /** 单位方向 (x,y,z) -> 高度（米）。振幅/种子/撞击坑都由 profile 决定。 */
 export function terrainHeight(x, y, z, prof = PROFILE, R = prof.radius_m ?? R_PLANET) {
   const t = prof.terrain ?? {};
+  if (isFlat(t)) return 0;
   const s = t.seed ?? 0;
   const ampC = t.continentAmp ?? 1600;
   const ampM = t.mountainAmp ?? 7200;
@@ -44,6 +49,7 @@ export function terrainHeight(x, y, z, prof = PROFILE, R = prof.radius_m ?? R_PL
 
 /** 解析法线：在球面切平面上做中心差分，返回单位外法向 */
 export function terrainNormal(x, y, z, eps = 1e-3, prof = PROFILE, R = prof.radius_m ?? R_PLANET) {
+  if (isFlat(prof.terrain ?? {})) return [x, y, z]; // 光滑球面：法线即径向
   // 选一个不与该点径向平行的辅助轴，构造切向基
   const ax = Math.abs(y) < 0.9 ? [0, 1, 0] : [1, 0, 0];
   let t1 = [

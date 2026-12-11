@@ -36,6 +36,9 @@ const MOVINGDOCKTEST = process.argv.includes('--movingdock-test');
 const WORLDSTEST = process.argv.includes('--worlds-test');
 const DOCKPORTTEST = process.argv.includes('--dockport-test');
 const DOCKSTERNTEST = process.argv.includes('--dockstern-test');
+const SHIPMANAGERTEST = process.argv.includes('--shipmanager-test');
+const JITTERTEST = process.argv.includes('--jitter-test');
+const PLANETFLICKERTEST = process.argv.includes('--planetflicker-test');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -345,7 +348,13 @@ ipcMain.handle('ships:list-classes', () => {
     const classes = scanClassIds().map((id) => {
       try {
         const raw = readClassRaw(id);
-        return { classId: id, name: raw.name ?? id, class: raw.class ?? '', model: raw.model ?? '' };
+        return {
+          classId: id,
+          name: raw.name ?? id,
+          class: raw.class ?? '',
+          model: raw.model ?? '',
+          kind: raw.kind === 'station' ? 'station' : 'ship',
+        };
       } catch { return null; }
     }).filter(Boolean);
     return { ok: true, classes };
@@ -1222,8 +1231,8 @@ async function runCombatTest(win, logs) {
       const dir = new V(s.pos[0] - p[0], s.pos[1] - p[1], s.pos[2] - p[2]).normalize();
       f.controller.setAttitude(dir, new V(...f.env.up), 0);
       f.combat.lock = s;
-      // 几何巡检固定为高精度，避免随机散布影响逐帧断言
-      f.combat.def.phaser.accuracy_k_m = 1e12;
+      // 几何巡检把瞄准转速拉到无穷大，避免光束转向滞后影响逐帧断言
+      f.combat.def.phaser.aimSlewDeg_s = 1e9;
       // 从斜上方看环面，便于看清两颗球沿环滑动
       f.rig.reset();
       f.rig.yaw = 0.55;
@@ -1849,21 +1858,28 @@ async function runInterceptTest(win) {
       && rcs.dvRight > 8 && rcs.lateralRetained < 6 && rcs.rcsZero;
     console.log('RCS_TEST ' + JSON.stringify({ ok: rcsOk, ...rcs }));
 
-    // 3c) Q 锁定标识开关：关掉后清空锁定/悬停，准星不显示；再按恢复
+    // 3c) 锁定动效：点击锁定→黄色四角框向内收缩约 1 秒→消失，船上不留标记
     const targeting = await js(`(() => {
       const c = window.__flight.combat;
-      const t = window.__flight.aiShips.find((s) => s.id === 'yamato');
-      c.lock = t;
-      c.hover = t;
-      const off = c.toggleTargeting();
-      const cleared = !c.lock && !c.hover;
-      c._updateReticle();
-      const retract = !document.getElementById('lock-reticle').classList.contains('show');
-      const on = c.toggleTargeting();
-      return { off: off === false, cleared, retract, on: on === true, enabled: c.targetingEnabled };
+      const t = window.__flight.aiShips.find((s) => s.group && c._projectScenePoint(s.group.position))
+        ?? window.__flight.aiShips[0];
+      c.lock = null;
+      c.lockAnim = null;
+      c.lockTarget(t);
+      c._updateLockReticle(0.05);
+      const el = document.getElementById('lock-reticle');
+      const shown = el.classList.contains('show');
+      const s0 = parseFloat((el.style.transform.match(/scale\\(([-0-9.]+)\\)/) || [])[1] || '0');
+      c._updateLockReticle(0.5);
+      const s1 = parseFloat((el.style.transform.match(/scale\\(([-0-9.]+)\\)/) || [])[1] || '0');
+      c._updateLockReticle(0.6);
+      const hidden = !el.classList.contains('show');
+      const out = { lock: c.lock === t, shown, shrink: s0 > 0 && s1 > 0 && s0 > s1, hidden, animDone: c.lockAnim === null };
+      c.clearLock();
+      return out;
     })()`);
-    const targetingOk = targeting.off && targeting.cleared && targeting.retract && targeting.on && targeting.enabled;
-    console.log('TARGETING_TEST ' + JSON.stringify({ ok: targetingOk, ...targeting }));
+    const targetingOk = targeting.lock && targeting.shown && targeting.shrink && targeting.hidden && targeting.animDone;
+    console.log('LOCKANIM_TEST ' + JSON.stringify({ ok: targetingOk, ...targeting }));
 
     // 4) 星图：对接子舰折叠在母站名下；点母站名字展开，点子舰名字选中，再点母站收起
     const map = await js(`(() => {
@@ -2695,19 +2711,72 @@ async function runNpcTest(win) {
       const e = f.aiShips.find((s) => s.def.role === 'enemy');
       const hp0 = { ...f.combat.playerHealth };
       let engaged = false, beamFrames = 0, minDist = 1e9;
+      let emitterDist = null, noseDist = null, emitterMatch = null;
+      let firstBeamAt = 0, toErrBefore = null, toErrAfterMove = null;
+      let emitterDistLate = null, moved = false, moveAt = 0;
       const t0 = performance.now();
       while (performance.now() - t0 < 6500) {
         await new Promise((r) => setTimeout(r, 100));
         const cur = f.aiShips.find((s) => s.def.role === 'enemy');
         if (cur?.engaged) engaged = true;
         const stt = f.npcCombat?.states?.get(cur);
-        if (stt?.beam?.active > 0) beamFrames++;
+        if (stt?.beam?.active > 0) {
+          beamFrames++;
+          if (!firstBeamAt) firstBeamAt = performance.now();
+          // 首次开火时核对发射点：应贴合 ship.json 标记点，而不是船头近似点
+          if (emitterDist === null && stt.beam.from && cur) {
+            const V = f.camera.position.constructor;
+            const gp = cur.group.position;
+            const emitters = (cur.def.phaser.emitters || []);
+            if (emitters.length) {
+              emitterDist = Math.min(...emitters.map((p) => {
+                const w = new V(p[0], p[1], p[2]).applyQuaternion(cur.quat).add(gp);
+                return w.distanceTo(stt.beam.from);
+              }));
+              const used = stt.lastPhaserLocal;
+              emitterMatch = Array.isArray(used) && emitters.some((p) =>
+                p.every((v, i) => Math.abs(v - used[i]) < 1e-6));
+            }
+            const nose = new V(0, 0, 1).applyQuaternion(cur.quat);
+            const np = gp.clone().addScaledVector(nose, (cur.def.length_m || 300) * 0.45);
+            noseDist = np.distanceTo(stt.beam.from);
+            toErrBefore = stt.beam.to.distanceTo(f.shipRoot.position);
+          }
+          // 光束持续中把玩家横向挪 300 m：光斑应跟着船走，而不是留在原地
+          if (!moved && performance.now() - firstBeamAt > 250) {
+            f.env.p[1] += 300;
+            f.controller.position.y += 300;
+            moved = true;
+            moveAt = performance.now();
+          }
+          if (moved && toErrAfterMove === null && performance.now() - moveAt > 220) {
+            toErrAfterMove = stt.beam.to.distanceTo(f.shipRoot.position);
+          }
+          // 敌舰此时也在移动：光束起点应仍贴在标记发射点上
+          if (emitterDistLate === null && firstBeamAt && performance.now() - firstBeamAt > 450 && cur) {
+            const V = f.camera.position.constructor;
+            const gp = cur.group.position;
+            const emitters = (cur.def.phaser.emitters || []);
+            if (emitters.length) {
+              emitterDistLate = Math.min(...emitters.map((p) => {
+                const w = new V(p[0], p[1], p[2]).applyQuaternion(cur.quat).add(gp);
+                return w.distanceTo(stt.beam.from);
+              }));
+            }
+          }
+        }
         if (cur) minDist = Math.min(minDist, Math.hypot(
           cur.pos[0] - f.env.p[0], cur.pos[1] - f.env.p[1], cur.pos[2] - f.env.p[2]));
       }
       return {
         engaged, beamFrames, minDist: +minDist.toFixed(0), hp0,
         hp1: { ...f.combat.playerHealth },
+        emitterDist: emitterDist === null ? null : +emitterDist.toFixed(3),
+        noseDist: noseDist === null ? null : +noseDist.toFixed(1),
+        emitterMatch,
+        emitterDistLate: emitterDistLate === null ? null : +emitterDistLate.toFixed(3),
+        toErrBefore: toErrBefore === null ? null : +toErrBefore.toFixed(3),
+        toErrAfterMove: toErrAfterMove === null ? null : +toErrAfterMove.toFixed(3),
       };
     })()`);
     const warp = await js(`(async () => {
@@ -2821,6 +2890,322 @@ async function runWorldsTest(win) {
   app.exit(0);
 }
 
+// 飞船管理巡检：开始界面打开管理面板，型号去重、每行有重编辑/删除，重编辑能打开编辑器
+async function runShipManagerTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(3500);
+    const opened = await js(`(() => {
+      document.getElementById('ss-ship-manager')?.click();
+      return !document.getElementById('ss-manager')?.classList.contains('hidden');
+    })()`);
+    await sleep(600);
+    const info = await js(`(async () => {
+      const cls = await window.shipAPI.listClasses();
+      const unique = new Set((cls.classes || []).filter((c) => c.model).map((c) => c.classId));
+      const rows = [...document.querySelectorAll('#ss-manager-list .ss-mgr-row')];
+      return {
+        open: !document.getElementById('ss-manager')?.classList.contains('hidden'),
+        rows: rows.length,
+        expected: unique.size,
+        labels: rows.map((r) => r.querySelector('.ss-mgr-main b')?.textContent ?? ''),
+        metas: rows.map((r) => r.querySelector('.ss-mgr-main span')?.textContent ?? ''),
+        hasEdit: rows.every((r) => !!r.querySelector('[data-act="edit"]')),
+        hasDelete: rows.every((r) => !!r.querySelector('[data-act="delete"]')),
+      };
+    })()`);
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/ship_manager.png'), img.toPNG());
+    } catch { /* ignore */ }
+    await js(`document.querySelector('#ss-manager-list .ss-mgr-row [data-act="edit"]')?.click()`);
+    await sleep(2500);
+    const editorWins = BrowserWindow.getAllWindows().filter((w) => w !== win && !w.isDestroyed());
+    const editorOpened = editorWins.length > 0;
+    for (const w of editorWins) w.close();
+    const ok = opened && info.open && info.rows === info.expected && info.rows > 0
+      && info.hasEdit && info.hasDelete && editorOpened;
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/ship_manager_test.json'),
+        JSON.stringify({ ok, opened, info, editorOpened }, null, 2));
+    } catch { /* ignore */ }
+    console.log('SHIPMANAGERTEST ' + JSON.stringify({ opened, ...info, editorOpened }));
+    console.log(ok ? 'SHIPMANAGERTEST_OK' : 'SHIPMANAGERTEST_FAIL');
+  } catch (e) {
+    console.error('SHIPMANAGERTEST_FAIL', e?.stack || e);
+  }
+  app.exit(0);
+}
+
+// 行星贴地巡检：把飞船压到地球表面（离地 ~25 m），镜头沿地表看地形，连续截帧查闪烁
+async function runPlanetFlickerTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  // PF_BODY=earth 可把钉船巡检切到地球（默认火星）；PF_DIR 指定落点方向（默认赤道 x+）
+  const BODY = process.env.PF_BODY || 'mars';
+  const DIR = (process.env.PF_DIR || '1,0,0').split(',').map(Number);
+  // 注意：0 是合法值（贴地落定），不能用 || 兜底
+  const ALT = process.env.PF_ALT !== undefined ? Number(process.env.PF_ALT) : 20;
+  try {
+    await sleep(3200);
+    const setup = await js(`(() => {
+      const f = window.__flight;
+      f.docking.setPlayerDocked(null);
+      const b = f.env.bodies.find((x) => x.key === '${BODY}');
+      const norm = (v) => { const l = Math.hypot(...v); return v.map((x) => x / l); };
+      const cross = (a, c) => [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]];
+      const dir = norm(${JSON.stringify(DIR)});
+      const surf = f.env.surfaceRadiusOf(b, dir);
+      const alt = f.env.restHeight + ${ALT};
+      const p = [b.center[0] + dir[0] * (surf + alt), b.center[1] + dir[1] * (surf + alt), b.center[2] + dir[2] * (surf + alt)];
+      f.env.p = p.slice();
+      f.env.v = [0, 0, 0];
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.env.setImpulse(false, 0);
+      f.env.setWarp(false);
+      const V = f.camera.position.constructor;
+      // 船头沿地表切线、机腹朝地（up=落点法线），镜头贴近地面看地形
+      let fwd = cross([0, 1, 0], dir);
+      if (Math.hypot(...fwd) < 1e-6) fwd = cross([1, 0, 0], dir);
+      fwd = norm(fwd);
+      f.controller.setAttitude(new V(...fwd), new V(...dir), 0);
+      f.controller.position.set(f.env.p[0], f.env.p[1], f.env.p[2]);
+      f.rig.distance = ${Number(process.env.PF_RIG) || 900};
+      // 每 30 ms 把船钉在离地指定高度：否则重力会让它沉进地面。
+      // 移动时绕"落点切向轴"旋转落点方向（Rodrigues），任意纬度都能贴地飞。
+      const axis = norm(cross(dir, fwd));
+      window.__pin = { b, theta: 0, alt: ${ALT}, speed: 0, center: b.center.slice(), R: b.R, dir, axis };
+      window.__pinTick = () => {
+        const q = window.__pin;
+        const th = q.theta, c = Math.cos(th), s = Math.sin(th);
+        const ax = cross(q.axis, q.dir);
+        const d = q.dir.map((v, i) => v * c + ax[i] * s);
+        const sr = f.env.surfaceRadiusOf(q.b, d);
+        const r = sr + f.env.restHeight + q.alt;
+        f.env.p = [q.center[0] + d[0] * r, q.center[1] + d[1] * r, q.center[2] + d[2] * r];
+        f.env.v = [0, 0, 0];
+        f.controller.position.set(f.env.p[0], f.env.p[1], f.env.p[2]);
+      };
+      window.__pinTimer = setInterval(window.__pinTick, 30);
+      window.__pinTick();
+      return {
+        body: b.key,
+        alt_m: +alt.toFixed(0),
+        p: f.env.p.map((v) => +v.toFixed(0)),
+        surfR: +surf.toFixed(0),
+      };
+    })()`);
+    console.log('PLANETFLICKER_SETUP ' + JSON.stringify(setup));
+    // 等区块流式稳定，再连续截帧观察贴图/LOD 是否闪烁
+    await sleep(5000);
+    fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+    for (let i = 0; i < 6; i++) {
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(
+        path.join(ROOT, `tests/output/planet_surface_static_${String(i).padStart(2, '0')}.png`),
+        img.toPNG(),
+      );
+      await sleep(300);
+    }
+    // 贴地缓慢前飞（60 m/s），检查运动时的贴图闪烁
+    await js(`(() => { window.__pin.speed = 60; const f = window.__flight; const tick = () => {
+      window.__pin.theta += (window.__pin.speed * 0.03) / window.__pin.R;
+    }; window.__pinMoveTimer = setInterval(tick, 30); })()`);
+    for (let i = 0; i < 8; i++) {
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(
+        path.join(ROOT, `tests/output/planet_surface_move_${String(i).padStart(2, '0')}.png`),
+        img.toPNG(),
+      );
+      await sleep(300);
+    }
+    await js(`(() => { clearInterval(window.__pinTimer); clearInterval(window.__pinMoveTimer); })()`);
+    const stats = await js(`(() => {
+      const f = window.__flight;
+      const ps = window.__planetSystems?.get('${BODY}');
+      const vis = ps ? [...ps.cache.values()].filter((m) => m.visible).length : null;
+      return {
+        alt_m: +f.env.altitude.toFixed(0),
+        visibleChunks: vis,
+        cache: ps?.cache?.size ?? null,
+        base: ps?.baseKeys?.size ?? null,
+        baseVisible: ps ? [...ps.baseKeys].filter((k) => ps.cache.get(k)?.visible).length : null,
+        selected: ps?.selection?.size ?? null,
+        level: ps?.maxLevel ?? null,
+      };
+    })()`);
+    console.log('PLANETFLICKER ' + JSON.stringify({ setup, stats }));
+    console.log('PLANETFLICKER_DONE');
+  } catch (e) {
+    console.error('PLANETFLICKER_FAIL', e?.stack || e);
+  }
+  app.exit(0);
+}
+
+// 抖动巡检：主权级在地球低空（能看到地球）持续滚转/俯仰，采样帧时间与姿态步进
+async function runJitterTest(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  try {
+    await sleep(3000);
+    const setup = await js(`(() => {
+      const f = window.__flight;
+      const b = f.env.bodies.find((x) => x.key === 'earth');
+      const R = b.R + 8000;
+      f.docking.setPlayerDocked(null);
+      f.env.p = [b.center[0] + R, b.center[1], b.center[2]];
+      f.env.v = [0, 0, 0];
+      f.env.autoVel = null;
+      f.env.orbitHold = null;
+      f.env.setImpulse(false, 0);
+      f.env.setWarp(false);
+      const V = f.camera.position.constructor;
+      f.controller.setAttitude(new V(0, 0, 1), new V(1, 0, 0), 0);
+      f.controller.position.set(f.env.p[0], f.env.p[1], f.env.p[2]);
+      f.rig.distance = 900;
+      const q0 = f.controller.quaternion;
+      return {
+        ship: f.playerDef.id,
+        className: f.playerDef.classId,
+        alt_m: 8000,
+        mode: f.docking.mode,
+        docked: !!f.docking.docked,
+        cameraMode: f.getCameraMode(),
+        bodyCenter: b.center.slice(0, 3),
+        bodyR: b.R,
+        p0: f.env.p.slice(0, 3).map((v) => +v.toFixed(0)),
+        q0: [+q0.x.toFixed(4), +q0.y.toFixed(4), +q0.z.toFixed(4), +q0.w.toFixed(4)],
+        alt0: +(Math.hypot(
+          f.env.p[0] - b.center[0], f.env.p[1] - b.center[1], f.env.p[2] - b.center[2],
+        ) - b.R).toFixed(0),
+      };
+    })()`);
+    await sleep(800);
+    const afterSetup = await js(`(() => {
+      const f = window.__flight;
+      const b = f.env.bodies.find((x) => x.key === 'earth');
+      const q = f.controller.quaternion;
+      return {
+        alt_m: +(Math.hypot(
+          f.env.p[0] - b.center[0], f.env.p[1] - b.center[1], f.env.p[2] - b.center[2],
+        ) - b.R).toFixed(0),
+        mode: f.docking.mode,
+        docked: !!f.docking.docked,
+        q: [+q.x.toFixed(4), +q.y.toFixed(4), +q.z.toFixed(4), +q.w.toFixed(4)],
+      };
+    })()`);
+    console.log('JITTER_SETUP ' + JSON.stringify({ setup, afterSetup }));
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(path.join(ROOT, 'tests/output/jitter_sovereign_ground.png'), img.toPNG());
+    } catch { /* ignore */ }
+
+    const out = await js(`(async () => {
+      const f = window.__flight;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const qAng = (a, b) => 2 * Math.acos(Math.min(1, Math.abs(
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])));
+      const run = (ms) => new Promise((resolve) => {
+        const times = [], rot = [], pos = [];
+        let prevQ = null, prevP = null;
+        const t0 = performance.now();
+        const tick = (now) => {
+          const q = f.controller.quaternion;
+          const p = f.shipRoot.position;
+          const qa = [q.x, q.y, q.z, q.w];
+          const pa = [p.x, p.y, p.z];
+          if (prevQ) {
+            times.push(now - t0);
+            rot.push(qAng(prevQ, qa));
+            pos.push(Math.hypot(pa[0] - prevP[0], pa[1] - prevP[1], pa[2] - prevP[2]));
+          }
+          prevQ = qa;
+          prevP = pa;
+          if (now - t0 < ms) requestAnimationFrame(tick);
+          else resolve({ times, rot, pos });
+        };
+        requestAnimationFrame(tick);
+      });
+      const mean = (a) => a.reduce((s, v) => s + v, 0) / Math.max(1, a.length);
+      const pct = (a, p) => {
+        const s = [...a].sort((x, y) => x - y);
+        return s[Math.min(s.length - 1, Math.floor(s.length * p))] ?? 0;
+      };
+      const summarize = (raw, label, expectMove) => {
+        const dt = raw.times.slice(1).map((t, i) => t - raw.times[i]);
+        const rot = raw.rot;
+        const pos = raw.pos;
+        const zeroRot = rot.filter((v) => v < 1e-5).length;
+        return {
+          label,
+          frames: raw.times.length,
+          fps: +(1000 / mean(dt)).toFixed(1),
+          avgMs: +mean(dt).toFixed(2),
+          medianMs: +pct(dt, 0.5).toFixed(2),
+          p95Ms: +pct(dt, 0.95).toFixed(2),
+          maxMs: +Math.max(...dt).toFixed(2),
+          over20: dt.filter((v) => v > 20).length,
+          over33: dt.filter((v) => v > 33.4).length,
+          rotMeanDeg: +(mean(rot) * 180 / Math.PI).toFixed(3),
+          rotMaxDeg: +(Math.max(...rot) * 180 / Math.PI).toFixed(3),
+          zeroRotFrames: expectMove ? zeroRot : null,
+          zeroRotRatio: expectMove ? +(zeroRot / Math.max(1, rot.length)).toFixed(3) : null,
+          posMax_m: +Math.max(...pos).toFixed(3),
+          rotSample: rot.slice(0, 3).map((v) => (Number.isFinite(v) ? +v.toFixed(5) : String(v))),
+          posSample: pos.slice(0, 3).map((v) => (Number.isFinite(v) ? +v.toFixed(3) : String(v))),
+          rotEvery: rot.filter((_, i) => i % 50 === 0).map((v) => +v.toFixed(5)),
+        };
+      };
+
+      // 1) 静止基线
+      f.keys.rollLeft = false;
+      f.keys.pitchDown = false;
+      f.keys.yawLeft = false;
+      const idle = summarize(await run(2500), 'idle', false);
+
+      // 2) 持续操控：滚转 + 俯仰（窗口失焦会清空按键，定时重新按住以模拟持续操作）
+      const holdKeys = () => { f.keys.rollLeft = true; f.keys.pitchDown = true; };
+      holdKeys();
+      const hold = setInterval(holdKeys, 100);
+      const input = summarize(await run(8000), 'input', true);
+      clearInterval(hold);
+      f.keys.rollLeft = false;
+      f.keys.pitchDown = false;
+
+      const planets = {};
+      for (const [k, p] of window.__planetSystems ?? []) {
+        if (k !== 'earth') continue;
+        planets[k] = {
+          selMax: +p.perfSelMax.toFixed(1),
+          drainMax: +p.perfDrainMax.toFixed(1),
+          chunks: p.cache?.size ?? 0,
+        };
+      }
+      return {
+        idle, input, planets,
+        cameraMode: f.getCameraMode(),
+        keys: { ...f.keys },
+        rates: { ...f.controller.rates },
+        envTime: +f.env.time.toFixed(2),
+        altAfter: +f.env.altitude.toFixed(0),
+        groundContact: !!f.env.groundContact,
+        perfLog: window.__perf.log(),
+      };
+    })()`);
+    console.log('JITTERTEST ' + JSON.stringify({ setup, ...out }));
+    try {
+      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
+      fs.writeFileSync(path.join(ROOT, 'tests/output/jitter_test.json'), JSON.stringify({ setup, ...out }, null, 2));
+    } catch { /* ignore */ }
+    console.log('JITTERTEST_DONE');
+  } catch (e) {
+    console.error('JITTERTEST_FAIL', e?.stack || e);
+  }
+  app.exit(0);
+}
+
 async function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
@@ -2866,6 +3251,8 @@ async function createWindow() {
       else if (MOVINGDOCKTEST) runMovingDockTest(win);
       else if (DOCKPORTTEST) runDockPortTest(win);
       else if (DOCKSTERNTEST) runDockSternTest(win);
+      else if (JITTERTEST) runJitterTest(win);
+      else if (PLANETFLICKERTEST) runPlanetFlickerTest(win);
       else if (NPCTEST) runNpcTest(win);
       else if (SMOKE) captureAndExit(win, logs, message.slice('SHIP_READY '.length));
     }
@@ -2880,11 +3267,14 @@ async function createWindow() {
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
   const shipArg = (process.argv.find((a) => a.startsWith('--ship=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST || JITTERTEST || PLANETFLICKERTEST) q.push('noinput=1');
   if (COMBATTEST) q.push('combattest=1');
   if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('ship=enterprise-d');
   if (DOCKPORTTEST) q.push('ship=akira');
   if (DOCKSTERNTEST) q.push('ship=excelsior-orbit');
+  if (JITTERTEST) q.push('ship=ncc-1701e');
+  if (JITTERTEST) q.push('perf=1');
+  if (PLANETFLICKERTEST) q.push('ship=ncc-1701e');
   if (CAMTEST) q.push('ship=enterprise-d');   // 跳过开始界面，但保留真实鼠标输入
   if (process.argv.includes('--nocloud')) q.push('nocloud=1');
   if (process.argv.includes('--starmap') || SMAPSHOT || INTERCEPTTEST) q.push('starmap=1');
@@ -3224,6 +3614,7 @@ app.whenReady().then(async () => {
   }
   await createWindow();
   if (WORLDSTEST) { await runWorldsTest(BrowserWindow.getAllWindows()[0]); return; }
+  if (SHIPMANAGERTEST) { await runShipManagerTest(BrowserWindow.getAllWindows()[0]); return; }
   if (STARTCLICK) runStartClick(BrowserWindow.getAllWindows()[0]);
   if (START_SHOT) {
     await sleep(5000);

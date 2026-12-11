@@ -266,7 +266,7 @@
   <!-- 鱼雷点 -->
   <section class="page" data-page="torpedo">
     <div class="section">
-      <div class="hint tight">点击舰体表面放置鱼雷发射点，方向沿该处表面法线。</div>
+      <div class="hint tight">点击舰体表面放置鱼雷发射点。发射时只从船头或船尾正中心射出：点在前半段 → 船头，点在后半段 → 船尾。</div>
     </div>
     <div class="section">
       <div class="sec-title">已放置 <span id="torp-count">0</span></div>
@@ -300,9 +300,9 @@
       <div class="prop-row"><label>装填（秒）</label><input id="phaser-reload" type="number" step="0.1" min="0.1" /></div>
       <div class="prop-row"><label>脉冲护盾伤害</label><input id="phaser-shield-dmg" type="number" step="1" min="0" /></div>
       <div class="prop-row"><label>脉冲舰体伤害</label><input id="phaser-hull-dmg" type="number" step="1" min="0" /></div>
-      <div class="prop-row"><label>精度系数 k（米）</label><input id="phaser-accuracy" type="number" step="500" min="100" /></div>
+      <div class="prop-row"><label>瞄准转速（度/秒）</label><input id="phaser-aim-slew" type="number" step="10" min="1" /></div>
       <div class="prop-row"><label>相位炮颜色</label><input id="phaser-color2" type="color" /></div>
-      <div class="hint">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。命中距离内必中；瞄准散布随距离线性增大，默认 k=50000 约 50 km 开始明显偏离。光束时长固定 3 秒。发射阵列在“相位发射（环/点）”页里编辑。</div>
+      <div class="hint">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。开火瞬间对准目标，之后瞄准点按“瞄准转速”追目标（默认 90 度/秒）；敌舰角速度超过该值就会跟不上、打偏。光束时长固定 3 秒。发射阵列在“相位发射（环/点）”页里编辑。</div>
     </div>
   </section>
 

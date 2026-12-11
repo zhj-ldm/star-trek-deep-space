@@ -127,6 +127,14 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const worldCancelBtn = document.getElementById('ss-world-cancel');
     const worldApi = !!(window.shipAPI?.worldsList && window.shipAPI?.worldsCreate
       && window.shipAPI?.worldsActivate && window.shipAPI?.worldsRename);
+    // 飞船管理（管理可被场景引用的飞船型号，同级舰只显示一艘）
+    const managerBtn = document.getElementById('ss-ship-manager');
+    const manager = document.getElementById('ss-manager');
+    const managerList = document.getElementById('ss-manager-list');
+    const managerCloseBtn = document.getElementById('ss-manager-close');
+    const managerNewBtn = document.getElementById('ss-manager-new');
+    const managerHint = document.getElementById('ss-manager-hint');
+    let managerRows = [];
     let worlds = [];
     let activeWorldId = '';
     let shipsDir = '';
@@ -211,7 +219,12 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       window.shipAPI?.focusWindow?.();
       resolve(selected);
     };
-    const onFocus = () => { /* 编辑器保存后返回：刷新列表与各世界单位数 */ refresh(); refreshWorlds(); };
+    const onFocus = () => {
+      /* 编辑器保存后返回：刷新列表、各世界单位数与飞船管理 */
+      refresh();
+      refreshWorlds();
+      refreshManager();
+    };
 
     async function refresh() {
       if (!root || root.style.display === 'none') return;
@@ -248,6 +261,105 @@ export function presentStartScreen(defs, { auto = null } = {}) {
         syncButtons();
       }
     };
+
+    // ---------------- 飞船管理（按型号管理“可在场景里引用”的飞船）
+    async function refreshManager() {
+      if (!manager || manager.classList.contains('hidden')) return;
+      if (!window.shipAPI?.listClasses) {
+        managerHint.textContent = '只能在 Electron 桌面版管理飞船';
+        return;
+      }
+      const [clsRes, shipsRes] = await Promise.all([
+        window.shipAPI.listClasses(),
+        window.shipAPI.listShips ? window.shipAPI.listShips() : Promise.resolve(null),
+      ]);
+      const seen = new Set();
+      managerRows = [];
+      for (const c of (clsRes?.ok ? clsRes.classes : [])) {
+        if (!c.model) continue;              // 只有制作完成（含模型）的型号才能被场景引用
+        if (seen.has(c.classId)) continue;   // 同型号只显示一艘
+        seen.add(c.classId);
+        managerRows.push(c);
+      }
+      const counts = new Map();
+      for (const s of (shipsRes?.ok ? shipsRes.ships : [])) {
+        // sceneDefault === false 是“未部署型号”的占位条目，不算实际部署数
+        if (s.sceneDefault === false) continue;
+        counts.set(s.classId, (counts.get(s.classId) ?? 0) + 1);
+      }
+      renderManager(counts);
+    }
+
+    function renderManager(counts) {
+      if (!managerList) return;
+      managerList.innerHTML = '';
+      if (!managerRows.length) {
+        managerList.innerHTML = '<div class="ss-mgr-empty">还没有制作完成的飞船。<br/>点右上角「＋ 制作新飞船」开始。</div>';
+        return;
+      }
+      for (const c of managerRows) {
+        const row = document.createElement('div');
+        row.className = 'ss-mgr-row';
+        const main = document.createElement('div');
+        main.className = 'ss-mgr-main';
+        const name = document.createElement('b');
+        name.textContent = c.name ?? c.classId;
+        const meta = document.createElement('span');
+        const count = counts.get(c.classId) ?? 0;
+        meta.textContent = `${c.classId} · ${c.kind === 'station' ? '空间站' : '飞船'}`
+          + (c.class ? ` · ${c.class}` : '')
+          + (count ? ` · 当前世界部署 ${count} 艘` : '');
+        main.append(name, meta);
+
+        const btns = document.createElement('div');
+        btns.className = 'ss-mgr-btns';
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.dataset.act = 'edit';
+        edit.textContent = '重编辑';
+        edit.addEventListener('click', () => { openEditor(c.classId); });
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'danger';
+        del.dataset.act = 'delete';
+        del.textContent = '删除';
+        del.addEventListener('click', () => removeClass(c));
+        btns.append(edit, del);
+        row.append(main, btns);
+        managerList.appendChild(row);
+      }
+    }
+
+    async function removeClass(c) {
+      if (!window.shipAPI?.deleteClass) return;
+      managerHint.textContent = `正在删除「${c.name ?? c.classId}」…`;
+      const r = await window.shipAPI.deleteClass(c.classId);
+      if (r?.ok) {
+        managerHint.textContent = `已删除「${c.name ?? c.classId}」及其在所有世界中的部署`;
+        await refresh();
+        await refreshManager();
+      } else if (r?.canceled) {
+        managerHint.textContent = '已取消删除';
+      } else {
+        managerHint.textContent = '删除失败：' + (r?.error || '未知错误');
+      }
+    }
+
+    function openShipManager() {
+      if (!manager) return;
+      manager.classList.remove('hidden');
+      managerHint.textContent = '';
+      refreshManager();
+    }
+    function closeShipManager() {
+      manager?.classList.add('hidden');
+    }
+    managerBtn?.addEventListener('click', openShipManager);
+    managerCloseBtn?.addEventListener('click', closeShipManager);
+    managerNewBtn?.addEventListener('click', () => openEditor(null));
+    manager?.addEventListener('click', (e) => {
+      if (e.target === manager) closeShipManager();
+    });
 
     // ---------------- 世界（一个世界 = 一整套完整场景）
     async function refreshWorlds() {

@@ -25,6 +25,29 @@ self.onmessage = (e) => {
   const uvGs = new Float32Array(N * N * 2);
   const colors = new Float32Array(N * N * 3);
   const heights = new Float32Array(N * N);
+  // CDLOD 几何渐变：每个顶点带"父级插值位置"，远处渐变到父级表面，
+  // 消除不同 LOD 层级边界的高度台阶（近处低、远处高一截）与层级切换跳动。
+  const morphPos = new Float32Array(N * N * 3);
+  const morphRange = new Float32Array(N * N * 2);
+
+  // 本区块恰好落在一个父级区块cell内：父级 4 角高度只算一次，块内双线性插值
+  const ds = s1 - s0;
+  const pds = level > 0 ? ds * 2 : 2;
+  const ps0 = level > 0 ? -1 + (ix >> 1) * pds : -1;
+  const pt0 = level > 0 ? -1 + (iy >> 1) * pds : -1;
+  const cornerH = (cs, ct) => {
+    const cd2 = faceDir(face, cs, ct);
+    return terrainHeight(cd2[0], cd2[1], cd2[2], prof, R);
+  };
+  const h00 = cornerH(ps0, pt0);
+  const h10 = cornerH(ps0 + pds, pt0);
+  const h01 = cornerH(ps0, pt0 + pds);
+  const h11 = cornerH(ps0 + pds, pt0 + pds);
+  // 渐变区间（按顶点到相机距离，threshold=0.85）：本层级区块在 centerDist≈1.68S
+  // 起被选中、≈3.35S 时被父级替换；2.75S 前渐变到 1，保证父级接手时表面完全一致。
+  const S = ds * R * 1.35;
+  const mStart = level > 0 ? 1.9 * S : 1e12;
+  const mEnd = level > 0 ? 2.75 * S : 1e13;
 
   // 全球等距圆柱 UV 的 u 以区块中心为基准展开，避免块内跨越 ±180° 接缝时出现拉伸条纹
   const centerU = Math.atan2(cd[2], cd[0]) / (2 * Math.PI) + 0.5;
@@ -39,28 +62,43 @@ self.onmessage = (e) => {
       const t = t0 + (t1 - t0) * tv;
       const d = faceDir(face, s, t);
       let h = terrainHeight(d[0], d[1], d[2], prof, R);
+      // 父级插值高度：与相邻粗区块在同一边界上的采样完全一致 → 层级边界无台阶
+      const fu = Math.max(0, Math.min(1, (s - ps0) / pds));
+      const fv = Math.max(0, Math.min(1, (t - pt0) / pds));
+      let hp = (h00 * (1 - fu) + h10 * fu) * (1 - fv) + (h01 * (1 - fu) + h11 * fu) * fv;
       const border = i === 0 || i === N - 1 || j === 0 || j === N - 1;
       // 裙边固定深度（与区块尺寸无关）：大区块的裙边不能按比例放大
-      if (border) h -= Math.max(30, Math.min(sizeApprox * 0.02, 500));
-      // 基础覆盖层整体内缩，始终位于细节区块之下（只在缺口处露出来）
-      h -= baseDrop;
+      const drop = (border ? Math.max(30, Math.min(sizeApprox * 0.02, 500)) : 0) + baseDrop;
+      h -= drop;
+      hp -= drop;
       const r = R + h;
       const idx = (j * N + i) * 3;
       positions[idx] = d[0] * r - origin[0];
       positions[idx + 1] = d[1] * r - origin[1];
       positions[idx + 2] = d[2] * r - origin[2];
+      const rp = R + hp;
+      morphPos[idx] = d[0] * rp - origin[0];
+      morphPos[idx + 1] = d[1] * rp - origin[1];
+      morphPos[idx + 2] = d[2] * rp - origin[2];
+      morphRange[(j * N + i) * 2] = mStart;
+      morphRange[(j * N + i) * 2 + 1] = mEnd;
       heights[j * N + i] = h;
-      // UV：面内全局 s/t 连续（相邻区块/相邻 LOD 无缝），按 tilesPerFace 平铺
-      uvs[(j * N + i) * 2] = ((s + 1) * 0.5) * uvTiles;
-      uvs[(j * N + i) * 2 + 1] = ((t + 1) * 0.5) * uvTiles;
+      // UV：块内局部坐标（块角为 0）。tilesPerFace 取 2 的幂 → 块偏移恰为整数瓦片，
+      // RepeatWrapping 下与全局平铺完全等价（相邻区块/相邻 LOD 无缝）。
+      // 局部值小，float32 精度足够近距采样与切线帧导数；全局 UV 上千时 ulp 大于
+      // 像素足迹，导数被量化成随机跳变 → 法线贴图逐帧闪斑。
+      uvs[(j * N + i) * 2] = (s - s0) * 0.5 * uvTiles;
+      uvs[(j * N + i) * 2 + 1] = (t - t0) * 0.5 * uvTiles;
       // 全球贴图 UV（等距圆柱）：u 经度、v 纬度
       let gu = Math.atan2(d[2], d[0]) / (2 * Math.PI) + 0.5;
       if (gu - centerU > 0.5) gu -= 1;
       else if (centerU - gu > 0.5) gu += 1;
       uvGs[(j * N + i) * 2] = gu + uvOffsetU;
       uvGs[(j * N + i) * 2 + 1] = Math.asin(Math.max(-1, Math.min(1, d[1]))) / Math.PI + 0.5;
-      // 解析法线：与区块绕序无关，保证相邻区块光照一致
-      const nn = terrainNormal(d[0], d[1], d[2], Math.max(1e-6, (s1 - s0) / grid), prof);
+      // 解析法线：与区块绕序无关，保证相邻区块光照一致。
+      // 步长统一用"父级网格间距"：同一点在不同 LOD 层级算出的法线完全相同，
+      // 层级边界不会出现光照接缝（细节光照由法线贴图补足）。
+      const nn = terrainNormal(d[0], d[1], d[2], Math.max(1e-6, (2 * ds) / grid), prof);
       normals[idx] = nn[0]; normals[idx + 1] = nn[1]; normals[idx + 2] = nn[2];
       // 颜色：高度分带（来自 profile 的调色板），作为贴图的色调乘子（沿用旧观感）
       const slope = Math.min(1, sizeApprox / 12000);
@@ -86,7 +124,13 @@ self.onmessage = (e) => {
   let minH = Infinity, maxH = -Infinity;
   for (let i = 0; i < heights.length; i++) { minH = Math.min(minH, heights[i]); maxH = Math.max(maxH, heights[i]); }
 
-  self.postMessage({ id, key, positions, normals, uvs, uvGs, colors, indices, origin, minH, maxH }, [
+  // face/level/ix/iy 必须回传：主线程靠它们做"新块显现时隐藏被覆盖旧块"，
+  // 之前漏传导致该逻辑全是 undefined、永不生效 → 新旧块重叠 z-fighting 闪烁。
+  self.postMessage({
+    id, key, face, level, ix, iy,
+    positions, normals, uvs, uvGs, colors, indices, morphPos, morphRange, origin, minH, maxH,
+  }, [
     positions.buffer, normals.buffer, uvs.buffer, uvGs.buffer, colors.buffer, indices.buffer,
+    morphPos.buffer, morphRange.buffer,
   ]);
 };

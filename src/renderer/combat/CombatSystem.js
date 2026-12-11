@@ -1,5 +1,8 @@
 // 武器系统：锁定、相位环汇聚、相位光束、光子鱼雷弹夹、护盾反馈、HUD
-import { Vector3, Quaternion, Matrix4 } from 'three';
+import {
+  Vector3, Quaternion, Matrix4, Matrix3, Mesh, PlaneGeometry, MeshBasicMaterial,
+  CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
+} from 'three';
 import { PhaserBeam } from './phaserBeam.js';
 import { TorpedoPool } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
@@ -24,8 +27,100 @@ const _local = new Vector3();
 const _mat = new Matrix4();
 const _origin = new Vector3();
 const _aimDir = new Vector3();
-const _aimSide = new Vector3();
-const _aimUp = new Vector3();
+const _anchor = new Vector3();
+// 射线-护盾椭球检测用的临时量（避免每帧新建对象）
+const _sCenter = new Vector3();
+const _sInvQ = new Quaternion();
+const _sO = new Vector3();
+const _sD = new Vector3();
+
+// ---------------- 舰体烧焦痕（鱼雷破盾/命中舰体时贴到模型表面）
+let _scorchTex = null;
+let _scorchGeo = null;
+let _scorchMat = null;
+
+function scorchTexture() {
+  if (_scorchTex) return _scorchTex;
+  const S = 128;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = S;
+  const ctx = cv.getContext('2d');
+  // 外圈灰：大范围不规则灰斑
+  for (let i = 0; i < 26; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const d = Math.random() * 38;
+    const x = S / 2 + Math.cos(a) * d;
+    const y = S / 2 + Math.sin(a) * d;
+    const r = 18 + Math.random() * 24;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, 'rgba(98,92,86,0.30)');
+    g.addColorStop(0.6, 'rgba(74,68,62,0.16)');
+    g.addColorStop(1, 'rgba(60,55,50,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 内圈黑：多个随机椭圆叠加，避免标准的圆
+  for (let i = 0; i < 16; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const d = Math.random() * 24;
+    const x = S / 2 + Math.cos(a) * d;
+    const y = S / 2 + Math.sin(a) * d;
+    const rx = 12 + Math.random() * 22;
+    const ry = rx * (0.5 + Math.random() * 0.95);
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    g.addColorStop(0, 'rgba(6,5,4,0.92)');
+    g.addColorStop(0.55, 'rgba(14,11,9,0.68)');
+    g.addColorStop(1, 'rgba(32,26,22,0)');
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.random() * Math.PI);
+    ctx.scale(1, ry / rx);
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // 放射状拖痕：沿爆炸冲击方向甩出的焦痕
+  for (let i = 0; i < 10; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r0 = 8 + Math.random() * 16;
+    const r1 = r0 + 18 + Math.random() * 30;
+    const g = ctx.createLinearGradient(
+      S / 2 + Math.cos(a) * r0, S / 2 + Math.sin(a) * r0,
+      S / 2 + Math.cos(a) * r1, S / 2 + Math.sin(a) * r1,
+    );
+    g.addColorStop(0, 'rgba(18,14,12,0.55)');
+    g.addColorStop(1, 'rgba(60,55,50,0)');
+    ctx.strokeStyle = g;
+    ctx.lineWidth = 2 + Math.random() * 5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(S / 2 + Math.cos(a) * r0, S / 2 + Math.sin(a) * r0);
+    ctx.lineTo(S / 2 + Math.cos(a) * r1, S / 2 + Math.sin(a) * r1);
+    ctx.stroke();
+  }
+  _scorchTex = new CanvasTexture(cv);
+  _scorchTex.colorSpace = SRGBColorSpace;
+  return _scorchTex;
+}
+
+function scorchResources() {
+  if (!_scorchGeo) _scorchGeo = new PlaneGeometry(1, 1);
+  if (!_scorchMat) {
+    _scorchMat = new MeshBasicMaterial({
+      map: scorchTexture(),
+      transparent: true,
+      depthWrite: false,
+      side: DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+  }
+  return { geo: _scorchGeo, mat: _scorchMat };
+}
 
 export class CombatSystem {
   constructor(opts) {
@@ -49,12 +144,20 @@ export class CombatSystem {
     this.onBanner = opts.onBanner || (() => {});
     this.canFire = opts.canFire || (() => true);
     this.onTargetDestroyed = opts.onTargetDestroyed || (() => {});
+    this.onBeforeExplode = opts.onBeforeExplode || (() => {});
+    this.onPlayerDestroyed = opts.onPlayerDestroyed || (() => {});
+    this.playerDead = false;                       // 本舰已被摧毁
 
     this.lock = null;                              // 已锁定目标
-    this.hover = null;                             // 鼠标悬停目标
-    this.targetingEnabled = true;                  // N：悬停/锁定标识总开关
-    this.mouse = { x: -1e9, y: -1e9 };
+    this.lockAnim = null;                          // 锁定动效 { ship, t, dur }
     this.time = 0;
+    // 手动瞄准：不需要锁定，鼠标位置即武器指向
+    this.manualAim = false;
+    this.manualPoint = new Vector3(0, 0, -30000);
+    this._beamHitPoint = new Vector3();
+    this.mouse = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
+    this._manualRay = new Raycaster();
+    this._manualNdc = { x: 0, y: 0 };
 
     // 发射环：完整连续的环面网格，运行时隐藏，只提供设计位置（水平范围）
     // 真正开火用的上环 / 下环由舰体表面高度场自动投射得到
@@ -82,7 +185,7 @@ export class CombatSystem {
     this.chargeSide = 'upper';
     this.activeSide = 'upper';
     this.beamOrigin = new Vector3();
-    this.beamAimOffset = new Vector3();          // 本轮瞄准点相对目标中心的偏移（世界方向）
+    this.beamAimDir = new Vector3(0, 0, 1);      // 当前瞄准方向（转速受限，会落后于目标）
     this.beamHit = true;                         // 本轮实际光束是否扫到目标
     this.halfSpread = halfSpreadAngle(this.hullWidth_m, Math.max(...ring.radii));
 
@@ -123,6 +226,7 @@ export class CombatSystem {
     this.chargeStart = [0, 0];
     this.beamPulseT = 0;
     this._audioStopped = false;
+    this._beamHullScorch = false;   // 本轮光束是否已在裸舰体上留过焦痕
 
     // 脉冲炮：N 触发一轮点射；能量低于 10 不能起手，每发扣能量
     this.pulseState = 'idle';      // idle | burst | cooldown
@@ -186,6 +290,7 @@ export class CombatSystem {
       clearBtn: document.getElementById('wp-lock-clear'),
       lockRow: document.getElementById('wp-lock-row'),
       reticle: document.getElementById('lock-reticle'),
+      manualReticle: document.getElementById('manual-reticle'),
       targetPanel: document.getElementById('target-panel'),
       tpName: document.getElementById('tp-name'),
       tpDist: document.getElementById('tp-dist'),
@@ -207,6 +312,7 @@ export class CombatSystem {
     this.el.clearBtn?.addEventListener('click', () => this.clearLock(true));
     this.impacts = [];        // 命中反馈计时（用于战斗镜头）
     this.explosions = [];     // 被摧毁飞船的碎片爆炸
+    this._scorches = new Map();   // 每艘舰体上的烧焦痕（ship -> [{ mesh, t, size }]）
     this._hudT = 0;
     this._v = new Vector3();
     this._refreshHud();
@@ -220,6 +326,8 @@ export class CombatSystem {
   /** 切换玩家舰船：从场景/舰体上摘掉本系统添加的所有对象 */
   dispose() {
     this.clearLock();
+    this.manualAim = false;
+    this.el.manualReticle?.classList.remove('show');
     this.shipRoot.remove(this.ring);
     this.shipRoot.remove(this.playerShield);
     this.fx.scene.remove(this.beam);
@@ -234,7 +342,7 @@ export class CombatSystem {
     this.aiMaxHealth.clear();
     for (const e of this.explosions) e.dispose();
     this.explosions.length = 0;
-    this.hover = null;
+    this._scorches.clear();
   }
 
   /** 曲速启动：两个引擎点快速亮起白色光球（持续到飞船飞走时淡出） */
@@ -255,12 +363,6 @@ export class CombatSystem {
   }
 
   // ---------------------------------------------------------------- 目标
-  onPointerMove(x, y) {
-    this.mouse.x = x;
-    this.mouse.y = y;
-    this._updateHover();
-  }
-
   _projectScenePoint(scenePos) {
     const v = this._v.copy(scenePos).project(this.camera);
     if (v.z < -1 || v.z > 1) return null;
@@ -278,8 +380,8 @@ export class CombatSystem {
     return Math.max(14, (R / Math.max(1, dist)) * (h * 0.5) * f);
   }
 
-  _updateHover() {
-    if (!this.targetingEnabled) { this.hover = null; return; }
+  /** 光标处的飞船（只用于点击命中，不做任何悬停反馈） */
+  _pickShipAt(x, y) {
     let best = null;
     let bestD = Infinity;
     for (const s of this.aiShips) {
@@ -287,20 +389,137 @@ export class CombatSystem {
       if (!p) continue;
       const dist = Math.hypot(s.group.position.x, s.group.position.y, s.group.position.z);
       const r = this._screenRadius(s, dist) + 10;
-      const d = Math.hypot(p.x - this.mouse.x, p.y - this.mouse.y);
+      const d = Math.hypot(p.x - x, p.y - y);
       if (d <= r && d < bestD) { best = s; bestD = d; }
     }
-    this.hover = best;
+    return best;
+  }
+
+  // ---------------------------------------------------------------- 手动瞄准
+  /** 鼠标位置：手动瞄准时圆环立刻跟到光标，方向下一帧按射线刷新 */
+  onPointerMove(x, y) {
+    this.mouse.x = x;
+    this.mouse.y = y;
+    if (this.manualAim) this._placeManualReticle();
+  }
+
+  /** 开关手动瞄准（N 键 / 武器菜单）：开启时解除锁定，武器直接朝光标方向射击 */
+  toggleManualAim(on = !this.manualAim) {
+    this.manualAim = !!on;
+    if (this.manualAim) {
+      this.clearLock();
+      this._updateManualAim();
+      this.el.manualReticle?.classList.add('show');
+    } else {
+      this.el.manualReticle?.classList.remove('show');
+    }
+    this._refreshHud();
+    return this.manualAim;
+  }
+
+  _placeManualReticle() {
+    const el = this.el.manualReticle;
+    if (!el) return;
+    el.style.left = `${this.mouse.x}px`;
+    el.style.top = `${this.mouse.y}px`;
+  }
+
+  /**
+   * 每帧：瞄点 = 光标射线的真实落点（打到护盾就落在护盾表面，否则 30 km 处）。
+   * 不吸附飞船：炮口方向永远就是光标方向。
+   */
+  _updateManualAim() {
+    if (!this.manualAim) return;
+    this._placeManualReticle();
+    this._manualNdc.x = (this.mouse.x / window.innerWidth) * 2 - 1;
+    this._manualNdc.y = -(this.mouse.y / window.innerHeight) * 2 + 1;
+    this._manualRay.setFromCamera(this._manualNdc, this.camera);
+    const o = this._manualRay.ray.origin;
+    const d = this._manualRay.ray.direction;
+    // 不限距离：远处的舰只要被光标射线扫到护盾，瞄点就落在它上面
+    const hit = this._firstShieldHit(o, d, Infinity, this.manualPoint);
+    if (!hit) this.manualPoint.copy(o).addScaledVector(d, 30000);
+  }
+
+  /**
+   * 射线 o + d·t（d 为单位向量）与某舰护盾椭球的首个交点参数。
+   * 编辑器标定的护盾椭球就是命中判定体，与护盾血量无关。
+   */
+  _shieldRayT(ship, o, d, maxT) {
+    if (!ship?.group) return -1;
+    const sh = ship.def?.shield ?? this.def.shield;
+    const r = sh.radius ?? [1, 1, 1];
+    const q = ship.group.quaternion;
+    _sCenter.set(...(sh.center ?? [0, 0, 0])).applyQuaternion(q).add(ship.group.position);
+    _sInvQ.copy(q).invert();
+    _sO.subVectors(o, _sCenter).applyQuaternion(_sInvQ);
+    _sD.copy(d).applyQuaternion(_sInvQ);
+    const ox = _sO.x / Math.max(1e-6, r[0]);
+    const oy = _sO.y / Math.max(1e-6, r[1]);
+    const oz = _sO.z / Math.max(1e-6, r[2]);
+    const dx = _sD.x / Math.max(1e-6, r[0]);
+    const dy = _sD.y / Math.max(1e-6, r[1]);
+    const dz = _sD.z / Math.max(1e-6, r[2]);
+    const a = dx * dx + dy * dy + dz * dz;
+    if (a < 1e-12) return -1;
+    const b = 2 * (ox * dx + oy * dy + oz * dz);
+    const c = ox * ox + oy * oy + oz * oz - 1;
+    const disc = b * b - 4 * a * c;
+    if (disc < 0) return -1;
+    const sq = Math.sqrt(disc);
+    let t = (-b - sq) / (2 * a);
+    if (t < 0) t = (-b + sq) / (2 * a);
+    // 容差：瞄点本身就在护盾表面时，浮点误差可能让 t 略大于线段长度
+    return t >= 0 && t <= maxT + 1e-3 ? t : -1;
+  }
+
+  /** 一条射线最先穿过的护盾所在舰（命中点写入 out），没打到返回 null */
+  _firstShieldHit(o, d, maxT, out) {
+    let best = null;
+    let bestT = maxT;
+    for (const s of this.aiShips) {
+      const t = this._shieldRayT(s, o, d, bestT);
+      if (t >= 0) { best = s; bestT = t; }
+    }
+    if (!best) return null;
+    if (out) out.copy(o).addScaledVector(d, bestT);
+    return best;
+  }
+
+  /** 手动瞄准的相位光束实际穿过哪艘舰的护盾；命中点写入 this._beamHitPoint */
+  _manualBeamHit() {
+    _aimDir.subVectors(this.fireTarget, this.beamOrigin);
+    const len = _aimDir.length();
+    if (len < 1e-6) return null;
+    _aimDir.multiplyScalar(1 / len);
+    return this._firstShieldHit(this.beamOrigin, _aimDir, len, this._beamHitPoint);
+  }
+
+  /** 当前武器瞄准的锚点（场景坐标）：手动模式优先光标，否则锁定目标 */
+  _aimAnchor(out) {
+    if (!this.manualAim && this.lock?.group) return out.copy(this.lock.group.position);
+    return out.copy(this.manualPoint);
+  }
+
+  /** 武器瞄点：手动瞄准 = 光标射线落点；锁定 = 目标护盾表面最近点 */
+  _aimPointFor(from) {
+    if (this.manualAim) return this.manualPoint.clone();
+    return this._weaponAimPoint(this.lock, from) ?? this.manualPoint.clone();
+  }
+
+  /** 锁定目标并播放一次四角框内缩动效（约 1 秒，播完不留标记） */
+  lockTarget(target) {
+    this.lock = target;
+    this.lockAnim = { ship: target, t: 0, dur: 1.0 };
+    this._refreshHud();
   }
 
   /** 鼠标点击：命中飞船则锁定，返回 true（不触发相机拖拽） */
   handleClick(x, y) {
-    this.mouse.x = x;
-    this.mouse.y = y;
-    this._updateHover();
-    if (this.targetingEnabled && this.hover) {
-      this.lock = this.hover;
-      this._refreshHud();
+    if (this.manualAim) return false;     // 手动瞄准不需要锁定
+    const target = this._pickShipAt(x, y);
+    if (target) {
+      this.lockTarget(target);
       return true;
     }
     return false;
@@ -308,23 +527,9 @@ export class CombatSystem {
 
   clearLock() {
     this.lock = null;
+    this.lockAnim = null;
+    this.el.reticle?.classList.remove('show');
     this._refreshHud();
-  }
-
-  /** N：开关悬停/锁定标识（关掉后不出准星、点击也不锁定） */
-  setTargeting(on) {
-    this.targetingEnabled = !!on;
-    if (!this.targetingEnabled) {
-      this.hover = null;
-      this.lock = null;
-    }
-    this._updateReticle();
-    this._refreshHud();
-    return this.targetingEnabled;
-  }
-
-  toggleTargeting() {
-    return this.setTargeting(!this.targetingEnabled);
   }
 
   // ---------------------------------------------------------------- 相位炮
@@ -332,7 +537,7 @@ export class CombatSystem {
   _targetAngle() {
     this.ring.getWorldQuaternion(_q);
     this.ring.getWorldPosition(_c);
-    return targetAngleOnRing(_q, _c, this.lock.group.position);
+    return targetAngleOnRing(_q, _c, this._aimAnchor(_anchor));
   }
 
   /** 目标在舰体上方就选上环，否则选下环（每轮射击开始时确定） */
@@ -348,46 +553,83 @@ export class CombatSystem {
     return out.applyMatrix4(this.shipRoot.matrixWorld);
   }
 
-  /**
-   * 相位炮精度：瞄准散布 σ = 目标最小半径 × 距离 × 0.6 / k，随距离线性增大（k 为精度系数，米）。
-   * 偏差围绕目标中心采样，偏一点仍可能扫到舰体其它部位；是否命中由光束与目标护盾椭球求交决定。
-   */
-  _prepareBeamAim() {
-    const target = this.lock.group.position;
-    const k = Math.max(100, this.def.phaser.accuracy_k_m ?? 50000);
-    const dist = this.beamOrigin.distanceTo(target);
-    const shield = this.lock?.def?.shield ?? this.def.shield;
-    const radii = shield.radius ?? [1, 1, 1];
-    // 2D 高斯散布：用最小半径归一化，默认 k=50000 时约 50 km 开始出现可见偏离
-    const sigma = 0.6 * Math.min(...radii) * dist / k;
-    const u = Math.max(1e-9, 1 - Math.random());
-    const mag = Math.min(3 * Math.max(...radii), sigma * Math.sqrt(-2 * Math.log(u)));
+  /** 护盾血量是否还在：只用于是否显示护盾闪光；命中判定始终用护盾椭球 */
+  _shieldAlive(ship) {
+    const h = this.aiHealth.get(ship);
+    return !!h && h.shield > 0;
+  }
 
-    this.beamAimOffset.set(0, 0, 0);
-    if (mag > 1e-4) {
-      _aimDir.subVectors(target, this.beamOrigin).normalize();
-      _aimSide.set(0, 1, 0).cross(_aimDir);
-      if (_aimSide.lengthSq() < 1e-5) _aimSide.set(1, 0, 0);
-      _aimSide.normalize();
-      _aimUp.crossVectors(_aimDir, _aimSide).normalize();
-      const a = Math.random() * Math.PI * 2;
-      this.beamAimOffset.copy(_aimSide).multiplyScalar(Math.cos(a))
-        .addScaledVector(_aimUp, Math.sin(a)).multiplyScalar(mag);
-    }
-    this.fireTarget.copy(target).add(this.beamAimOffset);
+  /** 编辑器标定的护盾椭球（场景坐标）：它既是视觉效果，也是命中判定体 */
+  _shieldEllipsoid(ship) {
+    const sh = ship.def?.shield ?? this.def.shield;
+    const center = new Vector3(...(sh.center ?? [0, 0, 0]))
+      .applyQuaternion(ship.group.quaternion)
+      .add(ship.group.position);
+    return { center, r: sh.radius ?? [1, 1, 1], q: ship.group.quaternion };
+  }
+
+  /** 从 from 方向看椭球的表面点（沿中心放射投影，即朝向射手一侧的最近面） */
+  _shieldSurfacePoint(ship, from) {
+    const e = this._shieldEllipsoid(ship);
+    const l = new Vector3().subVectors(from, e.center).applyQuaternion(e.q.clone().invert());
+    const nx = l.x / Math.max(1e-6, e.r[0]);
+    const ny = l.y / Math.max(1e-6, e.r[1]);
+    const nz = l.z / Math.max(1e-6, e.r[2]);
+    const len = Math.hypot(nx, ny, nz) || 1;
+    return new Vector3(nx / len * e.r[0], ny / len * e.r[1], nz / len * e.r[2])
+      .applyQuaternion(e.q).add(e.center);
+  }
+
+  /** 武器瞄点：护盾椭球表面最近点（护盾打掉后仍按该椭球判定命中） */
+  _weaponAimPoint(ship, from) {
+    if (!ship?.group) return null;
+    return this._shieldSurfacePoint(ship, from);
+  }
+
+  /** 开火瞬间对准护盾表面（破盾后为中心）；之后转向受最大角速度限制 */
+  _prepareBeamAim() {
+    const aim = this._aimPointFor(this.beamOrigin);
+    this.fireTarget.copy(aim);
+    _aimDir.subVectors(aim, this.beamOrigin).normalize();
+    this.beamAimDir.copy(_aimDir);
     this.beamHit = this._beamHitsTarget(this.fireTarget);
-    if (!this.beamHit) this.onBanner?.(`相位束偏离目标 · 偏移 ${Math.round(mag)} m`);
+  }
+
+  /** 瞄准方向按最大转速（默认 90°/s）追目标；目标角速度超过它就会落后、打偏 */
+  _slewBeamAim(dt) {
+    const aim = this._aimPointFor(this.beamOrigin);
+    _aimDir.subVectors(aim, this.beamOrigin);
+    const dist = _aimDir.length();
+    if (dist < 1e-6) return;
+    _aimDir.multiplyScalar(1 / dist);
+    // 手动瞄准直接跟随光标，没有炮塔转速滞后
+    if (this.manualAim) {
+      this.beamAimDir.copy(_aimDir);
+      this.fireTarget.copy(aim);
+      return;
+    }
+    const maxRad = Math.max(1, this.def.phaser.aimSlewDeg_s ?? 90) * Math.PI / 180 * dt;
+    const ang = Math.acos(clamp(this.beamAimDir.dot(_aimDir), -1, 1));
+    if (ang <= maxRad || ang < 1e-6) {
+      this.beamAimDir.copy(_aimDir);
+    } else {
+      this.beamAimDir.lerp(_aimDir, maxRad / ang).normalize();
+    }
+    // 落点保持在瞄点距离上，方向按受限后的瞄准方向
+    this.fireTarget.copy(this.beamOrigin).addScaledVector(this.beamAimDir, dist);
   }
 
   /** 光束（发射点 -> 瞄准点）是否与目标护盾椭球相交 */
-  _beamHitsTarget(aimPoint) {
-    const g = this.lock.group;
+  _beamHitsTarget(aimPoint, ship = this.lock) {
+    if (!ship?.group) return false;
+    const g = ship.group;
     g.updateWorldMatrix(true, false);
     const inv = _mat.copy(g.matrixWorld).invert();
     const o = _local.copy(this.beamOrigin).applyMatrix4(inv);
     const p = _c.copy(aimPoint).applyMatrix4(inv);
-    const sh = this.lock?.def?.shield ?? this.def.shield;
+    const sh = ship.def?.shield ?? this.def.shield;
     const c = sh.center ?? [0, 0, 0];
+    // 护盾椭球是固定的命中判定体，护盾打掉后不变
     const r = sh.radius ?? [1, 1, 1];
     const ox = (o.x - c[0]) / r[0];
     const oy = (o.y - c[1]) / r[1];
@@ -411,11 +653,14 @@ export class CombatSystem {
     if (!this.canFire()) return;
     if (this.phase !== 'idle') return;
     if (!this.hasPhaser) { this.onBanner?.('未安装相位炮'); return; }
-    if (!this.lock) { this.onBanner?.('未锁定目标 · 鼠标悬停飞船后点击锁定'); return; }
+    if (!this.lock && !this.manualAim) {
+      this.onBanner?.('未锁定目标 · 在视野中点击飞船即可锁定');
+      return;
+    }
     if (this.emitterMode) { this._fireEmitterPhaser(); return; }
 
     // 每轮射击按目标方位选一条环；两颗球在目标角两侧各偏移半个张角
-    this.chargeSide = this._pickSide(this.lock.group.position);
+    this.chargeSide = this._pickSide(this._aimAnchor(_anchor));
     this.activeSide = this.chargeSide;
     const theta = this._targetAngle();
     this.halfSpread = (this.hullWidth_m / 3) / ringRadiusAt(this.ringRadii, theta);
@@ -437,7 +682,7 @@ export class CombatSystem {
   }
 
   _pickEmitter() {
-    const t = this.lock.group.position;
+    const t = this._aimAnchor(_anchor);
     const fwd = _local.set(0, 0, 1).applyQuaternion(this.shipRoot.quaternion);
     let best = 0, bestDot = -Infinity;
     const p = new Vector3();
@@ -457,7 +702,7 @@ export class CombatSystem {
     this._prepareBeamAim();
     // 光束粗细只跟舰体尺寸有关，不随目标距离放大
     this.beam.width = Math.max(this.def.length_m * 0.014, 2.5);
-    this.audio?.startPhaser();
+    this.audio?.startPhaser('emitter');
     this.beam.fire(this.beamOrigin, this.fireTarget, BEAM_DURATION_S);
     this.beamDuration = BEAM_DURATION_S;
     this._audioStopped = false;
@@ -465,6 +710,7 @@ export class CombatSystem {
     this.phase = 'firing';
     this.phaseT = 0;
     this.beamPulseT = 0;
+    this._beamHullScorch = false;
     this._refreshHud();
   }
 
@@ -482,6 +728,7 @@ export class CombatSystem {
     this.phase = 'firing';
     this.phaseT = 0;
     this.beamPulseT = 0;
+    this._beamHullScorch = false;
     this._refreshHud();
   }
 
@@ -498,16 +745,38 @@ export class CombatSystem {
     this.balls.visible = true;
   }
 
-  _pulseShield(strength = 0.65) {
-    if (!this.beamHit) return;             // 本轮光束没有扫到目标，不结算伤害
-    const sh = this.lock ? this.aiShields.get(this.lock) : null;
+  _pulseShield() {
+    let ship;
+    let hitPoint;
+    if (this.manualAim) {
+      // 手动瞄准：只有光束真的穿过某艘舰的护盾椭球才算命中（护盾打掉也一样）
+      ship = this._manualBeamHit();
+      if (!ship) return;
+      hitPoint = this._beamHitPoint;
+      this.beamHit = true;
+    } else {
+      ship = this.lock;
+      if (!ship) return;
+      // 每次脉冲按当前光束落点重新判定：目标甩得比转速快时就会打空
+      hitPoint = this.fireTarget;
+      this.beamHit = this._beamHitsTarget(hitPoint, ship);
+      if (!this.beamHit) return;
+    }
+    const sh = this.aiShields.get(ship);
     if (!sh) return;
-    const point = this._surfaceHitPoint(this.lock.group.position, this.beam.from);
-    sh.impact(point, strength);
+    const hp = this.aiHealth.get(ship);
+    const shieldWasUp = !!hp && hp.shield > 0;
     this.impacts.push({ t: 0 });
     if (this.impacts.length > 8) this.impacts.shift();
+    // 护盾被这一轮光束打掉、或已经在打裸舰体：在舰体上留焦痕（每轮光束最多一枚）
+    const willBreak = shieldWasUp && hp.shield - this.def.phaser.shieldDamage <= 0;
+    if ((shieldWasUp && willBreak) || (!shieldWasUp && !this._beamHullScorch)) {
+      const dir = new Vector3().subVectors(this.fireTarget, this.beamOrigin).normalize();
+      this._addHullScorch(ship, hitPoint, dir);
+      if (!shieldWasUp) this._beamHullScorch = true;
+    }
     // 固定伤害：每次脉冲扣固定 HP，不随目标最大血量缩放
-    this._damage(this.lock, this.def.phaser.shieldDamage, this.def.phaser.hullDamage);
+    this._damage(ship, this.def.phaser.shieldDamage, this.def.phaser.hullDamage);
   }
 
   /** 供敌舰 AI 调用：对友舰/空间站结算伤害 */
@@ -521,10 +790,23 @@ export class CombatSystem {
   }
 
   /** 敌舰攻击玩家：先扣护盾再扣舰体，护盾破时播盾破音 */
-  damagePlayer(shieldDmg, hullDmg) {
+  damagePlayer(shieldDmg, hullDmg, fromScene = null) {
     const h = this.playerHealth;
     if (!h || h.hull <= 0) return;
-    this.playerShield.impact(this.playerShield.position, 1);
+    // 命中斑落在朝向来袭光束的一侧护盾表面（fromScene = 敌方发射点）
+    if (this.playerShield) {
+      this.shipRoot.updateWorldMatrix(true, false);
+      const center = this.shipRoot.localToWorld(this.playerShield.position.clone());
+      let p = center.clone();
+      if (fromScene) {
+        const dir = new Vector3().subVectors(fromScene, center);
+        const radii = this.def.shield.radius ?? [1, 1, 1];
+        if (dir.lengthSq() > 1e-6) {
+          p.addScaledVector(dir.normalize(), Math.min(...radii));
+        }
+      }
+      this.playerShield.impact(p, 1);
+    }
     this.impacts.push({ t: 0 });
     if (this.impacts.length > 8) this.impacts.shift();
     const beforeShield = h.shield;
@@ -537,10 +819,84 @@ export class CombatSystem {
       this.playerShield.shell.visible = false;
       this.onBanner?.('护盾已被击破 · 舰体直接受创');
     }
-    if (h.hull <= 0) {
-      this.onBanner?.('舰体严重受损 · 立即脱离战斗');
+    if (h.hull <= 0 && !this.playerDead) {
+      this.playerDead = true;
+      this.onBanner?.('本舰已被摧毁');
+      this.onPlayerDestroyed?.();
     }
     this._refreshHud();
+  }
+
+  /** 本舰被摧毁：收起玩家舰的武器/护盾表现（不清 AI 血量，世界状态保留） */
+  onPlayerDied() {
+    this.clearLock();
+    this.manualAim = false;
+    this.el.manualReticle?.classList.remove('show');
+    this.ring.visible = false;
+    this.playerShield.visible = false;
+    this.beam.stopNow();
+    this.balls.visible = false;
+    this.warpFlash.cancel();
+    this.phase = 'idle';
+    this.phaseT = 0;
+    this.pulseState = 'idle';
+    this.torp.held = false;
+    this.audio?.stopPhaser();
+    this._refreshHud();
+  }
+
+  /**
+   * 在舰体表面贴一枚烧焦痕：从命中点朝目标做一次射线检测，取最近舰体面；
+   * 贴片是舰体模型的子节点，会跟随飞船移动/旋转。每艘船最多保留 10 枚。
+   */
+  _addHullScorch(ship, hitPoint, dir) {
+    if (!ship?.group || !hitPoint) return;
+    const away = dir ? dir.clone().normalize()
+      : ship.group.position.clone().sub(this.shipRoot.position).normalize();
+    const sh = ship.def?.shield ?? {};
+    const maxR = Math.max(...(sh.radius ?? [100, 100, 100]));
+    const meshes = [];
+    ship.group.traverse((o) => {
+      if (!o.isMesh || !o.visible) return;
+      if (o.userData?.noFragment) return;                 // 跳过已贴的烧焦痕
+      if (!o.material || o.material.depthWrite === false) return;   // 跳过护盾/光效
+      meshes.push(o);
+    });
+    if (!meshes.length) return;
+
+    ship.group.updateWorldMatrix(true, true);
+    const ray = new Raycaster(
+      ship.group.position.clone().addScaledVector(away, -(maxR * 2 + 50)), away,
+    );
+    const hits = ray.intersectObjects(meshes, false);
+    if (!hits.length) return;
+    const hit = hits[0];
+    const nWorld = hit.face.normal.clone()
+      .applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize();
+    const localPos = ship.group.worldToLocal(hit.point.clone());
+    const localN = nWorld.applyQuaternion(ship.group.getWorldQuaternion(new Quaternion()).invert());
+    const size = clamp((ship.def?.length_m ?? 300) * 0.045, 15, 60);
+
+    const { geo, mat } = scorchResources();
+    const mesh = new Mesh(geo, mat);
+    mesh.position.copy(localPos).addScaledVector(localN, Math.max(0.5, size * 0.015));
+    mesh.quaternion.setFromUnitVectors(new Vector3(0, 0, 1), localN);
+    // 随机绕法线转一下，让每次焦痕形状朝向都不同
+    mesh.quaternion.multiply(new Quaternion().setFromAxisAngle(
+      new Vector3(0, 0, 1), Math.random() * Math.PI * 2,
+    ));
+    mesh.scale.setScalar(0.001);
+    mesh.renderOrder = 6;
+    mesh.userData.noFragment = true;
+    ship.group.add(mesh);
+
+    let list = this._scorches.get(ship);
+    if (!list) { list = []; this._scorches.set(ship, list); }
+    if (list.length >= 10) {
+      const old = list.shift();
+      old.mesh.parent?.remove(old.mesh);
+    }
+    list.push({ mesh, t: 0, size });
   }
 
   /** 先扣护盾，护盾破后扣舰体（绝对值 HP）；护盾归零播盾破音，舰体归零触发爆炸 */
@@ -581,6 +937,8 @@ export class CombatSystem {
     this.aiHealth.delete(target);
     this.aiMaxHealth.delete(target);
 
+    // 被摧毁的舰若是实例化渲染，先恢复它的原始网格，爆炸碎片才能拆模型
+    this.onBeforeExplode?.(target);
     this.explosions.push(new ShipExplosion({
       scene: this.scene,
       shipGroup: target.group,
@@ -593,15 +951,6 @@ export class CombatSystem {
     this.onTargetDestroyed?.(target);
     target.group.parent?.remove(target.group);
     this._refreshHud();
-  }
-
-  /** 命中点近似落在护盾椭球朝向射手的那一侧 */
-  _surfaceHitPoint(center, fromScene) {
-    const s = this.lock?.def?.shield ?? this.def.shield;
-    const maxR = Math.max(...(s.radius ?? [1, 1, 1]));
-    const dir = new Vector3().subVectors(fromScene, center);
-    if (dir.lengthSq() < 1e-6) dir.set(0, 0, 1);
-    return center.clone().addScaledVector(dir.normalize(), maxR * 0.85);
   }
 
   // ---------------------------------------------------------------- 鱼雷
@@ -620,29 +969,54 @@ export class CombatSystem {
     const cfg = this.def.torpedo;
     if (!this.hasTorpedo) { this.onBanner?.('未安装鱼雷发射器'); return; }
     if (t.reloading) return;
-    if (!this.lock) { this.onBanner?.('未锁定目标 · 无法发射鱼雷'); return; }
+    if (!this.lock && !this.manualAim) { this.onBanner?.('未锁定目标 · 无法发射鱼雷'); return; }
     if (t.loaded <= 0) { this._beginReload(); return; }
     if (this.time - t.lastFire < cfg.burstInterval_s) return;
 
     const launchers = cfg.launchers;
     const L = launchers[t.launcherIdx % launchers.length];
     t.launcherIdx += 1;
-    const from = new Vector3(...L.position).applyQuaternion(this.getShipQuat())
+    // 鱼雷只从船头/船尾正中心射出：按该发射点所在前后半段决定方向。
+    // 编辑器中标注的位置保留不动，只用来决定"前"还是"后"。
+    const halfLen = (this.def.length_m ?? 100) * 0.5;
+    const side = (L.position?.[2] ?? 0) >= 0 ? 1 : -1;
+    const muzzle = halfLen + Math.max(2, halfLen * 0.02);
+    const from = new Vector3(0, 0, side * muzzle).applyQuaternion(this.getShipQuat())
       .add(this.shipRoot.position);
-    const targetShip = this.lock;
-    const targetFn = () => (targetShip.group ? targetShip.group.position : null);
-    const to = targetShip.group.position.clone();
-    const onHit = () => {
+    // 锁定：飞向锁定舰的护盾表面；手动：沿光标方向直飞，
+    // 只按护盾椭球判定命中（护盾打掉后同样按它判定）
+    let targetShip = null;
+    let to;
+    if (this.manualAim) {
+      to = this.manualPoint.clone();
+      _aimDir.subVectors(to, from);
+      const len = _aimDir.length();
+      if (len > 1e-6) {
+        _aimDir.multiplyScalar(1 / len);
+        targetShip = this._firstShieldHit(from, _aimDir, len, to);
+      }
+    } else {
+      targetShip = this.lock;
+      to = this._weaponAimPoint(targetShip, from);
+    }
+    const onHit = (hitPoint, hitDir) => {
       this.audio?.playTorpedoHit();
+      if (!targetShip) return;           // 空射：没穿过任何护盾，不结算伤害
       const sh = this.aiShields.get(targetShip);
-      const hit = this._surfaceHitPoint(targetShip.group.position, this.shipRoot.position);
-      sh?.impact(hit, 1.0);
+      // 鱼雷命中：护盾还在时只在命中侧亮起大片光斑
+      if (this._shieldAlive(targetShip)) {
+        sh?.impact(hitPoint ?? targetShip.group.position, 2.6);
+      }
       this.impacts.push({ t: 0 });
       if (this.impacts.length > 8) this.impacts.shift();
+      // 护盾已破、或这一发把护盾打掉：在舰体表面留下烧焦痕
+      const hp = this.aiHealth.get(targetShip);
+      const exposed = !hp || hp.shield <= 0 || hp.shield - cfg.shieldDamage <= 0;
+      if (exposed) this._addHullScorch(targetShip, hitPoint, hitDir);
       // 固定伤害：每发鱼雷扣固定 HP，不随目标最大血量缩放
       this._damage(targetShip, cfg.shieldDamage, cfg.hullDamage);
     };
-    this.torpedoes.fire(from, to, cfg.speed_mps, targetFn, onHit);
+    this.torpedoes.fire(from, to, cfg.speed_mps, null, onHit);
     this.audio?.playTorpedoLaunch();
 
     t.loaded -= 1;
@@ -747,8 +1121,7 @@ export class CombatSystem {
 
     const cam = this.getCamWorld();
     this.pulseBolts.update(dt, cam);
-    // 脉冲炮命中判定：打到目标护盾椭球即算命中。
-    // 不论护盾当前是否显示、是否已被打破，只要弹体进入该椭球范围就结算伤害。
+    // 脉冲炮命中判定：编辑器标定的护盾椭球就是命中体（护盾打掉后不变）
     const shields = [];
     for (const s of this.aiShips) {
       if (!s?.group || !s.def?.shield) continue;
@@ -785,6 +1158,7 @@ export class CombatSystem {
   update(dt) {
     this.time += dt;
     this.shipRoot.updateMatrixWorld(true);
+    this._updateManualAim();
     this.beam.update(dt);
     this.torpedoes.update(dt, this.camera);
     this._updatePulse(dt);
@@ -800,6 +1174,15 @@ export class CombatSystem {
     for (let i = this.impacts.length - 1; i >= 0; i--) {
       this.impacts[i].t += dt;
       if (this.impacts[i].t > 0.7) this.impacts.splice(i, 1);
+    }
+    // 烧焦痕扩散：0.3 秒内从一点铺开到最终大小
+    for (const list of this._scorches.values()) {
+      for (const s of list) {
+        if (s.t >= 0.3) continue;
+        s.t += dt;
+        const k = Math.min(1, s.t / 0.3);
+        s.mesh.scale.setScalar(s.size * k * k * (3 - 2 * k));
+      }
     }
 
     // 按住 E 连发
@@ -817,18 +1200,30 @@ export class CombatSystem {
         this.audio?.stopPhaser();
       }
       if (this.beam.active > 0) {
-        // 发射点固定在舰体（或环上贴合表面），每帧只从该点重新指向目标
-        if (this.lock) {
-          this.fireTarget.copy(this.lock.group.position).add(this.beamAimOffset);
-        }
+        // 发射点固定在舰体（或环上贴合表面），瞄准方向按最大转速追目标
         if (this.emitterMode) this._emitterScenePoint(this.emitterPick, _origin);
         else this._ringPointOn(this.chargeSide, this.fireAngle, _origin);
+        this.beamOrigin.copy(_origin);
+        if (this.lock || this.manualAim) this._slewBeamAim(dt);
         this.beam.setEndpoints(_origin, this.fireTarget);
-        // 命中处持续触发护盾闪光
+        // 护盾受击光斑：只要有光束真实命中就每帧保持连续，不随伤害脉冲闪断
+        let hitShip;
+        let hitPoint = this.fireTarget;
+        if (this.manualAim) {
+          // 手动瞄准：光束实际穿过的护盾椭球才算命中
+          hitShip = this._manualBeamHit();
+          if (hitShip) hitPoint = this._beamHitPoint;
+        } else {
+          hitShip = this.lock;
+          if (hitShip && !this._beamHitsTarget(hitPoint, hitShip)) hitShip = null;
+        }
+        if (hitShip && this._shieldAlive(hitShip)) {
+          this.aiShields.get(hitShip)?.beamHit(hitPoint, 0.9);
+        }
         this.beamPulseT += dt;
         if (this.beamPulseT >= 0.22) {
           this.beamPulseT = 0;
-          this._pulseShield(0.5);
+          this._pulseShield();
         }
       } else {
         this.phase = 'cooldown';
@@ -843,27 +1238,38 @@ export class CombatSystem {
     }
 
     this._updateBalls();
-    this._updateHover();
-    this._updateReticle();
+    this._updateLockReticle(dt);
     this._hudT += dt;
     if (this._hudT > 0.08) { this._hudT = 0; this._refreshHud(); }
   }
 
-  _updateReticle() {
+  /** 锁定动效：黄色四角框从外向内收缩约 1 秒，播完不再留任何标记 */
+  _updateLockReticle(dt) {
     const el = this.el.reticle;
     if (!el) return;
-    // 只在"待锁定"（悬停）阶段显示；锁定后由右侧目标面板替代，不再有圆环
-    const target = this.targetingEnabled && !this.lock ? this.hover : null;
-    if (!target) { el.classList.remove('show'); return; }
-    const p = this._projectScenePoint(target.group.position);
+    const a = this.lockAnim;
+    if (!a || !a.ship?.group) {
+      this.lockAnim = null;
+      el.classList.remove('show');
+      return;
+    }
+    a.t += dt;
+    if (a.t >= a.dur) {
+      this.lockAnim = null;
+      el.classList.remove('show');
+      return;
+    }
+    const p = this._projectScenePoint(a.ship.group.position);
     if (!p) { el.classList.remove('show'); return; }
-    const dist = Math.hypot(target.group.position.x, target.group.position.y, target.group.position.z);
-    const r = this._screenRadius(target, dist);
-    // 准星圆半径 = 目标屏幕半径 + 8px 空隙（SVG 内环半径 62）
-    const scale = clamp((r + 8) / 62, 0.35, 3.0);
+    const dist = Math.hypot(a.ship.group.position.x, a.ship.group.position.y, a.ship.group.position.z);
+    const r = this._screenRadius(a.ship, dist);
+    const scale = clamp((r + 10) / 60, 0.35, 3.0);   // 框半宽 60（SVG 20→140）
+    const k = a.t / a.dur;
+    const shrink = 1.55 - 0.55 * k;                   // 从 1.55× 收缩到 1×
     el.style.left = `${p.x}px`;
     el.style.top = `${p.y}px`;
-    el.style.transform = `scale(${scale.toFixed(3)})`;
+    el.style.transform = `scale(${(scale * shrink).toFixed(3)})`;
+    el.style.opacity = k > 0.82 ? String(Math.max(0, (1 - k) / 0.18)) : '1';
     el.classList.add('show');
   }
 
@@ -871,6 +1277,8 @@ export class CombatSystem {
     const el = this.el;
     if (!el.state) return;
     let state = 'STANDBY';
+    if (this.playerDead) state = 'DESTROYED';
+    if (this.manualAim) state = 'MANUAL';
     if (this.lock) state = 'LOCKED';
     if (this.phase === 'charging') state = 'CHARGING';
     else if (this.phase === 'firing') state = 'FIRING';
@@ -926,10 +1334,18 @@ export class CombatSystem {
       }
       el.pulse.textContent = txt;
     }
+    // 本舰护盾/舰体：进度条
     const ps = document.getElementById('hud-shield');
-    if (ps) ps.textContent = `${Math.round(Math.max(0, this.playerHealth.shield))} / ${Math.round(this.playerMaxHealth.shield)}`;
+    if (ps) {
+      const k = clamp(this.playerHealth.shield / Math.max(1, this.playerMaxHealth.shield), 0, 1);
+      ps.style.width = `${(k * 100).toFixed(1)}%`;
+    }
     const ph = document.getElementById('hud-hull');
-    if (ph) ph.textContent = `${Math.round(Math.max(0, this.playerHealth.hull))} / ${Math.round(this.playerMaxHealth.hull)}`;
+    if (ph) {
+      const k = clamp(this.playerHealth.hull / Math.max(1, this.playerMaxHealth.hull), 0, 1);
+      ph.style.width = `${(k * 100).toFixed(1)}%`;
+      ph.classList.toggle('low', k < 0.35);
+    }
     this._refreshTargetPanel();
   }
 

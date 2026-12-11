@@ -8,6 +8,7 @@ const DEFAULTS = {
   threshold: 0.7,    // 区块角尺寸 (size/dist) 阈值，越小越细
   maxChunks: 700,
   backfaceCull: true,
+  radius: R_PLANET,  // 天体半径：火星/月球等必须传自身半径，否则近地 LOD 会停在很粗的层级
 };
 
 /**
@@ -18,11 +19,12 @@ const DEFAULTS = {
  */
 export function selectChunks(camPos, camForward = null, opts = {}) {
   const cfg = { ...DEFAULTS, ...opts };
+  const R = cfg.radius;
   const camR = Math.hypot(camPos[0], camPos[1], camPos[2]);
-  const camAlt = camR - R_PLANET;
+  const camAlt = camR - R;
   // 高空的可见地平线距离，用于快速剔除完全看不到的区块
   const horizon = camAlt > 0
-    ? Math.sqrt(Math.max(0, camAlt * camAlt + 2 * R_PLANET * camAlt))
+    ? Math.sqrt(Math.max(0, camAlt * camAlt + 2 * R * camAlt))
     : 0;
 
   const leaves = [];
@@ -31,11 +33,11 @@ export function selectChunks(camPos, camForward = null, opts = {}) {
 
   while (stack.length) {
     const node = stack.pop();
-    const size = chunkSize(node.level);
+    const size = chunkSize(node.level, R);
     // 用区块中心（而不是角落 origin）计算距离，否则相机位于大区块内部时会被误判为"很远"，
     // 导致脚下的地形长期停在很粗的 LOD（曾出现 5 km 高度只选到 level 3 的问题）。
     const cd = chunkCenterDir(node.f, node.level, node.ix, node.iy);
-    const cx = cd[0] * R_PLANET, cy = cd[1] * R_PLANET, cz = cd[2] * R_PLANET;
+    const cx = cd[0] * R, cy = cd[1] * R, cz = cd[2] * R;
     let dx = cx - camPos[0], dy = cy - camPos[1], dz = cz - camPos[2];
     const centerDist = Math.hypot(dx, dy, dz);
     // 最近点近似：中心距离减去半边长
@@ -62,7 +64,7 @@ export function selectChunks(camPos, camForward = null, opts = {}) {
       leaves.push({
         face: node.f, level: node.level, ix: node.ix, iy: node.iy,
         key: chunkKey(node.f, node.level, node.ix, node.iy),
-        origin: chunkOrigin(node.f, node.level, node.ix, node.iy), size, dist, ratio,
+        origin: chunkOrigin(node.f, node.level, node.ix, node.iy, R), size, dist, ratio,
         centerDir: cd,
       });
     }

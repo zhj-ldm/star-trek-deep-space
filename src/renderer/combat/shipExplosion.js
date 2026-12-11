@@ -37,7 +37,10 @@ export class ShipExplosion {
   constructor({ scene, shipGroup, worldVel = [0, 0, 0], camWorld, length_m = 300 }) {
     this.scene = scene;
     this.time = 0;
-    this.life = 6;
+    // 碎片保持 15 秒，再用 3 秒整体淡出（火光/尘雾仍按各自节奏先消失）
+    this.holdT = 15;
+    this.fadeT = 3;
+    this.life = this.holdT + this.fadeT;
     this.burstT = 0.1;            // 先炸开停留一瞬，再向外爆开
     this.burst = false;
     this.dead = false;
@@ -45,13 +48,11 @@ export class ShipExplosion {
     this.frags = [];
     this.vel0 = new Vector3(worldVel[0] ?? 0, worldVel[1] ?? 0, worldVel[2] ?? 0);
 
-    this.centerWorld = new Vector3(
-      shipGroup.position.x + camWorld.x,
-      shipGroup.position.y + camWorld.y,
-      shipGroup.position.z + camWorld.z,
-    );
-
+    // 舰体所在场景坐标：玩家舰挂在 shipRoot 下，不能直接用 group.position（局部原点）
     shipGroup.updateWorldMatrix(true, true);
+    this.centerWorld = new Vector3().setFromMatrixPosition(shipGroup.matrixWorld)
+      .add(new Vector3(camWorld.x, camWorld.y, camWorld.z));
+
     const invGroup = new Matrix4().copy(shipGroup.matrixWorld).invert();
     const shipQuat = new Quaternion();
     const shipScale = new Vector3();
@@ -61,6 +62,7 @@ export class ShipExplosion {
     const meshes = [];
     shipGroup.traverse((o) => {
       if (!o.isMesh || !o.geometry || !o.visible) return;
+      if (o.userData?.noFragment) return;      // 烧焦痕等贴片不参与碎片
       for (let p = o; p && p !== shipGroup; p = p.parent) {
         if (p.name === 'colliderDebug') return;
       }
@@ -242,7 +244,7 @@ export class ShipExplosion {
     this.centerWorld.addScaledVector(this.vel0, dt);
     if (!this.burst && this.time >= this.burstT) this.burst = true;
 
-    const fade = Math.max(0, Math.min(1, (this.life - this.time) / 1.3));
+    const fade = Math.max(0, Math.min(1, (this.life - this.time) / this.fadeT));
     for (const f of this.frags) {
       if (this.burst) {
         f.worldPos.addScaledVector(f.vel, dt);
