@@ -2,9 +2,16 @@
 import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
 import { placementOf, defaultOrbitKm, nearestBodyKeyHelio } from '../shared/scenario/scenario.js';
 import { SOLAR_BY_KEY } from '../shared/solar/solarBodies.js';
+import { L, isEn, onLangChange, toggleLang } from '../shared/i18n.js';
 
-const FACTION_LABEL = { federation: '星际联邦', klingon: '克林贡帝国', romulan: '罗穆兰星际帝国' };
-const planetName = (key) => SOLAR_BY_KEY[key]?.name?.split(' ')[0] ?? String(key ?? '地球');
+// 阵营名做成中英两套，使用时再按当前语言取（切换语言后重渲染即生效）
+const FACTION_LABEL = {
+  federation: ['星际联邦', 'United Federation of Planets'],
+  klingon: ['克林贡帝国', 'Klingon Empire'],
+  romulan: ['罗穆兰星际帝国', 'Romulan Star Empire'],
+};
+const factionLabel = (k) => (FACTION_LABEL[k] ? L(FACTION_LABEL[k][0], FACTION_LABEL[k][1]) : k);
+const planetName = (key) => SOLAR_BY_KEY[key]?.name?.split(' ')[0] ?? String(key ?? L('地球', 'Earth'));
 
 /** 是否已在场景编辑器里部署（有轨道/定点/巡逻/停靠才算） */
 export function isDeployedDef(def) {
@@ -33,22 +40,26 @@ function placementPlanet(def, byId, depth = 0) {
 
 function placementText(def, byId) {
   const explicit = !!(def.dockedTo || def.orbit || def.fixed || def.patrol);
-  if (!explicit) return '地球 · 地面起飞（未部署到场景）';
+  if (!explicit) return L('地球 · 地面起飞（未部署到场景）', 'Earth · surface launch (not deployed)');
   const p = placementOf(def);
   const planet = planetName(placementPlanet(def, byId));
   if (def.dockedTo) {
     const t = byId?.get(def.dockedTo.targetId);
-    return `${planet} · 停靠 ${t?.shortName ?? t?.name ?? def.dockedTo.targetId}`;
+    return L(`${planet} · 停靠 ${t?.shortName ?? t?.name ?? def.dockedTo.targetId}`,
+      `${planet} · Docked at ${t?.shortName ?? t?.name ?? def.dockedTo.targetId}`);
   }
-  if (p === 'patrol') return `${planet}附近 · 曲速巡逻`;
+  if (p === 'patrol') return L(`${planet}附近 · 曲速巡逻`, `Near ${planet} · Warp patrol`);
   if (p === 'fixed') {
-    return def.fixed?.bodyKey ? `${planet}附近 · 定点` : `深空定点 · 最近 ${planet}`;
+    return def.fixed?.bodyKey
+      ? L(`${planet}附近 · 定点`, `Near ${planet} · Fixed point`)
+      : L(`深空定点 · 最近 ${planet}`, `Deep space · Nearest ${planet}`);
   }
   const key = def.orbit?.bodyKey ?? 'earth';
   const alt = Math.round((def.orbit?.alt_m ?? defaultOrbitKm(key) * 1000) / 1000);
-  if (def.orbit?.aboveStart) return `${planet}上方定点 · ${alt} km`;
-  const dir = def.orbit?.direction === 'retrograde' ? '逆向' : '正向';
-  return `${planet}轨道 · ${alt} km · ${dir}`;
+  if (def.orbit?.aboveStart) return L(`${planet}上方定点 · ${alt} km`, `Above ${planet} · ${alt} km`);
+  const dir = def.orbit?.direction === 'retrograde'
+    ? L('逆向', 'retrograde') : L('正向', 'prograde');
+  return L(`${planet}轨道 · ${alt} km · ${dir}`, `${planet} orbit · ${alt} km · ${dir}`);
 }
 
 /** 读取飞船列表：Electron 下走 IPC（能扫描目录），浏览器下走 manifest */
@@ -92,8 +103,8 @@ function cardHtml(def, byId) {
     <div class="ss-place">${placementText(def, byId)}</div>
     <div class="ss-meta">
       <span>${def.class}</span>
-      <span>${FACTION_LABEL[def.faction] ?? def.faction}</span>
-      <span class="ss-role">${def.playable ? '可驾驶' : '不可驾驶'}</span>
+      <span>${factionLabel(def.faction) ?? def.faction}</span>
+      <span class="ss-role">${def.playable ? L('可驾驶', 'Flyable') : L('不可驾驶', 'Not flyable')}</span>
     </div>
   `;
 }
@@ -174,8 +185,11 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       available = defs.filter(isDeployedDef);
       if (!defs.length) {
         selected = null;
-        list.innerHTML = `<div class="ss-empty">还没有飞船<br/>请把 ships 文件夹放到：<br/><b>${shipsDir || '（打开飞船文件夹查看位置）'}</b><br/>点下方「打开飞船文件夹」可直接打开</div>`;
-        hint.textContent = '未找到飞船';
+        list.innerHTML = L(
+          `<div class="ss-empty">还没有飞船<br/>请把 ships 文件夹放到：<br/><b>${shipsDir || '（打开飞船文件夹查看位置）'}</b><br/>点下方「打开飞船文件夹」可直接打开</div>`,
+          `<div class="ss-empty">No ships found<br/>Put the ships folder here:<br/><b>${shipsDir || '(use "Open Ships Folder")'}</b><br/>Or build one with “+ New Ship”.</div>`,
+        );
+        hint.textContent = L('未找到飞船', 'No ships found');
         startBtn.disabled = true;
         editBtn.disabled = true;
         deleteBtn.disabled = true;
@@ -183,8 +197,11 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       }
       if (!available.length) {
         selected = null;
-        list.innerHTML = `<div class="ss-empty">场景里还没有部署可驾驶单位<br/>请先打开「场景编辑器」，把飞船/空间站放到星球轨道、定点或停靠位置。</div>`;
-        hint.textContent = '没有已部署单位 · 请使用场景编辑器';
+        list.innerHTML = L(
+          '<div class="ss-empty">场景里还没有部署可驾驶单位<br/>请先打开「场景编辑器」，把飞船/空间站放到星球轨道、定点或停靠位置。</div>',
+          '<div class="ss-empty">No flyable units are deployed yet<br/>Open “Scene Editor” and place a ship/station in orbit, at a fixed point, or docked.</div>',
+        );
+        hint.textContent = L('没有已部署单位 · 请使用场景编辑器', 'No deployed units · use the Scene Editor');
         startBtn.disabled = true;
         editBtn.disabled = true;
         deleteBtn.disabled = true;
@@ -202,13 +219,17 @@ export function presentStartScreen(defs, { auto = null } = {}) {
           selected = def;
           for (const c of cards) c.classList.toggle('on', c === card);
           syncButtons();
-          hint.textContent = def.playable ? `已选择 ${def.name}` : `${def.name} 未标记为可驾驶`;
+          hint.textContent = def.playable
+            ? L(`已选择 ${def.name}`, `Selected ${def.name}`)
+            : L(`${def.name} 未标记为可驾驶`, `${def.name} is not marked as flyable`);
         });
         card.addEventListener('dblclick', () => { if (def.playable) enter(); });
         list.appendChild(card);
         cards.push(card);
       }
-      hint.textContent = selected ? `已选择 ${selected.name}` : '请选择一艘飞船';
+      hint.textContent = selected
+        ? L(`已选择 ${selected.name}`, `Selected ${selected.name}`)
+        : L('请选择一艘飞船', 'Select a ship');
       syncButtons();
     };
 
@@ -239,25 +260,28 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const openEditor = async (classId = null) => {
       if (window.shipAPI?.openEditor) {
         const r = await window.shipAPI.openEditor(classId ?? undefined);
-        if (!r?.ok) hint.textContent = '编辑器打开失败：' + (r?.error || '未知错误');
+        if (!r?.ok) hint.textContent = L('编辑器打开失败：', 'Failed to open editor: ') + (r?.error || L('未知错误', 'unknown error'));
       } else {
-        hint.textContent = '编辑器只能在 Electron 桌面版中打开';
+        hint.textContent = L('编辑器只能在 Electron 桌面版中打开', 'The editor is only available in the Electron desktop app');
       }
     };
 
     const removeSelected = async () => {
       if (!selected) return;
-      if (!window.shipAPI?.deleteShip) { hint.textContent = '只能在 Electron 桌面版中删除'; return; }
+      if (!window.shipAPI?.deleteShip) {
+        hint.textContent = L('只能在 Electron 桌面版中删除', 'Deleting is only available in the Electron desktop app');
+        return;
+      }
       const name = selected.name;
       startBtn.disabled = true;
       editBtn.disabled = true;
       deleteBtn.disabled = true;
       const r = await window.shipAPI.deleteShip({ id: selected.id, classId: selected.classId, name });
       if (r?.ok) {
-        hint.textContent = `已删除 ${name}`;
+        hint.textContent = L(`已删除 ${name}`, `Deleted ${name}`);
         await refresh();
       } else if (!r?.canceled) {
-        hint.textContent = '删除失败：' + (r?.error || '未知错误');
+        hint.textContent = L('删除失败：', 'Delete failed: ') + (r?.error || L('未知错误', 'unknown error'));
         syncButtons();
       }
     };
@@ -266,7 +290,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     async function refreshManager() {
       if (!manager || manager.classList.contains('hidden')) return;
       if (!window.shipAPI?.listClasses) {
-        managerHint.textContent = '只能在 Electron 桌面版管理飞船';
+        managerHint.textContent = L('只能在 Electron 桌面版管理飞船', 'Ship management is only available in the Electron desktop app');
         return;
       }
       const [clsRes, shipsRes] = await Promise.all([
@@ -294,7 +318,10 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       if (!managerList) return;
       managerList.innerHTML = '';
       if (!managerRows.length) {
-        managerList.innerHTML = '<div class="ss-mgr-empty">还没有制作完成的飞船。<br/>点右上角「＋ 制作新飞船」开始。</div>';
+        managerList.innerHTML = L(
+          '<div class="ss-mgr-empty">还没有制作完成的飞船。<br/>点右上角「＋ 制作新飞船」开始。</div>',
+          '<div class="ss-mgr-empty">No finished ships yet.<br/>Click “+ New Ship” at the top right to start.</div>',
+        );
         return;
       }
       for (const c of managerRows) {
@@ -306,9 +333,9 @@ export function presentStartScreen(defs, { auto = null } = {}) {
         name.textContent = c.name ?? c.classId;
         const meta = document.createElement('span');
         const count = counts.get(c.classId) ?? 0;
-        meta.textContent = `${c.classId} · ${c.kind === 'station' ? '空间站' : '飞船'}`
+        meta.textContent = `${c.classId} · ${c.kind === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')}`
           + (c.class ? ` · ${c.class}` : '')
-          + (count ? ` · 当前世界部署 ${count} 艘` : '');
+          + (count ? L(` · 当前世界部署 ${count} 艘`, ` · ${count} deployed in this world`) : '');
         main.append(name, meta);
 
         const btns = document.createElement('div');
@@ -316,13 +343,13 @@ export function presentStartScreen(defs, { auto = null } = {}) {
         const edit = document.createElement('button');
         edit.type = 'button';
         edit.dataset.act = 'edit';
-        edit.textContent = '重编辑';
+        edit.textContent = L('重编辑', 'Edit');
         edit.addEventListener('click', () => { openEditor(c.classId); });
         const del = document.createElement('button');
         del.type = 'button';
         del.className = 'danger';
         del.dataset.act = 'delete';
-        del.textContent = '删除';
+        del.textContent = L('删除', 'Delete');
         del.addEventListener('click', () => removeClass(c));
         btns.append(edit, del);
         row.append(main, btns);
@@ -332,16 +359,19 @@ export function presentStartScreen(defs, { auto = null } = {}) {
 
     async function removeClass(c) {
       if (!window.shipAPI?.deleteClass) return;
-      managerHint.textContent = `正在删除「${c.name ?? c.classId}」…`;
+      managerHint.textContent = L(`正在删除「${c.name ?? c.classId}」…`, `Deleting ${c.name ?? c.classId}…`);
       const r = await window.shipAPI.deleteClass(c.classId);
       if (r?.ok) {
-        managerHint.textContent = `已删除「${c.name ?? c.classId}」及其在所有世界中的部署`;
+        managerHint.textContent = L(
+          `已删除「${c.name ?? c.classId}」及其在所有世界中的部署`,
+          `Deleted ${c.name ?? c.classId} and its deployments in every world`,
+        );
         await refresh();
         await refreshManager();
       } else if (r?.canceled) {
-        managerHint.textContent = '已取消删除';
+        managerHint.textContent = L('已取消删除', 'Delete cancelled');
       } else {
-        managerHint.textContent = '删除失败：' + (r?.error || '未知错误');
+        managerHint.textContent = L('删除失败：', 'Delete failed: ') + (r?.error || L('未知错误', 'unknown error'));
       }
     }
 
@@ -365,14 +395,17 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     async function refreshWorlds() {
       if (!worldApi || !worldSelect) return;
       const r = await window.shipAPI.worldsList();
-      if (!r?.ok) { hint.textContent = '读取世界列表失败：' + (r?.error || '未知错误'); return; }
+      if (!r?.ok) {
+        hint.textContent = L('读取世界列表失败：', 'Failed to read worlds: ') + (r?.error || L('未知错误', 'unknown error'));
+        return;
+      }
       worlds = r.worlds || [];
       activeWorldId = r.activeWorldId;
       worldSelect.innerHTML = '';
       for (const w of worlds) {
         const opt = document.createElement('option');
         opt.value = w.id;
-        opt.textContent = `${w.name} · ${w.count} 个单位`;
+        opt.textContent = `${w.name} · ${w.count} ${L('个单位', 'units')}`;
         opt.selected = w.id === activeWorldId;
         worldSelect.appendChild(opt);
       }
@@ -388,8 +421,8 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       const cur = worlds.find((w) => w.id === activeWorldId);
       worldNameInput.value = mode === 'rename' ? (cur?.name ?? '') : '';
       worldNameInput.placeholder = mode === 'rename'
-        ? '新的世界名称'
-        : '世界名称，例如：世界二 · 联邦边境';
+        ? L('新的世界名称', 'New world name')
+        : L('世界名称，例如：世界二 · 联邦边境', 'World name, e.g. World 2 · Federation Border');
       worldNameInput.focus();
       worldNameInput.select();
     }
@@ -398,31 +431,45 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     async function createWorld(copy) {
       if (!worldApi) return;
       const name = String(worldNameInput.value || '').trim();
-      if (!name) { hint.textContent = '请先给新世界起个名字'; worldNameInput.focus(); return; }
+      if (!name) {
+        hint.textContent = L('请先给新世界起个名字', 'Please name the new world first');
+        worldNameInput.focus();
+        return;
+      }
       worldBlankBtn.disabled = true;
       worldCopyBtn.disabled = true;
       const r = await window.shipAPI.worldsCreate({ name, copyFrom: copy ? activeWorldId : null });
       worldBlankBtn.disabled = false;
       worldCopyBtn.disabled = false;
-      if (!r?.ok) { hint.textContent = '新建世界失败：' + (r?.error || '未知错误'); return; }
+      if (!r?.ok) {
+        hint.textContent = L('新建世界失败：', 'Failed to create world: ') + (r?.error || L('未知错误', 'unknown error'));
+        return;
+      }
       worldCreate.classList.add('hidden');
       activeWorldId = r.activeWorldId;
       await refresh();
       await refreshWorlds();
       hint.textContent = copy
-        ? `已复制原世界 →「${name}」；可在场景编辑器里继续修改`
-        : `已创建空白世界「${name}」；请用场景编辑器部署单位`;
+        ? L(`已复制原世界 →「${name}」；可在场景编辑器里继续修改`, `Copied the world → “${name}”; keep editing it in the Scene Editor`)
+        : L(`已创建空白世界「${name}」；请用场景编辑器部署单位`, `Created blank world “${name}”; deploy units with the Scene Editor`);
     }
 
     async function renameWorld() {
       if (!worldApi) return;
       const name = String(worldNameInput.value || '').trim();
-      if (!name) { hint.textContent = '世界名称不能为空'; worldNameInput.focus(); return; }
+      if (!name) {
+        hint.textContent = L('世界名称不能为空', 'World name cannot be empty');
+        worldNameInput.focus();
+        return;
+      }
       const r = await window.shipAPI.worldsRename({ id: activeWorldId, name });
-      if (!r?.ok) { hint.textContent = '改名失败：' + (r?.error || '未知错误'); return; }
+      if (!r?.ok) {
+        hint.textContent = L('改名失败：', 'Rename failed: ') + (r?.error || L('未知错误', 'unknown error'));
+        return;
+      }
       worldCreate.classList.add('hidden');
       await refreshWorlds();
-      hint.textContent = `当前世界已命名为「${name}」`;
+      hint.textContent = L(`当前世界已命名为「${name}」`, `World renamed to “${name}”`);
     }
 
     async function switchWorld(id) {
@@ -431,14 +478,17 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       const r = await window.shipAPI.worldsActivate(id);
       worldSelect.disabled = false;
       if (!r?.ok) {
-        hint.textContent = '切换世界失败：' + (r?.error || '未知错误');
+        hint.textContent = L('切换世界失败：', 'Failed to switch world: ') + (r?.error || L('未知错误', 'unknown error'));
         await refreshWorlds();
         return;
       }
       activeWorldId = r.activeWorldId;
       await refresh();
       await refreshWorlds();
-      hint.textContent = `已进入「${r.world?.name ?? id}」· 原世界已保存`;
+      hint.textContent = L(
+        `已进入「${r.world?.name ?? id}」· 原世界已保存`,
+        `Entered “${r.world?.name ?? id}” · previous world saved`,
+      );
     }
 
     worldSelect?.addEventListener('change', () => switchWorld(worldSelect.value));
@@ -452,7 +502,10 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     startBtn.addEventListener('click', enter);
     refreshBtn.addEventListener('click', refresh);
     openShipsBtn?.addEventListener('click', async () => {
-      if (!window.shipAPI?.openShipsFolder) { hint.textContent = '只能在 Electron 桌面版中打开'; return; }
+      if (!window.shipAPI?.openShipsFolder) {
+        hint.textContent = L('只能在 Electron 桌面版中打开', 'Only available in the Electron desktop app');
+        return;
+      }
       await window.shipAPI.openShipsFolder();
     });
     editBtn.addEventListener('click', () => { if (selected) openEditor(selected.classId); });
@@ -460,13 +513,25 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     newShipBtn?.addEventListener('click', () => openEditor(null));
     sceneEditorBtn?.addEventListener('click', async () => {
       if (!window.shipAPI?.openSceneEditor) {
-        hint.textContent = '场景编辑器只能在 Electron 桌面版中打开';
+        hint.textContent = L('场景编辑器只能在 Electron 桌面版中打开', 'The Scene Editor is only available in the Electron desktop app');
         return;
       }
       const r = await window.shipAPI.openSceneEditor();
-      if (!r?.ok) hint.textContent = '场景编辑器打开失败：' + (r?.error || '未知错误');
+      if (!r?.ok) hint.textContent = L('场景编辑器打开失败：', 'Failed to open Scene Editor: ') + (r?.error || L('未知错误', 'unknown error'));
     });
     window.addEventListener('focus', onFocus);
+
+    // 语言切换：按当前语言刷新按钮文字与所有动态内容
+    const langBtn = document.getElementById('ss-lang');
+    const syncLangBtn = () => { if (langBtn) langBtn.textContent = isEn() ? '中文' : 'EN'; };
+    syncLangBtn();
+    if (langBtn) langBtn.addEventListener('click', () => toggleLang());
+    onLangChange(() => {
+      syncLangBtn();
+      render();
+      refreshWorlds();
+      refreshManager();
+    });
 
     if (worldApi) {
       refreshWorlds();

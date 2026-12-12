@@ -37,6 +37,7 @@ import { OpsMenu } from './opsMenu.js';
 import { DockingSystem, dockingPose } from './docking.js';
 import { GalaxyMap, galaxyFmt } from './starmap/galaxyMap.js';
 import { GALAXY_SYSTEMS } from '../shared/galaxy/galaxyData.js';
+import { L } from '../shared/i18n.js';
 
 const canvas = document.getElementById('view');
 const el = {
@@ -221,7 +222,7 @@ async function warmupGpu() {
     await renderer.compileAsync(scene, camera, null, (e) => {
       if (!e?.total) return;
       el.banner.style.display = 'block';
-      el.banner.textContent = `预编译渲染管线… ${e.loaded}/${e.total}`;
+      el.banner.textContent = L(`预编译渲染管线… ${e.loaded}/${e.total}`, `Precompiling render pipelines… ${e.loaded}/${e.total}`);
     });
   } catch (err) {
     console.warn('GPU_WARMUP_FAIL ' + (err?.message || err));
@@ -746,8 +747,8 @@ const autopilot = new Autopilot({
   onStatus: (msg) => flashBanner(msg),
   onFinish: (msg) => flashBanner(msg),
   onMatchVel: (t, sync) => {
-    if (sync) engageVelSync(t, '速度同步 · 长期锁定（再按 M 取消）');
-    else engageVelHold(t, '速度同步完成 · 随动保持');
+    if (sync) engageVelSync(t, L('速度同步 · 长期锁定（再按 M 取消）', 'Velocity sync · locked (M to cancel)'));
+    else engageVelHold(t, L('速度同步完成 · 随动保持', 'Velocity sync complete · holding'));
   },
 });
 window.__autopilot = autopilot;
@@ -838,14 +839,14 @@ function toggleVelSync() {
   const t = combat?.lock;
   if (velSync || autopilot.mode === 'match-vel') {
     autopilot.cancel();
-    releaseVelSync('速度同步已取消');
+    releaseVelSync(L('速度同步已取消', 'Velocity sync cancelled'));
     setRcsGear(0, true);
     opsMenu?.render();
     return true;
   }
-  if (!t) { flashBanner('未锁定目标 · 在视野中点击飞船即可锁定'); return false; }
-  if (env.groundContact) { flashBanner('离地后才能速度同步'); return false; }
-  if (docking.busy) { flashBanner('对接过程中无法速度同步'); return false; }
+  if (!t) { flashBanner(L('未锁定目标 · 在视野中点击飞船即可锁定', 'No target locked · click a ship in view to lock')); return false; }
+  if (env.groundContact) { flashBanner(L('离地后才能速度同步', 'Cannot sync velocity on the ground')); return false; }
+  if (docking.busy) { flashBanner(L('对接过程中无法速度同步', 'Cannot sync velocity while docking')); return false; }
   releaseVelHold();
   setRcsGear(0, true);
   autopilot.startVelocityMatch(t, true);
@@ -863,8 +864,11 @@ function setRcsGear(g, silent = false) {
   rcsGear = next;
   if (!silent) {
     flashBanner(next === 0
-      ? (velSync ? `脉冲 0 档 · 与 ${velSync.name} 同速` : '脉冲 0 档 · 平滑刹停')
-      : `脉冲 ${next > 0 ? '前进' : '后退'} ${Math.abs(next)} 档 · ${speeds[Math.abs(next) - 1]} m/s`);
+      ? (velSync
+        ? L(`脉冲 0 档 · 与 ${velSync.name} 同速`, `Impulse 0 · matching ${velSync.name}`)
+        : L('脉冲 0 档 · 平滑刹停', 'Impulse 0 · coasting'))
+      : L(`脉冲 ${next > 0 ? '前进' : '后退'} ${Math.abs(next)} 档 · ${speeds[Math.abs(next) - 1]} m/s`,
+        `Impulse ${next > 0 ? 'fwd' : 'aft'} ${Math.abs(next)} · ${speeds[Math.abs(next) - 1]} m/s`));
   }
 }
 /** 每帧：仍无手动输入就续锁目标速度；有任何推进/自动驾驶/停靠动作即解除 */
@@ -885,7 +889,7 @@ function updateVelHold() {
     const ours = autopilot.mode === 'none' && !docking.busy;
     velHold = null;
     if (ours) env.autoVel = null;
-    if (manual) flashBanner('随动保持已解除');
+    if (manual) flashBanner(L('随动保持已解除', 'Velocity hold released'));
     return;
   }
   // 目标速度 + 位置误差修正：纯速度锁会因跟踪滞后缓慢漂移，这里把相对位姿钉住
@@ -966,7 +970,7 @@ function switchPlayerTo(id) {
   if (!playerDef || !playerGroup) return false;
   if (docking.isApproaching) docking.cancelApproach();
   const opt = docking.switchOptions(playerDef.id).find((o) => o.id === id);
-  if (!opt) { flashBanner('无法切换 · 只能沿停靠关系切换'); return false; }
+  if (!opt) { flashBanner(L('无法切换 · 只能沿停靠关系切换', 'Cannot switch · only along docking links')); return false; }
   const target = aiShips.find((s) => s.id === id);
   if (!target) return false;
 
@@ -1032,7 +1036,7 @@ function switchPlayerTo(id) {
     window.__flight.combat = combat;
   }
   opsMenu.render();
-  flashBanner(`已切换 · ${playerDef.shortName ?? playerDef.name}`);
+  flashBanner(L(`已切换 · ${playerDef.shortName ?? playerDef.name}`, `Switched · ${playerDef.shortName ?? playerDef.name}`));
   return true;
 }
 window.__switchShip = switchPlayerTo;
@@ -1114,7 +1118,7 @@ function buildDeathShipList() {
   if (!candidates.length) {
     const empty = document.createElement('div');
     empty.className = 'ds-empty';
-    empty.textContent = '当前世界已没有可接管的飞船';
+    empty.textContent = L('当前世界已没有可接管的飞船', 'No ships left to take over in this world');
     list.appendChild(empty);
     return;
   }
@@ -1126,7 +1130,10 @@ function buildDeathShipList() {
     const name = document.createElement('b');
     name.textContent = s.short ?? s.name ?? s.id;
     const meta = document.createElement('span');
-    meta.textContent = `${s.def?.kind === 'station' ? '空间站' : '飞船'} · ${d >= 1000 ? `${Math.round(d / 1000)} km` : `${Math.round(d)} m`}`;
+    meta.textContent = L(
+      `${s.def?.kind === 'station' ? '空间站' : '飞船'} · ${d >= 1000 ? `${Math.round(d / 1000)} km` : `${Math.round(d)} m`}`,
+      `${s.def?.kind === 'station' ? 'Station' : 'Ship'} · ${d >= 1000 ? `${Math.round(d / 1000)} km` : `${Math.round(d)} m`}`,
+    );
     btn.append(name, meta);
     btn.addEventListener('click', () => { takeOverShipAfterDeath(s.id); });
     list.appendChild(btn);
@@ -1137,7 +1144,7 @@ function buildDeathShipList() {
 function takeOverShipAfterDeath(id) {
   if (!playerDead) return false;
   const target = aiShips.find((s) => s.id === id);
-  if (!target) { flashBanner('该舰已不存在'); return false; }
+  if (!target) { flashBanner(L('该舰已不存在', 'That ship no longer exists')); return false; }
 
   autopilot.cancel();
   autopilot.stopOrbit();
@@ -1195,7 +1202,8 @@ function takeOverShipAfterDeath(id) {
     window.__flight.combat = combat;
   }
   opsMenu.render();
-  flashBanner(`已接管 ${playerDef.shortName ?? playerDef.name} · 当前世界状态保留`);
+  flashBanner(L(`已接管 ${playerDef.shortName ?? playerDef.name} · 当前世界状态保留`,
+    `Took over ${playerDef.shortName ?? playerDef.name} · world state preserved`));
   return true;
 }
 
@@ -1450,11 +1458,11 @@ function navEtaRealSeconds() {
 
 function fmtDuration(sec) {
   if (!(sec >= 0) || !Number.isFinite(sec)) return '—';
-  if (sec < 1) return '<1 秒';
-  if (sec < 60) return `${sec.toFixed(1)} 秒`;
-  if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${Math.round(sec % 60)} 秒`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时 ${Math.round((sec % 3600) / 60)} 分`;
-  return `${(sec / 86400).toFixed(1)} 天`;
+  if (sec < 1) return L('<1 秒', '<1 s');
+  if (sec < 60) return L(`${sec.toFixed(1)} 秒`, `${sec.toFixed(1)} s`);
+  if (sec < 3600) return L(`${Math.floor(sec / 60)} 分 ${Math.round(sec % 60)} 秒`, `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`);
+  if (sec < 86400) return L(`${Math.floor(sec / 3600)} 小时 ${Math.round((sec % 3600) / 60)} 分`, `${Math.floor(sec / 3600)}h ${Math.round((sec % 3600) / 60)}m`);
+  return L(`${(sec / 86400).toFixed(1)} 天`, `${(sec / 86400).toFixed(1)} d`);
 }
 
 function buildStarMap() { drawStarMap(); }
@@ -1514,10 +1522,10 @@ function drawStarMap() {
   drawSmScaleBar(ctx, W, H);
   ctx.fillStyle = 'rgba(120,170,220,0.4)';
   ctx.font = '11px ui-monospace, Menlo, monospace';
-  const sysName = smSystemId === 'sol' ? '太阳系' : (galaxyMap.system(smSystemId)?.name ?? '');
+  const sysName = smSystemId === 'sol' ? L('太阳系', 'Solar System') : (galaxyMap.system(smSystemId)?.name ?? '');
   ctx.fillText(smLevel === 'planet' && smFocus
-    ? `${PROFILES[smFocus]?.name ?? ''} · 轨道视图 · 点击舰船选择`
-    : `${sysName} · 俯视轨道面 · 拖动平移 / 滚轮缩放`, 14, 16);
+    ? L(`${PROFILES[smFocus]?.name ?? ''} · 轨道视图 · 点击舰船选择`, `${PROFILES[smFocus]?.name ?? ''} · Orbit view · click a ship to select`)
+    : L(`${sysName} · 俯视轨道面 · 拖动平移 / 滚轮缩放`, `${sysName} · Ecliptic top view · drag to pan / scroll to zoom`), 14, 16);
 }
 
 /** 六星系视图的标题 / 返回提示（太阳系仍用原有文字） */
@@ -1527,8 +1535,10 @@ function drawGalaxyHeader(ctx, W, H) {
   ctx.textBaseline = 'alphabetic';
   ctx.font = '11px ui-monospace, Menlo, monospace';
   ctx.fillStyle = 'rgba(120,170,220,0.5)';
-  const title = `银河系 · ${galaxyMap.systems().length + 1} 个星系 · 点击星系进入`;
-  const hint = '银心居中 · 太阳 26,000 ly · 本星区放大显示 · 点击星系查看行星';
+  const title = L(`银河系 · ${galaxyMap.systems().length + 1} 个星系 · 点击星系进入`,
+    `Milky Way · ${galaxyMap.systems().length + 1} systems · click a system to enter`);
+  const hint = L('银心居中 · 太阳 26,000 ly · 本星区放大显示 · 点击星系查看行星',
+    'Galactic center centered · Sun at 26,000 ly · Local sector magnified · click a system for planets');
   ctx.fillText(title, 14, 17);
   ctx.textAlign = 'right';
   ctx.fillStyle = 'rgba(120,170,220,0.34)';
@@ -1590,7 +1600,7 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
   ctx.beginPath(); ctx.arc(sunX, sunY, 4.5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = 'rgba(255,225,160,0.9)';
   ctx.font = '14px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
-  ctx.fillText(star?.name ?? '恒星', sunX + 10, sunY - 8);
+  ctx.fillText(star?.name ?? L('恒星', 'Star'), sunX + 10, sunY - 8);
   smHits.push({ kind: 'body', key: frame.starKey, x: sunX, y: sunY, r: 12 });
 
   // 天体
@@ -1634,7 +1644,7 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       ctx.fillText(p.name.split(' ')[0], x + rr + 6, y + 5);
       ctx.fillStyle = 'rgba(140,170,200,0.7)';
       ctx.font = '11px ui-monospace, Menlo, monospace';
-      ctx.fillText(isActive ? '当前' : fmtDist(distanceTo(k)), x + rr + 6, y + 20);
+      ctx.fillText(isActive ? L('当前', 'Current') : fmtDist(distanceTo(k)), x + rr + 6, y + 20);
     }
     const cnt = shipCount.get(k);
     if (cnt) {
@@ -1810,7 +1820,7 @@ function drawFocusView(ctx, W, H, shipX, shipY) {
   ctx.fillText(p.name.split(' ')[0], px + pr + 12, py + 5);
   ctx.fillStyle = 'rgba(140,170,200,0.75)';
   ctx.font = '11px ui-monospace, Menlo, monospace';
-  ctx.fillText(`区域识别 ${roots.length} 艘 · 友绿 / 敌红`, px + pr + 12, py + 21);
+  ctx.fillText(L(`区域识别 ${roots.length} 艘 · 友绿 / 敌红`, `Local contacts ${roots.length} · friendly green / hostile red`), px + pr + 12, py + 21);
 
   // 区域检测：轨道上的舰船 + 附近巡逻/深空单位；对接子舰收在母舰名下，展开时才列出
   for (const { s: sh, i } of roots) {
@@ -2110,19 +2120,20 @@ function refreshSmPlanetCard() {
     badge.style.color = p.color;
     badge.style.borderColor = p.color;
   }
-  set('sm-pc-sub', `${sys.name} · ${sys.quadrant} 象限 · ${sys.sector} · 距太阳 ${sys.distance_ly} ly`);
+  set('sm-pc-sub', L(`${sys.name} · ${sys.quadrant} 象限 · ${sys.sector} · 距太阳 ${sys.distance_ly} ly`,
+    `${sys.name} · ${sys.quadrant} Quadrant · ${sys.sector} · ${sys.distance_ly} ly from Sol`));
   set('sm-pc-dia', `${galaxyFmt.int(p.diameter_km)} km`);
   set('sm-pc-grav', `${p.gravity_g.toFixed(2)} g`);
   set('sm-pc-orbit', `${galaxyFmt.au(p.orbit_au)} AU`);
   set('sm-pc-period', galaxyFmt.period(p.period_days));
-  set('sm-pc-moons', `${p.moons} 颗`);
+  set('sm-pc-moons', L(`${p.moons} 颗`, `${p.moons}`));
   set('sm-pc-atmo', p.atmosphere);
   set('sm-pc-note', p.note);
   const key = galaxyProfileKey(smSystemId, smPlanetId);
   const warpBtn = document.getElementById('sm-pc-warp');
   if (warpBtn) {
     const isTarget = nav.target === key;
-    warpBtn.textContent = isTarget ? '导航目标' : '曲速导航';
+    warpBtn.textContent = isTarget ? L('导航目标', 'Nav target') : L('曲速导航', 'Warp here');
     warpBtn.disabled = isTarget;
   }
 
@@ -2139,7 +2150,7 @@ function refreshSmPlanetCard() {
     if (!roots.length) {
       const d = document.createElement('div');
       d.className = 'sm-empty';
-      d.textContent = '该行星轨道上暂无舰船';
+      d.textContent = L('该行星轨道上暂无舰船', 'No ships in this planet\'s orbit');
       wrap.appendChild(d);
     }
     for (const { s, i } of roots) {
@@ -2257,23 +2268,24 @@ function selectTarget(key) {
 
 function navStatusText() {
   const p = PROFILES[nav.target];
-  if (!p) return '未选择目标';
+  if (!p) return L('未选择目标', 'No target');
   const d = distanceTo(nav.target);
   const arr = arrivalDistance(nav.target);
-  const st = nav.state === 'arriving' ? '接近中' : nav.state === 'overshoot' ? '已越过最近点 · 已停止' :
-    nav.state === 'arrived' ? '已抵达'
+  const st = nav.state === 'arriving' ? L('接近中', 'Approaching')
+    : nav.state === 'overshoot' ? L('已越过最近点 · 已停止', 'Overshoot · stopped') :
+    nav.state === 'arrived' ? L('已抵达', 'Arrived')
       : env.warpActive
-        ? (env.warpSpeedLimit < warpSpeed(env.warpFactor) ? '自动减速接近' : '曲速航行')
-        : '已对准 · 按 Z 开始曲速';
+        ? (env.warpSpeedLimit < warpSpeed(env.warpFactor) ? L('自动减速接近', 'Auto-decelerating') : L('曲速航行', 'At warp'))
+        : L('已对准 · 按 Z 开始曲速', 'Aligned · press Z to warp');
   const eta = env.warpActive ? navEtaRealSeconds() : null;
   return `${p.name} · R ${(p.radius_m / 1e3).toFixed(0)} km · g ${p.gravity_surface.toFixed(2)} · `
-    + `距离 ${fmtDist(d)} / 阈值 ${fmtDist(arr)} · ${st}`
-    + (eta != null ? ` · 预计 ${fmtDuration(eta)}` : '');
+    + L(`距离 ${fmtDist(d)} / 阈值 ${fmtDist(arr)} · ${st}`, `Dist ${fmtDist(d)} / threshold ${fmtDist(arr)} · ${st}`)
+    + (eta != null ? L(` · 预计 ${fmtDuration(eta)}`, ` · ETA ${fmtDuration(eta)}`) : '');
 }
 
 function updateStarStatus() {
   if (smLevel === 'galaxy') {
-    smStatus.textContent = '银河视图 · 点击星系查看行星';
+    smStatus.textContent = L('银河视图 · 点击星系查看行星', 'Galaxy view · click a system for planets');
     return;
   }
   if (smSystemId !== 'sol') {
@@ -2283,19 +2295,23 @@ function updateStarStatus() {
       const key = galaxyProfileKey(smSystemId, smPlanetId);
       smStatus.textContent = nav.target === key
         ? navStatusText()
-        : `${sys.name} / ${p.name} · ${galaxyFmt.cls(p.cls)} · 轨道 ${galaxyFmt.au(p.orbit_au)} AU · `
-          + `周期 ${galaxyFmt.period(p.period_days)} · 可曲速导航`;
+        : L(`${sys.name} / ${p.name} · ${galaxyFmt.cls(p.cls)} · 轨道 ${galaxyFmt.au(p.orbit_au)} AU · `,
+          `${sys.name} / ${p.name} · ${galaxyFmt.cls(p.cls)} · Orbit ${galaxyFmt.au(p.orbit_au)} AU · `)
+        + L(`周期 ${galaxyFmt.period(p.period_days)} · 可曲速导航`, `Period ${galaxyFmt.period(p.period_days)} · warp-capable`);
     } else if (sys) {
       smStatus.textContent =
-        `${sys.name} · ${sys.planets.length} 颗行星 · 距太阳 ${sys.distance_ly} ly · ` +
-        `主星 ${sys.star.name}（${sys.star.label}）`;
+        L(`${sys.name} · ${sys.planets.length} 颗行星 · 距太阳 ${sys.distance_ly} ly · `,
+          `${sys.name} · ${sys.planets.length} planets · ${sys.distance_ly} ly from Sol · `) +
+        L(`主星 ${sys.star.name}（${sys.star.label}）`, `Primary ${sys.star.name} (${sys.star.label})`);
     }
     return;
   }
   if (!nav.target) {
     smStatus.textContent = smLevel === 'planet' && smFocus
-      ? `${PROFILES[smFocus]?.name ?? smFocus} · 区域识别 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截 / 曲速拦截`
-      : '点击星球查看区域舰船 · 放大后显示全舰标注（友绿 / 敌红）';
+      ? L(`${PROFILES[smFocus]?.name ?? smFocus} · 区域识别 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截 / 曲速拦截`,
+        `${PROFILES[smFocus]?.name ?? smFocus} · Local contacts ${shipsAround(smFocus).length} · select a ship to intercept / warp intercept`)
+      : L('点击星球查看区域舰船 · 放大后显示全舰标注（友绿 / 敌红）',
+        'Click a planet for local ships · zoom in for all ship labels (friendly green / hostile red)');
     return;
   }
   smStatus.textContent = navStatusText();
@@ -2421,7 +2437,7 @@ if (smPcWarp) {
     if (!PROFILES[key]) return;
     prewarmPlanet(key);
     selectTarget(key);
-    flashBanner(`曲速导航 · ${PROFILES[key].name}`);
+    flashBanner(L(`曲速导航 · ${PROFILES[key].name}`, `Warp to · ${PROFILES[key].name}`));
   });
 }
 const smPcIntercept = document.getElementById('sm-pc-intercept');
@@ -2430,7 +2446,7 @@ if (smPcIntercept) {
     const s = aiShips[smShipSel];
     if (!s) return;
     autopilot.startIntercept(s);
-    flashBanner(`拦截航线 · ${s.name}`);
+    flashBanner(L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
     smPanel.classList.add('hidden');
     refreshSmPlanetCard();
   });
@@ -2446,7 +2462,7 @@ if (smPcWarpIntercept) {
     updateStarStatus();
     buildStarMap();
     if (autopilot.startWarpIntercept(s)) {
-      flashBanner(`曲速拦截 · ${s.name}`);
+      flashBanner(L(`曲速拦截 · ${s.name}`, `Warp intercept · ${s.name}`));
       smPanel.classList.add('hidden');
     }
     refreshSmPlanetCard();
@@ -2596,7 +2612,7 @@ function toggleWarp() {
   // 高度限制：不能在贴地时启动曲速（否则视角一转就埋进地里）
   const minAlt = CONFIG.warp.minAltitude_m ?? 300;
   if (env.altitude < minAlt) {
-    flashBanner(`高度不足 · 需要 ≥ ${minAlt} m 才能启动曲速`);
+    flashBanner(L(`高度不足 · 需要 ≥ ${minAlt} m 才能启动曲速`, `Insufficient altitude · need ≥ ${minAlt} m to warp`));
     return;
   }
   // 进入：蓄力 + 拉长 + 飞走共 2 s（与进入音效卡点），飞走完成才真正进入曲速
@@ -2655,7 +2671,7 @@ function setImpulseMode(mode) {
 function startOrbitAtKm(km) {
   const o = CONFIG.orbit;
   const k = Math.max(o.minAlt_km, Math.min(o.maxAlt_km, Number(km) || o.defaultAlt_km));
-  if (!autopilot.startOrbit(k * 1000)) flashBanner('无法进入轨道：请靠近最近的星球');
+  if (!autopilot.startOrbit(k * 1000)) flashBanner(L('无法进入轨道：请靠近最近的星球', 'Cannot enter orbit · move closer to a planet'));
   opsMenu?.render();
 }
 
@@ -2761,7 +2777,7 @@ function refreshSmFocusUi() {
       if (!roots.length) {
         const d = document.createElement('div');
         d.className = 'sm-empty';
-        d.textContent = '该星球轨道上暂无舰船';
+        d.textContent = L('该星球轨道上暂无舰船', 'No ships in this planet\'s orbit');
         wrap.appendChild(d);
       }
       for (const { s, i } of roots) {
@@ -2813,13 +2829,13 @@ document.getElementById('sm-focus-back').addEventListener('click', resetSystemVi
 document.getElementById('sm-focus-warp').addEventListener('click', () => {
   if (!smFocus) return;
   selectTarget(smFocus);
-  flashBanner(`曲速导航 · ${PROFILES[smFocus]?.name ?? smFocus}`);
+  flashBanner(L(`曲速导航 · ${PROFILES[smFocus]?.name ?? smFocus}`, `Warp to · ${PROFILES[smFocus]?.name ?? smFocus}`));
 });
 document.getElementById('sm-focus-intercept').addEventListener('click', () => {
   const s = aiShips[smShipSel];
   if (!s) return;
   autopilot.startIntercept(s);
-  flashBanner(`拦截航线 · ${s.name}`);
+  flashBanner(L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
   smPanel.classList.add('hidden');
   refreshSmFocusUi();
 });
@@ -2832,7 +2848,7 @@ document.getElementById('sm-focus-warp-intercept').addEventListener('click', () 
   updateStarStatus();
   buildStarMap();
   if (autopilot.startWarpIntercept(s)) {
-    flashBanner(`曲速拦截 · ${s.name}`);
+    flashBanner(L(`曲速拦截 · ${s.name}`, `Warp intercept · ${s.name}`));
     smPanel.classList.add('hidden');
   }
   refreshSmFocusUi();
@@ -2892,7 +2908,7 @@ function stepTimeScale(dir) {
 // HUD 显示的是**生效**倍率：被星系内上限压住时标出来，否则玩家会以为设定没生效
 let timeHudShown = '';
 function updateTimeHud(eff) {
-  const label = eff === timeAccel ? fmtTimeScale(timeAccel) : `${fmtTimeScale(eff)} 限`;
+  const label = eff === timeAccel ? fmtTimeScale(timeAccel) : L(`${fmtTimeScale(eff)} 限`, `${fmtTimeScale(eff)} capped`);
   if (label === timeHudShown) return;
   timeHudShown = label;
   el.time.textContent = label;
@@ -2929,27 +2945,27 @@ opsMenu = new OpsMenu({
     orbitStop: () => { autopilot.stopOrbit(); opsMenu.render(); },
     intercept: () => {
       const t = combat?.lock;
-      if (!t) flashBanner('未锁定目标 · 在视野中点击飞船即可锁定');
+      if (!t) flashBanner(L('未锁定目标 · 在视野中点击飞船即可锁定', 'No target locked · click a ship in view to lock'));
       else autopilot.startIntercept(t);
       opsMenu.render();
     },
     warpIntercept: () => {
       const t = combat?.lock;
-      if (!t) flashBanner('未锁定目标 · 在视野中点击飞船即可锁定');
+      if (!t) flashBanner(L('未锁定目标 · 在视野中点击飞船即可锁定', 'No target locked · click a ship in view to lock'));
       else {
         nav.target = null;
         nav.minDist = Infinity;
         nav.state = 'idle';
         updateStarStatus();
         buildStarMap();
-        if (autopilot.startWarpIntercept(t)) flashBanner(`曲速拦截 · ${t.name}`);
+        if (autopilot.startWarpIntercept(t)) flashBanner(L(`曲速拦截 · ${t.name}`, `Warp intercept · ${t.name}`));
       }
       opsMenu.render();
     },
     matchVel: () => { toggleVelSync(); },
     wormholeGo: () => {
       const site = wormholeSystem?.primarySite();
-      if (!site) { flashBanner('附近没有虫洞'); return; }
+      if (!site) { flashBanner(L('附近没有虫洞', 'No wormhole nearby')); return; }
       autopilot.startWormhole(site);
       opsMenu.render();
     },
@@ -2965,7 +2981,7 @@ opsMenu = new OpsMenu({
     undock: () => {
       const t = docking.docked ? aiShips.find((s) => s.id === docking.docked.targetId) : null;
       const ok = docking.undock();
-      if (ok && t) engageVelHold(t, '已解除对接 · 随动保持');
+      if (ok && t) engageVelHold(t, L('已解除对接 · 随动保持', 'Undocked · velocity hold'));
       opsMenu.render();
       return ok;
     },
@@ -3009,9 +3025,9 @@ opsMenu = new OpsMenu({
       orbitSetKm,
       orbitBody: (() => {
         const nb = env.nearestBody();
-        return String(nb.body?.profile?.name ?? nb.body?.key ?? '星球').split(' ')[0];
+        return String(nb.body?.profile?.name ?? nb.body?.key ?? L('星球', 'Planet')).split(' ')[0];
       })(),
-      autoText: velSync ? `速度同步 · ${velSync.name}` : autopilot.statusText,
+      autoText: velSync ? L(`速度同步 · ${velSync.name}`, `Velocity sync · ${velSync.name}`) : autopilot.statusText,
       velSync: velSync ? { id: velSync.id, name: velSync.name } : null,
       cameraMode,
       wormhole: wormholeSystem?.menuState() ?? null,
@@ -3050,7 +3066,7 @@ window.addEventListener('keydown', (e) => {
       docking.cancelApproach();
       opsMenu.render();
     } else if (docking.isDocked) {
-      flashBanner('已停靠 · 菜单 5 → 1 解除对接');
+      flashBanner(L('已停靠 · 菜单 5 → 1 解除对接', 'Docked · menu 5 → 1 to undock'));
       return;
     }
   }
@@ -3073,7 +3089,7 @@ window.addEventListener('keydown', (e) => {
     if (autopilot.mode === 'warp-intercept') {
       autopilot.cancel();
       autopilot.stopOrbit();
-      flashBanner('已脱离曲速拦截');
+      flashBanner(L('已脱离曲速拦截', 'Warp intercept released'));
       refreshSmFocusUi();
       return;
     }
@@ -3098,7 +3114,9 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'n') {
     if (combat) {
       const on = combat.toggleManualAim();
-      flashBanner(on ? '手动瞄准 · 开启 · 武器朝光标方向射击' : '手动瞄准 · 关闭');
+      flashBanner(on
+        ? L('手动瞄准 · 开启 · 武器朝光标方向射击', 'Manual aim · on · weapons fire toward the cursor')
+        : L('手动瞄准 · 关闭', 'Manual aim · off'));
     }
   }
   else if (k === '`' || k === '·') {
@@ -3308,7 +3326,7 @@ function ensureInteriorCarve() {
 function toggleInteriorView(force) {
   const want = force === undefined ? !interiorOn : !!force;
   if (want && !interiorAvailable()) {
-    flashBanner('这艘船没有配置舰桥内饰');
+    flashBanner(L('这艘船没有配置舰桥内饰', 'This ship has no bridge interior'));
     return interiorOn;
   }
   if (want === interiorOn) return interiorOn;
@@ -3323,7 +3341,7 @@ function toggleInteriorView(force) {
     interiorCabLight.intensity = INTERIOR_CAB_LIGHT_INTENSITY;   // 舱内补光（不改模型材质）
     camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
-    flashBanner('室内视角 · 拖动鼠标环视 · 滚轮缩放 · C 切回室外');
+    flashBanner(L('室内视角 · 拖动鼠标环视 · 滚轮缩放 · C 切回室外', 'Interior view · drag to look around · scroll to zoom · C for exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);
@@ -3331,7 +3349,7 @@ function toggleInteriorView(force) {
     camera.near = CONFIG.camera.near;
     camera.updateProjectionMatrix();
     camFollowInit = false;          // 回到室外后重新对齐，不会从舱内姿态甩一下
-    flashBanner('室外视角');
+    flashBanner(L('室外视角', 'Exterior view'));
   }
   opsMenu?.render();
   return interiorOn;
@@ -3560,7 +3578,9 @@ function setCameraMode(mode) {
   try { localStorage.setItem('cameraMode', cameraMode); } catch { /* 忽略存储失败 */ }
   camFollowQ.copy(controller.quaternion);
   camFollowInit = true;
-  flashBanner(cameraMode === 'lag' ? '视角模式 · 柔性跟随' : '视角模式 · 刚性跟随');
+  flashBanner(cameraMode === 'lag'
+    ? L('视角模式 · 柔性跟随', 'Camera mode · lag follow')
+    : L('视角模式 · 刚性跟随', 'Camera mode · rigid follow'));
   opsMenu?.render();
 }
 function toggleCameraMode() {
@@ -3589,24 +3609,26 @@ function setText(node, text) {
 function updateHud() {
   const rcsOn = env.rcsInput && env.rcsInput[0] !== 0;
   setText(el.throttle, rcsOn
-    ? 'RCS 平移'
+    ? L('RCS 平移', 'RCS translate')
     : velHold
-      ? `随动 · ${velHold.name}`
+      ? L(`随动 · ${velHold.name}`, `Hold · ${velHold.name}`)
       : (env.impulseMode === 'high'
-      ? (env.impulseActive ? `脉冲 ${env.impulseLevel}` : '高速待机')
-      : (rcsGear > 0 ? `脉冲 前进 ${rcsGear}` : (rcsGear < 0 ? `脉冲 后退 ${-rcsGear}` : '脉冲 0 · 保持'))));
+      ? (env.impulseActive ? L(`脉冲 ${env.impulseLevel}`, `Impulse ${env.impulseLevel}`) : L('高速待机', 'High impulse idle'))
+      : (rcsGear > 0 ? L(`脉冲 前进 ${rcsGear}`, `Impulse fwd ${rcsGear}`) : (rcsGear < 0 ? L(`脉冲 后退 ${-rcsGear}`, `Impulse aft ${-rcsGear}`) : L('脉冲 0 · 保持', 'Impulse 0 · holding')))));
   setText(el.speed, fmtSpeed(env.speed));
   setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
   setText(el.alt, fmtAlt(env.altitude));
   if (el.warp) {
     const decel = env.warpActive && env.warpSpeedLimit < warpSpeed(env.warpFactor);
-    setText(el.warp, env.warpActive ? `WARP ${env.warpFactor}${decel ? ' · 减速' : ''}` : '关闭');
+    setText(el.warp, env.warpActive
+      ? `WARP ${env.warpFactor}${decel ? L(' · 减速', ' · decel') : ''}`
+      : L('关闭', 'Warp off'));
   }
   if (el.eta) {
     let text = '—';
     if (nav.target) {
-      if (nav.state === 'arrived') text = '已抵达';
-      else if (!env.warpActive) text = '待曲速';
+      if (nav.state === 'arrived') text = L('已抵达', 'Arrived');
+      else if (!env.warpActive) text = L('待曲速', 'Awaiting warp');
       else text = fmtDuration(navEtaRealSeconds());
     }
     setText(el.eta, text);
@@ -3725,7 +3747,8 @@ function frame(now) {
     deathReady = true;
     buildDeathShipList();
     deathEl.root?.classList.add('show', 'ready');
-    if (deathEl.hint) deathEl.hint.textContent = '选择一艘飞船继续当前世界（当前进度保留），或退出到主界面';
+    if (deathEl.hint) deathEl.hint.textContent = L('选择一艘飞船继续当前世界（当前进度保留），或退出到主界面',
+      'Choose a ship to continue in this world (progress preserved), or exit to the main menu');
   }
   for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
   updatePlanetStreaming(camWorld);
@@ -3906,7 +3929,7 @@ async function boot() {
   const autoShip = params.get('ship') || (NO_INPUT ? true : null);
   const defs = await loadShipCatalog();
   const selected = await presentStartScreen(defs, { auto: autoShip });
-  if (!selected) throw new Error('ships/ 中没有可用飞船，请用飞船编辑器新建');
+  if (!selected) throw new Error(L('ships/ 中没有可用飞船，请用飞船编辑器新建', 'No usable ships in ships/ · create one with the ship editor'));
   playerDef = selected;
   env.applyColliders(selected.colliders);
   env.initParked();
@@ -3957,8 +3980,8 @@ async function boot() {
     onPass: (to) => {
       opsMenu.render();
       flashBanner(to.key === 'idran'
-        ? '已穿越虫洞 · Gamma 象限 · Idran 星系'
-        : '已穿越虫洞 · Alpha 象限 · Bajor 星系');
+        ? L('已穿越虫洞 · Gamma 象限 · Idran 星系', 'Wormhole transit · Gamma Quadrant · Idran system')
+        : L('已穿越虫洞 · Alpha 象限 · Bajor 星系', 'Wormhole transit · Alpha Quadrant · Bajor system'));
     },
   });
   window.__wormholeSystem = wormholeSystem;
@@ -3970,9 +3993,9 @@ async function boot() {
       rig.distance = Math.max(rig.distance, 2600);
       rig.pitch = Math.max(rig.pitch, 0.45);
       placeCamera();
-      flashBanner(`开局停靠 · ${selected.dockedTo.targetId}`);
+      flashBanner(L(`开局停靠 · ${selected.dockedTo.targetId}`, `Spawn docked · ${selected.dockedTo.targetId}`));
     } else {
-      flashBanner('停靠目标不存在 · 已按默认位置开局');
+      flashBanner(L('停靠目标不存在 · 已按默认位置开局', 'Dock target missing · spawned at default position'));
     }
   }
 
@@ -4023,7 +4046,7 @@ async function boot() {
   shipMetrics = metrics;
   shipReady = true;
   el.banner.style.display = 'block';
-  el.banner.textContent = '构建行星地形…';
+  el.banner.textContent = L('构建行星地形…', 'Building planet terrain…');
 
   // 开局：出生星球（以及所在星系的主星）先建好，其余天体在靠近时按需启动
   const bootKeys = new Set([PLANET_KEY]);
@@ -4034,7 +4057,7 @@ async function boot() {
   // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
   renderer.setAnimationLoop(null);
   el.banner.style.display = 'block';
-  el.banner.textContent = '预编译渲染管线…';
+  el.banner.textContent = L('预编译渲染管线…', 'Precompiling render pipelines…');
   await warmupGpu();
   renderer.setAnimationLoop(frame);
 

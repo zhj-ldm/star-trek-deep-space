@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
 import { GALAXY_REGISTRY } from '../shared/galaxy/galaxyData.js';
+import { L, setLang } from '../shared/i18n.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -51,6 +52,9 @@ protocol.registerSchemesAsPrivileged([
 // WebGPU（macOS/Metal）。若环境不支持，three 的 WebGPURenderer 会自动回退 WebGL2。
 app.commandLine.appendSwitch('enable-unsafe-webgpu');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
+
+// 主进程文案语言：ready 之前按系统语言初始化一次（localStorage 记忆只在渲染进程生效）
+setLang(app.getLocale().toLowerCase().startsWith('zh') ? 'zh' : 'en');
 
 function serveAppProtocol() {
   protocol.handle('app', (request) => {
@@ -381,7 +385,7 @@ ipcMain.handle('ships:save-class', (_e, payload = {}) => {
   try {
     ensureShipsDir();
     const classId = String(payload.classId ?? payload.classDef?.classId ?? payload.classDef?.id ?? '');
-    if (!SAFE_ID.test(classId)) throw new Error('飞船类 id 只能包含字母/数字/-/_，且不能以符号开头');
+    if (!SAFE_ID.test(classId)) throw new Error(L('飞船类 id 只能包含字母/数字/-/_，且不能以符号开头', 'Class id may only contain letters/digits/-/_ and cannot start with a symbol'));
     const dir = path.join(SHIPS_DIR, classId);
     fs.mkdirSync(dir, { recursive: true });
 
@@ -403,7 +407,7 @@ ipcMain.handle('ships:save-class', (_e, payload = {}) => {
       fs.writeFileSync(path.join(dir, name), Buffer.from(new Uint8Array(payload.modelBinary)));
       classDef.model = name;
     }
-    if (!classDef.model) throw new Error('缺少模型文件');
+    if (!classDef.model) throw new Error(L('缺少模型文件', 'Missing model file'));
 
     const audioSources = payload.audioSources || {};
     if (Object.keys(audioSources).length) {
@@ -443,9 +447,9 @@ ipcMain.handle('ships:save-instance', (_e, instance = {}) => {
     ensureShipsDir();
     const id = String(instance.id ?? '');
     const classId = String(instance.classId ?? '');
-    if (!SAFE_ID.test(id)) throw new Error('舰名 id 只能包含字母/数字/-/_');
-    if (!SAFE_ID.test(classId)) throw new Error('非法 classId');
-    if (!fs.existsSync(path.join(SHIPS_DIR, classId, 'ship.json'))) throw new Error('飞船类不存在：' + classId);
+    if (!SAFE_ID.test(id)) throw new Error(L('舰名 id 只能包含字母/数字/-/_', 'Ship id may only contain letters/digits/-/_'));
+    if (!SAFE_ID.test(classId)) throw new Error(L('非法 classId', 'Invalid classId'));
+    if (!fs.existsSync(path.join(SHIPS_DIR, classId, 'ship.json'))) throw new Error(L('飞船类不存在：', 'Ship class not found: ') + classId);
     const list = readManifest();
     const i = list.findIndex((s) => s.id === id);
     if (i >= 0) {
@@ -462,7 +466,7 @@ ipcMain.handle('ships:save-instance', (_e, instance = {}) => {
 
 ipcMain.handle('ships:delete-instance', (_e, id) => {
   try {
-    if (!SAFE_ID.test(String(id))) throw new Error('非法 id');
+    if (!SAFE_ID.test(String(id))) throw new Error(L('非法 id', 'Invalid id'));
     writeManifest(readManifest().filter((s) => s.id !== String(id)));
     return { ok: true };
   } catch (e) {
@@ -475,7 +479,7 @@ ipcMain.handle('ships:delete-ship', async (e, payload = {}) => {
   try {
     const id = String(payload.id ?? '');
     const classId = String(payload.classId ?? id);
-    if (!SAFE_ID.test(id) || !SAFE_ID.test(classId)) throw new Error('非法飞船 id');
+    if (!SAFE_ID.test(id) || !SAFE_ID.test(classId)) throw new Error(L('非法飞船 id', 'Invalid ship id'));
     const list = readManifest();
     const inst = list.find((s) => s.id === id);
     const classDir = path.join(SHIPS_DIR, classId);
@@ -484,11 +488,17 @@ ipcMain.handle('ships:delete-ship', async (e, payload = {}) => {
     const name = String(payload.name ?? inst?.name ?? id);
     const win = BrowserWindow.fromWebContents(e.sender);
     const r = await dialog.showMessageBox(win, {
-      type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
-      message: `删除飞船 "${name}"？`,
+      type: 'warning', buttons: [L('删除', 'Delete'), L('取消', 'Cancel')], defaultId: 1, cancelId: 1,
+      message: L(`删除飞船 "${name}"？`, `Delete ship "${name}"?`),
       detail: removable
-        ? `这是 ${classId} 类的最后一艘（所有世界都没有其它同级舰），ships/${classId}/ 整个文件夹（模型与贴图）也会删除，不可恢复。`
-        : '只删除当前世界里的这条记录；同类的其它舰船和模型保留（其它世界仍在使用的飞船类不会删除）。',
+        ? L(
+          `这是 ${classId} 类的最后一艘（所有世界都没有其它同级舰），ships/${classId}/ 整个文件夹（模型与贴图）也会删除，不可恢复。`,
+          `This is the last ship of class ${classId} (no other ships of this class in any world). The whole ships/${classId}/ folder (models and textures) will be deleted as well, and cannot be recovered.`,
+        )
+        : L(
+          '只删除当前世界里的这条记录；同类的其它舰船和模型保留（其它世界仍在使用的飞船类不会删除）。',
+          'Only this record in the current world is removed; other ships and models of the same class are kept (a class still used by other worlds is never deleted).',
+        ),
     });
     if (r.response !== 0) return { ok: false, canceled: true };
     if (inst) writeManifest(list.filter((s) => s.id !== id));
@@ -501,17 +511,20 @@ ipcMain.handle('ships:delete-ship', async (e, payload = {}) => {
 
 ipcMain.handle('ships:delete-class', async (e, classId) => {
   try {
-    if (!SAFE_ID.test(String(classId))) throw new Error('非法 classId');
+    if (!SAFE_ID.test(String(classId))) throw new Error(L('非法 classId', 'Invalid classId'));
     const win = BrowserWindow.fromWebContents(e.sender);
     const live0 = readJsonSafe(MANIFEST);
     const activeCount = (Array.isArray(live0?.ships) ? live0.ships : [])
       .filter((s) => String(s?.classId ?? s?.id ?? '') === String(classId)).length;
     const otherCount = Math.max(0, classUsageAllWorlds(classId) - activeCount);
     const r = await dialog.showMessageBox(win, {
-      type: 'warning', buttons: ['删除', '取消'], defaultId: 1, cancelId: 1,
-      message: `删除飞船类 "${classId}"？`,
-      detail: `会删除 ships/${classId}/ 整个文件夹（模型与音效），并从所有世界中移除该类的部署记录，不可恢复。`
-        + (otherCount ? `\n注意：其它世界里还有 ${otherCount} 艘该型飞船。` : ''),
+      type: 'warning', buttons: [L('删除', 'Delete'), L('取消', 'Cancel')], defaultId: 1, cancelId: 1,
+      message: L(`删除飞船类 "${classId}"？`, `Delete ship class "${classId}"?`),
+      detail: L(
+        `会删除 ships/${classId}/ 整个文件夹（模型与音效），并从所有世界中移除该类的部署记录，不可恢复。`,
+        `The whole ships/${classId}/ folder (models and audio) will be deleted, and every deployment of this class will be removed from all worlds. This cannot be undone.`,
+      )
+        + (otherCount ? L(`\n注意：其它世界里还有 ${otherCount} 艘该型飞船。`, `\nNote: other worlds still contain ${otherCount} ship(s) of this class.`) : ''),
     });
     if (r.response !== 0) return { ok: false, canceled: true };
     fs.rmSync(path.join(SHIPS_DIR, String(classId)), { recursive: true, force: true });
@@ -525,7 +538,7 @@ ipcMain.handle('ships:delete-class', async (e, classId) => {
 
 ipcMain.handle('file:read', (_e, filePath) => {
   try {
-    if (!filePath || !fs.existsSync(filePath)) throw new Error('文件不存在');
+    if (!filePath || !fs.existsSync(filePath)) throw new Error(L('文件不存在', 'File not found'));
     return { ok: true, data: fs.readFileSync(filePath) };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
@@ -537,7 +550,7 @@ ipcMain.handle('dialog:pick-file', async (e, options = {}) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const filters = Array.isArray(options.filters) && options.filters.length
       ? options.filters
-      : [{ name: '所有文件', extensions: ['*'] }];
+      : [{ name: L('所有文件', 'All Files'), extensions: ['*'] }];
     const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters });
     return { ok: true, path: r.canceled ? null : r.filePaths[0] };
   } catch (err) {
@@ -636,12 +649,12 @@ ipcMain.handle('scene:save', (_e, payload = {}) => {
     // 编辑器打开后开始界面可能切换了世界：拒绝写入错误的世界，避免覆盖别的场景
     const active = activeWorldInfo();
     if (payload.worldId && String(payload.worldId) !== active.id) {
-      return { ok: false, error: '当前世界已切换（现在是「' + active.name + '」），请点「重新载入」后再保存' };
+      return { ok: false, error: L(`当前世界已切换（现在是「${active.name}」），请点「重新载入」后再保存`, `The active world has changed (now "${active.name}"). Click "Reload" and save again.`) };
     }
     const list = Array.isArray(payload.instances) ? payload.instances : [];
     for (const s of list) {
       if (!SAFE_ID.test(String(s?.id ?? '')) || !SAFE_ID.test(String(s?.classId ?? s?.id ?? ''))) {
-        throw new Error('非法飞船 id / classId');
+        throw new Error(L('非法飞船 id / classId', 'Invalid ship id / classId'));
       }
     }
     writeManifest(list);
@@ -678,7 +691,7 @@ ipcMain.handle('worlds:list', () => {
 ipcMain.handle('worlds:create', (_e, payload = {}) => {
   try {
     const name = String(payload.name ?? '').trim().slice(0, 40);
-    if (!name) throw new Error('请给新世界起个名字');
+    if (!name) throw new Error(L('请给新世界起个名字', 'Please give the new world a name'));
     const reg = readWorldRegistry();
     let n = reg.worlds.length + 1;
     while (reg.worlds.some((w) => w.id === `world-${n}`) || fs.existsSync(worldFile(`world-${n}`))) n++;
@@ -686,7 +699,7 @@ ipcMain.handle('worlds:create', (_e, payload = {}) => {
     const copyFrom = String(payload.copyFrom ?? '');
     let ships = [];
     if (copyFrom) {
-      if (!reg.worlds.some((w) => w.id === copyFrom)) throw new Error('要复制的世界不存在');
+      if (!reg.worlds.some((w) => w.id === copyFrom)) throw new Error(L('要复制的世界不存在', 'The world to copy does not exist'));
       if (copyFrom === reg.activeWorldId) syncActiveWorldFile();
       ships = readWorldShips(copyFrom);
     }
@@ -708,7 +721,7 @@ ipcMain.handle('worlds:activate', (_e, id) => {
   try {
     const reg = readWorldRegistry();
     const w = reg.worlds.find((x) => x.id === String(id ?? ''));
-    if (!w) throw new Error('世界不存在');
+    if (!w) throw new Error(L('世界不存在', 'World not found'));
     if (w.id !== reg.activeWorldId) activateWorld(w.id, reg);
     return { ok: true, activeWorldId: w.id, world: { id: w.id, name: w.name } };
   } catch (e) {
@@ -720,10 +733,10 @@ ipcMain.handle('worlds:rename', (_e, payload = {}) => {
   try {
     const id = String(payload.id ?? '');
     const name = String(payload.name ?? '').trim().slice(0, 40);
-    if (!name) throw new Error('世界名称不能为空');
+    if (!name) throw new Error(L('世界名称不能为空', 'World name cannot be empty'));
     const reg = readWorldRegistry();
     const w = reg.worlds.find((x) => x.id === id);
-    if (!w) throw new Error('世界不存在');
+    if (!w) throw new Error(L('世界不存在', 'World not found'));
     w.name = name;
     w.updatedAt = new Date().toISOString();
     saveWorldRegistry(reg);

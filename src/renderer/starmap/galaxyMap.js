@@ -4,6 +4,7 @@
 // 性能设计：星空、银河圆盘等静态层缓存到离屏 canvas，尺寸变化才重建；
 // 每帧只做 drawImage + 少量矢量（星系点 / 标签 / 悬停提示）。
 import { GALAXY_SYSTEMS, GALAXY_GALAXIES } from '../../shared/galaxy/galaxyData.js';
+import { L } from '../../shared/i18n.js';
 
 const TAU = Math.PI * 2;
 const SANS = 'ui-sans-serif, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
@@ -31,8 +32,12 @@ function rgba(hex, a) {
 }
 const fmtInt = (n) => Number(n).toLocaleString('en-US');
 const fmtAu = (au) => (au < 1 ? au.toFixed(2) : au.toFixed(1));
-const fmtPeriod = (d) => (d >= 3650 ? `${(d / 365).toFixed(1)} 年` : `${fmtInt(Math.round(d))} 天`);
-const classLabel = (c) => (c === 'J' ? 'J 级气巨' : `${c} 级`);
+const fmtPeriod = (d) => (d >= 3650
+  ? L(`${(d / 365).toFixed(1)} 年`, `${(d / 365).toFixed(1)} years`)
+  : L(`${fmtInt(Math.round(d))} 天`, `${fmtInt(Math.round(d))} days`));
+const classLabel = (c) => (c === 'J'
+  ? L('J 级气巨', 'Class J gas giant')
+  : L(`${c} 级`, `Class ${c}`));
 
 // 供主界面的行星信息卡复用（保证画布与 DOM 的格式一致）
 export const galaxyFmt = { int: fmtInt, au: fmtAu, period: fmtPeriod, cls: classLabel };
@@ -383,7 +388,9 @@ export class GalaxyMap {
     // 每个象限里的星系数量由注册表统计，没有星系的象限标「未探索」
     const qCount = new Map();
     for (const s of GALAXY_SYSTEMS) qCount.set(s.quadrant, (qCount.get(s.quadrant) || 0) + 1);
-    const qText = (q) => (qCount.get(q) ? `${q} 象限 · ${qCount.get(q)} 个星系` : `${q} 象限 · 未探索`);
+    const qText = (q) => (qCount.get(q)
+      ? L(`${q} 象限 · ${qCount.get(q)} 个星系`, `${q} Quadrant · ${qCount.get(q)} systems`)
+      : L(`${q} 象限 · 未探索`, `${q} Quadrant · Unexplored`));
     const qAlpha = (q) => (qCount.get(q) ? 0.032 : 0.014);
 
     // 四象限底色（画布角度：0=右、0.5π=下）：γ 左上 / δ 右上 / α 左下 / β 右下
@@ -457,8 +464,15 @@ export class GalaxyMap {
     c.font = fMono(9);
     c.fillStyle = 'rgba(175, 208, 245, 0.62)';
     c.textAlign = 'center';
-    c.fillText(`本星区 · 局部放大 ×${P.zoom}`, solX, solY + P.clusterR + 14);
-    c.fillText(`太阳离银心 ${fmtInt(GALAXY_GALAXIES[0]?.sol?.fromCore_ly || 26000)} ly`, solX, solY + P.clusterR + 27);
+    c.fillText(L(`本星区 · 局部放大 ×${P.zoom}`, `Local sector · zoomed ×${P.zoom}`), solX, solY + P.clusterR + 14);
+    c.fillText(
+      L(
+        `太阳离银心 ${fmtInt(GALAXY_GALAXIES[0]?.sol?.fromCore_ly || 26000)} ly`,
+        `Sun ${fmtInt(GALAXY_GALAXIES[0]?.sol?.fromCore_ly || 26000)} ly from core`,
+      ),
+      solX,
+      solY + P.clusterR + 27,
+    );
     c.textAlign = 'left';
     c.restore();
   }
@@ -471,7 +485,7 @@ export class GalaxyMap {
 
     // 太阳系 + 注册表里的全部星系（本星区放大坐标，远域按象限摆位）
     const nodes = [{
-      kind: 'system', id: 'sol', name: '太阳系', sub: '本舰所在',
+      kind: 'system', id: 'sol', name: L('太阳系', 'Sol System'), sub: L('本舰所在', 'Your ship'),
       color: SOL_COLOR, q: 'α', isSol: true, x: P.solX, y: P.solY,
     }];
     for (const s of GALAXY_SYSTEMS) {
@@ -567,16 +581,21 @@ export class GalaxyMap {
       const n = nodes.find((x) => x.id === this.hover.id);
       if (n) {
         if (n.isSol) {
-          this._drawTooltip(c, W, H, n, '太阳系 · 本舰所在', [
-            'α 象限 · 太阳星区', '1 颗恒星 · 8 大行星', '当前所在星系',
+          this._drawTooltip(c, W, H, n, L('太阳系 · 本舰所在', 'Sol System · Your ship'), [
+            L('α 象限 · 太阳星区', 'α Quadrant · Solar Sector'),
+            L('1 颗恒星 · 8 大行星', '1 star · 8 planets'),
+            L('当前所在星系', 'Current system'),
           ]);
         } else {
           const s = n.sys;
           this._drawTooltip(c, W, H, n, `${s.name} · ${s.en}`, [
-            `${s.quadrant} 象限 · ${s.sector}`,
-            `距太阳 ${fmtInt(s.distance_ly)} ly · ${s.planets.length} 颗行星`,
-            `主星 ${s.star.name}（${s.star.label}）`,
-            '点击进入星系视图',
+            L(`${s.quadrant} 象限 · ${s.sector}`, `${s.quadrant} Quadrant · ${s.sector}`),
+            L(
+              `距太阳 ${fmtInt(s.distance_ly)} ly · ${s.planets.length} 颗行星`,
+              `${fmtInt(s.distance_ly)} ly from Sol · ${s.planets.length} planets`,
+            ),
+            L(`主星 ${s.star.name}（${s.star.label}）`, `Primary ${s.star.name} (${s.star.label})`),
+            L('点击进入星系视图', 'Click to enter system view'),
           ]);
         }
       }

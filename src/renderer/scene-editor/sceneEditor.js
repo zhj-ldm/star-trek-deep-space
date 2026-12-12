@@ -14,6 +14,7 @@ import {
   defaultOrbitKm, defaultOrbit, placementOf, orbitBasis,
   bodyHelioPos, orbitPositionHelio, instanceScenePos, gameToHelio,
 } from '../../shared/scenario/scenario.js';
+import { L, isEn, onLangChange, toggleLang } from '../../shared/i18n.js';
 
 const SCALE = 100 / AU_m;            // 1 AU = 100 单位
 const PLANETS = SOLAR_BODIES.filter((b) => b.type !== 'star');
@@ -93,6 +94,10 @@ const VIEW_SYSTEMS = [SOL_VIEW, ...GALAXY_GROUPS.map((g) => ({
 const VIEW_BY_ID = new Map(VIEW_SYSTEMS.map((v) => [v.id, v]));
 function bodySystemOf(key) { return GALAXY_BODY_BY_KEY.get(key)?.systemId ?? 'sol'; }
 function defaultBodyKeyOf(view) { return view?.homeKey ?? view?.planets[0]?.key ?? 'earth'; }
+/** 视图显示名：太阳系是本文件内的常量，切换语言后要跟着变；星系名来自数据文件，按原文显示 */
+function viewLabel(view) {
+  return view?.id === 'sol' ? L('太阳系', 'Solar System') : (view?.name ?? '');
+}
 function overviewDist(view) {
   return view?.id === 'sol' ? 3300 : Math.max(900, (view?.maxAu ?? 20) * 100 * 1.15);
 }
@@ -126,7 +131,7 @@ function setStatus(text, kind = '') {
 function setHint(text) { hintEl.textContent = text; }
 function markDirty() {
   state.dirty = true;
-  setStatus(`未保存 · ${state.dir || 'ships/'}`, '');
+  setStatus(L(`未保存 · ${state.dir || 'ships/'}`, `Unsaved · ${state.dir || 'ships/'}`), '');
 }
 
 // ---------------------------------------------------------------- 3D 场景
@@ -231,7 +236,7 @@ function buildSystemScene(view) {
     new THREE.SphereGeometry(23, 24, 16),
     new THREE.MeshBasicMaterial({ color: starColor, transparent: true, opacity: 0.16, depthWrite: false }),
   ));
-  const starLabel = makeLabel(view.starName, 'planet');
+  const starLabel = makeLabel(view.id === 'sol' ? L('太阳', 'Sun') : view.starName, 'planet');
   starLabel.position.set(0, 22, 0);
   root.add(starLabel);
   labels.push({ key: view.id === 'sol' ? 'sun' : `gx:${view.id}:star`, label: starLabel });
@@ -309,7 +314,7 @@ function buildSystemScene(view) {
     // 星系全景下星球只有几个像素：标签也可点，单击选中/聚焦
     label.element.style.pointerEvents = 'auto';
     label.element.style.cursor = 'pointer';
-    label.element.title = '点击聚焦这颗星球';
+    label.element.title = L('点击聚焦这颗星球', 'Click to focus this planet');
     label.element.addEventListener('click', (ev) => {
       ev.stopPropagation();
       focusBody(b.key);
@@ -361,7 +366,7 @@ function setActiveSystem(id) {
   const sel = $('view-system');
   if (sel && sel.value !== view.id) sel.value = view.id;
   const tag = $('view-tag');
-  if (tag) tag.textContent = `${view.name} · 1 AU = 100 单位`;
+  if (tag) tag.textContent = L(`${viewLabel(view)} · 1 AU = 100 单位`, `${viewLabel(view)} · 1 AU = 100 units`);
 }
 
 // 当前部署目标星球的指示：面向相机的细线圆圈（UI 选中态，不是实体环）
@@ -371,7 +376,7 @@ function updateSelectedPlanetUi() {
   const b = bodyVisual.get(state.planetKey);
   const name = bodyName(state.planetKey);
   const el = $('selected-planet');
-  if (el) el.textContent = `部署星球：${name}`;
+  if (el) el.textContent = L(`部署星球：${name}`, `Deploy planet: ${name}`);
   if (b) {
     planetSelRing.visible = true;
     planetSelRing.position.copy(b.pos);
@@ -394,13 +399,13 @@ function kindOf(inst) {
   return (inst.kind ?? d.kind ?? 'ship') === 'station' ? 'station' : 'ship';
 }
 function roleColor(inst) { return roleOf(inst) === 'enemy' ? '#ff6b6b' : '#5fe08a'; }
-function roleName(inst) { return roleOf(inst) === 'enemy' ? '敌舰' : '友舰'; }
+function roleName(inst) { return roleOf(inst) === 'enemy' ? L('敌舰', 'Enemy') : L('友舰', 'Friendly'); }
 function placementLabel(inst) {
-  if (inst.dockedTo) return '停靠';
+  if (inst.dockedTo) return L('停靠', 'Docked');
   const p = placementOf(inst);
-  if (p === 'patrol') return '巡逻';
-  if (p === 'fixed') return inst.fixed?.bodyKey ? '星球旁定点' : '深空定点';
-  return '轨道';
+  if (p === 'patrol') return L('巡逻', 'Patrol');
+  if (p === 'fixed') return inst.fixed?.bodyKey ? L('星球旁定点', 'Fixed at planet') : L('深空定点', 'Deep space fixed');
+  return L('轨道', 'Orbit');
 }
 function placementMode(inst) {
   if (inst.dockedTo) return 'docked';
@@ -498,27 +503,30 @@ function dockControlsHtml(inst) {
     return ak - bk || String(a.shortName ?? a.name ?? a.id).localeCompare(String(b.shortName ?? b.name ?? b.id));
   });
   if (!current && !cands.length) {
-    return '<div class="note">场景里还没有带对接口的单位。<br/>先放一个空间站或带对接口的飞船，再回来设置对接。</div>';
+    return '<div class="note">' +
+      L('场景里还没有带对接口的单位。', 'No units with docking ports in this scene yet.') + '<br/>' +
+      L('先放一个空间站或带对接口的飞船，再回来设置对接。', 'Place a station or a ship with docking ports first, then set up docking here.') +
+      '</div>';
   }
-  const opts = ['<option value="">不进行对接</option>'];
+  const opts = [`<option value="">${L('不进行对接', 'No docking')}</option>`];
   for (const s of cands) {
     opts.push(`<option value="${escapeAttr(s.id)}" ${s.id === current ? 'selected' : ''}>` +
-      `${escapeAttr(s.shortName ?? s.name ?? s.id)} · ${planetTagOf(s)} · ${kindOf(s) === 'station' ? '空间站' : '飞船'}</option>`);
+      `${escapeAttr(s.shortName ?? s.name ?? s.id)} · ${planetTagOf(s)} · ${kindOf(s) === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')}</option>`);
   }
   if (current && !cands.some((s) => s.id === current)) {
     opts.push(`<option value="${escapeAttr(current)}" selected>${escapeAttr(dockTargetName(current))}</option>`);
   }
   const ports = current ? dockingPortsOf(current) : [];
   const portSel = current
-    ? `<div class="field"><label>对接口</label><select id="f-dock-port">` +
+    ? `<div class="field"><label>${L('对接口', 'Docking port')}</label><select id="f-dock-port">` +
       (ports.length
         ? ports.map((p, i) => `<option value="${i}" ${Number(inst.dockedTo?.port) === i ? 'selected' : ''}>` +
-          `${i + 1} 号口${p.radius_m ? ` · R ${Math.round(p.radius_m)} m` : ''}</option>`).join('')
-        : `<option value="0" selected>默认对接口</option>`) +
+          `${L(`${i + 1} 号口`, `Port ${i + 1}`)}${p.radius_m ? ` · R ${Math.round(p.radius_m)} m` : ''}</option>`).join('')
+        : `<option value="0" selected>${L('默认对接口', 'Default port')}</option>`) +
       '</select></div>' +
-      '<div class="btns" style="margin-top:0;margin-bottom:10px"><button id="btn-undock" type="button">解除对接</button></div>'
+      `<div class="btns" style="margin-top:0;margin-bottom:10px"><button id="btn-undock" type="button">${L('解除对接', 'Undock')}</button></div>`
     : '';
-  return `<div class="field"><label>停靠到</label><select id="f-dock-target">${opts.join('')}</select></div>${portSel}`;
+  return `<div class="field"><label>${L('停靠到', 'Dock to')}</label><select id="f-dock-target">${opts.join('')}</select></div>${portSel}`;
 }
 
 /** 单位目录里的角色：类本身是 enemy，或场景里已有该类的敌舰实例 */
@@ -746,7 +754,7 @@ function addUnitMarker(inst) {
   }
 
   const label = makeLabel(
-    `${inst.shortName ?? inst.name} · ${planetTagOf(inst)}${inst.dockedTo ? ' · 停靠' : ''}`,
+    `${inst.shortName ?? inst.name} · ${planetTagOf(inst)}${inst.dockedTo ? L(' · 停靠', ' · Docked') : ''}`,
     `${roleOf(inst)} unit${selected ? ' sel' : ''}`,
   );
   const li = state.instances.indexOf(inst);
@@ -810,7 +818,9 @@ function renderClassList() {
   const wrap = $('class-list');
   wrap.innerHTML = '';
   if (!state.classes.length) {
-    wrap.innerHTML = '<div class="empty-tip">没有可放置的飞船类。<br/>请先用「制作新飞船」创建 ship.json。</div>';
+    wrap.innerHTML = '<div class="empty-tip">' +
+      L('没有可放置的飞船类。', 'No ship classes available to place.') + '<br/>' +
+      L('请先用「制作新飞船」创建 ship.json。', 'Use "Make New Ship" first to create a ship.json.') + '</div>';
     return;
   }
   const sorted = [...state.classes].sort((a, b) => {
@@ -826,7 +836,7 @@ function renderClassList() {
     const deployed = state.instances.filter((s) => s.classId === c.classId).length;
     b.innerHTML = `
       <b><span class="role-dot ${role}"></span>${c.def.name ?? c.classId}</b>
-      <span>${c.classId} · ${c.def.kind === 'station' ? '空间站' : '飞船'} · ${role === 'enemy' ? '敌舰' : '友舰'}${deployed ? ` · 已部署 ${deployed}` : ''}</span>
+      <span>${c.classId} · ${c.def.kind === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')} · ${role === 'enemy' ? L('敌舰', 'Enemy') : L('友舰', 'Friendly')}${deployed ? L(` · 已部署 ${deployed}`, ` · ${deployed} deployed`) : ''}</span>
     `;
     // 点击只选中型号；右侧出现「新建飞船」按钮，点击后才真正创建
     b.addEventListener('click', () => {
@@ -835,7 +845,8 @@ function renderClassList() {
       state.selectedId = null;
       state.mode = 'select';
       renderAll();
-      setHint(`已选中「${c.def.name ?? c.classId}」。在右侧命名并点击「新建飞船」；同型号可创建多艘。`);
+      setHint(L(`已选中「${c.def.name ?? c.classId}」。在右侧命名并点击「新建飞船」；同型号可创建多艘。`,
+        `Selected "${c.def.name ?? c.classId}". Name it on the right and click "New Ship"; you can create several of the same class.`));
     });
     wrap.appendChild(b);
   }
@@ -859,7 +870,8 @@ function createShip() {
   state.mode = 'select';
   renderAll();
   markDirty();
-  setHint(`已新建「${inst.shortName}」→ ${bodyName(state.planetKey)}。设置对接/轨道/放置位置后点「保存场景」。`);
+  setHint(L(`已新建「${inst.shortName}」→ ${bodyName(state.planetKey)}。设置对接/轨道/放置位置后点「保存场景」。`,
+    `Created "${inst.shortName}" → ${bodyName(state.planetKey)}. Set docking/orbit/placement, then click "Save Scene".`));
   const p = bodyVisual.get(state.planetKey);
   if (p) {
     cam.target.copy(p.pos);
@@ -885,7 +897,9 @@ function renderInstanceList() {
   const wrap = $('instance-list');
   wrap.innerHTML = '';
   if (!state.instances.length) {
-    wrap.innerHTML = '<div class="empty-tip">场景里还没有单位。<br/>在「飞船库」选择飞船，点右侧「新建飞船」开始部署。</div>';
+    wrap.innerHTML = '<div class="empty-tip">' +
+      L('场景里还没有单位。', 'No units in the scene yet.') + '<br/>' +
+      L('在「飞船库」选择飞船，点右侧「新建飞船」开始部署。', 'Pick a ship in "Ship Library" and click "New Ship" on the right to start deploying.') + '</div>';
     return;
   }
   const sorted = [...state.instances].sort((a, b) => {
@@ -899,9 +913,9 @@ function renderInstanceList() {
     item.innerHTML = `
       <button type="button" class="inst-main">
         <b><span class="role-dot ${roleOf(inst)}"></span>${escapeAttr(inst.shortName ?? inst.name)} · ${planetTagOf(inst)}</b>
-        <span>${placementLabel(inst)}${inst.dockedTo ? ` · ${escapeAttr(dockTargetName(inst.dockedTo.targetId))}` : ''} · ${kindOf(inst) === 'station' ? '空间站' : '舰船'}</span>
+        <span>${placementLabel(inst)}${inst.dockedTo ? ` · ${escapeAttr(dockTargetName(inst.dockedTo.targetId))}` : ''} · ${kindOf(inst) === 'station' ? L('空间站', 'Station') : L('舰船', 'Ship')}</span>
       </button>
-      <div class="inst-actions"><button type="button" class="inst-del" title="从场景中删除该单位">删除</button></div>
+      <div class="inst-actions"><button type="button" class="inst-del" title="${L('从场景中删除该单位', 'Delete this unit from the scene')}">${L('删除', 'Delete')}</button></div>
     `;
     item.querySelector('.inst-main').addEventListener('click', () => {
       state.draft = null;
@@ -966,89 +980,92 @@ function renderInspector() {
 
   const html = `
     <div class="insp-title"><span class="role-dot ${roleOf(inst)}"></span>${inst.shortName ?? inst.name} · ${planetTagOf(inst)}</div>
-    <div class="insp-sub">${inst.id} · ${inst.classId} · ${kindOf(inst) === 'station' ? '空间站' : '飞船'} · <span class="badge ${roleOf(inst)}">${roleName(inst)}</span></div>
+    <div class="insp-sub">${inst.id} · ${inst.classId} · ${kindOf(inst) === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')} · <span class="badge ${roleOf(inst)}">${roleName(inst)}</span></div>
 
-    <div class="field"><label>显示名称</label><input id="f-name" value="${escapeAttr(inst.name ?? '')}"></div>
-    <div class="field"><label>所在星球（按最近距离）</label><input value="${escapeAttr(planetTagOf(inst))}" disabled></div>
+    <div class="field"><label>${L('显示名称', 'Display name')}</label><input id="f-name" value="${escapeAttr(inst.name ?? '')}"></div>
+    <div class="field"><label>${L('所在星球（按最近距离）', 'Planet (nearest)')}</label><input value="${escapeAttr(planetTagOf(inst))}" disabled></div>
     <div class="row2">
-      <div class="field"><label>阵营</label>
+      <div class="field"><label>${L('阵营', 'Faction')}</label>
         <select id="f-role" ${isPlayer ? 'disabled' : ''}>
-          <option value="friendly" ${inst.role !== 'enemy' ? 'selected' : ''}>友舰（绿）</option>
-          <option value="enemy" ${inst.role === 'enemy' ? 'selected' : ''}>敌舰（红）</option>
+          <option value="friendly" ${inst.role !== 'enemy' ? 'selected' : ''}>${L('友舰（绿）', 'Friendly (green)')}</option>
+          <option value="enemy" ${inst.role === 'enemy' ? 'selected' : ''}>${L('敌舰（红）', 'Enemy (red)')}</option>
         </select>
       </div>
-      <div class="field"><label>类型</label><input value="${kindOf(inst) === 'station' ? '空间站' : '飞船'}" disabled></div>
+      <div class="field"><label>${L('类型', 'Type')}</label><input value="${kindOf(inst) === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')}" disabled></div>
     </div>
 
-    <div class="sect-title">对接</div>
+    <div class="sect-title">${L('对接', 'Docking')}</div>
     ${dockControlsHtml(inst)}
-    ${docked ? `<div class="note">该单位已停靠于 <b>${escapeAttr(dockTargetName(inst.dockedTo.targetId))}</b> 的 ${Number(inst.dockedTo.port) + 1} 号对接口。<br/>位置由母舰决定；解除对接后可重新选择放置方式。</div>` : `
-    <div class="field"><label>放置方式</label></div>
+    ${docked ? `<div class="note">${L(
+      `该单位已停靠于 <b>${escapeAttr(dockTargetName(inst.dockedTo.targetId))}</b> 的 ${Number(inst.dockedTo.port) + 1} 号对接口。<br/>位置由母舰决定；解除对接后可重新选择放置方式。`,
+      `This unit is docked to port ${Number(inst.dockedTo.port) + 1} of <b>${escapeAttr(dockTargetName(inst.dockedTo.targetId))}</b>.<br/>Its position follows the parent ship; undock to choose a placement again.`,
+    )}</div>` : `
+    <div class="field"><label>${L('放置方式', 'Placement')}</label></div>
     <div class="modes">
-      <button type="button" data-mode="orbit" class="${mode === 'orbit' ? 'on' : ''}">轨道放置</button>
-      <button type="button" data-mode="fixed-near" class="${mode === 'fixed-near' ? 'on' : ''}">星球旁定点</button>
-      <button type="button" data-mode="fixed-deep" class="${mode === 'fixed-deep' ? 'on' : ''}">深空定点</button>
-      <button type="button" data-mode="patrol" class="${mode === 'patrol' ? 'on' : ''}" ${kindOf(inst) === 'station' ? 'disabled' : ''}>巡逻航线</button>
+      <button type="button" data-mode="orbit" class="${mode === 'orbit' ? 'on' : ''}">${L('轨道放置', 'Orbit')}</button>
+      <button type="button" data-mode="fixed-near" class="${mode === 'fixed-near' ? 'on' : ''}">${L('星球旁定点', 'Fixed near planet')}</button>
+      <button type="button" data-mode="fixed-deep" class="${mode === 'fixed-deep' ? 'on' : ''}">${L('深空定点', 'Deep space fixed')}</button>
+      <button type="button" data-mode="patrol" class="${mode === 'patrol' ? 'on' : ''}" ${kindOf(inst) === 'station' ? 'disabled' : ''}>${L('巡逻航线', 'Patrol route')}</button>
     </div>
     `}
 
     ${(!docked && (mode === 'orbit' || mode === 'fixed-near')) ? `
-      <div class="field"><label>目标星球</label><select id="f-body">${planetOptions(bodyKey)}</select></div>
-      <div class="btns" style="margin-top:-4px;margin-bottom:8px"><button id="btn-pick-body" type="button">在视图中点选星球</button></div>
-      ${numberRow(`轨道高度（km）· 推荐 ${defaultOrbitKm(bodyKey)} km`,
+      <div class="field"><label>${L('目标星球', 'Target planet')}</label><select id="f-body">${planetOptions(bodyKey)}</select></div>
+      <div class="btns" style="margin-top:-4px;margin-bottom:8px"><button id="btn-pick-body" type="button">${L('在视图中点选星球', 'Pick a planet in the view')}</button></div>
+      ${numberRow(L(`轨道高度（km）· 推荐 ${defaultOrbitKm(bodyKey)} km`, `Altitude (km) · suggested ${defaultOrbitKm(bodyKey)} km`),
         Math.round(alt / 1000), (v) => {
           if (mode === 'orbit') inst.orbit.alt_m = Math.max(50, v) * 1000;
           else inst.fixed.alt_m = Math.max(50, v) * 1000;
         }, { step: 50, min: 50 })}
       <div class="row3">
-        ${numberRow('倾角°', mode === 'orbit' ? inst.orbit.inc_deg : inst.fixed.inc_deg, (v) => {
+        ${numberRow(L('倾角°', 'Inclination°'), mode === 'orbit' ? inst.orbit.inc_deg : inst.fixed.inc_deg, (v) => {
           if (mode === 'orbit') inst.orbit.inc_deg = v; else inst.fixed.inc_deg = v;
         }, { step: 1 })}
-        ${numberRow('升交点°', mode === 'orbit' ? inst.orbit.node_deg : inst.fixed.node_deg, (v) => {
+        ${numberRow(L('升交点°', 'Asc. node°'), mode === 'orbit' ? inst.orbit.node_deg : inst.fixed.node_deg, (v) => {
           if (mode === 'orbit') inst.orbit.node_deg = v; else inst.fixed.node_deg = v;
         }, { step: 1 })}
-        ${numberRow('相位°', mode === 'orbit' ? phaseDeg(inst.orbit?.phase) : phaseDeg(inst.fixed?.phase), (v) => {
+        ${numberRow(L('相位°', 'Phase°'), mode === 'orbit' ? phaseDeg(inst.orbit?.phase) : phaseDeg(inst.fixed?.phase), (v) => {
           if (mode === 'orbit') inst.orbit.phase = v * Math.PI / 180;
           else inst.fixed.phase = v * Math.PI / 180;
         }, { step: 5 })}
       </div>
-      <div class="field"><label>公转方向</label>
+      <div class="field"><label>${L('公转方向', 'Orbit direction')}</label>
         <select id="f-direction">
-          <option value="prograde" ${(mode === 'orbit' ? inst.orbit.direction : inst.fixed.direction) !== 'retrograde' ? 'selected' : ''}>正向轨道</option>
-          <option value="retrograde" ${(mode === 'orbit' ? inst.orbit.direction : inst.fixed.direction) === 'retrograde' ? 'selected' : ''}>逆向轨道</option>
+          <option value="prograde" ${(mode === 'orbit' ? inst.orbit.direction : inst.fixed.direction) !== 'retrograde' ? 'selected' : ''}>${L('正向轨道', 'Prograde')}</option>
+          <option value="retrograde" ${(mode === 'orbit' ? inst.orbit.direction : inst.fixed.direction) === 'retrograde' ? 'selected' : ''}>${L('逆向轨道', 'Retrograde')}</option>
         </select>
       </div>
-      ${mode === 'fixed-near' ? '<div class="note">星球旁定点：位置与轨道一致，但不绕星球公转。</div>' : ''}
+      ${mode === 'fixed-near' ? `<div class="note">${L('星球旁定点：位置与轨道一致，但不绕星球公转。', 'Fixed near planet: same position as an orbit, but it does not revolve around the planet.')}</div>` : ''}
     ` : ''}
 
     ${(!docked && mode === 'fixed-deep') ? `
-      <div class="note">深空定点：使用日心坐标。可在视图中点击黄道面取点，或直接输入 AU 坐标。</div>
+      <div class="note">${L('深空定点：使用日心坐标。可在视图中点击黄道面取点，或直接输入 AU 坐标。', 'Deep space fixed: uses heliocentric coordinates. Click the ecliptic plane in the view to pick a point, or type AU coordinates directly.')}</div>
       <div class="row3">
         ${numberRow('X (AU)', (inst.fixed.position_helio_m[0] / AU_m).toFixed(3), (v) => { inst.fixed.position_helio_m[0] = v * AU_m; }, { step: 0.1 })}
         ${numberRow('Y (AU)', (inst.fixed.position_helio_m[1] / AU_m).toFixed(3), (v) => { inst.fixed.position_helio_m[1] = v * AU_m; }, { step: 0.1 })}
         ${numberRow('Z (AU)', (inst.fixed.position_helio_m[2] / AU_m).toFixed(3), (v) => { inst.fixed.position_helio_m[2] = v * AU_m; }, { step: 0.1 })}
       </div>
-      <div class="btns"><button id="btn-pick-deep" type="button">在视图中点击取点</button></div>
+      <div class="btns"><button id="btn-pick-deep" type="button">${L('在视图中点击取点', 'Pick a point in the view')}</button></div>
     ` : ''}
 
     ${(!docked && mode === 'patrol') ? `
-      <div class="note">巡逻航线：曲速在航点之间往返。点击「添加航点」后在黄道面点击位置。</div>
+      <div class="note">${L('巡逻航线：曲速在航点之间往返。点击「添加航点」后在黄道面点击位置。', 'Patrol route: the ship warps back and forth between waypoints. Click "Add Waypoint", then click a spot on the ecliptic plane.')}</div>
       <div class="wp-list" id="wp-list">${patrolRows(inst)}</div>
       <div class="btns">
-        <button id="btn-add-wp" type="button">添加航点</button>
-        <button id="btn-clear-wp" type="button">清空航点</button>
+        <button id="btn-add-wp" type="button">${L('添加航点', 'Add Waypoint')}</button>
+        <button id="btn-clear-wp" type="button">${L('清空航点', 'Clear Waypoints')}</button>
       </div>
       <div class="row2" style="margin-top:10px">
-        ${numberRow('曲速因子', inst.patrol.warpFactor, (v) => { inst.patrol.warpFactor = Math.max(0.1, Math.min(9.9, v)); }, { step: 0.1, min: 0.1, max: 9.9 })}
-        <div class="field"><label>巡航速度</label><input value="${fmtSpeed(inst.patrol.warpFactor)}" disabled></div>
+        ${numberRow(L('曲速因子', 'Warp factor'), inst.patrol.warpFactor, (v) => { inst.patrol.warpFactor = Math.max(0.1, Math.min(9.9, v)); }, { step: 0.1, min: 0.1, max: 9.9 })}
+        <div class="field"><label>${L('巡航速度', 'Cruise speed')}</label><input value="${fmtSpeed(inst.patrol.warpFactor)}" disabled></div>
       </div>
     ` : ''}
 
     <div class="btns">
-      <button id="btn-save-one" class="primary" type="button">保存场景</button>
-      ${state.draft ? '<button id="btn-discard" type="button">取消新建</button>' : '<button id="btn-delete" class="danger" type="button">删除单位</button>'}
+      <button id="btn-save-one" class="primary" type="button">${L('保存场景', 'Save Scene')}</button>
+      ${state.draft ? `<button id="btn-discard" type="button">${L('取消新建', 'Discard New')}</button>` : `<button id="btn-delete" class="danger" type="button">${L('删除单位', 'Delete Unit')}</button>`}
     </div>
-    ${state.draft ? '<div class="note" style="margin-top:10px">这是尚未保存的新单位。</div>' : ''}
+    ${state.draft ? `<div class="note" style="margin-top:10px">${L('这是尚未保存的新单位。', 'This is a new, unsaved unit.')}</div>` : ''}
   `;
   inspector.innerHTML = html;
 
@@ -1138,19 +1155,19 @@ function renderInspector() {
   });
   $('btn-pick-body')?.addEventListener('click', () => {
     state.mode = 'pick-body';
-    setHint('在视图中点击一颗星球，设置该单位的轨道/定点目标。Esc 取消。');
+    setHint(L('在视图中点击一颗星球，设置该单位的轨道/定点目标。Esc 取消。', 'Click a planet in the view to set this unit\'s orbit/fixed target. Press Esc to cancel.'));
   });
 
   // 深空取点
   $('btn-pick-deep')?.addEventListener('click', () => {
     state.mode = 'pick-deep';
-    setHint('在视图中点击黄道面，设置深空定点位置。Esc 取消。');
+    setHint(L('在视图中点击黄道面，设置深空定点位置。Esc 取消。', 'Click the ecliptic plane in the view to set the deep space fixed position. Press Esc to cancel.'));
   });
 
   // 巡逻
   $('btn-add-wp')?.addEventListener('click', () => {
     state.mode = 'patrol-add';
-    setHint('在视图中点击黄道面，添加巡逻航点。Esc 取消。');
+    setHint(L('在视图中点击黄道面，添加巡逻航点。Esc 取消。', 'Click the ecliptic plane in the view to add a patrol waypoint. Press Esc to cancel.'));
   });
   $('btn-clear-wp')?.addEventListener('click', () => {
     inst.patrol.waypoints_helio_m = [];
@@ -1173,7 +1190,7 @@ function renderInspector() {
     state.selectedId = null;
     state.mode = 'select';
     renderAll();
-    setHint('已取消新建。');
+    setHint(L('已取消新建。', 'New unit cancelled.'));
   });
 }
 
@@ -1181,7 +1198,11 @@ function renderInspector() {
 function renderClassInspector() {
   const c = state.classMap.get(state.selectedClassId);
   if (!c) {
-    inspector.innerHTML = '<div class="empty-tip">尚未选择飞船。<br/>在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮；或在「场景单位」里选择已有单位。</div>';
+    inspector.innerHTML = '<div class="empty-tip">' +
+      L('尚未选择飞船。', 'No ship selected.') + '<br/>' +
+      L('在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮；或在「场景单位」里选择已有单位。',
+        'Click a finished ship in "Ship Library" on the left and a "New Ship" button appears here; or pick an existing unit in "Scene Units".') +
+      '</div>';
     return;
   }
   const role = classRole(c.classId, c.def);
@@ -1189,14 +1210,14 @@ function renderClassInspector() {
   const isStation = c.def.kind === 'station';
   inspector.innerHTML = `
     <div class="insp-title"><span class="role-dot ${role}"></span>${escapeAttr(c.def.name ?? c.classId)}</div>
-    <div class="insp-sub">${c.classId} · ${isStation ? '空间站' : '飞船'} · <span class="badge ${role}">${role === 'enemy' ? '敌舰' : '友舰'}</span> · 已部署 ${deployed} 艘</div>
-    <div class="field"><label>新飞船命名（可自定义，用于区分同型号）</label>
-      <input id="f-new-name" placeholder="例如 NCC-4774656" value=""></div>
-    <div class="field"><label>部署星球</label><select id="f-new-body">${planetOptions(state.planetKey)}</select></div>
+    <div class="insp-sub">${c.classId} · ${isStation ? L('空间站', 'Station') : L('飞船', 'Ship')} · <span class="badge ${role}">${role === 'enemy' ? L('敌舰', 'Enemy') : L('友舰', 'Friendly')}</span>${L(` · 已部署 ${deployed} 艘`, ` · ${deployed} deployed`)}</div>
+    <div class="field"><label>${L('新飞船命名（可自定义，用于区分同型号）', 'New ship name (custom, to tell same-class ships apart)')}</label>
+      <input id="f-new-name" placeholder="${L('例如 NCC-4774656', 'e.g. NCC-4774656')}" value=""></div>
+    <div class="field"><label>${L('部署星球', 'Deploy planet')}</label><select id="f-new-body">${planetOptions(state.planetKey)}</select></div>
     <div class="btns" style="margin-top:4px">
-      <button id="btn-create" class="primary" type="button">新建飞船</button>
+      <button id="btn-create" class="primary" type="button">${L('新建飞船', 'New Ship')}</button>
     </div>
-    <div class="note" style="margin-top:10px">同型号可创建多艘。创建后可设置<b>对接、轨道、放置位置</b>，点「保存场景」写入；不想要了点条目底部的「删除」。</div>
+    <div class="note" style="margin-top:10px">${L('同型号可创建多艘。创建后可设置<b>对接、轨道、放置位置</b>，点「保存场景」写入；不想要了点条目底部的「删除」。', 'You can create several units of the same class. After creating, set <b>docking, orbit and placement</b>, then click "Save Scene" to write them; to remove one, click "Delete" at the bottom of its entry.')}</div>
   `;
   $('f-new-body')?.addEventListener('change', (e) => {
     const key = e.target.value;
@@ -1206,7 +1227,7 @@ function renderClassInspector() {
     const p = bodyVisual.get(key);
     if (p) { cam.target.copy(p.pos); cam.dist = Math.min(cam.dist, 360); updateCamera(); }
     renderAll();
-    setStatus(`部署星球：${bodyName(key)}`);
+    setStatus(L(`部署星球：${bodyName(key)}`, `Deploy planet: ${bodyName(key)}`));
   });
   $('btn-create')?.addEventListener('click', () => createShip());
   $('f-new-name')?.addEventListener('keydown', (e) => {
@@ -1220,18 +1241,18 @@ function escapeAttr(s) {
 function phaseDeg(rad) { return +(((Number(rad) || 0) * 180 / Math.PI) % 360).toFixed(1); }
 function planetOptions(selected) {
   const opt = (key, name) => `<option value="${key}" ${key === selected ? 'selected' : ''}>`
-    + `${name} · 推荐 ${defaultOrbitKm(key)} km</option>`;
+    + `${name}${L(` · 推荐 ${defaultOrbitKm(key)} km`, ` · suggested ${defaultOrbitKm(key)} km`)}</option>`;
   const solar = PLANETS.map((b) => opt(b.key, b.name.split(' ')[0])).join('');
   const gx = GALAXY_GROUPS.map((g) => `<optgroup label="${g.name}">`
     + g.planets.map((p) => opt(p.key, p.name)).join('') + '</optgroup>').join('');
-  return `<optgroup label="太阳系">${solar}</optgroup>${gx}`;
+  return `<optgroup label="${L('太阳系', 'Solar System')}">${solar}</optgroup>${gx}`;
 }
 function patrolRows(inst) {
   const pts = inst.patrol?.waypoints_helio_m ?? [];
-  if (!pts.length) return '<div class="empty-tip">还没有航点，至少需要 2 个。</div>';
+  if (!pts.length) return `<div class="empty-tip">${L('还没有航点，至少需要 2 个。', 'No waypoints yet; at least 2 are required.')}</div>`;
   return pts.map((p, i) => `
     <div class="wp-row"><b>${i + 1}</b><span>${fmtAU(p[0])}, ${fmtAU(p[2])}</span>
-      <button class="wp-del" data-i="${i}" type="button" title="删除">×</button></div>
+      <button class="wp-del" data-i="${i}" type="button" title="${L('删除', 'Delete')}">×</button></div>
   `).join('');
 }
 
@@ -1278,18 +1299,18 @@ function validate() {
   const all = [...state.instances, ...(state.draft ? [state.draft] : [])];
   for (const inst of all) {
     if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(String(inst.id ?? ''))) {
-      return `非法单位 ID：${inst.id}`;
+      return L(`非法单位 ID：${inst.id}`, `Invalid unit ID: ${inst.id}`);
     }
     if (inst.dockedTo) {
       const target = all.find((s) => s.id === inst.dockedTo.targetId);
-      if (!target) return `${inst.shortName ?? inst.id} 的对接目标不存在`;
-      if (wouldDockCycle(inst, target.id)) return `${inst.shortName ?? inst.id} 的对接关系出现循环`;
+      if (!target) return L(`${inst.shortName ?? inst.id} 的对接目标不存在`, `Docking target of ${inst.shortName ?? inst.id} does not exist`);
+      if (wouldDockCycle(inst, target.id)) return L(`${inst.shortName ?? inst.id} 的对接关系出现循环`, `Docking relationship of ${inst.shortName ?? inst.id} is circular`);
     }
     if (inst.placement === 'patrol' && kindOf(inst) === 'station') {
-      return `${inst.shortName ?? inst.id} 是空间站，不能设置巡逻航线`;
+      return L(`${inst.shortName ?? inst.id} 是空间站，不能设置巡逻航线`, `${inst.shortName ?? inst.id} is a station and cannot have a patrol route`);
     }
     if (inst.placement === 'patrol' && (inst.patrol?.waypoints_helio_m?.length ?? 0) < 2) {
-      return `${inst.shortName ?? inst.id} 的巡逻航线至少需要 2 个航点`;
+      return L(`${inst.shortName ?? inst.id} 的巡逻航线至少需要 2 个航点`, `Patrol route of ${inst.shortName ?? inst.id} needs at least 2 waypoints`);
     }
   }
   return null;
@@ -1310,14 +1331,14 @@ async function saveScene() {
   }
   const r = await window.shipAPI?.saveScene?.({ instances: state.instances, worldId: state.world?.id });
   if (!r?.ok) {
-    setStatus('保存失败：' + (r?.error || '未知错误'), 'err');
+    setStatus(L('保存失败：', 'Save failed: ') + (r?.error || L('未知错误', 'unknown error')), 'err');
     return;
   }
   state.selectedId = state.draft?.id ?? state.selectedId;
   state.draft = null;
   state.dirty = false;
   state.world = r.world ?? state.world;
-  setStatus(`已保存 ${r.count} 个单位 → 「${state.world?.name ?? '默认'}」`, 'ok');
+  setStatus(L(`已保存 ${r.count} 个单位 → 「${state.world?.name ?? '默认'}」`, `Saved ${r.count} unit(s) → "${state.world?.name ?? 'Default'}"`), 'ok');
   await load({ keepSelection: true });
 }
 
@@ -1325,7 +1346,8 @@ async function saveScene() {
 async function deleteInstance(id) {
   const inst = state.instances.find((s) => s.id === id);
   if (!inst) return;
-  if (!confirm(`从场景中删除「${inst.shortName ?? inst.name}」？\n只会删除 index.json 里的这条部署记录，不会删除飞船类文件夹；其他单位保留。`)) return;
+  if (!confirm(L(`从场景中删除「${inst.shortName ?? inst.name}」？\n只会删除 index.json 里的这条部署记录，不会删除飞船类文件夹；其他单位保留。`,
+    `Delete "${inst.shortName ?? inst.name}" from the scene?\nOnly this deployment entry in index.json is removed; the ship class folder stays and other units are kept.`))) return;
   // 删除只针对已有单位：未保存的新建草稿先搁置，避免被顺带写入场景
   const pendingDraft = state.draft;
   state.draft = null;
@@ -1358,8 +1380,8 @@ function deleteCurrent() {
     state.selectedId = null;
     state.mode = 'select';
     renderAll();
-    setHint('已取消新建单位。');
-    setStatus('已取消新建 · 未写入场景');
+    setHint(L('已取消新建单位。', 'New unit cancelled.'));
+    setStatus(L('已取消新建 · 未写入场景', 'New unit cancelled · nothing written to the scene'));
     return;
   }
   if (state.selectedId) deleteSelected();
@@ -1482,7 +1504,7 @@ function handleClick(ev) {
     state.mode = 'select';
     renderAll();
     markDirty();
-    setHint('已选择星球：' + bodyName(hit.key));
+    setHint(L(`已选择星球：${bodyName(hit.key)}`, `Planet selected: ${bodyName(hit.key)}`));
     return;
   }
 
@@ -1492,7 +1514,8 @@ function handleClick(ev) {
     state.mode = 'select';
     renderAll();
     markDirty();
-    setHint('已设置深空定点：' + fmtAU(inst.fixed.position_helio_m[0]) + ', ' + fmtAU(inst.fixed.position_helio_m[2]));
+    setHint(L(`已设置深空定点：${fmtAU(inst.fixed.position_helio_m[0])}, ${fmtAU(inst.fixed.position_helio_m[2])}`,
+      `Deep space fixed point set: ${fmtAU(inst.fixed.position_helio_m[0])}, ${fmtAU(inst.fixed.position_helio_m[2])}`));
     return;
   }
 
@@ -1501,7 +1524,7 @@ function handleClick(ev) {
     state.mode = 'select';
     renderAll();
     markDirty();
-    setHint(`已添加航点 ${inst.patrol.waypoints_helio_m.length}`);
+    setHint(L(`已添加航点 ${inst.patrol.waypoints_helio_m.length}`, `Waypoint ${inst.patrol.waypoints_helio_m.length} added`));
     return;
   }
 
@@ -1535,7 +1558,8 @@ function focusBody(key) {
   cam.target.copy(b.pos);
   cam.dist = Math.min(cam.dist, 220);
   updateCamera();
-  setStatus(`部署星球：${bodyName(key)} · 左侧选飞船 → 右侧「新建飞船」`);
+  setStatus(L(`部署星球：${bodyName(key)} · 左侧选飞船 → 右侧「新建飞船」`,
+    `Deploy planet: ${bodyName(key)} · pick a ship on the left → "New Ship" on the right`));
 }
 
 /** 切换整个 3D 视图到指定星系（太阳系 / 六大星系）；focusKey 给了就同时对准那颗行星 */
@@ -1555,8 +1579,9 @@ function switchView(id, { focusKey = null, quiet = false } = {}) {
   updateCamera();
   renderAll();
   if (!quiet) {
-    setStatus(`当前视图：${view.name} · 双击行星聚焦、滚轮缩放`);
-    setHint('左键旋转 · 右键平移 · 滚轮缩放 · 双击行星聚焦 · 选中单位后按 F 跟随');
+    setStatus(L(`当前视图：${viewLabel(view)} · 双击行星聚焦、滚轮缩放`, `Current view: ${viewLabel(view)} · double-click a planet to focus, scroll to zoom`));
+    setHint(L('左键旋转 · 右键平移 · 滚轮缩放 · 双击行星聚焦 · 选中单位后按 F 跟随',
+      'Left-drag to rotate · Right-drag to pan · Scroll to zoom · Double-click a planet to focus · Press F to follow a selected unit'));
   }
 }
 function focusOn(pos) {
@@ -1579,7 +1604,7 @@ window.addEventListener('keydown', (e) => {
     if (state.mode !== 'select') {
       state.mode = 'select';
       renderAll();
-      setHint('已取消视图取点。');
+      setHint(L('已取消视图取点。', 'Point picking cancelled.'));
     } else if (state.selectedId) {
       state.selectedId = null;
       renderAll();
@@ -1602,18 +1627,18 @@ $('btn-overview')?.addEventListener('click', () => {
   cam.target.set(0, 0, 0);
   cam.dist = overviewDist(view);
   updateCamera();
-  setStatus(`${view.name}全景 · 滚轮缩放 / 双击星球聚焦`);
+  setStatus(L(`${viewLabel(view)}全景 · 滚轮缩放 / 双击星球聚焦`, `${viewLabel(view)} overview · scroll to zoom / double-click a planet to focus`));
 });
 
 // ---------------------------------------------------------------- 载入 / 全局
 async function load({ keepSelection = false } = {}) {
   if (!window.shipAPI?.loadScene) {
-    setStatus('只能在 Electron 桌面版中编辑场景', 'err');
+    setStatus(L('只能在 Electron 桌面版中编辑场景', 'Scene editing is only available in the Electron desktop app'), 'err');
     return;
   }
   const r = await window.shipAPI.loadScene();
   if (!r?.ok) {
-    setStatus('读取场景失败：' + (r?.error || '未知错误'), 'err');
+    setStatus(L('读取场景失败：', 'Failed to load scene: ') + (r?.error || L('未知错误', 'unknown error')), 'err');
     return;
   }
   const keepId = keepSelection ? state.selectedId : null;
@@ -1621,7 +1646,7 @@ async function load({ keepSelection = false } = {}) {
   state.world = r.world ?? null;
   {
     const tag = $('world-tag');
-    if (tag) tag.textContent = `世界：${state.world?.name ?? '—'}`;
+    if (tag) tag.textContent = L(`世界：${state.world?.name ?? '—'}`, `World: ${state.world?.name ?? '—'}`);
   }
   state.classes = r.classes || [];
   state.classMap.clear();
@@ -1650,8 +1675,9 @@ async function load({ keepSelection = false } = {}) {
   }
   updateSelectedPlanetUi();
   renderAll();
-  setStatus(`已读取 ${state.instances.length} 个场景单位 · ${state.dir}`, 'ok');
-  setHint('左键旋转 · 右键平移 · 滚轮缩放 · 双击聚焦 · F 聚焦选中 · Esc 取消取点');
+  setStatus(L(`已读取 ${state.instances.length} 个场景单位 · ${state.dir}`, `Loaded ${state.instances.length} scene unit(s) · ${state.dir}`), 'ok');
+  setHint(L('左键旋转 · 右键平移 · 滚轮缩放 · 双击聚焦 · F 聚焦选中 · Esc 取消取点',
+    'Left-drag to rotate · Right-drag to pan · Scroll to zoom · Double-click to focus · F to focus the selection · Esc to cancel picking'));
 }
 
 function renderAll() {
@@ -1674,10 +1700,17 @@ window.addEventListener('resize', resize);
 
 $('btn-save')?.addEventListener('click', () => saveScene());
 $('btn-reload')?.addEventListener('click', async () => {
-  if (state.dirty && !confirm('有未保存的修改，重新载入会丢失。继续？')) return;
+  if (state.dirty && !confirm(L('有未保存的修改，重新载入会丢失。继续？', 'There are unsaved changes; reloading will lose them. Continue?'))) return;
   await load();
 });
 $('btn-close')?.addEventListener('click', () => window.shipAPI?.closeWindow?.());
+
+// 语言切换按钮（HTML 静态文案由 i18n.applyDomLang 处理）
+const langBtn = $('btn-lang');
+const syncLangBtn = () => { if (langBtn) langBtn.textContent = isEn() ? '中文' : 'EN'; };
+langBtn?.addEventListener('click', () => toggleLang());
+onLangChange(syncLangBtn);
+syncLangBtn();
 
 const labelProj = new THREE.Vector3();
 function labelPriority(key) {
@@ -1744,7 +1777,7 @@ function loop() {
 {
   const sel = $('view-system');
   if (sel) {
-    sel.innerHTML = VIEW_SYSTEMS.map((v) => `<option value="${v.id}">${v.name}</option>`).join('');
+    sel.innerHTML = VIEW_SYSTEMS.map((v) => `<option value="${v.id}">${viewLabel(v)}</option>`).join('');
     sel.value = 'sol';
     sel.addEventListener('change', () => switchView(sel.value));
   }

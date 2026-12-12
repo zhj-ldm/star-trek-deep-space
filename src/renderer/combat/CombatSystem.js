@@ -15,6 +15,7 @@ import {
   buildHullSurface, ringBoundsInFrame, ringHullPoint,
 } from '../ship/hullSurface.js';
 import { resolveShipAudioUrl } from '../../shared/ship/shipConfig.js';
+import { L } from '../../shared/i18n.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -698,9 +699,9 @@ export class CombatSystem {
   firePhaser() {
     if (!this.canFire()) return;
     if (this.phase !== 'idle') return;
-    if (!this.hasPhaser) { this.onBanner?.('未安装相位炮'); return; }
+    if (!this.hasPhaser) { this.onBanner?.(L('未安装相位炮', 'Phasers not installed')); return; }
     if (!this.lock && !this.manualAim) {
-      this.onBanner?.('未锁定目标 · 在视野中点击飞船即可锁定');
+      this.onBanner?.(L('未锁定目标 · 在视野中点击飞船即可锁定', 'No target · click a ship in view to lock'));
       return;
     }
     if (this.emitterMode) { this._fireEmitterPhaser(); return; }
@@ -717,7 +718,7 @@ export class CombatSystem {
     // 音效从光点开始汇聚时就播，贯穿充能与光束
     this.audio?.startPhaser();
     this._audioStopped = false;
-    this.onBanner?.('相位阵列汇聚…');
+    this.onBanner?.(L('相位阵列汇聚…', 'Phaser array converging…'));
     this._refreshHud();
   }
 
@@ -754,7 +755,7 @@ export class CombatSystem {
     this.balls.visible = false;
     this.phase = 'emitterCharge';
     this.phaseT = 0;
-    this.onBanner?.('相位炮充能…');
+    this.onBanner?.(L('相位炮充能…', 'Phasers charging…'));
     this._refreshHud();
   }
 
@@ -874,11 +875,11 @@ export class CombatSystem {
     if (beforeShield > 0 && h.shield <= 0) {
       this.audio?.play('shieldDown', 0.9, 0.005);
       this.playerShield.shell.visible = false;
-      this.onBanner?.('护盾已被击破 · 舰体直接受创');
+      this.onBanner?.(L('护盾已被击破 · 舰体直接受创', 'Shields down · hull taking damage'));
     }
     if (h.hull <= 0 && !this.playerDead) {
       this.playerDead = true;
-      this.onBanner?.('本舰已被摧毁');
+      this.onBanner?.(L('本舰已被摧毁', 'Ship destroyed'));
       this.onPlayerDestroyed?.();
     }
     this._refreshHud();
@@ -1010,7 +1011,8 @@ export class CombatSystem {
       length_m: target.def?.length_m ?? 300,
     }));
     this.audio?.play('shipExplode', 1.0, 0.005);
-    this.onBanner?.(`${target.short ?? target.name ?? '目标'} 已被摧毁`);
+    const destroyedName = target.short ?? target.name ?? L('目标', 'Target');
+    this.onBanner?.(L(`${destroyedName} 已被摧毁`, `${destroyedName} destroyed`));
     this.onTargetDestroyed?.(target);
     target.group.parent?.remove(target.group);
     this._refreshHud();
@@ -1046,9 +1048,9 @@ export class CombatSystem {
   tryFireTorpedo() {
     const t = this.torp;
     const cfg = this.def.torpedo;
-    if (!this.hasTorpedo) { this.onBanner?.('未安装鱼雷发射器'); return; }
+    if (!this.hasTorpedo) { this.onBanner?.(L('未安装鱼雷发射器', 'Torpedo launcher not installed')); return; }
     if (t.reloading) return;
-    if (!this.lock && !this.manualAim) { this.onBanner?.('未锁定目标 · 无法发射鱼雷'); return; }
+    if (!this.lock && !this.manualAim) { this.onBanner?.(L('未锁定目标 · 无法发射鱼雷', 'No target · cannot fire torpedoes')); return; }
     if (t.loaded <= 0) { this._beginReload(); return; }
     if (this.time - t.lastFire < cfg.burstInterval_s) return;
 
@@ -1057,17 +1059,18 @@ export class CombatSystem {
     const aimNow = this.manualAim ? this.manualPoint : aimShip?.group?.position;
     const coneSide = this._torpedoConeSide(aimNow);
     if (!coneSide) {
-      this.onBanner?.('鱼雷无法发射 · 目标不在船头/船尾 120° 锥形射界内');
+      this.onBanner?.(L('鱼雷无法发射 · 目标不在船头/船尾 120° 锥形射界内',
+        'Cannot fire torpedo · target outside the 120° bow/stern cone'));
       return;
     }
     // 只用对应这一侧的发射器（该侧没有发射器就打不了）
     const sideLaunchers = cfg.launchers
-      .filter((L) => ((L.position?.[2] ?? 0) >= 0 ? 1 : -1) === coneSide);
+      .filter((ln) => ((ln.position?.[2] ?? 0) >= 0 ? 1 : -1) === coneSide);
     if (!sideLaunchers.length) {
-      this.onBanner?.('鱼雷无法发射 · 这一侧没有鱼雷发射器');
+      this.onBanner?.(L('鱼雷无法发射 · 这一侧没有鱼雷发射器', 'Cannot fire torpedo · no launcher on this side'));
       return;
     }
-    const L = sideLaunchers[t.launcherIdx % sideLaunchers.length];
+    const launcher = sideLaunchers[t.launcherIdx % sideLaunchers.length];
     t.launcherIdx += 1;
     // 鱼雷只从船头/船尾正中心射出：按该发射点所在前后半段决定方向。
     // 编辑器中标注的位置保留不动，只用来决定"前"还是"后"。
@@ -1094,7 +1097,7 @@ export class CombatSystem {
       to = this._torpedoLeadPoint(targetShip, from, cfg.speed_mps)
         ?? this._weaponAimPoint(targetShip, from);
     }
-    if (!to) { this.onBanner?.('鱼雷无法发射'); return; }
+    if (!to) { this.onBanner?.(L('鱼雷无法发射', 'Cannot fire torpedo')); return; }
     const onHit = (hitPoint, hitDir) => {
       this.audio?.playTorpedoHit();
       if (!targetShip) return;           // 空射：没穿过任何护盾，不结算伤害
@@ -1124,10 +1127,10 @@ export class CombatSystem {
   _beginReload() {
     const t = this.torp;
     if (t.reloading) return;
-    if (t.reserve <= 0) { this.onBanner?.('鱼雷备弹耗尽'); return; }
+    if (t.reserve <= 0) { this.onBanner?.(L('鱼雷备弹耗尽', 'Torpedo reserve depleted')); return; }
     t.reloading = true;
     t.reloadT = 0;
-    this.onBanner?.('鱼雷弹匣装填中…');
+    this.onBanner?.(L('鱼雷弹匣装填中…', 'Reloading torpedoes…'));
   }
 
   _finishReloadIfNeeded(dt) {
@@ -1139,7 +1142,7 @@ export class CombatSystem {
       t.loaded = take;
       t.reserve -= take;
       t.reloading = false;
-      this.onBanner?.('鱼雷装填完成');
+      this.onBanner?.(L('鱼雷装填完成', 'Torpedoes reloaded'));
     }
   }
 
@@ -1148,8 +1151,11 @@ export class CombatSystem {
   firePulse() {
     if (!this.canFire()) return false;
     if (this.pulseState !== 'idle') return false;
-    if (!this.hasPulse) { this.onBanner?.('未安装脉冲炮'); return false; }
-    if (this.pulseEnergy < 10) { this.onBanner?.('能量不足 · 无法发射脉冲炮'); return false; }
+    if (!this.hasPulse) { this.onBanner?.(L('未安装脉冲炮', 'Pulse cannon not installed')); return false; }
+    if (this.pulseEnergy < 10) {
+      this.onBanner?.(L('能量不足 · 无法发射脉冲炮', 'Insufficient energy · cannot fire pulse cannon'));
+      return false;
+    }
     const c = this.def.pulse;
     const soundDur = this.audio?.startPulse?.() ?? 0;
     this.pulseState = 'burst';
@@ -1157,7 +1163,8 @@ export class CombatSystem {
     this.pulseNext = c.interval_s;     // 首发立刻（下面直接打），之后每 interval 一组
     this.pulsePairIdx = 0;
     this.pulseDuration = soundDur > 0.05 ? soundDur : c.duration_s;
-    this.onBanner?.(`脉冲炮前向点射 · ${this.pulseDuration.toFixed(1)}s`);
+    this.onBanner?.(L(`脉冲炮前向点射 · ${this.pulseDuration.toFixed(1)}s`,
+      `Pulse cannon forward burst · ${this.pulseDuration.toFixed(1)}s`));
     this._firePulsePair();
     this._refreshHud();
     return true;
@@ -1168,7 +1175,7 @@ export class CombatSystem {
     if (!c.pairs.length) { this._endPulse(); return; }
     const cost = c.energyPerShot * 2;
     if (this.pulseEnergy < cost) {
-      this.onBanner?.('能量不足 · 点射提前结束');
+      this.onBanner?.(L('能量不足 · 点射提前结束', 'Insufficient energy · burst ended early'));
       this._endPulse();
       return;
     }
@@ -1406,19 +1413,21 @@ export class CombatSystem {
     el.state.classList.toggle('on', state !== 'STANDBY');
 
     let bar = 100;
-    let ptext = '就绪';
+    let ptext = L('就绪', 'Ready');
     if (this.phase === 'charging' || this.phase === 'emitterCharge') {
       const dur = this.phase === 'emitterCharge' ? this.emitterChargeDuration : this.chargeDuration;
       bar = clamp(this.phaseT / dur, 0, 1) * 100;
-      ptext = `充能 ${Math.max(0, dur - this.phaseT).toFixed(1)}s`;
+      ptext = L(`充能 ${Math.max(0, dur - this.phaseT).toFixed(1)}s`,
+        `Charging ${Math.max(0, dur - this.phaseT).toFixed(1)}s`);
     } else if (this.phase === 'firing') {
       bar = 100;
-      ptext = '开火';
+      ptext = L('开火', 'Firing');
     } else if (this.phase === 'cooldown') {
       bar = clamp(1 - this.phaseT / this.def.phaser.reload_s, 0, 1) * 100;
-      ptext = `冷却 ${Math.max(0, this.def.phaser.reload_s - this.phaseT).toFixed(1)}s`;
+      ptext = L(`冷却 ${Math.max(0, this.def.phaser.reload_s - this.phaseT).toFixed(1)}s`,
+        `Cooldown ${Math.max(0, this.def.phaser.reload_s - this.phaseT).toFixed(1)}s`);
     }
-    if (!this.hasPhaser) { bar = 0; ptext = '未安装'; }
+    if (!this.hasPhaser) { bar = 0; ptext = L('未安装', 'Not installed'); }
     if (el.bar) {
       el.bar.style.width = `${bar.toFixed(1)}%`;
       el.bar.classList.toggle('ready', this.phase === 'idle' && this.hasPhaser);
@@ -1427,13 +1436,17 @@ export class CombatSystem {
 
     if (el.torpText) {
       if (!this.hasTorpedo) {
-        el.torpText.textContent = '未安装';
+        el.torpText.textContent = L('未安装', 'Not installed');
       } else {
         const t = this.torp;
         const reload = t.reloading
-          ? ` · 装填 ${Math.max(0, this.def.torpedo.reload_s - t.reloadT).toFixed(1)}s`
+          ? L(` · 装填 ${Math.max(0, this.def.torpedo.reload_s - t.reloadT).toFixed(1)}s`,
+            ` · Reloading ${Math.max(0, this.def.torpedo.reload_s - t.reloadT).toFixed(1)}s`)
           : '';
-        el.torpText.textContent = `${t.loaded}/${this.def.torpedo.magazine} · 备 ${t.reserve}${reload}`;
+        el.torpText.textContent = L(
+          `${t.loaded}/${this.def.torpedo.magazine} · 备 ${t.reserve}${reload}`,
+          `${t.loaded}/${this.def.torpedo.magazine} · reserve ${t.reserve}${reload}`,
+        );
       }
     }
     const torpLoaded = this.hasTorpedo ? this.torp.loaded : 0;
@@ -1444,13 +1457,17 @@ export class CombatSystem {
     if (el.pulse) {
       let txt;
       if (!this.hasPulse) {
-        txt = '未安装';
+        txt = L('未安装', 'Not installed');
       } else if (this.pulseState === 'burst') {
-        txt = `点射 ${Math.max(0, this.pulseDuration - this.pulseT).toFixed(1)}s`;
+        txt = L(`点射 ${Math.max(0, this.pulseDuration - this.pulseT).toFixed(1)}s`,
+          `Burst ${Math.max(0, this.pulseDuration - this.pulseT).toFixed(1)}s`);
       } else if (this.pulseState === 'cooldown') {
-        txt = `冷却 ${Math.max(0, this.pulseCd).toFixed(1)}s`;
+        txt = L(`冷却 ${Math.max(0, this.pulseCd).toFixed(1)}s`,
+          `Cooldown ${Math.max(0, this.pulseCd).toFixed(1)}s`);
       } else {
-        txt = this.pulseEnergy < 10 ? '能量不足' : `就绪 · 能量 ${Math.round(this.pulseEnergy)}`;
+        txt = this.pulseEnergy < 10
+          ? L('能量不足', 'Low energy')
+          : L(`就绪 · 能量 ${Math.round(this.pulseEnergy)}`, `Ready · Energy ${Math.round(this.pulseEnergy)}`);
       }
       el.pulse.textContent = txt;
     }

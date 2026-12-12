@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>Ship Editor · 飞船编辑器</title>
+<title data-en="Ship Editor">Ship Editor · 飞船编辑器</title>
 <style>
   :root {
     --bg: #eef1f5;
@@ -142,47 +142,48 @@
 <canvas id="ed-view"></canvas>
 
 <div id="ed-top">
-  <button id="btn-new-ship" class="primary">＋ 新建飞船（导入模型）</button>
-  <button id="btn-whole-ship" title="全选整船：拖动圆环旋转，90° 自动吸附，模型和全部标记一起转">全选整船</button>
+  <button id="btn-new-ship" class="primary" data-en="+ New Ship (Import Model)">＋ 新建飞船（导入模型）</button>
+  <button id="btn-whole-ship" title="全选整船：拖动圆环旋转，90° 自动吸附，模型和全部标记一起转" data-en="Whole Ship" data-en-title="Select the whole ship: drag the ring to rotate, snaps every 90°, model and all markers turn together">全选整船</button>
   <button id="btn-save">保存类文件夹</button>
-  <button id="btn-open-folder">打开 ships/</button>
-  <button id="btn-cam-reset">复位视角</button>
-  <button id="btn-close">返回游戏</button>
+  <button id="btn-open-folder" data-en="Open ships/">打开 ships/</button>
+  <button id="btn-cam-reset" data-en="Reset View">复位视角</button>
+  <button id="btn-close" data-en="Back to Game">返回游戏</button>
+  <button id="btn-lang">EN</button>
 </div>
 
 <!-- 左侧目录：每个条目只管一件事 -->
 <div id="ed-nav" class="panel">
   <h1>SHIP EDITOR</h1>
-  <div class="sub">单位：米</div>
+  <div class="sub" data-en="Unit: meters">单位：米</div>
 
   <div class="nav-group">
-    <div class="sec-title">飞船</div>
-    <button data-page="ship" class="on">飞船类与舰体</button>
-    <button data-page="instance">同级舰实例</button>
-    <button data-page="interior">舰桥内饰 / 室内视角</button>
+    <div class="sec-title" data-en="Ship">飞船</div>
+    <button data-page="ship" class="on" data-en="Ship Class &amp; Hull">飞船类与舰体</button>
+    <button data-page="instance" data-en="Sister Ships">同级舰实例</button>
+    <button data-page="interior" data-en="Bridge Interior / Interior View">舰桥内饰 / 室内视角</button>
   </div>
   <div class="nav-group">
-    <div class="sec-title">辅助</div>
+    <div class="sec-title" data-en="Helpers">辅助</div>
     <button id="ed-toggle-pick" class="on">表面取点：开</button>
     <button id="ed-toggle-light">内部灯光：关</button>
   </div>
   <div class="nav-group">
-    <div class="sec-title">标记点</div>
-    <button data-page="warp">曲速灯</button>
-    <button data-page="ring">相位发射（环/点）</button>
-    <button data-page="torpedo">鱼雷点</button>
-    <button data-page="shield">护盾</button>
-    <button data-page="dock">对接口</button>
+    <div class="sec-title" data-en="Markers">标记点</div>
+    <button data-page="warp" data-en="Warp Lights">曲速灯</button>
+    <button data-page="ring" data-en="Phaser Emitters (Ring / Points)">相位发射（环/点）</button>
+    <button data-page="torpedo" data-en="Torpedo Tubes">鱼雷点</button>
+    <button data-page="shield" data-en="Shield">护盾</button>
+    <button data-page="dock" data-en="Docking Ports">对接口</button>
   </div>
   <div class="nav-group">
-    <div class="sec-title">武器</div>
-    <button data-page="phaser">相位炮</button>
-    <button data-page="torpedoParams">鱼雷</button>
-    <button data-page="pulseParams">脉冲炮</button>
+    <div class="sec-title" data-en="Weapons">武器</div>
+    <button data-page="phaser" data-en="Phaser">相位炮</button>
+    <button data-page="torpedoParams" data-en="Torpedoes">鱼雷</button>
+    <button data-page="pulseParams" data-en="Pulse Cannons">脉冲炮</button>
   </div>
   <div class="nav-group">
-    <div class="sec-title">资源</div>
-    <button data-page="audio">音频</button>
+    <div class="sec-title" data-en="Resources">资源</div>
+    <button data-page="audio" data-en="Audio">音频</button>
   </div>
 </div>
 
@@ -194,51 +195,51 @@
   <!-- 飞船类与舰体 -->
   <section class="page on" data-page="ship">
     <div class="section">
-      <div class="sec-title">导入模型 · 制作新飞船</div>
+      <div class="sec-title" data-en="Import Model · Create New Ship">导入模型 · 制作新飞船</div>
       <div id="new-class-form" style="margin-top:2px">
-        <div class="prop-row"><label>类 id</label><input id="nc-id" placeholder="my-ship（字母/数字/-/_）" /></div>
-        <div class="prop-row"><label>名称</label><input id="nc-name" placeholder="我的星舰 My Ship" /></div>
-        <div class="prop-row"><label>类型</label>
+        <div class="prop-row"><label data-en="Class id">类 id</label><input id="nc-id" placeholder="my-ship（字母/数字/-/_）" data-en-placeholder="my-ship (letters / digits / - / _)" /></div>
+        <div class="prop-row"><label data-en="Name">名称</label><input id="nc-name" placeholder="我的星舰 My Ship" data-en-placeholder="My Ship" /></div>
+        <div class="prop-row"><label data-en="Kind">类型</label>
           <select id="nc-kind">
-            <option value="ship">飞船</option>
-            <option value="station">空间站</option>
+            <option value="ship" data-en="Ship">飞船</option>
+            <option value="station" data-en="Station">空间站</option>
           </select>
         </div>
-        <div class="prop-row"><label>长度（米）</label><input id="nc-length" type="number" step="1" min="1" value="641" /></div>
-        <div class="row"><button id="nc-pick" class="primary">选择模型文件…</button></div>
+        <div class="prop-row"><label data-en="Length (m)">长度（米）</label><input id="nc-length" type="number" step="1" min="1" value="641" /></div>
+        <div class="row"><button id="nc-pick" class="primary" data-en="Choose Model File…">选择模型文件…</button></div>
         <div class="path" id="nc-model" style="font-size:12px;color:var(--dim);margin-top:4px">未选择模型</div>
-        <div class="hint">支持 GLB / GLTF / FBX / OBJ / STL。FBX/OBJ/STL 会先转成 GLB 再保存；各格式的贴图需要一起打包或内嵌。</div>
+        <div class="hint" data-en="Supports GLB / GLTF / FBX / OBJ / STL. FBX/OBJ/STL are converted to GLB before saving; textures for each format must be packed together or embedded.">支持 GLB / GLTF / FBX / OBJ / STL。FBX/OBJ/STL 会先转成 GLB 再保存；各格式的贴图需要一起打包或内嵌。</div>
         <div class="row" style="margin-top:6px">
-          <button id="nc-create" class="primary">创建并开始标点</button>
-          <button id="nc-cancel">取消</button>
+          <button id="nc-create" class="primary" data-en="Create &amp; Start Marking">创建并开始标点</button>
+          <button id="nc-cancel" data-en="Cancel">取消</button>
         </div>
       </div>
     </div>
     <div class="section">
-      <div class="sec-title">已有飞船类</div>
+      <div class="sec-title" data-en="Existing Ship Classes">已有飞船类</div>
       <select id="class-select"></select>
       <div class="row" style="margin-top:6px">
-        <button id="btn-refresh">刷新</button>
-        <button id="btn-del-class" class="danger">删除类</button>
+        <button id="btn-refresh" data-en="Refresh">刷新</button>
+        <button id="btn-del-class" class="danger" data-en="Delete Class">删除类</button>
       </div>
-      <div class="hint">选择已有类只是复查/修改它的参数；新建飞船请用上面的导入流程。</div>
+      <div class="hint" data-en="Picking an existing class only reviews / tweaks its parameters; to add a new ship use the import flow above.">选择已有类只是复查/修改它的参数；新建飞船请用上面的导入流程。</div>
     </div>
     <div class="section" id="hull-section">
-      <div class="sec-title">舰体</div>
-      <div class="prop-row"><label>类型</label>
+      <div class="sec-title" data-en="Hull">舰体</div>
+      <div class="prop-row"><label data-en="Kind">类型</label>
         <select id="ship-kind">
-          <option value="ship">飞船</option>
-          <option value="station">空间站</option>
+          <option value="ship" data-en="Ship">飞船</option>
+          <option value="station" data-en="Station">空间站</option>
         </select>
       </div>
-      <div class="prop-row"><label>长度（米）</label><input id="ship-length" type="number" step="1" min="1" /></div>
-      <div class="prop-row"><label>护盾血量 HP</label><input id="shield-hp2" type="number" step="10" min="1" /></div>
-      <div class="prop-row"><label>舰体血量 HP</label><input id="hull-hp" type="number" step="10" min="1" /></div>
+      <div class="prop-row"><label data-en="Length (m)">长度（米）</label><input id="ship-length" type="number" step="1" min="1" /></div>
+      <div class="prop-row"><label data-en="Shield HP">护盾血量 HP</label><input id="shield-hp2" type="number" step="10" min="1" /></div>
+      <div class="prop-row"><label data-en="Hull HP">舰体血量 HP</label><input id="hull-hp" type="number" step="10" min="1" /></div>
       <div class="row" style="margin:8px 0 4px">
-        <button id="btn-replace-model" class="primary">更换 3D 模型…</button>
+        <button id="btn-replace-model" class="primary" data-en="Replace 3D Model…">更换 3D 模型…</button>
       </div>
       <div id="model-file" style="font-size:12px;color:var(--dim);margin-bottom:6px">当前模型：—</div>
-      <div class="prop-row"><label>船头</label>
+      <div class="prop-row"><label data-en="Bow">船头</label>
         <div class="modes" id="nose-btns">
           <button data-nose="+Z">+Z</button>
           <button data-nose="-Z">-Z</button>
@@ -246,44 +247,44 @@
           <button data-nose="-X">-X</button>
         </div>
       </div>
-      <div class="hint">标准坐标系：+Z 船头 / +Y 舰体上方 / 原点在包围盒中心。地面绿色箭头 = 船头，蓝色箭头 = 上方。<br/>
-      <b>长度</b> = 把模型包围盒的<b>最长边</b>缩放到的米数（不一定沿船头方向）；空间站取“总高 / 最大直径”里较大的那个数。<br/>
-      船头方向不对时，点顶部 <b>全选整船</b>，拖动圆环旋转（90° 吸附）：模型和已经标好的相位环、鱼雷点、曲速灯、护盾会一起转，不会白标；保存后进游戏即按新朝向飞。<br/>
-      这里改长度或 +Z/-Z/+X/-X 只会转模型本身，标记点需要复查。<br/>
-      <b>更换 3D 模型</b>：只替换类文件夹里的模型文件，长度、朝向和已标标记保持不变；新模型外形不同的话，标点位置需要复查。</div>
+      <div class="hint"><span data-en="Standard coordinates: +Z bow / +Y up / origin at the bounding-box center. Green ground arrow = bow, blue arrow = up.">标准坐标系：+Z 船头 / +Y 舰体上方 / 原点在包围盒中心。地面绿色箭头 = 船头，蓝色箭头 = 上方。</span><br/>
+      <b data-en="Length">长度</b><span data-en=" = the model bounding box's"> = 把模型包围盒的</span><b data-en="longest edge">最长边</b><span data-en=" scaled to that many meters (not necessarily along the bow); for a station it is the larger of “total height / max diameter”.">缩放到的米数（不一定沿船头方向）；空间站取“总高 / 最大直径”里较大的那个数。</span><br/>
+      <span data-en="If the bow points the wrong way, click ">船头方向不对时，点顶部 </span><b data-en="Whole Ship">全选整船</b><span data-en=" at the top and drag the ring to rotate (snaps at 90°): the model turns together with the phaser ring, torpedo points, warp lights and shield already marked, so nothing is wasted; after saving, the ship flies in the new direction in game.">，拖动圆环旋转（90° 吸附）：模型和已经标好的相位环、鱼雷点、曲速灯、护盾会一起转，不会白标；保存后进游戏即按新朝向飞。</span><br/>
+      <span data-en="Changing the length or +Z/-Z/+X/-X here only rotates the model itself; markers need re-checking.">这里改长度或 +Z/-Z/+X/-X 只会转模型本身，标记点需要复查。</span><br/>
+      <b data-en="Replace 3D Model">更换 3D 模型</b><span data-en=": replaces only the model file in the class folder; length, orientation and existing markers stay unchanged. If the new model's shape differs, re-check the marker positions.">：只替换类文件夹里的模型文件，长度、朝向和已标标记保持不变；新模型外形不同的话，标点位置需要复查。</span></div>
     </div>
   </section>
 
   <!-- 同级舰实例 -->
   <section class="page" data-page="instance">
     <div class="section">
-      <div class="sec-title">实例</div>
+      <div class="sec-title" data-en="Instances">实例</div>
       <select id="inst-select"></select>
       <div class="row" style="margin-top:6px">
-        <button id="btn-new-inst">新建实例</button>
-        <button id="btn-del-inst" class="danger">删除实例</button>
+        <button id="btn-new-inst" data-en="New Instance">新建实例</button>
+        <button id="btn-del-inst" class="danger" data-en="Delete Instance">删除实例</button>
       </div>
       <div id="inst-new-form" class="hidden" style="margin-top:8px">
-        <div class="prop-row"><label>实例 id</label><input id="ni-id" placeholder="yamato" /></div>
-        <div class="prop-row"><label>舰名</label><input id="ni-name" placeholder="银河级 · 大和号" /></div>
-        <div class="row" style="margin-top:6px"><button id="ni-create" class="primary">创建</button><button id="ni-cancel">取消</button></div>
+        <div class="prop-row"><label data-en="Instance id">实例 id</label><input id="ni-id" placeholder="yamato" /></div>
+        <div class="prop-row"><label data-en="Ship Name">舰名</label><input id="ni-name" placeholder="银河级 · 大和号" data-en-placeholder="Galaxy-class · Yamato" /></div>
+        <div class="row" style="margin-top:6px"><button id="ni-create" class="primary" data-en="Create">创建</button><button id="ni-cancel" data-en="Cancel">取消</button></div>
       </div>
       <div class="hint" id="inst-hint">每一类飞船都可以驾驶，不再需要设置角色；同场景里同类的多艘只出现一艘。实例只覆盖名字/轨道/单舰武器参数。</div>
     </div>
     <div class="section">
-      <div class="sec-title">这一艘的参数</div>
+      <div class="sec-title" data-en="Settings for This Ship">这一艘的参数</div>
       <div id="inst-edit" class="hint">先在上面选择一个实例。</div>
-      <div class="row" style="margin-top:8px"><button id="btn-save-instance" class="primary">保存这一艘的参数</button></div>
+      <div class="row" style="margin-top:8px"><button id="btn-save-instance" class="primary" data-en="Save This Ship's Settings">保存这一艘的参数</button></div>
     </div>
   </section>
 
   <!-- 曲速灯 -->
   <section class="page" data-page="warp">
     <div class="section">
-      <div class="hint tight">把鼠标滑到舰体表面，出现绿球后点击放置。只在曲速开始那一下闪，飞行中不常亮，位置要手动标。</div>
+      <div class="hint tight" data-en="Hover over the hull surface and click once the green sphere appears. It only flashes at the moment warp begins, not during normal flight, so mark the position by hand.">把鼠标滑到舰体表面，出现绿球后点击放置。只在曲速开始那一下闪，飞行中不常亮，位置要手动标。</div>
     </div>
     <div class="section">
-      <div class="sec-title">已放置 <span id="warp-count">0</span></div>
+      <div class="sec-title"><span data-en="Placed">已放置</span> <span id="warp-count">0</span></div>
       <div id="warp-list" class="chips"></div>
     </div>
   </section>
@@ -291,24 +292,24 @@
   <!-- 相位发射：圆环 / 发射点 -->
   <section class="page" data-page="ring">
     <div class="section">
-      <div class="prop-row"><label>发射方式</label>
+      <div class="prop-row"><label data-en="Fire Mode">发射方式</label>
         <select id="phaser-mode">
-          <option value="ring">圆环阵列</option>
-          <option value="points">发射点 / 阵列</option>
+          <option value="ring" data-en="Ring Array">圆环阵列</option>
+          <option value="points" data-en="Emitters / Array">发射点 / 阵列</option>
         </select>
       </div>
-      <div class="prop-row"><label>颜色</label><input id="phaser-color" type="color" /></div>
-      <div class="hint tight">圆环：点击舰体放环中心，用手柄移动/旋转/缩放（X、Y 两个半径可做椭圆）。发射点：点击舰体逐个放置，或用下面的生成器做一排。</div>
+      <div class="prop-row"><label data-en="Color">颜色</label><input id="phaser-color" type="color" /></div>
+      <div class="hint tight" data-en="Ring: click the hull to place the ring center, then move / rotate / scale it with the gizmo (X and Y radii make an ellipse). Emitters: click the hull to place them one by one, or use the generator below to make a row.">圆环：点击舰体放环中心，用手柄移动/旋转/缩放（X、Y 两个半径可做椭圆）。发射点：点击舰体逐个放置，或用下面的生成器做一排。</div>
     </div>
     <div class="section hidden" id="emitter-tools">
-      <div class="sec-title">发射点阵列</div>
-      <div class="prop-row"><label>数量</label><input id="emitter-count" type="number" step="1" min="1" value="5" /></div>
-      <div class="prop-row"><label>间距 m</label><input id="emitter-gap" type="number" step="0.1" min="0.1" value="20" /></div>
-      <div class="row"><button id="emitter-gen">生成一排</button><button id="emitter-clear" class="danger">清空</button></div>
-      <div class="hint">生成的一排沿本地 X 左右展开、以环中心为中心；之后可单击选中每个点，用手柄微调。</div>
+      <div class="sec-title" data-en="Emitter Array">发射点阵列</div>
+      <div class="prop-row"><label data-en="Count">数量</label><input id="emitter-count" type="number" step="1" min="1" value="5" /></div>
+      <div class="prop-row"><label data-en="Spacing m">间距 m</label><input id="emitter-gap" type="number" step="0.1" min="0.1" value="20" /></div>
+      <div class="row"><button id="emitter-gen" data-en="Generate Row">生成一排</button><button id="emitter-clear" class="danger" data-en="Clear">清空</button></div>
+      <div class="hint" data-en="The generated row spreads left and right along local X, centered on the ring center; afterwards click each point and fine-tune it with the gizmo.">生成的一排沿本地 X 左右展开、以环中心为中心；之后可单击选中每个点，用手柄微调。</div>
     </div>
     <div class="section">
-      <div class="sec-title">已放置 <span id="emitter-count-label">0</span></div>
+      <div class="sec-title"><span data-en="Placed">已放置</span> <span id="emitter-count-label">0</span></div>
       <div id="emitter-list" class="chips"></div>
     </div>
   </section>
@@ -316,10 +317,10 @@
   <!-- 鱼雷点 -->
   <section class="page" data-page="torpedo">
     <div class="section">
-      <div class="hint tight">点击舰体表面放置鱼雷发射点。发射时只从船头或船尾正中心射出：点在前半段 → 船头，点在后半段 → 船尾。</div>
+      <div class="hint tight" data-en="Click the hull surface to place a torpedo tube. Torpedoes only fire from the exact bow or stern center: a point on the front half goes to the bow, on the back half to the stern.">点击舰体表面放置鱼雷发射点。发射时只从船头或船尾正中心射出：点在前半段 → 船头，点在后半段 → 船尾。</div>
     </div>
     <div class="section">
-      <div class="sec-title">已放置 <span id="torp-count">0</span></div>
+      <div class="sec-title"><span data-en="Placed">已放置</span> <span id="torp-count">0</span></div>
       <div id="torp-list" class="chips"></div>
     </div>
   </section>
@@ -327,19 +328,19 @@
   <!-- 护盾 -->
   <section class="page" data-page="shield">
     <div class="section">
-      <div class="prop-row"><label>护盾血量 HP</label><input id="shield-hp" type="number" step="10" min="1" /></div>
-      <div class="hint">护盾/舰体血量按绝对值结算。相位炮和鱼雷按各自武器页里配置的固定伤害扣除，不随最大血量缩放；脉冲炮按“单发伤害 HP”扣。锁定目标后右上角会显示当前/最大血量。</div>
-      <div class="hint tight">护盾在编辑器里显示为半透明椭球；游戏中平时不可见，只有被命中时闪六边形能量膜。</div>
+      <div class="prop-row"><label data-en="Shield HP">护盾血量 HP</label><input id="shield-hp" type="number" step="10" min="1" /></div>
+      <div class="hint" data-en="Shield / hull HP is settled in absolute values. The phaser and torpedo deduct the fixed damage configured on their own weapon pages, with no scaling by max HP; the pulse cannon deducts its “damage per bolt HP”. With a target locked, the current / max HP appears at the top right.">护盾/舰体血量按绝对值结算。相位炮和鱼雷按各自武器页里配置的固定伤害扣除，不随最大血量缩放；脉冲炮按“单发伤害 HP”扣。锁定目标后右上角会显示当前/最大血量。</div>
+      <div class="hint tight" data-en="The shield is drawn as a translucent ellipsoid in the editor; in game it is normally invisible and only flashes a hexagonal energy film when hit.">护盾在编辑器里显示为半透明椭球；游戏中平时不可见，只有被命中时闪六边形能量膜。</div>
     </div>
   </section>
 
   <!-- 对接口 -->
   <section class="page" data-page="dock">
     <div class="section">
-      <div class="hint tight">点击舰体表面放置对接口，方向沿该处表面法线。粗圆柱 = 接在飞船上的那一侧；细圆柱 = 对外的对接面。游戏中完全不可见，只在编辑器里显示。多个接口按 1号、2号、3号自动编号。</div>
+      <div class="hint tight" data-en="Click the hull surface to place a docking port; it faces along the surface normal at that spot. Thick cylinder = the side attached to the ship; thin cylinder = the outward docking face. Fully invisible in game, shown only in the editor. Ports are numbered 1, 2, 3 automatically.">点击舰体表面放置对接口，方向沿该处表面法线。粗圆柱 = 接在飞船上的那一侧；细圆柱 = 对外的对接面。游戏中完全不可见，只在编辑器里显示。多个接口按 1号、2号、3号自动编号。</div>
     </div>
     <div class="section">
-      <div class="sec-title">已放置 <span id="dock-count">0</span></div>
+      <div class="sec-title"><span data-en="Placed">已放置</span> <span id="dock-count">0</span></div>
       <div id="dock-list" class="chips"></div>
     </div>
   </section>
@@ -347,92 +348,92 @@
   <!-- 舰桥内饰 / 室内视角 -->
   <section class="page" data-page="interior">
     <div class="section">
-      <div class="sec-title">内饰模型</div>
+      <div class="sec-title" data-en="Interior Model">内饰模型</div>
       <div class="row">
-        <button id="it-pick" class="primary">导入内饰模型…</button>
-        <button id="it-remove" class="danger">移除</button>
+        <button id="it-pick" class="primary" data-en="Import Interior Model…">导入内饰模型…</button>
+        <button id="it-remove" class="danger" data-en="Remove">移除</button>
       </div>
       <div id="it-model" style="font-size:12px;color:var(--dim);margin:6px 0">未配置内饰</div>
       <div class="row"><button id="it-enable">标记：未配置内饰</button></div>
-      <div class="hint tight">只有勾上“已配置内饰”的飞船，游戏里按 C 键才能切到室内。模型会复制进 ships/&lt;classId&gt;/，随类文件夹走。</div>
+      <div class="hint tight" data-en="Only ships flagged “interior configured” can switch to the interior with C in game. The model is copied into ships/&lt;classId&gt;/ so it travels with the class folder.">只有勾上“已配置内饰”的飞船，游戏里按 C 键才能切到室内。模型会复制进 ships/&lt;classId&gt;/，随类文件夹走。</div>
     </div>
     <div class="section">
-      <div class="sec-title">对位</div>
+      <div class="sec-title" data-en="Alignment">对位</div>
       <div class="row">
         <button id="it-hide-hull">隐藏主舰体：关</button>
-        <button id="it-reset-transform">摆放复位</button>
+        <button id="it-reset-transform" data-en="Reset Placement">摆放复位</button>
       </div>
-      <div class="hint tight">开启隐藏主舰体只是编辑辅助（不写进配置），方便把相机对进座舱。在 3D 视图里拖内饰的移动/旋转手柄，可把整块内饰摆到舰体对应位置。</div>
+      <div class="hint tight" data-en="Hiding the main hull is an editing aid only (never written to config) that makes it easy to aim the camera into the cockpit. Drag the interior's move / rotate gizmo in the 3D view to place the whole interior where it belongs on the hull.">开启隐藏主舰体只是编辑辅助（不写进配置），方便把相机对进座舱。在 3D 视图里拖内饰的移动/旋转手柄，可把整块内饰摆到舰体对应位置。</div>
     </div>
     <div class="section">
-      <div class="sec-title">相机微调</div>
+      <div class="sec-title" data-en="Camera Fine-tune">相机微调</div>
       <div id="it-cam-fields"></div>
-      <div class="hint tight">方向键 ↑ ↓ ← → = 前后 / 左右微移，P / L = 上下微移（按住 Shift 每次 1 米，默认 0.1 米）。相机位姿相对内饰模型保存。</div>
+      <div class="hint tight" data-en="Arrow keys ↑ ↓ ← → = nudge forward / back / left / right, P / L = nudge up / down (hold Shift for 1 m steps, default 0.1 m). The camera pose is saved relative to the interior model.">方向键 ↑ ↓ ← → = 前后 / 左右微移，P / L = 上下微移（按住 Shift 每次 1 米，默认 0.1 米）。相机位姿相对内饰模型保存。</div>
     </div>
     <div class="section">
-      <div class="sec-title">自动挖空</div>
+      <div class="sec-title" data-en="Auto Carve">自动挖空</div>
       <div class="row">
         <button id="it-carve">挖空舰体：开</button>
-        <button id="it-carve-apply">重新计算</button>
+        <button id="it-carve-apply" data-en="Recompute">重新计算</button>
       </div>
-      <div class="prop-row"><label>向前延伸 m</label><input id="it-carve-forward" type="number" step="10" min="1" /></div>
-      <div class="prop-row"><label>截面余量 m</label><input id="it-carve-pad" type="number" step="0.1" min="0" /></div>
-      <div class="hint tight">取内饰最大包围矩形作截面，沿 +Z 向前延伸成柱体，与主舰体布尔相减：柱体覆盖到的舰体全部挖掉，保证向前的视线不被挡住。</div>
+      <div class="prop-row"><label data-en="Forward Extend m">向前延伸 m</label><input id="it-carve-forward" type="number" step="10" min="1" /></div>
+      <div class="prop-row"><label data-en="Section Padding m">截面余量 m</label><input id="it-carve-pad" type="number" step="0.1" min="0" /></div>
+      <div class="hint tight" data-en="The interior's largest enclosing rectangle is used as the section, extruded forward along +Z into a prism and boolean-subtracted from the main hull: everything the prism covers is cut away so the forward view stays clear.">取内饰最大包围矩形作截面，沿 +Z 向前延伸成柱体，与主舰体布尔相减：柱体覆盖到的舰体全部挖掉，保证向前的视线不被挡住。</div>
     </div>
     <div class="section">
-      <div class="sec-title">实时预览</div>
+      <div class="sec-title" data-en="Live Preview">实时预览</div>
       <div class="row">
         <button id="it-preview">预览窗：关</button>
-        <button id="it-preview-reset">视角复位</button>
+        <button id="it-preview-reset" data-en="Reset View">视角复位</button>
       </div>
-      <div class="hint tight">预览窗可拖动标题移动、右下角缩放；窗内按住鼠标拖动就是环视（右滑 = 视角向左看），和游戏里一致。</div>
+      <div class="hint tight" data-en="Drag the preview window by its title bar and resize it from the bottom-right corner; hold and drag inside to look around (drag right = the view turns left), just like in game.">预览窗可拖动标题移动、右下角缩放；窗内按住鼠标拖动就是环视（右滑 = 视角向左看），和游戏里一致。</div>
     </div>
   </section>
 
   <!-- 相位炮参数 -->
   <section class="page" data-page="phaser">
     <div class="section">
-      <div class="prop-row"><label>装填（秒）</label><input id="phaser-reload" type="number" step="0.1" min="0.1" /></div>
-      <div class="prop-row"><label>脉冲护盾伤害</label><input id="phaser-shield-dmg" type="number" step="1" min="0" /></div>
-      <div class="prop-row"><label>脉冲舰体伤害</label><input id="phaser-hull-dmg" type="number" step="1" min="0" /></div>
-      <div class="prop-row"><label>瞄准转速（度/秒）</label><input id="phaser-aim-slew" type="number" step="10" min="1" /></div>
-      <div class="prop-row"><label>相位炮颜色</label><input id="phaser-color2" type="color" /></div>
-      <div class="hint">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。开火瞬间对准目标，之后瞄准点按“瞄准转速”追目标（默认 90 度/秒）；敌舰角速度超过该值就会跟不上、打偏。光束时长固定 3 秒。发射阵列在“相位发射（环/点）”页里编辑。</div>
+      <div class="prop-row"><label data-en="Reload (s)">装填（秒）</label><input id="phaser-reload" type="number" step="0.1" min="0.1" /></div>
+      <div class="prop-row"><label data-en="Pulse Shield Damage">脉冲护盾伤害</label><input id="phaser-shield-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label data-en="Pulse Hull Damage">脉冲舰体伤害</label><input id="phaser-hull-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label data-en="Aim Slew (deg/s)">瞄准转速（度/秒）</label><input id="phaser-aim-slew" type="number" step="10" min="1" /></div>
+      <div class="prop-row"><label data-en="Phaser Color">相位炮颜色</label><input id="phaser-color2" type="color" /></div>
+      <div class="hint" data-en="Fixed damage: the beam pulses every 0.22 s and deducts “pulse shield damage / hull damage” on hit, independent of the target's max HP. It points at the target the moment it fires, then the aim point chases the target at “aim slew” (default 90 deg/s); if an enemy's angular speed is higher, the beam falls behind and misses. Beam duration is fixed at 3 s. Edit the emitter array on the “Phaser Emitters (Ring / Points)” page.">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。开火瞬间对准目标，之后瞄准点按“瞄准转速”追目标（默认 90 度/秒）；敌舰角速度超过该值就会跟不上、打偏。光束时长固定 3 秒。发射阵列在“相位发射（环/点）”页里编辑。</div>
     </div>
   </section>
 
   <!-- 鱼雷参数 -->
   <section class="page" data-page="torpedoParams">
     <div class="section">
-      <div class="prop-row"><label>装填（秒）</label><input id="torp-reload" type="number" step="0.5" min="0.5" /></div>
-      <div class="prop-row"><label>护盾伤害</label><input id="torp-shield-dmg" type="number" step="10" min="0" /></div>
-      <div class="prop-row"><label>舰体伤害</label><input id="torp-hull-dmg" type="number" step="10" min="0" /></div>
-      <div class="prop-row"><label>弹匣容量</label><input id="torp-mag" type="number" step="1" min="1" /></div>
-      <div class="prop-row"><label>连发间隔</label><input id="torp-interval" type="number" step="0.1" min="0.1" /></div>
-      <div class="prop-row"><label>备弹总量</label><input id="torp-reserve" type="number" step="1" min="0" /></div>
-      <div class="prop-row"><label>鱼雷颜色</label><input id="torp-color" type="color" /></div>
-      <div class="hint">固定伤害：每发鱼雷命中时扣“护盾伤害/舰体伤害”，与目标最大血量无关。发射点在“鱼雷点”页里标。默认黄色相位炮、红色鱼雷，都可改。</div>
+      <div class="prop-row"><label data-en="Reload (s)">装填（秒）</label><input id="torp-reload" type="number" step="0.5" min="0.5" /></div>
+      <div class="prop-row"><label data-en="Shield Damage">护盾伤害</label><input id="torp-shield-dmg" type="number" step="10" min="0" /></div>
+      <div class="prop-row"><label data-en="Hull Damage">舰体伤害</label><input id="torp-hull-dmg" type="number" step="10" min="0" /></div>
+      <div class="prop-row"><label data-en="Magazine Size">弹匣容量</label><input id="torp-mag" type="number" step="1" min="1" /></div>
+      <div class="prop-row"><label data-en="Burst Interval">连发间隔</label><input id="torp-interval" type="number" step="0.1" min="0.1" /></div>
+      <div class="prop-row"><label data-en="Reserve Ammo">备弹总量</label><input id="torp-reserve" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label data-en="Torpedo Color">鱼雷颜色</label><input id="torp-color" type="color" /></div>
+      <div class="hint" data-en="Fixed damage: every torpedo deducts “shield damage / hull damage” on hit, independent of the target's max HP. Mark the launchers on the “Torpedo Tubes” page. Defaults are a yellow phaser and red torpedoes; both can be changed.">固定伤害：每发鱼雷命中时扣“护盾伤害/舰体伤害”，与目标最大血量无关。发射点在“鱼雷点”页里标。默认黄色相位炮、红色鱼雷，都可改。</div>
     </div>
   </section>
 
   <!-- 脉冲炮参数 -->
   <section class="page" data-page="pulseParams">
     <div class="section">
-      <div class="hint tight">Q 键打一轮前向点射：每 0.2 秒一组、每组左右两发平行光弹，只沿飞船正前方发射，不需要锁定。伤害按下方固定的护盾/舰体伤害扣除。发射口成对出现，点击舰体或下面按钮添加。</div>
-      <div class="row"><button id="pulse-add" class="primary">添加发射口（一对）</button></div>
-      <div class="prop-row"><label>左右间距 m</label><input id="pulse-spacing" type="number" step="0.1" min="0.02" /></div>
-      <div class="prop-row"><label>弹体颜色</label><input id="pulse-color" type="color" /></div>
-      <div class="prop-row"><label>弹体大小 m</label><input id="pulse-size" type="number" step="0.1" min="0.1" /></div>
-      <div class="prop-row"><label>速度 m/s</label><input id="pulse-speed" type="number" step="10" min="10" /></div>
-      <div class="prop-row"><label>护盾伤害</label><input id="pulse-shield-dmg" type="number" step="1" min="0" /></div>
-      <div class="prop-row"><label>舰体伤害</label><input id="pulse-hull-dmg" type="number" step="1" min="0" /></div>
-      <div class="prop-row"><label>每组间隔 s</label><input id="pulse-interval" type="number" step="0.05" min="0.05" /></div>
-      <div class="prop-row"><label>整轮冷却 s</label><input id="pulse-cooldown" type="number" step="0.5" min="0" /></div>
-      <div class="prop-row"><label>每发能量</label><input id="pulse-energy" type="number" step="0.1" min="0.1" /></div>
-      <div class="hint">一轮时长取该武器音效长度（未选音效时用默认 1.28 秒）；音效在“音频”页选择。</div>
+      <div class="hint tight" data-en="Q fires one forward burst: a group every 0.2 s, each group a left/right pair of parallel bolts, fired straight ahead with no lock needed. Damage uses the fixed shield / hull damage below. Emitters come in pairs; click the hull or use the button below to add one.">Q 键打一轮前向点射：每 0.2 秒一组、每组左右两发平行光弹，只沿飞船正前方发射，不需要锁定。伤害按下方固定的护盾/舰体伤害扣除。发射口成对出现，点击舰体或下面按钮添加。</div>
+      <div class="row"><button id="pulse-add" class="primary" data-en="Add Emitter Pair">添加发射口（一对）</button></div>
+      <div class="prop-row"><label data-en="Pair Spacing m">左右间距 m</label><input id="pulse-spacing" type="number" step="0.1" min="0.02" /></div>
+      <div class="prop-row"><label data-en="Bolt Color">弹体颜色</label><input id="pulse-color" type="color" /></div>
+      <div class="prop-row"><label data-en="Bolt Size m">弹体大小 m</label><input id="pulse-size" type="number" step="0.1" min="0.1" /></div>
+      <div class="prop-row"><label data-en="Speed m/s">速度 m/s</label><input id="pulse-speed" type="number" step="10" min="10" /></div>
+      <div class="prop-row"><label data-en="Shield Damage">护盾伤害</label><input id="pulse-shield-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label data-en="Hull Damage">舰体伤害</label><input id="pulse-hull-dmg" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label data-en="Group Interval s">每组间隔 s</label><input id="pulse-interval" type="number" step="0.05" min="0.05" /></div>
+      <div class="prop-row"><label data-en="Burst Cooldown s">整轮冷却 s</label><input id="pulse-cooldown" type="number" step="0.5" min="0" /></div>
+      <div class="prop-row"><label data-en="Energy per Bolt">每发能量</label><input id="pulse-energy" type="number" step="0.1" min="0.1" /></div>
+      <div class="hint" data-en="A burst lasts as long as that weapon's sound effect (1.28 s by default when no sound is chosen); pick the sound on the “Audio” page.">一轮时长取该武器音效长度（未选音效时用默认 1.28 秒）；音效在“音频”页选择。</div>
     </div>
     <div class="section">
-      <div class="sec-title">发射口对 <span id="pulse-count">0</span></div>
+      <div class="sec-title"><span data-en="Emitter Pairs">发射口对</span> <span id="pulse-count">0</span></div>
       <div id="pulse-list" class="chips"></div>
     </div>
   </section>
@@ -441,27 +442,27 @@
   <section class="page" data-page="audio">
     <div class="section">
       <div id="audio-fields"></div>
-      <div class="hint">留空时用默认资源。保存类文件夹时会把选中的音频复制进 ships/&lt;classId&gt;/audio/。</div>
+      <div class="hint" data-en="Leave blank to use the default assets. Saving the class folder copies the chosen audio into ships/&lt;classId&gt;/audio/.">留空时用默认资源。保存类文件夹时会把选中的音频复制进 ships/&lt;classId&gt;/audio/。</div>
     </div>
   </section>
 
   <!-- 选中对象：只在标记点页、且选中的就是本页那类对象时出现 -->
   <div class="section hidden" id="sel-section">
-    <div class="sec-title">选中对象</div>
+    <div class="sec-title" data-en="Selected Object">选中对象</div>
     <div id="prop-title" style="font-size:12px;margin-bottom:8px"></div>
     <div id="prop-body"></div>
-    <div class="sec-title" style="margin-top:10px">变换手柄</div>
+    <div class="sec-title" style="margin-top:10px" data-en="Transform Gizmo">变换手柄</div>
     <div class="modes" id="gizmo-btns">
-      <button data-gizmo="translate" class="on">移动</button>
-      <button data-gizmo="rotate">旋转</button>
-      <button data-gizmo="scale">缩放</button>
+      <button data-gizmo="translate" class="on" data-en="Move">移动</button>
+      <button data-gizmo="rotate" data-en="Rotate">旋转</button>
+      <button data-gizmo="scale" data-en="Scale">缩放</button>
     </div>
   </div>
 </div>
 
   <!-- 舰桥内饰实时预览窗：窗体透明，真正的画面由主渲染器在这个矩形内补一次室内相机 -->
   <div id="ed-preview" class="hidden">
-    <div id="pv-head">舰桥内饰 · 实时预览<span>拖动移动 · 右下角缩放</span></div>
+    <div id="pv-head"><div data-en="Bridge Interior · Live Preview">舰桥内饰 · 实时预览</div><span data-en="Drag to move · Resize from the corner">拖动移动 · 右下角缩放</span></div>
     <div id="pv-body"></div>
     <div id="pv-resize"></div>
   </div>

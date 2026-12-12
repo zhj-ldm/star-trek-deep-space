@@ -6,6 +6,7 @@
 //   - 档位类（脉冲 1–6、倒档、曲速 1–9）直接输入对应数字。
 //   - 按键音效由调用方在 keydown 统一播放（每按一次一次）。
 import { CONFIG, warpSpeed } from '../shared/config.js';
+import { L } from '../shared/i18n.js';
 
 const fmtKm = (m) => (m >= 1e6 ? `${(m / 1e6).toFixed(2)} Mm` : `${(m / 1e3).toFixed(0)} km`);
 const fmtSpeed = (v) => {
@@ -90,7 +91,7 @@ export class OpsMenu {
       const num = this._parse();
       v.textContent = raw
         ? `${raw}${it.input.mode === 'decimal' ? '  →  ' + (num ?? '') : ''}`
-        : (it.input.def != null ? `默认 ${it.input.def}` : '—');
+        : (it.input.def != null ? L(`默认 ${it.input.def}`, `Default ${it.input.def}`) : '—');
       row.append(k, t, v);
       wrap.appendChild(row);
       if (it.input.mode === 'decimal' && num) {
@@ -99,7 +100,10 @@ export class OpsMenu {
         hint.textContent = `WARP ${num} · ${fmtSpeed(warpSpeed(num))}`;
         wrap.appendChild(hint);
       }
-      this.el.foot.textContent = `数字录入 · ⌫ 删除 · Enter ${it.input.confirm ?? '确认'} · Esc 取消`;
+      this.el.foot.textContent = L(
+        `数字录入 · ⌫ 删除 · Enter ${it.input.confirm ?? '确认'} · Esc 取消`,
+        `Type number · ⌫ delete · Enter ${it.input.confirm ?? 'OK'} · Esc cancel`,
+      );
       return;
     }
 
@@ -120,7 +124,9 @@ export class OpsMenu {
       note.textContent = page.note;
       wrap.appendChild(note);
     }
-    this.el.foot.textContent = this.stack.length > 1 ? '0 = 返回上一级' : '数字进入 · 0 = 返回';
+    this.el.foot.textContent = this.stack.length > 1
+      ? L('0 = 返回上一级', '0 = Back')
+      : L('数字进入 · 0 = 返回', 'Number to open · 0 = Back');
   }
 
   // ---------------------------------------------------------------- 解析
@@ -144,150 +150,183 @@ export class OpsMenu {
   // ---------------------------------------------------------------- 页面
   _pages(s) {
     const gear = s.impulseLevel;
-    const levelText = gear === 0 ? '停档' : (gear < 0 ? '倒档' : `第 ${gear} 档`);
-    const rcsText = s.rcsGear > 0 ? `前进 ${s.rcsGear} 档`
-      : (s.rcsGear < 0 ? `后退 ${-s.rcsGear} 档` : '0 档 · 保持');
+    const levelText = gear === 0
+      ? L('停档', 'All stop')
+      : (gear < 0 ? L('倒档', 'Reverse') : L(`第 ${gear} 档`, `Gear ${gear}`));
+    const rcsText = s.rcsGear > 0 ? L(`前进 ${s.rcsGear} 档`, `Ahead ${s.rcsGear}`)
+      : (s.rcsGear < 0 ? L(`后退 ${-s.rcsGear} 档`, `Astern ${-s.rcsGear}`) : L('0 档 · 保持', 'Gear 0 · Hold'));
     const engineNow = s.warpActive
-      ? `曲速 WARP ${s.warpFactor}`
-      : (s.warpPending ? '曲速蓄力中'
-        : (s.impulseMode === 'high' ? `高速脉冲 · ${levelText}` : `低速脉冲 · ${rcsText}`));
+      ? `WARP ${s.warpFactor}`
+      : (s.warpPending ? L('曲速蓄力中', 'Warp charging')
+        : (s.impulseMode === 'high'
+          ? L(`高速脉冲 · ${levelText}`, `High impulse · ${levelText}`)
+          : L(`低速脉冲 · ${rcsText}`, `Low impulse · ${rcsText}`)));
     const warpNow = s.warpActive
-      ? '航行中'
-      : (s.warpPending ? '蓄力 / 拉长中' : '待命');
+      ? L('航行中', 'Engaged')
+      : (s.warpPending ? L('蓄力 / 拉长中', 'Charging / stretching') : L('待命', 'Standby'));
     // 目标条目（选择后进入对方对接口选择）
     const targetItem = (t) => ({
-      label: `${t.name} · ${fmtKm(t.dist)} · ${t.ports}口${t.kind === 'station' ? ' · 空间站' : ''}`,
+      label: `${t.name} · ${fmtKm(t.dist)} · ${L(`${t.ports}口`, `${t.ports} ports`)}`
+        + (t.kind === 'station' ? L(' · 空间站', ' · Station') : ''),
       to: () => { this.actions.dockSelect(t.id); return 'dockPorts'; },
     });
     return {
       main: {
-        title: '主菜单',
+        title: L('主菜单', 'Main Menu'),
         items: [
-          { k: '1', label: '引擎', to: 'engine' },
-          { k: '2', label: '武器', to: 'weapons' },
-          { k: '3', label: '导航', to: 'nav' },
-          { k: '4', label: '系统', to: 'system' },
-          { k: '5', label: '对接', to: 'dock', on: !!s.dock?.docked },
-          ...(s.switchOptions?.length ? [{ k: '6', label: '切换飞船', to: 'switch' }] : []),
+          { k: '1', label: L('引擎', 'Engines'), to: 'engine' },
+          { k: '2', label: L('武器', 'Weapons'), to: 'weapons' },
+          { k: '3', label: L('导航', 'Navigation'), to: 'nav' },
+          { k: '4', label: L('系统', 'Systems'), to: 'system' },
+          { k: '5', label: L('对接', 'Docking'), to: 'dock', on: !!s.dock?.docked },
+          ...(s.switchOptions?.length ? [{ k: '6', label: L('切换飞船', 'Switch Ship'), to: 'switch' }] : []),
           // 虫洞：进到 1200 km 内就出现，选中后自动驾驶对准盘面飞过去（不会提前开启）
           ...(s.wormhole?.visible
             ? [{
               k: '7',
-              label: `虫洞 · ${fmtKm(s.wormhole.dist)} · ${s.wormhole.open ? '已开启' : '关闭'}`,
+              label: L(
+                `虫洞 · ${fmtKm(s.wormhole.dist)} · ${s.wormhole.open ? '已开启' : '关闭'}`,
+                `Wormhole · ${fmtKm(s.wormhole.dist)} · ${s.wormhole.open ? 'Open' : 'Closed'}`,
+              ),
               run: () => this.actions.wormholeGo?.(),
             }]
             : []),
         ],
       },
       engine: {
-        title: '引擎',
-        note: `当前：${engineNow}`,
+        title: L('引擎', 'Engines'),
+        note: L(`当前：${engineNow}`, `Current: ${engineNow}`),
         items: [
-          { k: '1', label: '停档 / 制动', run: () => this.actions.stop() },
-          { k: '2', label: '脉冲驱动（O/L 档位）', run: () => this.actions.mode('normal'), on: s.impulseMode !== 'high' },
-          { k: '3', label: '高速脉冲', to: 'impulse', on: s.impulseMode === 'high' },
-          { k: '4', label: '曲速', to: 'warp', on: s.warpActive || s.warpPending },
+          { k: '1', label: L('停档 / 制动', 'All stop / brake'), run: () => this.actions.stop() },
+          { k: '2', label: L('脉冲驱动（O/L 档位）', 'Impulse drive (O/L gears)'), run: () => this.actions.mode('normal'), on: s.impulseMode !== 'high' },
+          { k: '3', label: L('高速脉冲', 'High impulse'), to: 'impulse', on: s.impulseMode === 'high' },
+          { k: '4', label: L('曲速', 'Warp'), to: 'warp', on: s.warpActive || s.warpPending },
         ],
       },
       impulse: {
-        title: '高速脉冲',
-        note: `当前：${levelText}${s.braking ? '（制动中）' : ''} · O 加 / L 减`,
+        title: L('高速脉冲', 'High Impulse'),
+        note: L(`当前：${levelText}${s.braking ? '（制动中）' : ''} · O 加 / L 减`,
+          `Current: ${levelText}${s.braking ? ' (braking)' : ''} · O up / L down`),
         items: [
           ...[1, 2, 3, 4, 5, 6].map((n) => ({
-            k: String(n), label: `第 ${n} 档`,
+            k: String(n), label: L(`第 ${n} 档`, `Gear ${n}`),
             on: s.impulseMode === 'high' && s.impulseActive && gear === n,
             run: () => this.actions.gear(n),
           })),
-          { k: '7', label: '倒档', on: s.impulseMode === 'high' && s.impulseActive && gear === -1, run: () => this.actions.gear(-1) },
-          { k: '8', label: '停档 / 制动', on: s.impulseMode === 'high' && gear === 0, run: () => this.actions.gear(0) },
+          { k: '7', label: L('倒档', 'Reverse'), on: s.impulseMode === 'high' && s.impulseActive && gear === -1, run: () => this.actions.gear(-1) },
+          { k: '8', label: L('停档 / 制动', 'All stop / brake'), on: s.impulseMode === 'high' && gear === 0, run: () => this.actions.gear(0) },
         ],
       },
       warp: {
-        title: '曲速',
-        note: `因子 ${s.warpFactor} · ${fmtSpeed(warpSpeed(s.warpFactor))} · ${warpNow}`,
+        title: L('曲速', 'Warp'),
+        note: L(`因子 ${s.warpFactor} · ${fmtSpeed(warpSpeed(s.warpFactor))} · ${warpNow}`,
+          `Factor ${s.warpFactor} · ${fmtSpeed(warpSpeed(s.warpFactor))} · ${warpNow}`),
         items: [
           {
-            k: '1', label: '曲速因子',
-            input: { mode: 'decimal', confirm: '保存', commit: (v) => this.actions.warpFactor(v) },
+            k: '1', label: L('曲速因子', 'Warp factor'),
+            input: { mode: 'decimal', confirm: L('保存', 'Save'), commit: (v) => this.actions.warpFactor(v) },
           },
-          { k: '2', label: (s.warpActive || s.warpPending) ? '退出曲速（Z）' : '启动曲速（Z）', on: s.warpActive || s.warpPending, run: () => this.actions.warpToggle() },
+          {
+            k: '2',
+            label: (s.warpActive || s.warpPending) ? L('退出曲速（Z）', 'Exit warp (Z)') : L('启动曲速（Z）', 'Engage warp (Z)'),
+            on: s.warpActive || s.warpPending,
+            run: () => this.actions.warpToggle(),
+          },
         ],
       },
       weapons: {
-        title: '武器',
-        note: `${s.manualAim ? '手动瞄准 · 鼠标指向即射向' : (s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（在视野中点击飞船即可锁定）')}`
-          + ` · 脉冲${!s.hasPulse ? '未安装' : (s.pulseState === 'burst' ? '点射中' : (s.pulseState === 'cooldown' ? `冷却 ${s.pulseCd.toFixed(1)}s` : `能量 ${s.pulseEnergy}`))}`,
+        title: L('武器', 'Weapons'),
+        note: L(
+          `${s.manualAim ? '手动瞄准 · 鼠标指向即射向' : (s.lock ? `锁定：${s.lockName} · ${fmtKm(s.lockDist)}` : '未锁定目标（在视野中点击飞船即可锁定）')}`
+            + ` · 脉冲${!s.hasPulse ? '未安装' : (s.pulseState === 'burst' ? '点射中' : (s.pulseState === 'cooldown' ? `冷却 ${s.pulseCd.toFixed(1)}s` : `能量 ${s.pulseEnergy}`))}`,
+          `${s.manualAim ? 'Manual aim · fire toward the cursor' : (s.lock ? `Locked: ${s.lockName} · ${fmtKm(s.lockDist)}` : 'No target locked (click a ship in view to lock)')}`
+            + ` · Pulse ${!s.hasPulse ? 'not installed' : (s.pulseState === 'burst' ? 'bursting' : (s.pulseState === 'cooldown' ? `cooldown ${s.pulseCd.toFixed(1)}s` : `energy ${s.pulseEnergy}`))}`,
+        ),
         items: [
-          { k: '1', label: s.hasPhaser ? '相位炮（Space）' : '相位炮 · 未安装', run: () => this.actions.phaser() },
-          { k: '2', label: s.hasTorpedo ? '鱼雷（E）' : '鱼雷 · 未安装', run: () => this.actions.torpedo() },
-          { k: '3', label: s.hasPulse ? '脉冲炮（Q）· 前向点射' : '脉冲炮 · 未安装', run: () => this.actions.pulse() },
-          { k: '4', label: '解除锁定（`）', run: () => this.actions.clearLock() },
-          { k: '5', label: s.manualAim ? '关闭手动瞄准（N）' : '开启手动瞄准（N）', on: s.manualAim, run: () => this.actions.manualAim() },
+          { k: '1', label: s.hasPhaser ? L('相位炮（Space）', 'Phasers (Space)') : L('相位炮 · 未安装', 'Phasers · not installed'), run: () => this.actions.phaser() },
+          { k: '2', label: s.hasTorpedo ? L('鱼雷（E）', 'Torpedoes (E)') : L('鱼雷 · 未安装', 'Torpedoes · not installed'), run: () => this.actions.torpedo() },
+          { k: '3', label: s.hasPulse ? L('脉冲炮（Q）· 前向点射', 'Pulse cannon (Q) · forward burst') : L('脉冲炮 · 未安装', 'Pulse cannon · not installed'), run: () => this.actions.pulse() },
+          { k: '4', label: L('解除锁定（`）', 'Clear lock (`)'), run: () => this.actions.clearLock() },
+          { k: '5', label: s.manualAim ? L('关闭手动瞄准（N）', 'Manual aim off (N)') : L('开启手动瞄准（N）', 'Manual aim on (N)'), on: s.manualAim, run: () => this.actions.manualAim() },
         ],
       },
       nav: {
-        title: '导航',
-        note: `${s.orbitHold ? `当前圆轨道 ${Math.round(s.orbitAltKm)} km · ` : ''}`
-          + `自动选择最近星球（${s.orbitBody ?? '星球'}） · 默认 ${CONFIG.orbit.defaultAlt_km} km`
-          + ` · 最低 ${CONFIG.orbit.minAlt_km} km`
-          + (s.autoText ? ` · ${s.autoText}` : ''),
+        title: L('导航', 'Navigation'),
+        note: L(
+          `${s.orbitHold ? `当前圆轨道 ${Math.round(s.orbitAltKm)} km · ` : ''}`
+            + `自动选择最近星球（${s.orbitBody ?? '星球'}） · 默认 ${CONFIG.orbit.defaultAlt_km} km`
+            + ` · 最低 ${CONFIG.orbit.minAlt_km} km`
+            + (s.autoText ? ` · ${s.autoText}` : ''),
+          `${s.orbitHold ? `Orbit ${Math.round(s.orbitAltKm)} km · ` : ''}`
+            + `Auto-select nearest body (${s.orbitBody ?? 'planet'}) · default ${CONFIG.orbit.defaultAlt_km} km`
+            + ` · min ${CONFIG.orbit.minAlt_km} km`
+            + (s.autoText ? ` · ${s.autoText}` : ''),
+        ),
         items: [
-          { k: '1', label: `进入星球轨道（${s.orbitBody ?? '最近星球'} · ${s.orbitSetKm} km）`, run: () => this.actions.orbitStart() },
+          { k: '1', label: L(`进入星球轨道（${s.orbitBody ?? '最近星球'} · ${s.orbitSetKm} km）`, `Enter orbit (${s.orbitBody ?? 'nearest body'} · ${s.orbitSetKm} km)`), run: () => this.actions.orbitStart() },
           {
-            k: '2', label: '设定轨道高度',
-            input: { mode: 'int', confirm: '保存', def: s.orbitSetKm, commit: (v) => this.actions.orbitAlt(v) },
+            k: '2', label: L('设定轨道高度', 'Set orbit altitude'),
+            input: { mode: 'int', confirm: L('保存', 'Save'), def: s.orbitSetKm, commit: (v) => this.actions.orbitAlt(v) },
           },
-          { k: '3', label: '脱离轨道', run: () => this.actions.orbitStop() },
-          { k: '4', label: '拦截锁定目标（高速脉冲）', run: () => this.actions.intercept() },
-          { k: '5', label: '曲速拦截锁定目标', run: () => this.actions.warpIntercept?.() },
-          { k: '6', label: s.velSync ? `取消速度同步（M）· ${s.velSync.name}` : '速度同步（M）', on: !!s.velSync, run: () => this.actions.matchVel() },
+          { k: '3', label: L('脱离轨道', 'Leave orbit'), run: () => this.actions.orbitStop() },
+          { k: '4', label: L('拦截锁定目标（高速脉冲）', 'Intercept target (high impulse)'), run: () => this.actions.intercept() },
+          { k: '5', label: L('曲速拦截锁定目标', 'Warp-intercept target'), run: () => this.actions.warpIntercept?.() },
+          { k: '6', label: s.velSync ? L(`取消速度同步（M）· ${s.velSync.name}`, `Cancel velocity sync (M) · ${s.velSync.name}`) : L('速度同步（M）', 'Velocity sync (M)'), on: !!s.velSync, run: () => this.actions.matchVel() },
           // 虫洞：1200 km 内出现，自动驾驶只负责对准盘面并飞入（开启由距离决定）
           ...(s.wormhole?.visible
             ? [{
               k: '7',
-              label: `自动驾驶穿越虫洞（${fmtKm(s.wormhole.dist)}）`,
+              label: L(`自动驾驶穿越虫洞（${fmtKm(s.wormhole.dist)}）`, `Auto-fly through wormhole (${fmtKm(s.wormhole.dist)})`),
               run: () => this.actions.wormholeGo?.(),
             }]
             : []),
         ],
       },
       system: {
-        title: '系统',
-        note: `时间 ${s.timeAccel}× · 按键音效 ${s.soundOn ? '开' : '关'}`,
+        title: L('系统', 'Systems'),
+        note: L(`时间 ${s.timeAccel}× · 按键音效 ${s.soundOn ? '开' : '关'}`,
+          `Time ${s.timeAccel}× · Key sounds ${s.soundOn ? 'on' : 'off'}`),
         items: [
-          { k: '1', label: '时间倍率（= / -）', input: { mode: 'int', commit: (v) => this.actions.time(v) } },
-          { k: '2', label: '相机复位（/）', run: () => this.actions.camReset() },
-          { k: '3', label: `碰撞代理 ${s.colliders ? '开' : '关'}`, on: s.colliders, run: () => this.actions.colliders() },
-          { k: '4', label: `船头轴线 ${s.noseAxis ? '开' : '关'}（G）`, on: s.noseAxis, run: () => this.actions.noseAxis() },
-          { k: '5', label: `按键音效 ${s.soundOn ? '开' : '关'}`, on: s.soundOn, run: () => this.actions.sound() },
-          { k: '6', label: `视角 · ${s.cameraMode === 'lag' ? '柔性跟随' : '刚性跟随'}`, on: s.cameraMode === 'lag', run: () => this.actions.cameraMode() },
+          { k: '1', label: L('时间倍率（= / -）', 'Time scale (= / -)'), input: { mode: 'int', commit: (v) => this.actions.time(v) } },
+          { k: '2', label: L('相机复位（/）', 'Reset camera (/)'), run: () => this.actions.camReset() },
+          { k: '3', label: L(`碰撞代理 ${s.colliders ? '开' : '关'}`, `Colliders ${s.colliders ? 'on' : 'off'}`), on: s.colliders, run: () => this.actions.colliders() },
+          { k: '4', label: L(`船头轴线 ${s.noseAxis ? '开' : '关'}（G）`, `Nose axis ${s.noseAxis ? 'on' : 'off'} (G)`), on: s.noseAxis, run: () => this.actions.noseAxis() },
+          { k: '5', label: L(`按键音效 ${s.soundOn ? '开' : '关'}`, `Key sounds ${s.soundOn ? 'on' : 'off'}`), on: s.soundOn, run: () => this.actions.sound() },
+          { k: '6', label: L(`视角 · ${s.cameraMode === 'lag' ? '柔性跟随' : '刚性跟随'}`, `Camera · ${s.cameraMode === 'lag' ? 'Lag follow' : 'Rigid follow'}`), on: s.cameraMode === 'lag', run: () => this.actions.cameraMode() },
           {
             k: '7',
             label: s.interior?.available
-              ? (s.interior.on ? '室内视角 · 室内（C）' : '室内视角 · 室外（C）')
-              : '室内视角 · 本舰未配置内饰',
+              ? (s.interior.on ? L('室内视角 · 室内（C）', 'Interior view · inside (C)') : L('室内视角 · 室外（C）', 'Interior view · outside (C)'))
+              : L('室内视角 · 本舰未配置内饰', 'Interior view · not configured'),
             on: !!s.interior?.on,
             run: () => this.actions.interiorView?.(),
           },
         ],
       },
       dock: {
-        title: '对接',
+        title: L('对接', 'Docking'),
         note: (() => {
           const d = s.dock ?? {};
           if (d.docked) {
-            return `停靠于 ${d.docked.name} · 对方 ${d.docked.portIndex + 1}号口`
-              + (d.docked.myPortName ? ` · 本舰 ${d.docked.myPortName}` : '');
+            return L(
+              `停靠于 ${d.docked.name} · 对方 ${d.docked.portIndex + 1}号口`
+                + (d.docked.myPortName ? ` · 本舰 ${d.docked.myPortName}` : ''),
+              `Docked at ${d.docked.name} · their port ${d.docked.portIndex + 1}`
+                + (d.docked.myPortName ? ` · this ship: ${d.docked.myPortName}` : ''),
+            );
           }
-          if (d.approaching) return '自动对接中 · 手动姿态键可中止';
+          if (d.approaching) return L('自动对接中 · 手动姿态键可中止', 'Auto-docking · any attitude key cancels');
           const ports = d.myPorts ?? [];
           if (ports.length) {
             const used = ports.filter((p) => p.occupied).length;
-            return `本舰 ${ports.length} 个对接口 · 已用 ${used} · 先选本舰接口，再选对接目标`;
+            return L(`本舰 ${ports.length} 个对接口 · 已用 ${used} · 先选本舰接口，再选对接目标`,
+              `${ports.length} ports · ${used} in use · pick your port, then a target`);
           }
-          if (d.targets?.length) return `本舰无对接口 · 船头贴靠 · 5000 m 内 ${d.targets.length} 个目标`;
-          if (d.nearest) return `5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`;
-          return '5000 m 内无可对接目标';
+          if (d.targets?.length) return L(`本舰无对接口 · 船头贴靠 · 5000 m 内 ${d.targets.length} 个目标`,
+            `No ports on this ship · nose docking · ${d.targets.length} targets within 5000 m`);
+          if (d.nearest) return L(`5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`,
+            `No targets within 5000 m · nearest ${d.nearest.name} ${fmtKm(d.nearest.dist)}`);
+          return L('5000 m 内无可对接目标', 'No dockable target within 5000 m');
         })(),
         items: (() => {
           const d = s.dock ?? {};
@@ -295,17 +334,20 @@ export class OpsMenu {
           // 对接双方都能解除：本舰停靠于母舰 → 解除自己；子船停靠在本舰（含空间站）→ 按口逐个放出
           if (d.docked) {
             items.push({
-              label: `解除对接（${d.docked.name}${d.docked.myPortName ? ` · 本舰${d.docked.myPortName}` : ''}）`,
+              label: L(
+                `解除对接（${d.docked.name}${d.docked.myPortName ? ` · 本舰${d.docked.myPortName}` : ''}）`,
+                `Undock (${d.docked.name}${d.docked.myPortName ? ` · this ship: ${d.docked.myPortName}` : ''})`,
+              ),
               run: () => this.actions.undock(),
             });
           }
           for (const c of d.children ?? []) {
             items.push({
-              label: `${c.portName} · 解除对接（${c.name}）`,
+              label: L(`${c.portName} · 解除对接（${c.name}）`, `${c.portName} · Undock (${c.name})`),
               run: () => this.actions.undockChild(c.id),
             });
           }
-          if (d.approaching) items.push({ label: '中止自动对接', run: () => this.actions.dockCancel() });
+          if (d.approaching) items.push({ label: L('中止自动对接', 'Cancel auto-docking'), run: () => this.actions.dockCancel() });
           if (!d.docked && !d.approaching) {
             const ports = d.myPorts ?? [];
             if (ports.length) {
@@ -316,12 +358,13 @@ export class OpsMenu {
                   items.push({
                     label: `${p.name} ●`,
                     dot: true,
-                    title: `${p.name} · 已停靠 ${p.occupied.name}（数字键解除对接）`,
+                    title: L(`${p.name} · 已停靠 ${p.occupied.name}（数字键解除对接）`,
+                      `${p.name} · docked with ${p.occupied.name} (press its number to undock)`),
                     run: () => this.actions.undockChild(p.occupied.id),
                   });
                 } else {
                   items.push({
-                    label: `${p.name} · 空闲 → 选择对接目标`,
+                    label: L(`${p.name} · 空闲 → 选择对接目标`, `${p.name} · Free → choose a target`),
                     to: () => { this.actions.dockPickMyPort(p.index); return 'dockTargets'; },
                   });
                 }
@@ -330,17 +373,20 @@ export class OpsMenu {
               for (const t of d.targets ?? []) items.push(targetItem(t));
             }
           }
-          if (s.switchOptions?.length && !d.approaching) items.push({ label: '切换飞船', to: 'switch' });
+          if (s.switchOptions?.length && !d.approaching) items.push({ label: L('切换飞船', 'Switch Ship'), to: 'switch' });
           return items.slice(0, 9).map((it, i) => ({ ...it, k: String(i + 1) }));
         })(),
       },
       dockTargets: {
-        title: `对接目标 · 本舰 ${s.dock?.myPort?.name ?? '船头'}`,
+        title: L(`对接目标 · 本舰 ${s.dock?.myPort?.name ?? '船头'}`,
+          `Docking target · this ship: ${s.dock?.myPort?.name ?? 'nose'}`),
         note: (() => {
           const d = s.dock ?? {};
-          if (d.targets?.length) return `5000 m 内 ${d.targets.length} 个目标 · 选目标后再选对方对接口`;
-          if (d.nearest) return `5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`;
-          return '5000 m 内无可对接目标';
+          if (d.targets?.length) return L(`5000 m 内 ${d.targets.length} 个目标 · 选目标后再选对方对接口`,
+            `${d.targets.length} targets within 5000 m · pick a target, then their port`);
+          if (d.nearest) return L(`5000 m 内无目标 · 最近 ${d.nearest.name} ${fmtKm(d.nearest.dist)}`,
+            `No targets within 5000 m · nearest ${d.nearest.name} ${fmtKm(d.nearest.dist)}`);
+          return L('5000 m 内无可对接目标', 'No dockable target within 5000 m');
         })(),
         items: (s.dock?.targets ?? []).slice(0, 9).map((t, i) => ({
           ...targetItem(t),
@@ -348,26 +394,30 @@ export class OpsMenu {
         })),
       },
       dockPorts: {
-        title: `对接口 · ${s.dock?.selected?.name ?? '—'}`,
+        title: L(`对接口 · ${s.dock?.selected?.name ?? '—'}`, `Docking port · ${s.dock?.selected?.name ?? '—'}`),
         note: s.dock?.selected
-          ? `本舰 ${s.dock?.myPort?.name ?? '船头'} → ${fmtKm(s.dock.selected.dist)} · 选择对方接口后自动平滑接近`
-          : '返回上一级重新选择目标',
+          ? L(`本舰 ${s.dock?.myPort?.name ?? '船头'} → ${fmtKm(s.dock.selected.dist)} · 选择对方接口后自动平滑接近`,
+            `This ship ${s.dock?.myPort?.name ?? 'nose'} → ${fmtKm(s.dock.selected.dist)} · pick a port for a smooth auto-approach`)
+          : L('返回上一级重新选择目标', 'Go back and pick a target again'),
         items: (s.dock?.selected?.ports ?? []).slice(0, 9).map((p, i) => ({
           k: String(i + 1),
           // 被占用的口压缩成一个灯，空闲口才显示半径
-          label: p.occupied ? `${p.name} ●` : `${p.name} · 半径 ${Math.round(p.radius_m ?? 0)} m`,
+          label: p.occupied ? `${p.name} ●` : L(`${p.name} · 半径 ${Math.round(p.radius_m ?? 0)} m`, `${p.name} · radius ${Math.round(p.radius_m ?? 0)} m`),
           dot: !!p.occupied,
-          title: p.occupied ? `${p.name} · 已停靠 ${p.occupied.name}（不可用）` : undefined,
+          title: p.occupied
+            ? L(`${p.name} · 已停靠 ${p.occupied.name}（不可用）`, `${p.name} · occupied by ${p.occupied.name} (unavailable)`)
+            : undefined,
           run: () => this.actions.dockStart(p.index),
         })),
       },
       switch: {
-        title: '切换飞船',
-        note: '可切到母船，以及停靠在本舰上的子船',
+        title: L('切换飞船', 'Switch Ship'),
+        note: L('可切到母船，以及停靠在本舰上的子船', 'Switch to the parent ship or any child docked to this ship'),
         items: (s.switchOptions ?? []).slice(0, 9).map((o, i) => ({
           k: String(i + 1),
-          label: `${o.role === 'parent' ? '母船' : '子船'} · ${o.name}`
-            + (o.role === 'child' ? `（${(o.port ?? 0) + 1}号口）` : ''),
+          label: L(`${o.role === 'parent' ? '母船' : '子船'} · ${o.name}`,
+            `${o.role === 'parent' ? 'Parent' : 'Child'} · ${o.name}`)
+            + (o.role === 'child' ? L(`（${(o.port ?? 0) + 1}号口）`, ` (port ${(o.port ?? 0) + 1})`) : ''),
           run: () => this.actions.switchTo(o.id),
         })),
       },

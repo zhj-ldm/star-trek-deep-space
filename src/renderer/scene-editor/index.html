@@ -180,18 +180,18 @@
 <body>
 <div id="app">
   <aside id="left">
-    <div class="panel-head">SCENE EDITOR · <b>场景编辑器</b></div>
+    <div class="panel-head">SCENE EDITOR · <b data-en="Scene Editor">场景编辑器</b></div>
     <div class="tabs">
-      <button id="tab-classes" class="on" type="button">飞船库</button>
-      <button id="tab-instances" type="button">场景单位</button>
+      <button id="tab-classes" class="on" type="button" data-en="Ship Library">飞船库</button>
+      <button id="tab-instances" type="button" data-en="Scene Units">场景单位</button>
     </div>
     <div class="scroll" id="class-panel">
-      <div class="sect-title">已制作完成 · 可部署的飞船</div>
-      <div class="empty-tip" style="padding:0 2px 8px">点击选中一艘飞船 → 右侧命名并点「新建飞船」。同型号可创建多艘；创建后可设置对接、轨道、放置位置。</div>
+      <div class="sect-title" data-en="Finished · Deployable Ships">已制作完成 · 可部署的飞船</div>
+      <div class="empty-tip" style="padding:0 2px 8px" data-en="Click a ship to select it → name it on the right and click “New Ship”. You can create several units of the same class; after creating you can set docking, orbit and placement.">点击选中一艘飞船 → 右侧命名并点「新建飞船」。同型号可创建多艘；创建后可设置对接、轨道、放置位置。</div>
       <div id="class-list"></div>
     </div>
     <div class="scroll hidden" id="instance-panel">
-      <div class="sect-title">已部署单位</div>
+      <div class="sect-title" data-en="Deployed Units">已部署单位</div>
       <div id="instance-list"></div>
     </div>
   </aside>
@@ -201,25 +201,26 @@
     <div id="labels"></div>
     <div id="topbar">
       <span id="view-tag">太阳系 · 1 AU = 100 单位</span>
-      <select id="view-system" title="切换整个 3D 视图到别的星系"></select>
-      <span id="world-tag" class="planet-target" title="当前正在编辑的世界（一个世界 = 一整套场景）">世界：—</span>
+      <select id="view-system" title="切换整个 3D 视图到别的星系" data-en-title="Switch the whole 3D view to another star system"></select>
+      <span id="world-tag" class="planet-target" title="当前正在编辑的世界（一个世界 = 一整套场景）" data-en-title="The world currently being edited (one world = one full scene set)">世界：—</span>
       <span id="selected-planet" class="planet-target">部署星球：地球</span>
       <span class="spacer"></span>
-      <button id="btn-overview" type="button">星系全景</button>
-      <button id="btn-focus" type="button">聚焦选中</button>
-      <button id="btn-delete-sel" type="button" class="danger" title="删除当前选中的单位（Delete / Backspace）" disabled>删除选中</button>
-      <button id="btn-reload" type="button">重新载入</button>
-      <button id="btn-save" class="primary" type="button">保存场景</button>
-      <button id="btn-close" type="button">关闭</button>
+      <button id="btn-overview" type="button" data-en="System Overview">星系全景</button>
+      <button id="btn-focus" type="button" data-en="Focus Selected">聚焦选中</button>
+      <button id="btn-delete-sel" type="button" class="danger" title="删除当前选中的单位（Delete / Backspace）" data-en="Delete Selected" data-en-title="Delete the selected unit (Delete / Backspace)" disabled>删除选中</button>
+      <button id="btn-reload" type="button" data-en="Reload">重新载入</button>
+      <button id="btn-save" class="primary" type="button" data-en="Save Scene">保存场景</button>
+      <button id="btn-close" type="button" data-en="Close">关闭</button>
+      <button id="btn-lang" type="button">EN</button>
     </div>
     <div id="status">读取场景…</div>
     <div id="hint">在左侧选择飞船，右侧点「新建飞船」。</div>
   </main>
 
   <aside id="right">
-    <div class="panel-head">INSPECTOR · <b>属性</b></div>
+    <div class="panel-head">INSPECTOR · <b data-en="Properties">属性</b></div>
     <div class="inspector" id="inspector">
-      <div class="empty-tip">尚未选择飞船。<br/>在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮。</div>
+      <div class="empty-tip"><span data-en="No ship selected yet.">尚未选择飞船。</span><br/><span data-en="Click a finished ship in “Ship Library” on the left and a “New Ship” button appears here.">在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮。</span></div>
     </div>
   </aside>
 </div>

@@ -19,6 +19,7 @@ import {
 import {
   interiorCameraPose, interiorBox, carvePrism, carveHull,
 } from '../../shared/ship/interiorView.js';
+import { L, isEn, onLangChange, toggleLang } from '../../shared/i18n.js';
 
 const $ = (id) => document.getElementById(id);
 const D2R = Math.PI / 180;
@@ -204,11 +205,11 @@ function clearSceneObjects() {
 }
 
 function markDirty() {
-  $('btn-save').textContent = '保存类文件夹 *';
+  $('btn-save').textContent = L('保存类文件夹 *', 'Save Class Folder *');
 }
 
 function cleanMark() {
-  $('btn-save').textContent = '保存类文件夹';
+  $('btn-save').textContent = L('保存类文件夹', 'Save Class Folder');
 }
 
 /* ---------------------------------------------------------------- 读取飞船类 */
@@ -235,7 +236,7 @@ async function fetchClassList() {
 async function readClass(classId) {
   if (API?.readClass) {
     const r = await API.readClass(classId);
-    if (!r?.ok) throw new Error(r?.error || '读取失败');
+    if (!r?.ok) throw new Error(r?.error || L('读取失败', 'Read failed'));
     return r;
   }
   const classDef = await fetch(`app://bundle/ships/${encodeURIComponent(classId)}/ship.json`).then((r) => r.json());
@@ -248,14 +249,14 @@ async function readClass(classId) {
 }
 
 async function refreshClassList(openFirst = false) {
-  setStatus('读取飞船类…');
+  setStatus(L('读取飞船类…', 'Loading ship classes…'));
   try {
     state.classes = await fetchClassList();
     const sel = $('class-select');
     sel.innerHTML = '';
     const ph = document.createElement('option');
     ph.value = '';
-    ph.textContent = '（新建飞船 / 选择已有类）';
+    ph.textContent = L('（新建飞船 / 选择已有类）', '(New ship / pick an existing class)');
     sel.appendChild(ph);
     for (const c of state.classes) {
       const opt = document.createElement('option');
@@ -264,20 +265,20 @@ async function refreshClassList(openFirst = false) {
       sel.appendChild(opt);
     }
     if (!state.classes.length) {
-      setStatus('ships/ 里还没有飞船：用顶部“新建飞船”导入一个模型', false);
+      setStatus(L('ships/ 里还没有飞船：用顶部“新建飞船”导入一个模型', 'No ships in ships/ yet: use "New Ship" at the top to import a model'), false);
       return;
     }
     if (openFirst) await openClass(state.classes[0].classId);
     else if (state.classId) sel.value = state.classId;
-    setStatus(`已读取 ${state.classes.length} 个飞船类`);
+    setStatus(L(`已读取 ${state.classes.length} 个飞船类`, `Loaded ${state.classes.length} ship classes`));
   } catch (e) {
-    setStatus('读取飞船类失败：' + (e?.message || e), false);
+    setStatus(L('读取飞船类失败：', 'Failed to load ship classes: ') + (e?.message || e), false);
   }
 }
 
 async function openClass(classId) {
   try {
-    setStatus(`加载 ${classId} …`);
+    setStatus(L(`加载 ${classId} …`, `Loading ${classId} …`));
     const r = await readClass(classId);
     state.classId = classId;
     state.def = normalizeShipDef({ ...r.classDef, id: classId, classId });
@@ -307,9 +308,12 @@ async function openClass(classId) {
     setInteriorLights(state.def.interior_lights === true);
     cleanMark();
     $('class-select').value = classId;
-    setStatus(`<b>${state.def.name}</b> · ${classId} · 标记点单位米`);
+    setStatus(L(
+      `<b>${state.def.name}</b> · ${classId} · 标记点单位米`,
+      `<b>${state.def.name}</b> · ${classId} · marker units are meters`,
+    ));
   } catch (e) {
-    setStatus('加载飞船类失败：' + (e?.message || e), false);
+    setStatus(L('加载飞船类失败：', 'Failed to load ship class: ') + (e?.message || e), false);
   }
 }
 
@@ -337,7 +341,9 @@ async function loadModel() {
 function updateModelLabel() {
   const el = $('model-file');
   if (!el) return;
-  el.textContent = state.def?.model ? `当前模型：${state.def.model}` : '当前模型：—';
+  el.textContent = state.def?.model
+    ? L(`当前模型：${state.def.model}`, `Current model: ${state.def.model}`)
+    : L('当前模型：—', 'Current model: —');
 }
 
 function resetCamera() {
@@ -540,48 +546,48 @@ function makeLabelSprite(text, color, worldHeight) {
 function buildNavLabels() {
   if (state.navGroup) { scene.remove(state.navGroup); disposeObject(state.navGroup); state.navGroup = null; }
   if (!state.def) return;
-  const L = Math.max(80, state.def.length_m || 641);
+  const len = Math.max(80, state.def.length_m || 641);
   const gy = grid.position.y;
   const g = new THREE.Group();
   g.name = 'navLabels';
   state.navGroup = g;
 
   // 船头方向：地面上的绿色条带 + 箭头
-  const stripW = Math.max(4, L * 0.022);
-  const stripLen = L * 0.42;
+  const stripW = Math.max(4, len * 0.022);
+  const stripLen = len * 0.42;
   const strip = new THREE.Mesh(
     new THREE.PlaneGeometry(stripW, stripLen),
     new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.5, depthWrite: false }),
   );
   strip.rotation.x = -Math.PI / 2;
-  strip.position.set(0, gy + 0.6, L * 0.12 + stripLen / 2);
+  strip.position.set(0, gy + 0.6, len * 0.12 + stripLen / 2);
   g.add(strip);
   const tip = new THREE.Mesh(
-    new THREE.ConeGeometry(stripW * 1.7, L * 0.09, 4),
+    new THREE.ConeGeometry(stripW * 1.7, len * 0.09, 4),
     new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.7, depthWrite: false }),
   );
   tip.rotation.x = Math.PI / 2;
-  tip.position.set(0, gy + 0.6, L * 0.12 + stripLen + L * 0.045);
+  tip.position.set(0, gy + 0.6, len * 0.12 + stripLen + len * 0.045);
   g.add(tip);
 
-  const headLabel = makeLabelSprite('船头 +Z', '#16a34a', L * 0.055);
-  headLabel.position.set(0, gy + L * 0.075, L * 0.12 + stripLen + L * 0.16);
+  const headLabel = makeLabelSprite(L('船头 +Z', 'Bow +Z'), '#16a34a', len * 0.055);
+  headLabel.position.set(0, gy + len * 0.075, len * 0.12 + stripLen + len * 0.16);
   g.add(headLabel);
-  const sternLabel = makeLabelSprite('船尾 −Z', '#64748b', L * 0.04);
-  sternLabel.position.set(0, gy + L * 0.05, -L * 0.66);
+  const sternLabel = makeLabelSprite(L('船尾 −Z', 'Stern −Z'), '#64748b', len * 0.04);
+  sternLabel.position.set(0, gy + len * 0.05, -len * 0.66);
   g.add(sternLabel);
-  const portLabel = makeLabelSprite('+X 右舷', '#64748b', L * 0.04);
-  portLabel.position.set(L * 0.7, gy + L * 0.05, 0);
+  const portLabel = makeLabelSprite(L('+X 右舷', '+X Starboard'), '#64748b', len * 0.04);
+  portLabel.position.set(len * 0.7, gy + len * 0.05, 0);
   g.add(portLabel);
 
   // 上方 +Y：竖直箭头放在舰体左后方，避开舰体
-  const upLen = Math.max(80, L * 0.38);
-  const upX = -L * 0.52;
-  const upZ = -L * 0.44;
+  const upLen = Math.max(80, len * 0.38);
+  const upX = -len * 0.52;
+  const upZ = -len * 0.44;
   const upArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(upX, gy, upZ), upLen, 0x3b82f6, upLen * 0.12, upLen * 0.07);
   g.add(upArrow);
-  const upLabel = makeLabelSprite('上方 +Y', '#2563eb', L * 0.045);
-  upLabel.position.set(upX, gy + upLen + L * 0.055, upZ);
+  const upLabel = makeLabelSprite(L('上方 +Y', 'Up +Y'), '#2563eb', len * 0.045);
+  upLabel.position.set(upX, gy + upLen + len * 0.055, upZ);
   g.add(upLabel);
 
   scene.add(g);
@@ -676,11 +682,14 @@ function commitWholeShip(qOverride = null) {
   buildBow();
   updateProperties();
   markDirty();
-  setStatus('整船已旋转（90° 吸附）：模型与相位环/鱼雷点/曲速灯/护盾一起转，保存类文件夹后生效');
+  setStatus(L(
+    '整船已旋转（90° 吸附）：模型与相位环/鱼雷点/曲速灯/护盾一起转，保存类文件夹后生效',
+    'Whole ship rotated (snapped to 90°): model, phaser ring, torpedo points, warp lights and shield all rotate; save the class folder to apply',
+  ));
 }
 
 function setWholeShipMode(on) {
-  if (on && !state.def) { setStatus('先选择或创建一艘飞船，再进行整船旋转', false); return; }
+  if (on && !state.def) { setStatus(L('先选择或创建一艘飞船，再进行整船旋转', 'Pick or create a ship first, then rotate the whole ship'), false); return; }
   state.wholeShip = !!on;
   $('btn-whole-ship')?.classList.toggle('on', state.wholeShip);
   if (state.wholeShip) {
@@ -692,11 +701,14 @@ function setWholeShipMode(on) {
     tc.showX = true;
     tc.showY = true;
     tc.showZ = true;
-    setStatus('整船旋转：拖动圆环（自动吸附 90°）；松手后模型和全部已标好的东西一起转');
+    setStatus(L(
+      '整船旋转：拖动圆环（自动吸附 90°）；松手后模型和全部已标好的东西一起转',
+      'Whole-ship rotate: drag the ring (snaps to 90°); on release the model and every placed marker rotate together',
+    ));
   } else {
     commitWholeShip();
     tc.detach();
-    setStatus('已退出整船旋转');
+    setStatus(L('已退出整船旋转', 'Exited whole-ship rotation'));
   }
 }
 
@@ -1039,18 +1051,73 @@ function applyGizmo() {
 /* ---------------------------------------------------------------- 目录页 */
 /** 每一页只管一件事；mode 决定 3D 视口里能做什么，kind 是这一页能选中的对象类型 */
 const PAGES = {
-  ship: { title: '飞船类与舰体', sub: '导入自己的模型制作新飞船；选择已有类只是复查/修改参数。', mode: 'view' },
-  instance: { title: '同级舰实例', sub: '同一类下的每一艘：名字、角色、轨道、单舰武器覆盖。', mode: 'view' },
-  interior: { title: '舰桥内饰 / 室内视角', sub: '导入第一人称内饰，摆到舰体上并对准相机；游戏里按 C 键切室内。', mode: 'view', kind: 'interior' },
-  warp: { title: '曲速灯', sub: '曲速开始那一下闪的发光点，位置手动标。', mode: 'warp', kind: 'warp' },
-  ring: { title: '相位发射', sub: '相位炮发射方式：圆环阵列，或逐点/阵列发射点。两种都可在下面切换。', mode: 'ring', kind: 'ring' },
-  torpedo: { title: '鱼雷点', sub: '光子鱼雷的发射点。', mode: 'torpedo', kind: 'torpedo' },
-  shield: { title: '护盾', sub: '护盾椭球的大小与位置。', mode: 'shield', kind: 'shield' },
-  dock: { title: '对接口', sub: '可停靠的接口位置与朝外方向。编辑器里两个短圆柱：粗=舰体侧，细=对接面；游戏中不可见。', mode: 'dock', kind: 'dock' },
-  phaser: { title: '相位炮', sub: '相位炮的类级参数与颜色。', mode: 'view' },
-  torpedoParams: { title: '鱼雷', sub: '鱼雷的类级参数与颜色。', mode: 'view' },
-  pulseParams: { title: '脉冲炮', sub: 'Q 键一轮前向点射：成对发射口、颜色与命中参数。', mode: 'pulse', kind: 'pulse' },
-  audio: { title: '音频', sub: '这一类飞船用的音效。', mode: 'view' },
+  ship: {
+    title: ['飞船类与舰体', 'Ship Class & Hull'],
+    sub: ['导入自己的模型制作新飞船；选择已有类只是复查/修改参数。', 'Import your own model to build a new ship; picking an existing class only reviews/edits its parameters.'],
+    mode: 'view',
+  },
+  instance: {
+    title: ['同级舰实例', 'Sister-Ship Instances'],
+    sub: ['同一类下的每一艘：名字、角色、轨道、单舰武器覆盖。', 'Each ship of this class: name, role, orbit and per-ship weapon overrides.'],
+    mode: 'view',
+  },
+  interior: {
+    title: ['舰桥内饰 / 室内视角', 'Bridge Interior / Interior View'],
+    sub: ['导入第一人称内饰，摆到舰体上并对准相机；游戏里按 C 键切室内。', 'Import a first-person interior, place it on the hull and aim the camera; press C in game for interior view.'],
+    mode: 'view',
+    kind: 'interior',
+  },
+  warp: {
+    title: ['曲速灯', 'Warp Lights'],
+    sub: ['曲速开始那一下闪的发光点，位置手动标。', 'Glowing points that flash when warp engages; mark their positions by hand.'],
+    mode: 'warp',
+    kind: 'warp',
+  },
+  ring: {
+    title: ['相位发射', 'Phaser Emitters'],
+    sub: ['相位炮发射方式：圆环阵列，或逐点/阵列发射点。两种都可在下面切换。', 'Phaser firing mode: a ring array, or point/array emitters. Switch between them below.'],
+    mode: 'ring',
+    kind: 'ring',
+  },
+  torpedo: {
+    title: ['鱼雷点', 'Torpedo Tubes'],
+    sub: ['光子鱼雷的发射点。', 'Launch points for photon torpedoes.'],
+    mode: 'torpedo',
+    kind: 'torpedo',
+  },
+  shield: {
+    title: ['护盾', 'Shield'],
+    sub: ['护盾椭球的大小与位置。', 'Size and position of the shield ellipsoid.'],
+    mode: 'shield',
+    kind: 'shield',
+  },
+  dock: {
+    title: ['对接口', 'Docking Ports'],
+    sub: ['可停靠的接口位置与朝外方向。编辑器里两个短圆柱：粗=舰体侧，细=对接面；游戏中不可见。', 'Dockable port positions and outward directions. Shown in the editor as two short cylinders: thick = hull side, thin = docking face; invisible in game.'],
+    mode: 'dock',
+    kind: 'dock',
+  },
+  phaser: {
+    title: ['相位炮', 'Phasers'],
+    sub: ['相位炮的类级参数与颜色。', 'Class-level phaser parameters and color.'],
+    mode: 'view',
+  },
+  torpedoParams: {
+    title: ['鱼雷', 'Torpedoes'],
+    sub: ['鱼雷的类级参数与颜色。', 'Class-level torpedo parameters and color.'],
+    mode: 'view',
+  },
+  pulseParams: {
+    title: ['脉冲炮', 'Pulse Cannons'],
+    sub: ['Q 键一轮前向点射：成对发射口、颜色与命中参数。', 'Q fires a forward burst: paired emitters, color and impact parameters.'],
+    mode: 'pulse',
+    kind: 'pulse',
+  },
+  audio: {
+    title: ['音频', 'Audio'],
+    sub: ['这一类飞船用的音效。', 'Sound effects used by this ship class.'],
+    mode: 'view',
+  },
 };
 
 /** 3D 视口只显示当前这一页要编辑的辅助物体，其余的收起来，避免全叠在舰体上 */
@@ -1071,7 +1138,7 @@ function setPage(page) {
   if (!PAGES[page]) page = 'ship';
   if (state.wholeShip) setWholeShipMode(false);
   if (!state.def && page !== 'ship') {
-    setStatus('先创建或选择一艘飞船，再进入这些页面', false);
+    setStatus(L('先创建或选择一艘飞船，再进入这些页面', 'Create or pick a ship first, then open these pages'), false);
     page = 'ship';
   }
   state.page = page;
@@ -1082,8 +1149,8 @@ function setPage(page) {
   for (const s of document.querySelectorAll('#ed-right .page')) {
     s.classList.toggle('on', s.dataset.page === page);
   }
-  $('page-title').textContent = meta.title;
-  $('page-sub').textContent = meta.sub;
+  $('page-title').textContent = L(meta.title[0], meta.title[1]);
+  $('page-sub').textContent = L(meta.sub[0], meta.sub[1]);
   state.mode = meta.mode;
   if (ghost) ghost.visible = false;
   renderer.domElement.style.cursor = 'default';
@@ -1118,7 +1185,7 @@ function renderMarkerLists() {
     if (!box) return;
     box.innerHTML = '';
     if (!n) {
-      box.innerHTML = '<span class="hint tight">还没有</span>';
+      box.innerHTML = '<span class="hint tight">' + L('还没有', 'None yet') + '</span>';
       return;
     }
     for (let i = 0; i < n; i++) {
@@ -1131,9 +1198,9 @@ function renderMarkerLists() {
   };
   fill('warp-list', 'warp', warp.length);
   fill('torp-list', 'torpedo', torp.length);
-  fill('dock-list', 'dock', dock.length, (i) => `${i + 1}号口`);
-  fill('emitter-list', 'emitter', emit.length, (i) => `发射点 ${i + 1}`);
-  fill('pulse-list', 'pulse', pairs.length, (i) => `第 ${i + 1} 对`);
+  fill('dock-list', 'dock', dock.length, (i) => L(`${i + 1}号口`, `Port ${i + 1}`));
+  fill('emitter-list', 'emitter', emit.length, (i) => L(`发射点 ${i + 1}`, `Emitter ${i + 1}`));
+  fill('pulse-list', 'pulse', pairs.length, (i) => L(`第 ${i + 1} 对`, `Pair ${i + 1}`));
 }
 
 /* ---------------------------------------------------------------- 属性面板 */
@@ -1206,24 +1273,33 @@ function updateProperties() {
   sec.classList.toggle('hidden', !show);
   body.innerHTML = '';
   if (!show) return;
-  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', interior: '舰桥内饰模型' }[sel.kind] ?? sel.kind;
+  title.textContent = L(
+    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', interior: '舰桥内饰模型' }[sel.kind] ?? sel.kind,
+    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', interior: 'Bridge Interior Model' }[sel.kind] ?? sel.kind,
+  );
   if (sel.kind === 'interior') {
     const it = state.def.interior;
-    addVecRow(body, '位置', it.position, () => applyInteriorTransform());
-    addVecRow(body, '旋转°', it.rotation_deg, () => applyInteriorTransform(), 1);
-    addRow(body, '缩放', it.scale, (v) => {
+    addVecRow(body, L('位置', 'Position'), it.position, () => applyInteriorTransform());
+    addVecRow(body, L('旋转°', 'Rotation°'), it.rotation_deg, () => applyInteriorTransform(), 1);
+    addRow(body, L('缩放', 'Scale'), it.scale, (v) => {
       it.scale = Math.max(0.001, v);
       applyInteriorTransform();
     }, 0.01);
     body.appendChild(document.createElement('div')).className = 'hint';
-    body.lastChild.textContent = '这块内饰整体按舰体局部坐标摆放：把座舱拖到舰体上该在的位置，再去上面调相机。改完点“重新计算”刷新挖空结果。';
-    addBtnRow(body, [['重新计算挖空', () => { applyCarve(); }, 'primary']]);
+    body.lastChild.textContent = L(
+      '这块内饰整体按舰体局部坐标摆放：把座舱拖到舰体上该在的位置，再去上面调相机。改完点“重新计算”刷新挖空结果。',
+      'The interior is placed in hull-local coordinates: drag the cockpit where it belongs on the hull, then tune the camera above. Click "Recalculate" to refresh the hull cutout.',
+    );
+    addBtnRow(body, [[L('重新计算挖空', 'Recalculate Cutout'), () => { applyCarve(); }, 'primary']]);
   } else if (sel.kind === 'emitter') {
     const mp = state.markerProxies.find((m) => m.kind === 'emitter' && m.index === sel.index);
-    addVecRow(body, '位置', state.def.phaser.emitters[sel.index], () => mp && mp.proxy.position.fromArray(state.def.phaser.emitters[sel.index]));
+    addVecRow(body, L('位置', 'Position'), state.def.phaser.emitters[sel.index], () => mp && mp.proxy.position.fromArray(state.def.phaser.emitters[sel.index]));
     body.appendChild(document.createElement('div')).className = 'hint';
-    body.lastChild.textContent = `第 ${sel.index + 1} 号发射点 · 相位光束会从最朝向目标的发射点射出；发射方式需为“发射点 / 阵列”。`;
-    addBtnRow(body, [['删除', () => {
+    body.lastChild.textContent = L(
+      `第 ${sel.index + 1} 号发射点 · 相位光束会从最朝向目标的发射点射出；发射方式需为“发射点 / 阵列”。`,
+      `Emitter ${sel.index + 1} · the beam fires from whichever emitter points most directly at the target; firing mode must be "Emitters / Array".`,
+    );
+    addBtnRow(body, [[L('删除', 'Delete'), () => {
       state.def.phaser.emitters.splice(sel.index, 1);
       selectSel(null);
       buildMarkers();
@@ -1233,16 +1309,19 @@ function updateProperties() {
   } else if (sel.kind === 'pulse') {
     const mp = state.markerProxies.find((m) => m.kind === 'pulse' && m.index === sel.index);
     const pair = state.def.pulse.pairs[sel.index];
-    addVecRow(body, '位置', pair.position, () => mp && mp.proxy.position.fromArray(pair.position));
-    addRow(body, '左右间距 m', state.def.pulse.spacing_m, (v) => {
+    addVecRow(body, L('位置', 'Position'), pair.position, () => mp && mp.proxy.position.fromArray(pair.position));
+    addRow(body, L('左右间距 m', 'L/R Spacing m'), state.def.pulse.spacing_m, (v) => {
       state.def.pulse.spacing_m = Math.max(0.02, v);
       syncPulseFields();
       buildMarkers();
       selectSel({ kind: 'pulse', index: sel.index });
     }, 0.1);
     body.appendChild(document.createElement('div')).className = 'hint';
-    body.lastChild.textContent = `第 ${sel.index + 1} 对发射口：左右对称。间距在页面上方输入（米，无上限），改后两口水同时向内/外移动。`;
-    addBtnRow(body, [['删除', () => {
+    body.lastChild.textContent = L(
+      `第 ${sel.index + 1} 对发射口：左右对称。间距在页面上方输入（米，无上限），改后两口水同时向内/外移动。`,
+      `Emitter pair ${sel.index + 1}: left/right symmetric. Set the spacing at the top of the page (meters, no upper limit); both emitters move inward/outward together.`,
+    );
+    addBtnRow(body, [[L('删除', 'Delete'), () => {
       state.def.pulse.pairs.splice(sel.index, 1);
       selectSel(null);
       buildMarkers();
@@ -1252,22 +1331,25 @@ function updateProperties() {
   } else if (sel.kind === 'ring') {
     const r = state.def.phaser.ring;
     const [rx, ry] = ringRadii(r.radius_m);
-    addVecRow(body, '中心', r.center, () => syncRingProxy());
-    addRow(body, '半径 X', rx, (v) => { r.radius_m = [Math.max(1, v), ringRadii(r.radius_m)[1]]; syncRingProxy(); });
-    addRow(body, '半径 Y', ry, (v) => { r.radius_m = [ringRadii(r.radius_m)[0], Math.max(1, v)]; syncRingProxy(); });
-    addRow(body, '管径', r.tube_m, (v) => { r.tube_m = Math.max(0.2, v); syncRingProxy(); }, 0.2);
-    addVecRow(body, '旋转°', r.rotation_deg, () => syncRingProxy(), 1);
+    addVecRow(body, L('中心', 'Center'), r.center, () => syncRingProxy());
+    addRow(body, L('半径 X', 'Radius X'), rx, (v) => { r.radius_m = [Math.max(1, v), ringRadii(r.radius_m)[1]]; syncRingProxy(); });
+    addRow(body, L('半径 Y', 'Radius Y'), ry, (v) => { r.radius_m = [ringRadii(r.radius_m)[0], Math.max(1, v)]; syncRingProxy(); });
+    addRow(body, L('管径', 'Tube Diameter'), r.tube_m, (v) => { r.tube_m = Math.max(0.2, v); syncRingProxy(); }, 0.2);
+    addVecRow(body, L('旋转°', 'Rotation°'), r.rotation_deg, () => syncRingProxy(), 1);
     body.appendChild(document.createElement('div')).className = 'hint';
-    body.lastChild.textContent = '环躺在本地 XY 平面，法线是本地 +Z（蓝色锥），黄点是角度零点（本地 +X）。两个半径不等就是椭圆环；缩放手柄的 Z 方向没意义已隐藏。黄/蓝两条细线是把环竖直投影到舰体上、下表面得到的实际上/下发射环：运行时按目标方位自动选一条开火，打不到舰体的角度退回环原来的位置。';
+    body.lastChild.textContent = L(
+      '环躺在本地 XY 平面，法线是本地 +Z（蓝色锥），黄点是角度零点（本地 +X）。两个半径不等就是椭圆环；缩放手柄的 Z 方向没意义已隐藏。黄/蓝两条细线是把环竖直投影到舰体上、下表面得到的实际上/下发射环：运行时按目标方位自动选一条开火，打不到舰体的角度退回环原来的位置。',
+      'The ring lies in the local XY plane with the normal along local +Z (blue cone); the yellow dot is angle zero (local +X). Unequal radii give an elliptical ring; the scale gizmo\'s Z axis is meaningless and hidden. The thin yellow/blue lines are the ring projected vertically onto the upper/lower hull surface: at runtime one of them fires depending on target bearing, and angles that cannot hit the hull fall back to the ring position.',
+    );
   } else if (sel.kind === 'shield') {
     const s = state.def.shield;
-    addVecRow(body, '中心', s.center, () => {
+    addVecRow(body, L('中心', 'Center'), s.center, () => {
       if (state.shieldProxy) state.shieldProxy.position.fromArray(s.center);
     });
-    addVecRow(body, '半径', s.radius, () => {
+    addVecRow(body, L('半径', 'Radius'), s.radius, () => {
       if (state.shieldProxy) state.shieldProxy.scale.fromArray(s.radius);
     });
-    addBtnRow(body, [['按舰体自动生成椭球', () => {
+    addBtnRow(body, [[L('按舰体自动生成椭球', 'Fit Ellipsoid to Hull'), () => {
       const size = state.bbox.getSize(new THREE.Vector3());
       const c = state.bbox.getCenter(new THREE.Vector3());
       s.center = [round(c.x, 1), round(c.y, 1), round(c.z, 1)];
@@ -1282,25 +1364,28 @@ function updateProperties() {
       }
       updateProperties();
       markDirty();
-      setStatus('护盾已按舰体包围盒自动生成椭球');
+      setStatus(L('护盾已按舰体包围盒自动生成椭球', 'Shield ellipsoid fitted to the hull bounding box'));
     }, 'primary']]);
   } else if (sel.kind === 'dock') {
     const p = state.def.dockingPorts[sel.index];
     const mp = state.markerProxies.find((m) => m.kind === 'dock' && m.index === sel.index);
-    addVecRow(body, '位置', p.position, () => mp && mp.proxy.position.fromArray(p.position));
-    addVecRow(body, '朝外方向', p.direction, () => {
+    addVecRow(body, L('位置', 'Position'), p.position, () => mp && mp.proxy.position.fromArray(p.position));
+    addVecRow(body, L('朝外方向', 'Outward Dir.'), p.direction, () => {
       if (!mp) return;
       const dir = new THREE.Vector3(...p.direction).normalize();
       mp.proxy.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
     }, 0.1);
-    addRow(body, '半径 m', p.radius_m ?? 8, (v) => {
+    addRow(body, L('半径 m', 'Radius m'), p.radius_m ?? 8, (v) => {
       p.radius_m = Math.max(1, v);
       buildMarkers();
       selectSel({ kind: 'dock', index: sel.index });
     });
     body.appendChild(document.createElement('div')).className = 'hint';
-    body.lastChild.textContent = `第 ${sel.index + 1} 号口 · 运行时不可见。粗圆柱朝向舰体（向内），细圆柱和绿锥朝向外面（对接面）。游戏中按 1号口、2号口… 自动编号。`;
-    addBtnRow(body, [['删除', () => {
+    body.lastChild.textContent = L(
+      `第 ${sel.index + 1} 号口 · 运行时不可见。粗圆柱朝向舰体（向内），细圆柱和绿锥朝向外面（对接面）。游戏中按 1号口、2号口… 自动编号。`,
+      `Port ${sel.index + 1} · invisible at runtime. The thick cylinder points into the hull, the thin cylinder and green cone point outward (docking face). In game ports are auto-numbered 1, 2, …`,
+    );
+    addBtnRow(body, [[L('删除', 'Delete'), () => {
       state.def.dockingPorts.splice(sel.index, 1);
       selectSel(null);
       buildMarkers();
@@ -1310,13 +1395,13 @@ function updateProperties() {
   } else if (sel.kind === 'warp') {
     const n = state.def.warp.nacelles[sel.index];
     const mp = state.markerProxies.find((m) => m.kind === 'warp' && m.index === sel.index);
-    addVecRow(body, '位置', n.position, () => mp && mp.proxy.position.fromArray(n.position));
-    addRow(body, '半径', n.radius_m, (v) => {
+    addVecRow(body, L('位置', 'Position'), n.position, () => mp && mp.proxy.position.fromArray(n.position));
+    addRow(body, L('半径', 'Radius'), n.radius_m, (v) => {
       n.radius_m = Math.max(1, v);
       buildMarkers();
       selectSel({ kind: 'warp', index: sel.index });
     });
-    addBtnRow(body, [['删除', () => {
+    addBtnRow(body, [[L('删除', 'Delete'), () => {
       state.def.warp.nacelles.splice(sel.index, 1);
       selectSel(null);
       buildMarkers();
@@ -1326,12 +1411,12 @@ function updateProperties() {
   } else if (sel.kind === 'torpedo') {
     const l = state.def.torpedo.launchers[sel.index];
     const mp = state.markerProxies.find((m) => m.kind === 'torpedo' && m.index === sel.index);
-    addVecRow(body, '位置', l.position, () => mp && mp.proxy.position.fromArray(l.position));
-    addVecRow(body, '方向', l.direction, () => {
+    addVecRow(body, L('位置', 'Position'), l.position, () => mp && mp.proxy.position.fromArray(l.position));
+    addVecRow(body, L('方向', 'Direction'), l.direction, () => {
       buildMarkers();
       selectSel({ kind: 'torpedo', index: sel.index });
     }, 0.1);
-    addBtnRow(body, [['删除', () => {
+    addBtnRow(body, [[L('删除', 'Delete'), () => {
       state.def.torpedo.launchers.splice(sel.index, 1);
       selectSel(null);
       buildMarkers();
@@ -1364,7 +1449,7 @@ function setSurfacePick(on) {
   state.surfacePick = on;
   const b = $('ed-toggle-pick');
   if (b) {
-    b.textContent = `表面取点：${on ? '开' : '关'}`;
+    b.textContent = L(`表面取点：${on ? '开' : '关'}`, `Surface pick: ${on ? 'On' : 'Off'}`);
     b.classList.toggle('on', on);
   }
   if (!on && ghost) {
@@ -1372,8 +1457,8 @@ function setSurfacePick(on) {
     renderer.domElement.style.cursor = 'default';
   }
   setStatus(on
-    ? '表面取点已开启：鼠标指到舰体会出点，点击即放置'
-    : '表面取点已关闭：拖动只转视角，不会误放标记点');
+    ? L('表面取点已开启：鼠标指到舰体会出点，点击即放置', 'Surface pick on: hover the hull to see the point, click to place it')
+    : L('表面取点已关闭：拖动只转视角，不会误放标记点', 'Surface pick off: dragging only orbits the view, no accidental markers'));
 }
 
 function setInteriorLights(on) {
@@ -1382,10 +1467,12 @@ function setInteriorLights(on) {
   ambient.intensity = on ? 1.8 : 1.0;
   const b = $('ed-toggle-light');
   if (b) {
-    b.textContent = `内部灯光：${on ? '开' : '关'}`;
+    b.textContent = L(`内部灯光：${on ? '开' : '关'}`, `Interior lights: ${on ? 'On' : 'Off'}`);
     b.classList.toggle('on', on);
   }
-  setStatus(on ? '内部灯光已开启：相机跟随补光，进舰体内部也能看清' : '内部灯光已关闭');
+  setStatus(on
+    ? L('内部灯光已开启：相机跟随补光，进舰体内部也能看清', 'Interior lights on: a camera-following fill light keeps the hull interior readable')
+    : L('内部灯光已关闭', 'Interior lights off'));
 }
 
 function placeAt(hit) {
@@ -1402,7 +1489,7 @@ function placeAt(hit) {
     buildMarkers();
     selectSel({ kind: 'warp', index: state.def.warp.nacelles.length - 1 });
     markDirty();
-    setStatus('已放置曲速灯标记点');
+    setStatus(L('已放置曲速灯标记点', 'Warp light marker placed'));
   } else if (state.mode === 'torpedo') {
     const dir = [round(normal.x, 3), round(normal.y, 3), round(normal.z, 3)];
     if (Math.hypot(...dir) < 1e-6) dir[2] = 1;
@@ -1413,7 +1500,7 @@ function placeAt(hit) {
     buildMarkers();
     selectSel({ kind: 'torpedo', index: state.def.torpedo.launchers.length - 1 });
     markDirty();
-    setStatus('已放置鱼雷发射点（方向沿表面法线）');
+    setStatus(L('已放置鱼雷发射点（方向沿表面法线）', 'Torpedo tube placed (direction follows the surface normal)'));
   } else if (state.mode === 'dock') {
     const dir = [round(normal.x, 3), round(normal.y, 3), round(normal.z, 3)];
     if (Math.hypot(...dir) < 1e-6) dir[2] = 1;
@@ -1425,21 +1512,24 @@ function placeAt(hit) {
     buildMarkers();
     selectSel({ kind: 'dock', index: state.def.dockingPorts.length - 1 });
     markDirty();
-    setStatus(`已放置对接口（${state.def.dockingPorts.length}号口），方向沿表面法线`);
+    setStatus(L(
+      `已放置对接口（${state.def.dockingPorts.length}号口），方向沿表面法线`,
+      `Docking port placed (port ${state.def.dockingPorts.length}), direction follows the surface normal`,
+    ));
   } else if (state.mode === 'ring') {
     if (state.def.phaser.emitter_mode === 'points') {
       state.def.phaser.emitters.push([round(point.x, 1), round(point.y, 1), round(point.z, 1)]);
       buildMarkers();
       selectSel({ kind: 'emitter', index: state.def.phaser.emitters.length - 1 });
       markDirty();
-      setStatus('已放置相位发射点（发射方式：发射点/阵列）');
+      setStatus(L('已放置相位发射点（发射方式：发射点/阵列）', 'Phaser emitter placed (mode: emitters / array)'));
     } else {
       const r = state.def.phaser.ring;
       r.center = [round(point.x, 1), round(point.y, 1), round(point.z, 1)];
       buildRing();
       selectSel({ kind: 'ring', index: 0 });
       markDirty();
-      setStatus('相位环中心已移到该处；用旋转/缩放手柄调整朝向与半径');
+      setStatus(L('相位环中心已移到该处；用旋转/缩放手柄调整朝向与半径', 'Phaser ring center moved here; use the rotate/scale gizmo to adjust orientation and radius'));
     }
   } else if (state.mode === 'pulse') {
     state.def.pulse.pairs.push({
@@ -1448,7 +1538,10 @@ function placeAt(hit) {
     buildMarkers();
     selectSel({ kind: 'pulse', index: state.def.pulse.pairs.length - 1 });
     markDirty();
-    setStatus(`已放置第 ${state.def.pulse.pairs.length} 对脉冲发射口（左右对称）`);
+    setStatus(L(
+      `已放置第 ${state.def.pulse.pairs.length} 对脉冲发射口（左右对称）`,
+      `Pulse emitter pair ${state.def.pulse.pairs.length} placed (left/right symmetric)`,
+    ));
   }
 }
 
@@ -1589,7 +1682,7 @@ function bindClassFields() {
     state.def.length_m = v;
     markDirty();
     await reloadModelOnly();
-    setStatus('长度已更新，模型已重新缩放；请检查标记点');
+    setStatus(L('长度已更新，模型已重新缩放；请检查标记点', 'Length updated and the model rescaled; please check the markers'));
   });
   $('ship-kind')?.addEventListener('change', () => {
     state.def.kind = $('ship-kind').value === 'station' ? 'station' : 'ship';
@@ -1599,8 +1692,8 @@ function bindClassFields() {
     state.def.dockingPorts ??= [];
     markDirty();
     setStatus(state.def.kind === 'station'
-      ? '已设为空间站：安防参数取自 ships/station-defense.json，可在“对接口”页标对接口'
-      : '已设为飞船');
+      ? L('已设为空间站：安防参数取自 ships/station-defense.json，可在“对接口”页标对接口', 'Set as station: defense parameters come from ships/station-defense.json; mark docking ports on the "Docking Ports" page')
+      : L('已设为飞船', 'Set as ship'));
   });
   for (const b of $('nose-btns').children) {
     b.addEventListener('click', async () => {
@@ -1608,7 +1701,10 @@ function bindClassFields() {
       for (const x of $('nose-btns').children) x.classList.toggle('on', x === b);
       markDirty();
       await reloadModelOnly();
-      setStatus(`船头方向已设为 ${b.dataset.nose}（+Z = 标准船头）`);
+      setStatus(L(
+        `船头方向已设为 ${b.dataset.nose}（+Z = 标准船头）`,
+        `Bow direction set to ${b.dataset.nose} (+Z = standard bow)`,
+      ));
     });
   }
   $('phaser-reload').addEventListener('change', () => {
@@ -1672,8 +1768,8 @@ function bindClassFields() {
     updateProperties();
     markDirty();
     setStatus(state.def.phaser.emitter_mode === 'points'
-      ? '发射方式：发射点/阵列——点击舰体逐个放置，或用“生成一排”'
-      : '发射方式：圆环——点击舰体移动环中心');
+      ? L('发射方式：发射点/阵列——点击舰体逐个放置，或用“生成一排”', 'Firing mode: emitters / array — click the hull to place them one by one, or use "Generate a Row"')
+      : L('发射方式：圆环——点击舰体移动环中心', 'Firing mode: ring — click the hull to move the ring center'));
   });
   for (const id of ['phaser-color', 'phaser-color2']) {
     $(id)?.addEventListener('change', () => {
@@ -1698,7 +1794,10 @@ function bindClassFields() {
     renderMarkerLists();
     syncEmitterFields();
     markDirty();
-    setStatus(`已生成一排 ${n} 个相位发射点（沿本地 X，间距 ${gap} m）`);
+    setStatus(L(
+      `已生成一排 ${n} 个相位发射点（沿本地 X，间距 ${gap} m）`,
+      `Generated a row of ${n} phaser emitters (along local X, spacing ${gap} m)`,
+    ));
   });
   $('emitter-clear')?.addEventListener('click', () => {
     state.def.phaser.emitters = [];
@@ -1706,7 +1805,7 @@ function bindClassFields() {
     buildMarkers();
     updateProperties();
     markDirty();
-    setStatus('已清空相位发射点');
+    setStatus(L('已清空相位发射点', 'Phaser emitters cleared'));
   });
 
   // 脉冲炮
@@ -1715,7 +1814,10 @@ function bindClassFields() {
     buildMarkers();
     selectSel({ kind: 'pulse', index: state.def.pulse.pairs.length - 1 });
     markDirty();
-    setStatus(`已添加第 ${state.def.pulse.pairs.length} 对发射口（左右各一个，默认间距 ${state.def.pulse.spacing_m} m）`);
+    setStatus(L(
+      `已添加第 ${state.def.pulse.pairs.length} 对发射口（左右各一个，默认间距 ${state.def.pulse.spacing_m} m）`,
+      `Emitter pair ${state.def.pulse.pairs.length} added (one per side, default spacing ${state.def.pulse.spacing_m} m)`,
+    ));
   });
   $('pulse-spacing')?.addEventListener('change', () => {
     const v = Math.max(0.02, Number($('pulse-spacing').value) || 0.8);
@@ -1751,39 +1853,42 @@ function bindClassFields() {
 
 /* ---------------------------------------------------------------- 音频 */
 const AUDIO_KEYS = [
-  ['phaser', '相位炮开火'],
-  ['torpedoLaunch', '鱼雷发射'],
-  ['torpedoHit', '鱼雷命中'],
-  ['pulse', '脉冲炮开火（一轮时长）'],
+  ['phaser', ['相位炮开火', 'Phaser fire']],
+  ['torpedoLaunch', ['鱼雷发射', 'Torpedo launch']],
+  ['torpedoHit', ['鱼雷命中', 'Torpedo impact']],
+  ['pulse', ['脉冲炮开火（一轮时长）', 'Pulse cannon fire (burst length)']],
 ];
 
 function renderAudioFields() {
   const box = $('audio-fields');
   if (!box) return;
-  if (!state.def) { box.innerHTML = '<div class="hint">尚未加载飞船类</div>'; return; }
+  if (!state.def) { box.innerHTML = '<div class="hint">' + L('尚未加载飞船类', 'No ship class loaded') + '</div>'; return; }
   box.innerHTML = '';
   for (const [k, label] of AUDIO_KEYS) {
     const row = document.createElement('div');
     row.className = 'audio-row';
     const lab = document.createElement('div');
     lab.className = 'label';
-    lab.textContent = label;
+    lab.textContent = L(label[0], label[1]);
     const btn = document.createElement('button');
-    btn.textContent = '选择音频…';
+    btn.textContent = L('选择音频…', 'Choose audio…');
     btn.addEventListener('click', async () => {
-      if (!API?.pickFile) { setStatus('浏览器模式不支持文件选择', false); return; }
-      const r = await API.pickFile({ filters: [{ name: '音频', extensions: ['mp3', 'wav', 'ogg', 'm4a'] }] });
+      if (!API?.pickFile) { setStatus(L('浏览器模式不支持文件选择', 'File picking is not available in browser mode'), false); return; }
+      const r = await API.pickFile({ filters: [{ name: L('音频', 'Audio'), extensions: ['mp3', 'wav', 'ogg', 'm4a'] }] });
       if (r?.ok && r.path) {
         state.audioSources[k] = r.path;
         state.def.audio[k] = `audio/${r.path.split(/[\\/]/).pop()}`;
         renderAudioFields();
         markDirty();
-        setStatus('音频已选择，保存类文件夹后复制到 ships/<classId>/audio/');
+        setStatus(L(
+          '音频已选择，保存类文件夹后复制到 ships/<classId>/audio/',
+          'Audio chosen; it is copied into ships/<classId>/audio/ when you save the class folder',
+        ));
       }
     });
     const path = document.createElement('div');
     path.className = 'path';
-    path.textContent = state.audioSources[k] || state.def.audio[k] || '默认资源';
+    path.textContent = state.audioSources[k] || state.def.audio[k] || L('默认资源', 'Default asset');
     row.append(lab, btn, path);
     box.appendChild(row);
   }
@@ -1796,7 +1901,7 @@ function renderInstanceSelect() {
   if (!state.rawInstances.length) {
     const o = document.createElement('option');
     o.value = '';
-    o.textContent = '（暂无实例）';
+    o.textContent = L('（暂无实例）', '(no instances yet)');
     sel.appendChild(o);
     return;
   }
@@ -1818,41 +1923,44 @@ function renderInstanceFields() {
   const box = $('inst-edit');
   const inst = currentInstance();
   if (!inst || !state.def) {
-    box.innerHTML = '先在左侧选择一个实例，或新建一个同级舰实例。';
+    box.innerHTML = L('先在左侧选择一个实例，或新建一个同级舰实例。', 'Pick an instance on the left, or create a new sister-ship instance.');
     return;
   }
   const eff = mergeShipInstance(state.def, inst);
   const orbit = eff.orbit ?? { alt_m: 1200000, inc_deg: 28, node_deg: 20, phase: 0 };
   box.className = '';
   box.innerHTML = `
-    <div class="prop-row"><label>舰名</label><input id="ie-name" value="${String(eff.name).replace(/"/g, '&quot;')}" /></div>
-    <div class="prop-row"><label>轨道高度</label><input id="ie-alt" type="number" step="1000" value="${round(orbit.alt_m, 0)}" /></div>
-    <div class="prop-row"><label>倾角°</label><input id="ie-inc" type="number" step="1" value="${round(orbit.inc_deg)}" /></div>
-    <div class="prop-row"><label>升交点°</label><input id="ie-node" type="number" step="1" value="${round(orbit.node_deg)}" /></div>
-    <div class="prop-row"><label>相位</label><input id="ie-phase" type="number" step="0.1" value="${round(orbit.phase)}" /></div>
+    <div class="prop-row"><label>${L('舰名', 'Ship Name')}</label><input id="ie-name" value="${String(eff.name).replace(/"/g, '&quot;')}" /></div>
+    <div class="prop-row"><label>${L('轨道高度', 'Orbit Altitude')}</label><input id="ie-alt" type="number" step="1000" value="${round(orbit.alt_m, 0)}" /></div>
+    <div class="prop-row"><label>${L('倾角°', 'Inclination°')}</label><input id="ie-inc" type="number" step="1" value="${round(orbit.inc_deg)}" /></div>
+    <div class="prop-row"><label>${L('升交点°', 'Asc. Node°')}</label><input id="ie-node" type="number" step="1" value="${round(orbit.node_deg)}" /></div>
+    <div class="prop-row"><label>${L('相位', 'Phase')}</label><input id="ie-phase" type="number" step="0.1" value="${round(orbit.phase)}" /></div>
     <div class="divider"></div>
-    <div class="hint" style="margin:0 0 6px">单舰覆盖（留空/等于类默认 = 不覆盖）</div>
-    <div class="prop-row"><label>相位装填</label><input id="ie-phaser" type="number" step="0.1" value="${round(eff.phaser.reload_s)}" /></div>
-    <div class="prop-row"><label>相位护盾伤害</label><input id="ie-phaser-shield-dmg" type="number" step="1" value="${round(eff.phaser.shieldDamage, 0)}" /></div>
-    <div class="prop-row"><label>相位舰体伤害</label><input id="ie-phaser-hull-dmg" type="number" step="1" value="${round(eff.phaser.hullDamage, 0)}" /></div>
-    <div class="prop-row"><label>鱼雷装填</label><input id="ie-torp-reload" type="number" step="0.5" value="${round(eff.torpedo.reload_s)}" /></div>
-    <div class="prop-row"><label>弹匣容量</label><input id="ie-torp-mag" type="number" step="1" value="${round(eff.torpedo.magazine, 0)}" /></div>
-    <div class="prop-row"><label>连发间隔</label><input id="ie-torp-int" type="number" step="0.1" value="${round(eff.torpedo.burstInterval_s)}" /></div>
-    <div class="prop-row"><label>备弹总量</label><input id="ie-torp-res" type="number" step="1" value="${round(eff.torpedo.reserve, 0)}" /></div>
-    <div class="prop-row"><label>鱼雷护盾伤害</label><input id="ie-torp-shield-dmg" type="number" step="1" value="${round(eff.torpedo.shieldDamage, 0)}" /></div>
-    <div class="prop-row"><label>鱼雷舰体伤害</label><input id="ie-torp-hull-dmg" type="number" step="1" value="${round(eff.torpedo.hullDamage, 0)}" /></div>
-    <div class="prop-row"><label>脉冲护盾伤害</label><input id="ie-pulse-shield-dmg" type="number" step="1" value="${round(eff.pulse.shieldDamage, 0)}" /></div>
-    <div class="prop-row"><label>脉冲舰体伤害</label><input id="ie-pulse-hull-dmg" type="number" step="1" value="${round(eff.pulse.hullDamage, 0)}" /></div>
-    <div class="prop-row"><label>护盾 HP</label><input id="ie-shield" type="number" step="100" value="${round(eff.health.shield, 0)}" /></div>
-    <div class="prop-row"><label>舰体 HP</label><input id="ie-hull" type="number" step="100" value="${round(eff.health.hull, 0)}" /></div>
+    <div class="hint" style="margin:0 0 6px">${L('单舰覆盖（留空/等于类默认 = 不覆盖）', 'Per-ship overrides (blank / same as class default = no override)')}</div>
+    <div class="prop-row"><label>${L('相位装填', 'Phaser Reload')}</label><input id="ie-phaser" type="number" step="0.1" value="${round(eff.phaser.reload_s)}" /></div>
+    <div class="prop-row"><label>${L('相位护盾伤害', 'Phaser Shield Dmg')}</label><input id="ie-phaser-shield-dmg" type="number" step="1" value="${round(eff.phaser.shieldDamage, 0)}" /></div>
+    <div class="prop-row"><label>${L('相位舰体伤害', 'Phaser Hull Dmg')}</label><input id="ie-phaser-hull-dmg" type="number" step="1" value="${round(eff.phaser.hullDamage, 0)}" /></div>
+    <div class="prop-row"><label>${L('鱼雷装填', 'Torpedo Reload')}</label><input id="ie-torp-reload" type="number" step="0.5" value="${round(eff.torpedo.reload_s)}" /></div>
+    <div class="prop-row"><label>${L('弹匣容量', 'Magazine Size')}</label><input id="ie-torp-mag" type="number" step="1" value="${round(eff.torpedo.magazine, 0)}" /></div>
+    <div class="prop-row"><label>${L('连发间隔', 'Burst Interval')}</label><input id="ie-torp-int" type="number" step="0.1" value="${round(eff.torpedo.burstInterval_s)}" /></div>
+    <div class="prop-row"><label>${L('备弹总量', 'Reserve Ammo')}</label><input id="ie-torp-res" type="number" step="1" value="${round(eff.torpedo.reserve, 0)}" /></div>
+    <div class="prop-row"><label>${L('鱼雷护盾伤害', 'Torpedo Shield Dmg')}</label><input id="ie-torp-shield-dmg" type="number" step="1" value="${round(eff.torpedo.shieldDamage, 0)}" /></div>
+    <div class="prop-row"><label>${L('鱼雷舰体伤害', 'Torpedo Hull Dmg')}</label><input id="ie-torp-hull-dmg" type="number" step="1" value="${round(eff.torpedo.hullDamage, 0)}" /></div>
+    <div class="prop-row"><label>${L('脉冲护盾伤害', 'Pulse Shield Dmg')}</label><input id="ie-pulse-shield-dmg" type="number" step="1" value="${round(eff.pulse.shieldDamage, 0)}" /></div>
+    <div class="prop-row"><label>${L('脉冲舰体伤害', 'Pulse Hull Dmg')}</label><input id="ie-pulse-hull-dmg" type="number" step="1" value="${round(eff.pulse.hullDamage, 0)}" /></div>
+    <div class="prop-row"><label>${L('护盾 HP', 'Shield HP')}</label><input id="ie-shield" type="number" step="100" value="${round(eff.health.shield, 0)}" /></div>
+    <div class="prop-row"><label>${L('舰体 HP', 'Hull HP')}</label><input id="ie-hull" type="number" step="100" value="${round(eff.health.hull, 0)}" /></div>
   `;
-  $('inst-hint').textContent = `当前：${eff.name} · classId=${eff.classId} · 实例只保存差异，不改动其它同级舰。`;
+  $('inst-hint').textContent = L(
+    `当前：${eff.name} · classId=${eff.classId} · 实例只保存差异，不改动其它同级舰。`,
+    `Current: ${eff.name} · classId=${eff.classId} · an instance only stores overrides and never changes sister ships.`,
+  );
 }
 
 async function saveCurrentInstance() {
   const inst = currentInstance();
-  if (!inst) { setStatus('没有选中的实例', false); return; }
-  if (!API?.saveInstance) { setStatus('浏览器模式无法保存实例，请在 Electron 里打开编辑器', false); return; }
+  if (!inst) { setStatus(L('没有选中的实例', 'No instance selected'), false); return; }
+  if (!API?.saveInstance) { setStatus(L('浏览器模式无法保存实例，请在 Electron 里打开编辑器', 'Saving instances is not available in browser mode; open the editor in Electron'), false); return; }
   const name = $('ie-name')?.value?.trim() || inst.name;
   const next = {
     ...inst,
@@ -1909,51 +2017,54 @@ async function saveCurrentInstance() {
   else next.overrides = null;
 
   const r = await API.saveInstance(next);
-  if (!r?.ok) { setStatus('保存实例失败：' + (r?.error || '未知错误'), false); return; }
+  if (!r?.ok) { setStatus(L('保存实例失败：', 'Failed to save instance: ') + (r?.error || L('未知错误', 'unknown error')), false); return; }
   state.rawInstances[state.instanceIdx] = r.instance;
   renderInstanceSelect();
   renderInstanceFields();
-  setStatus(`<b>${name}</b> 的单舰参数已保存（只影响这一艘）`);
+  setStatus(L(`<b>${name}</b> 的单舰参数已保存（只影响这一艘）`, `Per-ship parameters for <b>${name}</b> saved (this ship only)`));
 }
 
 async function createInstance() {
-  if (!API?.saveInstance) { setStatus('浏览器模式无法新建实例', false); return; }
+  if (!API?.saveInstance) { setStatus(L('浏览器模式无法新建实例', 'Creating instances is not available in browser mode'), false); return; }
   const id = $('ni-id').value.trim();
   const name = $('ni-name').value.trim();
-  if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus('实例 id 只能包含字母/数字/-/_', false); return; }
-  if (!name) { setStatus('请填写舰名', false); return; }
+  if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus(L('实例 id 只能包含字母/数字/-/_', 'Instance id may only contain letters/digits/-/_'), false); return; }
+  if (!name) { setStatus(L('请填写舰名', 'Please enter a ship name'), false); return; }
   const inst = {
     id, classId: state.classId, name, shortName: name.replace(/^.*?·\s*/, ''),
     playable: true,
     orbit: { alt_m: 1200000 + state.rawInstances.length * 700000, inc_deg: 28, node_deg: 20, phase: 0.6 },
   };
   const r = await API.saveInstance(inst);
-  if (!r?.ok) { setStatus('新建实例失败：' + (r?.error || ''), false); return; }
+  if (!r?.ok) { setStatus(L('新建实例失败：', 'Failed to create instance: ') + (r?.error || ''), false); return; }
   state.rawInstances.push(r.instance);
   state.instanceIdx = state.rawInstances.length - 1;
   $('inst-new-form').classList.add('hidden');
   renderInstanceSelect();
   renderInstanceFields();
-  setStatus(`已新建同级舰实例 ${name}`);
+  setStatus(L(`已新建同级舰实例 ${name}`, `Created sister-ship instance ${name}`));
 }
 
 async function deleteInstance() {
   const inst = currentInstance();
   if (!inst) return;
-  if (!API?.deleteInstance) { setStatus('浏览器模式无法删除实例', false); return; }
-  if (!confirm(`删除实例 ${inst.name ?? inst.id}？（不会删除类文件夹/模型）`)) return;
+  if (!API?.deleteInstance) { setStatus(L('浏览器模式无法删除实例', 'Deleting instances is not available in browser mode'), false); return; }
+  if (!confirm(L(
+    `删除实例 ${inst.name ?? inst.id}？（不会删除类文件夹/模型）`,
+    `Delete instance ${inst.name ?? inst.id}? (the class folder/model is not deleted)`,
+  ))) return;
   const r = await API.deleteInstance(inst.id);
-  if (!r?.ok) { setStatus('删除失败：' + (r?.error || ''), false); return; }
+  if (!r?.ok) { setStatus(L('删除失败：', 'Delete failed: ') + (r?.error || ''), false); return; }
   state.rawInstances.splice(state.instanceIdx, 1);
   state.instanceIdx = clamp(state.instanceIdx, 0, Math.max(0, state.rawInstances.length - 1));
   renderInstanceSelect();
   renderInstanceFields();
-  setStatus('实例已删除');
+  setStatus(L('实例已删除', 'Instance deleted'));
 }
 
 /* ---------------------------------------------------------------- 保存 */
 async function saveClass() {
-  if (!state.def) { setStatus('还没有创建或选择飞船类', false); return; }
+  if (!state.def) { setStatus(L('还没有创建或选择飞船类', 'No ship class created or selected yet'), false); return; }
   if (!API?.saveClass) {
     // 浏览器兜底：下载 JSON
     const blob = new Blob([JSON.stringify(state.def, null, 2)], { type: 'application/json' });
@@ -1962,7 +2073,7 @@ async function saveClass() {
     a.download = 'ship.json';
     a.click();
     URL.revokeObjectURL(a.href);
-    setStatus('已下载 ship.json（浏览器模式）；放到 ships/<classId>/ 即可', false);
+    setStatus(L('已下载 ship.json（浏览器模式）；放到 ships/<classId>/ 即可', 'Downloaded ship.json (browser mode); drop it into ships/<classId>/'), false);
     return;
   }
   const audioSources = { ...state.audioSources };
@@ -1979,7 +2090,7 @@ async function saveClass() {
     interiorName: state.interiorBinary ? 'interior.glb' : null,
   };
   const r = await API.saveClass(payload);
-  if (!r?.ok) { setStatus('保存失败：' + (r?.error || '未知错误'), false); return; }
+  if (!r?.ok) { setStatus(L('保存失败：', 'Save failed: ') + (r?.error || L('未知错误', 'unknown error')), false); return; }
   const usedNewModel = !!state.newClassModelPath || !!state.newModelBinary;
   const usedNewInterior = !!state.interiorSourcePath || !!state.interiorBinary;
   state.newClassModelPath = null;
@@ -2000,7 +2111,10 @@ async function saveClass() {
   if (usedNewInterior) await loadInteriorModel();
   else syncInteriorFields();
   setPage(state.page);
-  setStatus(`已保存 <b>ships/${state.classId}/ship.json</b>（模型与音效已复制进文件夹）`);
+  setStatus(L(
+    `已保存 <b>ships/${state.classId}/ship.json</b>（模型与音效已复制进文件夹）`,
+    `Saved <b>ships/${state.classId}/ship.json</b> (model and audio copied into the folder)`,
+  ));
   await refreshClassList(false);
   $('class-select').value = state.classId;
 }
@@ -2010,40 +2124,46 @@ async function saveClass() {
  * 模型复制进 ships/<classId>/ 并立刻保存当前参数；长度、朝向与已标标记保持不变。
  */
 async function applyModelReplacement(filePath) {
-  if (!state.def || !state.classId) throw new Error('请先选择一个飞船类');
+  if (!state.def || !state.classId) throw new Error(L('请先选择一个飞船类', 'Please pick a ship class first'));
   if (extOf(filePath) === 'glb') {
     state.newClassModelPath = filePath;
     state.newModelBinary = null;
   } else {
-    setStatus('正在把模型转换为 GLB…');
+    setStatus(L('正在把模型转换为 GLB…', 'Converting the model to GLB…'));
     state.newModelBinary = await convertToGlb(filePath);
     state.newClassModelPath = null;
   }
   await saveClass();
   updateModelLabel();
-  setStatus(`模型已更换为 <b>${state.def.model}</b>；请复查长度/朝向与标记点`, true);
+  setStatus(L(
+    `模型已更换为 <b>${state.def.model}</b>；请复查长度/朝向与标记点`,
+    `Model replaced with <b>${state.def.model}</b>; please re-check length/orientation and the markers`,
+  ), true);
   return state.def.model;
 }
 
 async function replaceModel() {
-  if (!state.def || !state.classId) { setStatus('请先选择一个飞船类', false); return; }
-  if (!API?.pickFile || !API?.saveClass) { setStatus('浏览器模式无法更换模型', false); return; }
+  if (!state.def || !state.classId) { setStatus(L('请先选择一个飞船类', 'Please pick a ship class first'), false); return; }
+  if (!API?.pickFile || !API?.saveClass) { setStatus(L('浏览器模式无法更换模型', 'Replacing the model is not available in browser mode'), false); return; }
   const r = await API.pickFile({
-    filters: [{ name: '3D 模型', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
+    filters: [{ name: L('3D 模型', '3D Model'), extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
   });
   if (!r?.ok || !r.path) return;
   const fileName = String(r.path).split(/[\\/]/).pop();
-  if (!confirm(
+  if (!confirm(L(
     `用「${fileName}」替换当前 3D 模型？\n\n`
     + `模型会立即写入 ships/${state.classId}/ 并保存当前参数；`
     + '长度、朝向和已标标记保持不变，新模型外形不同的话请复查标记点。',
-  )) return;
+    `Replace the current 3D model with "${fileName}"?\n\n`
+    + `The model is written to ships/${state.classId}/ immediately and the current parameters are saved; `
+    + 'length, orientation and existing markers stay as they are, so re-check the markers if the new shape differs.',
+  ))) return;
   try {
     await applyModelReplacement(r.path);
   } catch (e) {
     state.newClassModelPath = null;
     state.newModelBinary = null;
-    setStatus('更换模型失败：' + (e?.message || e), false);
+    setStatus(L('更换模型失败：', 'Failed to replace the model: ') + (e?.message || e), false);
   }
 }
 
@@ -2062,7 +2182,7 @@ function toArrayBuffer(d) {
 /** 非 GLB 模型：在编辑器里解析后导出为二进制 GLB；游戏运行时仍只读 GLB */
 async function convertToGlb(filePath) {
   const r = await API.readFile(filePath);
-  if (!r?.ok) throw new Error(r?.error || '读取模型失败');
+  if (!r?.ok) throw new Error(r?.error || L('读取模型失败', 'Failed to read the model'));
   const buf = toArrayBuffer(r.data);
   const ext = extOf(filePath);
   let object;
@@ -2078,7 +2198,7 @@ async function convertToGlb(filePath) {
   } else if (ext === 'gltf') {
     object = (await new GLTFLoader().parseAsync(new TextDecoder().decode(buf), '')).scene;
   }
-  if (!object) throw new Error('无法解析该模型格式');
+  if (!object) throw new Error(L('无法解析该模型格式', 'Unsupported model format'));
   const glb = await new Promise((res, rej) => new GLTFExporter().parse(object, res, rej, { binary: true }));
   return new Uint8Array(glb);
 }
@@ -2098,19 +2218,19 @@ function beginNewShip() {
   cleanMark();
   $('class-select').value = '';
   $('ship-length').value = '';
-  $('inst-select').innerHTML = '<option value="">（暂无实例）</option>';
-  $('inst-edit').innerHTML = '新飞船创建后，再在这里配置同级舰/角色。';
+  $('inst-select').innerHTML = `<option value="">${L('（暂无实例）', '(no instances yet)')}</option>`;
+  $('inst-edit').innerHTML = L('新飞船创建后，再在这里配置同级舰/角色。', 'Once the new ship exists, configure sister ships / roles here.');
   $('new-class-form').classList.remove('hidden');
   $('nc-id').value = '';
   $('nc-name').value = '';
   $('nc-kind').value = 'ship';
   $('nc-length').value = '641';
-  $('nc-model').textContent = '未选择模型';
+  $('nc-model').textContent = L('未选择模型', 'No model selected');
   $('hull-section').classList.add('hidden');
   updateModelLabel();
   syncInteriorFields();
   setPage('ship');
-  setStatus('导入一个模型（GLB / FBX / OBJ / STL），填写类 id 与名称，然后创建新飞船');
+  setStatus(L('导入一个模型（GLB / FBX / OBJ / STL），填写类 id 与名称，然后创建新飞船', 'Import a model (GLB / FBX / OBJ / STL), fill in the class id and name, then create the new ship'));
   $('nc-id')?.focus();
 }
 
@@ -2121,12 +2241,12 @@ function bindNewClass() {
     if (!state.def && state.classes.length) openClass(state.classes[0].classId);
   });
   $('nc-pick').addEventListener('click', async () => {
-    if (!API?.pickFile) { setStatus('浏览器模式无法选择模型', false); return; }
-    const r = await API.pickFile({ filters: [{ name: '3D 模型', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }] });
+    if (!API?.pickFile) { setStatus(L('浏览器模式无法选择模型', 'Picking a model is not available in browser mode'), false); return; }
+    const r = await API.pickFile({ filters: [{ name: L('3D 模型', '3D Model'), extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }] });
     if (r?.ok && r.path) {
       ncModelPath = r.path;
       const ext = extOf(r.path);
-      $('nc-model').textContent = `${r.path}${ext === 'glb' ? '' : '  ·  将转换为 GLB'}`;
+      $('nc-model').textContent = `${r.path}${ext === 'glb' ? '' : L('  ·  将转换为 GLB', '  ·  will be converted to GLB')}`;
     }
   });
   $('nc-create').addEventListener('click', async () => {
@@ -2134,10 +2254,10 @@ function bindNewClass() {
     const name = $('nc-name').value.trim() || id;
     const kind = $('nc-kind')?.value === 'station' ? 'station' : 'ship';
     const length_m = Math.max(1, Number($('nc-length').value) || 641);
-    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus('类 id 只能包含字母/数字/-/_，且不能以符号开头', false); return; }
-    if (!name) { setStatus('请填写名称', false); return; }
-    if (!ncModelPath) { setStatus('请先选择模型文件', false); return; }
-    if (!API?.saveClass) { setStatus('浏览器模式无法创建类文件夹', false); return; }
+    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/i.test(id)) { setStatus(L('类 id 只能包含字母/数字/-/_，且不能以符号开头', 'Class id may only contain letters/digits/-/_ and cannot start with a symbol'), false); return; }
+    if (!name) { setStatus(L('请填写名称', 'Please enter a name'), false); return; }
+    if (!ncModelPath) { setStatus(L('请先选择模型文件', 'Please choose a model file first'), false); return; }
+    if (!API?.saveClass) { setStatus(L('浏览器模式无法创建类文件夹', 'Creating a class folder is not available in browser mode'), false); return; }
     const def = normalizeShipDef({
       schemaVersion: 1, classId: id, id, name, shortName: name, class: name,
       faction: 'federation', role: 'friendly', playable: true,
@@ -2157,23 +2277,23 @@ function bindNewClass() {
       if (extOf(ncModelPath) === 'glb') {
         payload.modelSourcePath = ncModelPath;
       } else {
-        setStatus('正在把模型转换为 GLB…');
+        setStatus(L('正在把模型转换为 GLB…', 'Converting the model to GLB…'));
         payload.modelBinary = await convertToGlb(ncModelPath);
         payload.modelName = 'model.glb';
       }
-      setStatus('创建类文件夹…');
+      setStatus(L('创建类文件夹…', 'Creating class folder…'));
       const r = await API.saveClass(payload);
-      if (!r?.ok) { setStatus('创建失败：' + (r?.error || ''), false); return; }
+      if (!r?.ok) { setStatus(L('创建失败：', 'Create failed: ') + (r?.error || ''), false); return; }
       ncModelPath = null;
       $('new-class-form').classList.add('hidden');
       $('nc-id').value = '';
       $('nc-name').value = '';
-      $('nc-model').textContent = '未选择模型';
+      $('nc-model').textContent = L('未选择模型', 'No model selected');
       await refreshClassList(false);
       await openClass(id);
-      setStatus(`已创建 <b>ships/${id}/</b> · ${name}，现在可以继续标点`);
+      setStatus(L(`已创建 <b>ships/${id}/</b> · ${name}，现在可以继续标点`, `Created <b>ships/${id}/</b> · ${name}; you can keep placing markers now`));
     } catch (e) {
-      setStatus('导入失败：' + (e?.message || e), false);
+      setStatus(L('导入失败：', 'Import failed: ') + (e?.message || e), false);
     }
   });
 }
@@ -2260,12 +2380,12 @@ async function loadInteriorModel() {
   const url = interiorUrl();
   if (!url) return;
   try {
-    setStatus('加载内饰模型…');
+    setStatus(L('加载内饰模型…', 'Loading interior model…'));
     const gltf = await new GLTFLoader().loadAsync(url);
     setInteriorObject(gltf.scene);
-    setStatus(`内饰模型：${state.def.interior.model}`);
+    setStatus(L(`内饰模型：${state.def.interior.model}`, `Interior model: ${state.def.interior.model}`));
   } catch (e) {
-    setStatus('内饰模型加载失败：' + (e?.message || e), false);
+    setStatus(L('内饰模型加载失败：', 'Failed to load the interior model: ') + (e?.message || e), false);
   }
 }
 
@@ -2283,7 +2403,7 @@ function applyCarve() {
   try {
     r = carveHull(state.modelGroup, prism);
   } catch (e) {
-    setStatus('挖空失败：' + (e?.message || e), false);
+    setStatus(L('挖空失败：', 'Cutout failed: ') + (e?.message || e), false);
     refreshHullVisibility();
     return null;
   }
@@ -2293,7 +2413,10 @@ function applyCarve() {
   state.shipRoot.add(mesh);
   state.carvedHull = mesh;
   refreshHullVisibility();
-  setStatus(`已挖空：柱体 ${prism.size.map((v) => v.toFixed(1)).join(' × ')} m（${(performance.now() - t0).toFixed(0)} ms）`);
+  setStatus(L(
+    `已挖空：柱体 ${prism.size.map((v) => v.toFixed(1)).join(' × ')} m（${(performance.now() - t0).toFixed(0)} ms）`,
+    `Cut out: prism ${prism.size.map((v) => v.toFixed(1)).join(' × ')} m (${(performance.now() - t0).toFixed(0)} ms)`,
+  ));
   return prism;
 }
 
@@ -2325,33 +2448,37 @@ function renderInteriorCamFields() {
   if (!box || !state.def) return;
   box.innerHTML = '';
   const c = state.def.interior.camera;
-  addVecRow(box, '偏移 m', c.position, () => markDirty(), 0.1);
-  addRow(box, '左右 yaw°', c.yaw_deg, (v) => { c.yaw_deg = v; markDirty(); }, 1);
-  addRow(box, '上下 pitch°', c.pitch_deg, (v) => { c.pitch_deg = v; markDirty(); }, 1);
+  addVecRow(box, L('偏移 m', 'Offset m'), c.position, () => markDirty(), 0.1);
+  addRow(box, L('左右 yaw°', 'Yaw°'), c.yaw_deg, (v) => { c.yaw_deg = v; markDirty(); }, 1);
+  addRow(box, L('上下 pitch°', 'Pitch°'), c.pitch_deg, (v) => { c.pitch_deg = v; markDirty(); }, 1);
 }
 
 function syncInteriorFields() {
   const it = state.def?.interior;
   if ($('it-model')) {
-    $('it-model').textContent = it?.model ? `当前内饰模型：${it.model}` : '未配置内饰';
+    $('it-model').textContent = it?.model
+      ? L(`当前内饰模型：${it.model}`, `Current interior model: ${it.model}`)
+      : L('未配置内饰', 'No interior configured');
   }
   if ($('it-enable')) {
-    $('it-enable').textContent = it?.configured ? '标记：已配置内饰（游戏 C 键可切室内）' : '标记：未配置内饰（C 键不切室内）';
+    $('it-enable').textContent = it?.configured
+      ? L('标记：已配置内饰（游戏 C 键可切室内）', 'Flag: interior configured (press C in game for interior view)')
+      : L('标记：未配置内饰（C 键不切室内）', 'Flag: no interior configured (C does nothing)');
     $('it-enable').classList.toggle('on', !!it?.configured);
   }
   if ($('it-hide-hull')) {
-    $('it-hide-hull').textContent = `隐藏主舰体：${state.hideHull ? '开' : '关'}`;
+    $('it-hide-hull').textContent = L(`隐藏主舰体：${state.hideHull ? '开' : '关'}`, `Hide main hull: ${state.hideHull ? 'On' : 'Off'}`);
     $('it-hide-hull').classList.toggle('on', state.hideHull);
   }
   if ($('it-carve')) {
     const on = it?.carve?.enabled !== false;
-    $('it-carve').textContent = `挖空舰体：${on ? '开' : '关'}`;
+    $('it-carve').textContent = L(`挖空舰体：${on ? '开' : '关'}`, `Hull cutout: ${on ? 'On' : 'Off'}`);
     $('it-carve').classList.toggle('on', on);
   }
   if ($('it-carve-forward')) $('it-carve-forward').value = String(round(it?.carve?.forward_m ?? 3000));
   if ($('it-carve-pad')) $('it-carve-pad').value = String(round(it?.carve?.padding_m ?? 0.6, 2));
   if ($('it-preview')) {
-    $('it-preview').textContent = `预览窗：${pvOn ? '开' : '关'}`;
+    $('it-preview').textContent = L(`预览窗：${pvOn ? '开' : '关'}`, `Preview window: ${pvOn ? 'On' : 'Off'}`);
     $('it-preview').classList.toggle('on', pvOn);
   }
   renderInteriorCamFields();
@@ -2366,7 +2493,7 @@ function setPreview(on) {
     pvYaw = 0;
     pvPitch = 0;
     // 第一次打开预览时没有内饰模型就先给个提示，不让窗口空着
-    if (!state.interiorGroup) setStatus('还没有内饰模型：先“导入内饰模型…”', false);
+    if (!state.interiorGroup) setStatus(L('还没有内饰模型：先“导入内饰模型…”', 'No interior model yet: use "Import Interior Model…" first'), false);
     else void it;
   }
   syncInteriorFields();
@@ -2442,7 +2569,7 @@ function bindPreviewWindow() {
   body.addEventListener('mousedown', (e) => {
     e.preventDefault();
     drag = { mode: 'look', x: e.clientX, y: e.clientY };
-    setStatus('预览环视：鼠标往左滑 = 视角往左转，往右/上/下同理');
+    setStatus(L('预览环视：鼠标往左滑 = 视角往左转，往右/上/下同理', 'Preview look-around: slide left = turn left; right/up/down work the same way'));
   });
   window.addEventListener('mousemove', (e) => {
     if (!drag) return;
@@ -2482,24 +2609,24 @@ window.addEventListener('keydown', (e) => {
 
 function bindInteriorUI() {
   $('it-pick')?.addEventListener('click', async () => {
-    if (!state.def) { setStatus('先创建或选择一艘飞船', false); return; }
-    if (!API?.pickFile) { setStatus('浏览器模式无法选择模型', false); return; }
+    if (!state.def) { setStatus(L('先创建或选择一艘飞船', 'Create or pick a ship first'), false); return; }
+    if (!API?.pickFile) { setStatus(L('浏览器模式无法选择模型', 'Picking a model is not available in browser mode'), false); return; }
     const r = await API.pickFile({
-      filters: [{ name: '3D 模型', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
+      filters: [{ name: L('3D 模型', '3D Model'), extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
     });
     if (!r?.ok || !r.path) return;
     try {
-      setStatus('读取内饰模型…');
+      setStatus(L('读取内饰模型…', 'Reading interior model…'));
       if (extOf(r.path) === 'glb') {
         state.interiorSourcePath = r.path;
         state.interiorBinary = null;
         state.def.interior.model = String(r.path).split(/[\\/]/).pop();
         const f = await API.readFile(r.path);
-        if (!f?.ok) throw new Error(f?.error || '读取模型失败');
+        if (!f?.ok) throw new Error(f?.error || L('读取模型失败', 'Failed to read the model'));
         const gltf = await new GLTFLoader().parseAsync(toArrayBuffer(f.data), '');
         setInteriorObject(gltf.scene);
       } else {
-        setStatus('正在把内饰模型转换为 GLB…');
+        setStatus(L('正在把内饰模型转换为 GLB…', 'Converting the interior model to GLB…'));
         const bin = await convertToGlb(r.path);
         state.interiorBinary = bin;
         state.interiorSourcePath = null;
@@ -2510,9 +2637,12 @@ function bindInteriorUI() {
       state.def.interior.configured = true;
       markDirty();
       syncInteriorFields();
-      setStatus(`内饰模型已就绪：${state.def.interior.model} · 保存类文件夹后写入 ships/${state.classId}/`);
+      setStatus(L(
+        `内饰模型已就绪：${state.def.interior.model} · 保存类文件夹后写入 ships/${state.classId}/`,
+        `Interior model ready: ${state.def.interior.model} · written to ships/${state.classId}/ when you save the class folder`,
+      ));
     } catch (e) {
-      setStatus('内饰模型导入失败：' + (e?.message || e), false);
+      setStatus(L('内饰模型导入失败：', 'Failed to import the interior model: ') + (e?.message || e), false);
     }
   });
 
@@ -2524,13 +2654,13 @@ function bindInteriorUI() {
     state.interiorBinary = null;
     removeInterior();
     markDirty();
-    setStatus('已移除内饰（保存后生效）');
+    setStatus(L('已移除内饰（保存后生效）', 'Interior removed (takes effect after saving)'));
   });
 
   $('it-enable')?.addEventListener('click', () => {
     const it = state.def?.interior;
     if (!it) return;
-    if (!it.model) { setStatus('先导入内饰模型，再勾“已配置内饰”', false); return; }
+    if (!it.model) { setStatus(L('先导入内饰模型，再勾“已配置内饰”', 'Import an interior model first, then enable "interior configured"'), false); return; }
     it.configured = !it.configured;
     markDirty();
     syncInteriorFields();
@@ -2547,7 +2677,7 @@ function bindInteriorUI() {
     applyInteriorTransform();
     markDirty();
     updateProperties();
-    setStatus('内饰摆放已复位到舰体原点');
+    setStatus(L('内饰摆放已复位到舰体原点', 'Interior placement reset to the hull origin'));
   });
 
   $('it-carve')?.addEventListener('click', () => {
@@ -2584,7 +2714,7 @@ function bindInteriorUI() {
   $('it-preview-reset')?.addEventListener('click', () => {
     pvYaw = 0;
     pvPitch = 0;
-    setStatus('预览视角已复位到保存的相机朝向');
+    setStatus(L('预览视角已复位到保存的相机朝向', 'Preview view reset to the saved camera orientation'));
   });
 
   bindPreviewWindow();
@@ -2599,13 +2729,13 @@ function bindUI() {
   });
   $('btn-refresh').addEventListener('click', async () => { await refreshClassList(false); if (state.classId) await openClass(state.classId); });
   $('btn-del-class').addEventListener('click', async () => {
-    if (!state.classId || !API?.deleteClass) { setStatus('无法删除：没有选中飞船类', false); return; }
+    if (!state.classId || !API?.deleteClass) { setStatus(L('无法删除：没有选中飞船类', 'Cannot delete: no ship class selected'), false); return; }
     const r = await API.deleteClass(state.classId);
     if (r?.ok) {
       state.classId = null;
       await refreshClassList(true);
     } else if (!r?.canceled) {
-      setStatus('删除失败：' + (r?.error || '未知错误'), false);
+      setStatus(L('删除失败：', 'Delete failed: ') + (r?.error || L('未知错误', 'unknown error')), false);
     }
   });
   $('btn-save').addEventListener('click', saveClass);
@@ -2638,6 +2768,13 @@ function bindUI() {
     }
   });
   for (const b of $('gizmo-btns').children) b.addEventListener('click', () => setGizmo(b.dataset.gizmo));
+
+  // 语言切换按钮（HTML 静态文案由 i18n.applyDomLang 处理）
+  const langBtn = $('btn-lang');
+  const syncLangBtn = () => { if (langBtn) langBtn.textContent = isEn() ? '中文' : 'EN'; };
+  langBtn?.addEventListener('click', () => toggleLang());
+  onLangChange(syncLangBtn);
+  syncLangBtn();
 
   bindClassFields();
   bindNewClass();

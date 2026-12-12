@@ -1,6 +1,7 @@
 // 对接系统：5000 m 球形探测 + 船头朝前的平滑接近 + 贴靠后把飞船锁定在目标对接口上。
 // 只接管 env.autoVel 与 controller 姿态；不改变飞行物理本身。
 import { Vector3, Quaternion, Matrix4 } from 'three';
+import { L } from '../shared/i18n.js';
 
 const DETECT_R_m = 5000;
 const DOCK_GAP_m = 0.6;
@@ -182,7 +183,7 @@ export class DockingSystem {
       const child = children.find((c) => (c.dockedTo.port ?? 0) === i);
       return {
         index: i,
-        name: `${i + 1}号口`,
+        name: L(`${i + 1}号口`, `Port ${i + 1}`),
         radius_m: p.radius_m,
         occupied: child ? { id: child.id, name: child.short ?? child.name ?? child.id } : null,
       };
@@ -235,7 +236,7 @@ export class DockingSystem {
       .filter((e) => e.id !== me && e.dockedTo?.targetId === me)
       .map((e) => {
         const port = e.dockedTo.port ?? 0;
-        return { id: e.id, name: e.short ?? e.name ?? e.id, port, portName: `${port + 1}号口` };
+        return { id: e.id, name: e.short ?? e.name ?? e.id, port, portName: L(`${port + 1}号口`, `Port ${port + 1}`) };
       });
     const myPorts = this.myPorts();
     const dockedMy = this.isDocked ? this.myDockedPortIndex() : null;
@@ -250,7 +251,7 @@ export class DockingSystem {
           targetId: this.docked.targetId,
           portIndex: this.docked.portIndex,
           name: dockedEnt?.short ?? dockedEnt?.name ?? this.docked.targetId,
-          myPortName: dockedMy == null ? null : `${dockedMy + 1}号口`,
+          myPortName: dockedMy == null ? null : L(`${dockedMy + 1}号口`, `Port ${dockedMy + 1}`),
         }
         : null,
       approaching: this.isApproaching,
@@ -274,7 +275,7 @@ export class DockingSystem {
       const o = occupants.find((e) => (e.dockedTo.port ?? 0) === i);
       return {
         index: i,
-        name: `${i + 1}号口`,
+        name: L(`${i + 1}号口`, `Port ${i + 1}`),
         radius_m: p.radius_m,
         occupied: o ? { id: o.id, name: o.short ?? o.name ?? o.id } : null,
       };
@@ -285,16 +286,19 @@ export class DockingSystem {
   start(targetId, portIndex = 0) {
     const t = this.entityById(targetId);
     if (!t || !(t.def?.dockingPorts?.length)) {
-      this.onBanner?.('目标没有可用的对接口');
+      this.onBanner?.(L('目标没有可用的对接口', 'Target has no usable docking port'));
       return false;
     }
-    if (this.isDocked) this.onBanner?.('已停靠，请先解除对接');
+    if (this.isDocked) this.onBanner?.(L('已停靠，请先解除对接', 'Already docked, undock first'));
     // 先选的本舰对接口若已被子船占用，不能重复使用
     if (this.myPortIndex != null) {
       const used = this.getEntities().some((e) => e.id !== this.playerId()
         && e.dockedTo?.targetId === this.playerId() && (e.dockedTo.port ?? 0) === this.myPortIndex);
       if (used) {
-        this.onBanner?.(`本舰 ${this.myPortIndex + 1}号口已被占用 · 请选择其它对接口`);
+        this.onBanner?.(L(
+          `本舰 ${this.myPortIndex + 1}号口已被占用 · 请选择其它对接口`,
+          `Your port ${this.myPortIndex + 1} is occupied · pick another port`,
+        ));
         return false;
       }
     }
@@ -310,7 +314,10 @@ export class DockingSystem {
     const occupant = this.getEntities().find((e) => e.id !== this.playerId()
       && e.dockedTo?.targetId === t.id && (e.dockedTo.port ?? 0) === idx);
     if (occupant) {
-      this.onBanner?.(`${t.short ?? t.name} ${idx + 1}号口已停靠 ${occupant.short ?? occupant.name} · 请选择其它口`);
+      this.onBanner?.(L(
+        `${t.short ?? t.name} ${idx + 1}号口已停靠 ${occupant.short ?? occupant.name} · 请选择其它口`,
+        `${t.short ?? t.name} port ${idx + 1} is occupied by ${occupant.short ?? occupant.name} · pick another port`,
+      ));
       return false;
     }
     this.onBeforeDock?.();
@@ -354,8 +361,11 @@ export class DockingSystem {
     this.env.setImpulse(false, 0);
     this.env.setImpulseMode('normal');
     this.onBanner?.(this.dockMyPortIndex == null
-      ? `对接 ${t.short ?? t.name} · ${idx + 1}号口`
-      : `本舰 ${this.dockMyPortIndex + 1}号口 → ${t.short ?? t.name} · ${idx + 1}号口`);
+      ? L(`对接 ${t.short ?? t.name} · ${idx + 1}号口`, `Docking ${t.short ?? t.name} · port ${idx + 1}`)
+      : L(
+        `本舰 ${this.dockMyPortIndex + 1}号口 → ${t.short ?? t.name} · ${idx + 1}号口`,
+        `Your port ${this.dockMyPortIndex + 1} → ${t.short ?? t.name} · port ${idx + 1}`,
+      ));
     return true;
   }
 
@@ -366,7 +376,7 @@ export class DockingSystem {
     this.ap = null;
     this.targetId = null;
     this.dockMyPortIndex = null;
-    this.onBanner?.('已中止对接');
+    this.onBanner?.(L('已中止对接', 'Docking aborted'));
     return true;
   }
 
@@ -389,7 +399,7 @@ export class DockingSystem {
     this.mode = 'idle';
     this.dockMyPortIndex = null;
     this.myPortIndex = null;
-    this.onBanner?.('已解除对接');
+    this.onBanner?.(L('已解除对接', 'Undocked'));
     return true;
   }
 
@@ -419,7 +429,10 @@ export class DockingSystem {
         offset: [p.x - parent.pos[0], p.y - parent.pos[1], p.z - parent.pos[2]],
       };
     }
-    this.onBanner?.(`已解除对接 · ${child.short ?? child.name ?? child.id}`);
+    this.onBanner?.(L(
+      `已解除对接 · ${child.short ?? child.name ?? child.id}`,
+      `Undocked · ${child.short ?? child.name ?? child.id}`,
+    ));
     return true;
   }
 
@@ -438,7 +451,7 @@ export class DockingSystem {
       this.mode = 'idle';
       this.ap = null;
       this.targetId = null;
-      this.onBanner?.('对接超时：已恢复手动控制');
+      this.onBanner?.(L('对接超时：已恢复手动控制', 'Docking timed out: manual control restored'));
       return;
     }
 
@@ -536,8 +549,12 @@ export class DockingSystem {
       this.ap = null;
       this.targetId = null;
       this.onDocked?.(t, this.docked.portIndex);
-      this.onBanner?.(`已对接 ${t.short ?? t.name} · ${this.docked.portIndex + 1}号口`
-        + (this.dockMyPortIndex == null ? '' : `（本舰 ${this.dockMyPortIndex + 1}号口）`));
+      this.onBanner?.(L(
+        `已对接 ${t.short ?? t.name} · ${this.docked.portIndex + 1}号口`
+          + (this.dockMyPortIndex == null ? '' : `（本舰 ${this.dockMyPortIndex + 1}号口）`),
+        `Docked with ${t.short ?? t.name} · port ${this.docked.portIndex + 1}`
+          + (this.dockMyPortIndex == null ? '' : ` (your port ${this.dockMyPortIndex + 1})`),
+      ));
     }
   }
 

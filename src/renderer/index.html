@@ -312,6 +312,13 @@
   #ss-new-ship:hover, #ss-scene-editor:hover { background: rgba(255, 184, 107, 0.18); border-color: var(--warn); }
   #ss-scene-editor { color: var(--accent); background: rgba(127, 196, 255, 0.08); border-color: rgba(127, 196, 255, 0.4); }
   #ss-scene-editor:hover { background: rgba(127, 196, 255, 0.16); border-color: var(--accent); }
+  #ss-lang {
+    cursor: pointer; padding: 7px 11px; border-radius: 9px; white-space: nowrap;
+    color: var(--accent); background: rgba(127, 196, 255, 0.08);
+    border: 1px solid rgba(127, 196, 255, 0.4);
+    font: 11px ui-monospace, Menlo, monospace; letter-spacing: .08em;
+  }
+  #ss-lang:hover { background: rgba(127, 196, 255, 0.16); border-color: var(--accent); }
   /* ---------------- 世界（场景）选择 ---------------- */
   .ss-world { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
   .ss-world-label { font: 10px ui-monospace, Menlo, monospace; letter-spacing: .22em; color: var(--dim); }
@@ -438,7 +445,7 @@
     <div id="ops-items"></div>
     <span id="ops-foot"></span>
     <div id="hud-msg"></div>
-    <button id="starmap-btn" title="星图" aria-label="星图">
+    <button id="starmap-btn" title="星图" data-en-title="Stellar map" aria-label="星图">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
         <circle cx="8" cy="8" r="6" />
         <path d="M2 8h12M8 2v12" />
@@ -450,18 +457,18 @@
   <!-- 左上角：菜单下方的紧凑实时信息（信息栏在左，菜单不在左） -->
   <div id="ops-col">
     <div id="ops-info">
-      <div class="k">速度</div><div class="v" id="hud-speed">0 m/s</div>
-      <div class="k">高度</div><div class="v" id="hud-alt">0 m</div>
-      <div class="k">对地垂直</div><div class="v" id="hud-vspeed">0.0 m/s</div>
-      <div class="k">推进</div><div class="v hi" id="hud-throttle">滑行</div>
-      <div class="k">曲速</div><div class="v hi" id="hud-warp">关闭</div>
-      <div class="k">到达</div><div class="v" id="hud-eta">—</div>
-      <div class="k">武器</div><div class="v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></div>
-      <div class="k">护盾</div><div class="v"><div class="hud-bar shield"><i id="hud-shield"></i></div></div>
-      <div class="k">舰体</div><div class="v"><div class="hud-bar hull"><i id="hud-hull"></i></div></div>
-      <div class="k">鱼雷</div><div class="v" id="wp-torp-text">5/5</div>
-      <div class="k">脉冲</div><div class="v" id="hud-pulse">就绪</div>
-      <div class="k">时间</div><div class="v" id="hud-time">1×</div>
+      <div class="k" data-en="Speed">速度</div><div class="v" id="hud-speed">0 m/s</div>
+      <div class="k" data-en="Altitude">高度</div><div class="v" id="hud-alt">0 m</div>
+      <div class="k" data-en="Vertical">对地垂直</div><div class="v" id="hud-vspeed">0.0 m/s</div>
+      <div class="k" data-en="Throttle">推进</div><div class="v hi" id="hud-throttle">滑行</div>
+      <div class="k" data-en="Warp">曲速</div><div class="v hi" id="hud-warp">关闭</div>
+      <div class="k" data-en="Arrival">到达</div><div class="v" id="hud-eta">—</div>
+      <div class="k" data-en="Weapons">武器</div><div class="v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></div>
+      <div class="k" data-en="Shields">护盾</div><div class="v"><div class="hud-bar shield"><i id="hud-shield"></i></div></div>
+      <div class="k" data-en="Hull">舰体</div><div class="v"><div class="hud-bar hull"><i id="hud-hull"></i></div></div>
+      <div class="k" data-en="Torpedoes">鱼雷</div><div class="v" id="wp-torp-text">5/5</div>
+      <div class="k" data-en="Pulse">脉冲</div><div class="v" id="hud-pulse">就绪</div>
+      <div class="k" data-en="Time">时间</div><div class="v" id="hud-time">1×</div>
     </div>
   </div>
 
@@ -489,18 +496,18 @@
   <!-- 锁定目标信息（右侧，锁定后出现） -->
   <div id="target-panel">
     <div class="tp-head"><b id="tp-name">—</b><span id="tp-dist"></span></div>
-    <div class="tp-row"><span>护盾</span><div class="tp-bar"><i class="shield" id="tp-shield"></i></div><b class="tp-num" id="tp-shield-num"></b></div>
-    <div class="tp-row"><span>舰体</span><div class="tp-bar"><i class="hull" id="tp-hull"></i></div><b class="tp-num" id="tp-hull-num"></b></div>
+    <div class="tp-row"><span data-en="Shield">护盾</span><div class="tp-bar"><i class="shield" id="tp-shield"></i></div><b class="tp-num" id="tp-shield-num"></b></div>
+    <div class="tp-row"><span data-en="Hull">舰体</span><div class="tp-bar"><i class="hull" id="tp-hull"></i></div><b class="tp-num" id="tp-hull-num"></b></div>
   </div>
 
   <!-- 本舰被摧毁：标题立刻出现，10 秒后可选择其他飞船继续当前世界或退出 -->
   <div id="death-screen">
     <div class="ds-panel">
-      <div class="ds-title">本舰已被摧毁</div>
+      <div class="ds-title" data-en="SHIP DESTROYED">本舰已被摧毁</div>
       <div class="ds-hint" id="ds-hint">正在记录战斗残骸… 10 秒后可选择其他飞船</div>
       <div class="ds-ships" id="ds-ships"></div>
       <div class="ds-actions">
-        <button id="ds-exit" type="button">退出到主界面</button>
+        <button id="ds-exit" type="button" data-en="Exit to main menu">退出到主界面</button>
       </div>
     </div>
   </div>
@@ -511,32 +518,33 @@
       <div class="ss-top">
         <div class="ss-eyebrow">U.S.S. ENTERPRISE · DEEP SPACE</div>
         <div class="ss-top-actions">
-          <button id="ss-ship-manager" type="button" title="管理可被场景引用的飞船型号：重编辑 / 删除">飞船管理</button>
-          <button id="ss-scene-editor" type="button" title="编辑星系内的友舰 / 敌舰 / 空间站部署">场景编辑器</button>
-          <button id="ss-new-ship" type="button" title="导入自己的模型，制作新的飞船">＋ 制作新飞船</button>
+          <button id="ss-lang" type="button" title="切换界面语言 / Switch UI language">EN</button>
+          <button id="ss-ship-manager" type="button" title="管理可被场景引用的飞船型号：重编辑 / 删除" data-en-title="Manage ship classes that worlds can reference: re-edit or delete" data-en="Ship Library">飞船管理</button>
+          <button id="ss-scene-editor" type="button" title="编辑星系内的友舰 / 敌舰 / 空间站部署" data-en-title="Deploy friendly ships, hostiles and stations in the galaxy" data-en="Scene Editor">场景编辑器</button>
+          <button id="ss-new-ship" type="button" title="导入自己的模型，制作新的飞船" data-en-title="Import your own model and build a new ship" data-en="+ New Ship">＋ 制作新飞船</button>
         </div>
       </div>
       <div class="ss-world">
-        <span class="ss-world-label">世界</span>
-        <select id="ss-world-select" title="世界 = 一整套完整场景；切换前会自动保存当前世界"></select>
-        <button id="ss-world-new" type="button" title="新建一个世界：可复制当前世界，也可从零创建">＋ 新建世界</button>
-        <button id="ss-world-rename" type="button" title="给当前世界改名">重命名</button>
+        <span class="ss-world-label" data-en="WORLD">世界</span>
+        <select id="ss-world-select" title="世界 = 一整套完整场景；切换前会自动保存当前世界" data-en-title="A world is a full scene; the current world is saved before switching"></select>
+        <button id="ss-world-new" type="button" title="新建一个世界：可复制当前世界，也可从零创建" data-en-title="Create a world: copy the current one or start blank" data-en="+ New World">＋ 新建世界</button>
+        <button id="ss-world-rename" type="button" title="给当前世界改名" data-en-title="Rename the current world" data-en="Rename">重命名</button>
       </div>
       <div class="ss-world-create hidden" id="ss-world-create">
-        <input id="ss-world-name" type="text" maxlength="24" placeholder="世界名称，例如：世界二 · 联邦边境" />
-        <button id="ss-world-blank" type="button">从零创建</button>
-        <button id="ss-world-copy" type="button" class="primary">复制当前世界</button>
-        <button id="ss-world-name-save" type="button" class="primary hidden">保存名称</button>
-        <button id="ss-world-cancel" type="button">取消</button>
+        <input id="ss-world-name" type="text" maxlength="24" placeholder="世界名称，例如：世界二 · 联邦边境" data-en-placeholder="World name, e.g. World 2 · Federation Border" />
+        <button id="ss-world-blank" type="button" data-en="Create Blank">从零创建</button>
+        <button id="ss-world-copy" type="button" class="primary" data-en="Copy Current">复制当前世界</button>
+        <button id="ss-world-name-save" type="button" class="primary hidden" data-en="Save Name">保存名称</button>
+        <button id="ss-world-cancel" type="button" data-en="Cancel">取消</button>
       </div>
-      <h2>选择星舰</h2>
+      <h2 data-en="Select a Starship">选择星舰</h2>
       <div class="ss-list" id="ss-list"></div>
       <div class="ss-actions">
-        <button id="ss-start" class="primary" disabled>进入舰桥</button>
-        <button id="ss-edit" disabled>编辑飞船</button>
-        <button id="ss-delete" class="danger" disabled>删除飞船</button>
-        <button id="ss-open-ships">打开飞船文件夹</button>
-        <button id="ss-refresh">刷新列表</button>
+        <button id="ss-start" class="primary" disabled data-en="Enter Bridge">进入舰桥</button>
+        <button id="ss-edit" disabled data-en="Edit Ship">编辑飞船</button>
+        <button id="ss-delete" class="danger" disabled data-en="Delete Ship">删除飞船</button>
+        <button id="ss-open-ships" data-en="Open Ships Folder">打开飞船文件夹</button>
+        <button id="ss-refresh" data-en="Refresh List">刷新列表</button>
       </div>
       <div class="ss-hint" id="ss-hint">读取 ships/ 飞船文件夹…</div>
     </div>
@@ -546,16 +554,16 @@
       <div class="ss-mgr-panel">
         <div class="ss-mgr-head">
           <div>
-            <div class="ss-eyebrow">SHIP LIBRARY · 飞船库</div>
-            <h3>飞船管理</h3>
-            <div class="ss-mgr-sub">
+            <div class="ss-eyebrow">SHIP LIBRARY</div>
+            <h3 data-en="Ship Library">飞船管理</h3>
+            <div class="ss-mgr-sub" data-en="Ship classes that are finished and can be referenced by worlds; only one entry per class is shown. Deleting removes its deployment records from every world and deletes the model folder.">
               这里管理已制作完成、可被场景引用的飞船型号；同型号只显示一艘。
               删除会移除所有世界中该型号的部署记录，并删除模型文件夹。
             </div>
           </div>
           <div class="ss-mgr-actions">
-            <button id="ss-manager-new" type="button" class="primary">＋ 制作新飞船</button>
-            <button id="ss-manager-close" type="button">关闭</button>
+            <button id="ss-manager-new" type="button" class="primary" data-en="+ New Ship">＋ 制作新飞船</button>
+            <button id="ss-manager-close" type="button" data-en="Close">关闭</button>
           </div>
         </div>
         <div class="ss-mgr-list" id="ss-manager-list"></div>
@@ -567,19 +575,19 @@
   <!-- 右上角星图 -->
   <div id="starmap" class="hidden">
     <div class="sm-head">
-      <span>STELLAR MAP · 星图</span>
+      <span data-en="STELLAR MAP">STELLAR MAP · 星图</span>
       <span class="sm-tools">
-        <button id="starmap-size" title="放大 / 还原">⛶</button>
+        <button id="starmap-size" title="放大 / 还原" data-en-title="Expand / restore">⛶</button>
         <button id="starmap-close">×</button>
       </span>
     </div>
     <div class="sm-levels" role="tablist" aria-label="星图视图层级">
-      <button type="button" data-sm-level="galaxy" title="银河系：查看各星系的相对位置">银河系</button>
-      <button type="button" data-sm-level="system" class="on" title="星系：查看该星系的每一颗行星">星系</button>
-      <button type="button" data-sm-level="planet" title="星球：查看选中行星的轨道" disabled>星球</button>
+      <button type="button" data-sm-level="galaxy" title="银河系：查看各星系的相对位置" data-en-title="Galaxy: relative positions of star systems" data-en="Galaxy">银河系</button>
+      <button type="button" data-sm-level="system" class="on" title="星系：查看该星系的每一颗行星" data-en-title="System: every planet in this star system" data-en="System">星系</button>
+      <button type="button" data-sm-level="planet" title="星球：查看选中行星的轨道" data-en-title="Planet: orbit view of the selected planet" data-en="Planet" disabled>星球</button>
     </div>
     <div class="sm-search">
-      <input id="starmap-search" type="text" placeholder="搜索天体 / 星系 / 行星 / 飞船（如 火星 / Bajor / 大和号）" autocomplete="off" />
+      <input id="starmap-search" type="text" placeholder="搜索天体 / 星系 / 行星 / 飞船（如 火星 / Bajor / 大和号）" data-en-placeholder="Search bodies, systems, planets or ships (e.g. Mars / Bajor / Yamato)" autocomplete="off" />
       <div id="starmap-results" class="sm-results hidden"></div>
     </div>
     <canvas id="starmap-canvas" width="840" height="640"></canvas>
@@ -587,15 +595,15 @@
       <div class="sm-focus-head">
         <span id="sm-focus-name">—</span>
         <span class="sm-focus-actions">
-          <button id="sm-focus-back" type="button">星系</button>
-          <button id="sm-focus-warp" type="button" class="primary">曲速导航</button>
+          <button id="sm-focus-back" type="button" data-en="System">星系</button>
+          <button id="sm-focus-warp" type="button" class="primary" data-en="Warp Nav">曲速导航</button>
         </span>
       </div>
       <div class="sm-focus-sub">
-        <button id="sm-ships-toggle" type="button" class="sm-ships-toggle">舰船 <b id="sm-ships-count">0</b> <i>▾</i></button>
+        <button id="sm-ships-toggle" type="button" class="sm-ships-toggle"><span data-en="Ships">舰船</span> <b id="sm-ships-count">0</b> <i>▾</i></button>
         <span class="sm-focus-actions">
-          <button id="sm-focus-intercept" type="button" class="primary" disabled>拦截</button>
-          <button id="sm-focus-warp-intercept" type="button" class="primary" disabled>曲速拦截</button>
+          <button id="sm-focus-intercept" type="button" class="primary" disabled data-en="Intercept">拦截</button>
+          <button id="sm-focus-warp-intercept" type="button" class="primary" disabled data-en="Warp Intercept">曲速拦截</button>
         </span>
       </div>
       <div id="sm-ships" class="sm-ships hidden"></div>
@@ -607,22 +615,22 @@
       </div>
       <div id="sm-pc-sub" class="sm-pc-sub">—</div>
       <div class="sm-pc-grid">
-        <div><span>直径</span><b id="sm-pc-dia">—</b></div>
-        <div><span>重力</span><b id="sm-pc-grav">—</b></div>
-        <div><span>轨道</span><b id="sm-pc-orbit">—</b></div>
-        <div><span>公转</span><b id="sm-pc-period">—</b></div>
-        <div><span>卫星</span><b id="sm-pc-moons">—</b></div>
-        <div><span>大气</span><b id="sm-pc-atmo">—</b></div>
+        <div><span data-en="Diameter">直径</span><b id="sm-pc-dia">—</b></div>
+        <div><span data-en="Gravity">重力</span><b id="sm-pc-grav">—</b></div>
+        <div><span data-en="Orbit">轨道</span><b id="sm-pc-orbit">—</b></div>
+        <div><span data-en="Period">公转</span><b id="sm-pc-period">—</b></div>
+        <div><span data-en="Moons">卫星</span><b id="sm-pc-moons">—</b></div>
+        <div><span data-en="Atmosphere">大气</span><b id="sm-pc-atmo">—</b></div>
       </div>
       <div id="sm-pc-note" class="sm-pc-note">—</div>
-      <div class="sm-pc-ships-head"><span>轨道舰船 <b id="sm-pc-ship-count">0</b></span></div>
+      <div class="sm-pc-ships-head"><span><span data-en="Ships in orbit">轨道舰船</span> <b id="sm-pc-ship-count">0</b></span></div>
       <div id="sm-pc-ships" class="sm-pc-ships"></div>
       <div class="sm-pc-actions">
-        <button id="sm-pc-intercept" type="button" disabled>拦截</button>
-        <button id="sm-pc-warp-intercept" type="button" disabled>曲速拦截</button>
+        <button id="sm-pc-intercept" type="button" disabled data-en="Intercept">拦截</button>
+        <button id="sm-pc-warp-intercept" type="button" disabled data-en="Warp Intercept">曲速拦截</button>
         <span class="sm-pc-spacer"></span>
-        <button id="sm-pc-back" type="button">← 星系</button>
-        <button id="sm-pc-warp" type="button">曲速导航</button>
+        <button id="sm-pc-back" type="button" data-en="← System">← 星系</button>
+        <button id="sm-pc-warp" type="button" data-en="Warp Nav">曲速导航</button>
       </div>
     </div>
     <div id="starmap-status">未选择目标</div>

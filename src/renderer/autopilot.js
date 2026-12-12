@@ -1,6 +1,7 @@
 // 自动驾驶：地球圆轨道进入/保持 + 拦截航线（高速脉冲平滑接近 → 速度匹配，不用曲速）
 // 只通过 env.autoVel / env.startOrbitHold 接管推进，不改动飞行物理本身。
 import { CONFIG } from '../shared/config.js';
+import { L } from '../shared/i18n.js';
 
 const EARTH_MU = 3.986004418e14;
 const DEG = Math.PI / 180;
@@ -44,26 +45,29 @@ export class Autopilot {
   get active() { return this.mode !== 'none'; }
 
   get statusText() {
-    if (this.mode === 'orbit-transfer') return '轨道转移中';
-    if (this.mode === 'orbit-hold') return '圆轨道盘旋';
-    if (this.mode === 'match-vel') return '速度同步';
-    if (this.mode === 'wormhole' && this.wh) return `虫洞进近 · ${fmtDist(this.wh.dist)}`;
+    if (this.mode === 'orbit-transfer') return L('轨道转移中', 'Orbital transfer');
+    if (this.mode === 'orbit-hold') return L('圆轨道盘旋', 'Orbit hold');
+    if (this.mode === 'match-vel') return L('速度同步', 'Velocity match');
+    if (this.mode === 'wormhole' && this.wh) {
+      return L(`虫洞进近 · ${fmtDist(this.wh.dist)}`, `Wormhole approach · ${fmtDist(this.wh.dist)}`);
+    }
     if (this.mode === 'warp-intercept' && this.wi?.target) {
       const d = mag(sub(this.wi.target.pos, this.env.p));
       return this.wi.phase === 'formation'
-        ? `曲速伴飞 · ${fmtDist(d)}`
-        : `曲速拦截 · ${fmtDist(d)}`;
+        ? L(`曲速伴飞 · ${fmtDist(d)}`, `Warp formation · ${fmtDist(d)}`)
+        : L(`曲速拦截 · ${fmtDist(d)}`, `Warp intercept · ${fmtDist(d)}`);
     }
     if (this.mode === 'intercept-direct' && this.ic?.target) {
       const d = mag(sub(this.ic.target.pos, this.env.p));
-      return `直线接近 · ${fmtDist(d)}`;
+      return L(`直线接近 · ${fmtDist(d)}`, `Direct approach · ${fmtDist(d)}`);
     }
     if (this.mode.startsWith('intercept') && this.ic?.target) {
       const d = mag(sub(this.ic.target.pos, this.env.p));
       const ph = this.mode === 'intercept-hold'
-        ? '速度匹配'
-        : (this.mode === 'intercept-chase' ? '轨道追赶'
-          : (this.mode === 'intercept-capture' ? '入轨' : '进入轨道'));
+        ? L('速度匹配', 'Velocity match')
+        : (this.mode === 'intercept-chase'
+          ? L('轨道追赶', 'Orbit chase')
+          : (this.mode === 'intercept-capture' ? L('入轨', 'Orbit capture') : L('进入轨道', 'Orbit insertion')));
       return `${ph} · ${fmtDist(d)}`;
     }
     return '';
@@ -116,7 +120,7 @@ export class Autopilot {
     const rel = sub(this.env.p, body.center);
     const maxDist = o.maxDistFromBody_m ?? o.maxDistFromEarth_m ?? 200e6;
     if (mag(rel) > maxDist) {
-      this.onStatus?.('离最近的星球太远，无法进入轨道');
+      this.onStatus?.(L('离最近的星球太远，无法进入轨道', 'Too far from the nearest body to enter orbit'));
       return false;
     }
     const minAlt = Math.max((o.minAlt_km ?? 200) * 1e3, body.R * 0.02);
@@ -138,14 +142,17 @@ export class Autopilot {
     };
     this.env.autoVel = this.env.v.slice();
     this.mode = 'orbit-transfer';
-    this.onStatus?.(`正在飞往 ${bname} ${Math.round(alt / 1000)} km 圆轨道`);
+    this.onStatus?.(L(
+      `正在飞往 ${bname} ${Math.round(alt / 1000)} km 圆轨道`,
+      `Flying to ${bname} · ${Math.round(alt / 1000)} km orbit`,
+    ));
     return true;
   }
 
   stopOrbit() {
     if (this.env.orbitHold) {
       this.env.stopOrbitHold();
-      this.onStatus?.('已脱离轨道');
+      this.onStatus?.(L('已脱离轨道', 'Released from orbit'));
     }
     if (this.mode === 'orbit-transfer' || this.mode === 'orbit-hold') {
       this.cancel();
@@ -174,7 +181,7 @@ export class Autopilot {
         hold: Math.max(cfg.directHoldMin_m ?? 2200, tlen * (cfg.directHoldMargin ?? 0.8)),
       };
       this.mode = 'intercept-direct';
-      this.onStatus?.(`拦截 ${target.name} · 直线接近`);
+      this.onStatus?.(L(`拦截 ${target.name} · 直线接近`, `Intercept ${target.name} · direct approach`));
       return true;
     }
 
@@ -209,7 +216,10 @@ export class Autopilot {
       });
       this.ic.catchT = 0;
     }
-    this.onStatus?.(`拦截 ${target.name} · ${this.mode === 'intercept-chase' ? '沿轨道追赶' : '爬升进入轨道'}`);
+    this.onStatus?.(L(
+      `拦截 ${target.name} · ${this.mode === 'intercept-chase' ? '沿轨道追赶' : '爬升进入轨道'}`,
+      `Intercept ${target.name} · ${this.mode === 'intercept-chase' ? 'orbit chase' : 'climbing to orbit'}`,
+    ));
     return true;
   }
 
@@ -234,7 +244,7 @@ export class Autopilot {
       formationOffset: null,
     };
     this.mode = 'warp-intercept';
-    this.onStatus?.(`曲速拦截 · ${target.name}`);
+    this.onStatus?.(L(`曲速拦截 · ${target.name}`, `Warp intercept · ${target.name}`));
     this.onWarpStart?.();
     return true;
   }
@@ -263,7 +273,7 @@ export class Autopilot {
       wi.waitT += dt;
       // 曲速启动有 2 s 演出；超过 3 s 仍未进入曲速则放弃
       if (wi.waitT > 3.5) {
-        this.onStatus?.('曲速启动失败');
+        this.onStatus?.(L('曲速启动失败', 'Warp start failed'));
         this.cancel();
       }
       return;
@@ -284,13 +294,13 @@ export class Autopilot {
       this.mode = 'none';
       this.wi = null;
       this.startVelocityMatch(T, true);
-      this.onFinish?.('曲速拦截完成 · 已与目标同速');
+      this.onFinish?.(L('曲速拦截完成 · 已与目标同速', 'Warp intercept complete · matched target velocity'));
     } else {
       // 目标仍在曲速：保持曲速伴飞，玩家可按 Z/手动输入脱离
       wi.phase = 'formation';
       wi.formationOffset = sub(this.env.p, T.pos);
       this.env.warpSpeedLimit = 0;
-      this.onStatus?.('曲速伴飞 · 已追上目标（按 Z 脱离）');
+      this.onStatus?.(L('曲速伴飞 · 已追上目标（按 Z 脱离）', 'Warp formation · target caught (press Z to disengage)'));
     }
   }
 
@@ -303,7 +313,7 @@ export class Autopilot {
     if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
     this.mv = { target, t: 0, sync };
     this.mode = 'match-vel';
-    this.onStatus?.(`速度同步 · ${target.name}`);
+    this.onStatus?.(L(`速度同步 · ${target.name}`, `Velocity match · ${target.name}`));
     return true;
   }
 
@@ -342,14 +352,14 @@ export class Autopilot {
       });
       this.mode = 'orbit-hold';
       this.orbit = null;
-      this.onStatus?.('已进入圆轨道');
+      this.onStatus?.(L('已进入圆轨道', 'Entered circular orbit'));
     }
   }
 
   _updateOrbitHold() {
     if (!this.env.orbitHold) {
       this.mode = 'none';
-      this.onStatus?.('轨道已解除');
+      this.onStatus?.(L('轨道已解除', 'Orbit disengaged'));
     }
   }
 
@@ -366,7 +376,7 @@ export class Autopilot {
       this.mode = 'none';
       this.mv = null;
       this.onMatchVel?.(T, sync);  // sync=true：保持持续速度同步；false：交给随动保持
-      this.onFinish?.('已与目标同速');
+      this.onFinish?.(L('已与目标同速', 'Matched target velocity'));
     }
   }
 
@@ -412,7 +422,7 @@ export class Autopilot {
       this.mode = 'none';
       this.ic = null;
       this.onMatchVel?.(T, true);          // 拦截完成 → 自动进入长期速度同步
-      this.onFinish?.('已抵达目标附近 · 速度同步保持');
+      this.onFinish?.(L('已抵达目标附近 · 速度同步保持', 'Arrived near target · holding velocity match'));
     }
   }
 
@@ -436,7 +446,10 @@ export class Autopilot {
     this.env.setImpulseMode('normal');
     this.wh = { site, t: 0, dist: Infinity };
     this.mode = 'wormhole';
-    this.onStatus?.(`虫洞进近 · ${site.label ?? '虫洞'}`);
+    this.onStatus?.(L(
+      `虫洞进近 · ${site.label ?? '虫洞'}`,
+      `Wormhole approach · ${site.label ?? 'Wormhole'}`,
+    ));
     return true;
   }
 
@@ -485,7 +498,7 @@ export class Autopilot {
       if (gateDist < 1.8e3 && mag(env.v) < 300) {
         wh.phase = 'align';
         wh.tAlign = 0;
-        this.onStatus?.('虫洞对准 · 调整机头');
+        this.onStatus?.(L('虫洞对准 · 调整机头', 'Wormhole align · turning nose'));
       }
     } else if (wh.phase === 'align') {
       // 停住（0.6 s 时间常数把残速收掉），只平滑转向圆心
@@ -500,7 +513,7 @@ export class Autopilot {
       // 绝不会在机头没对上时直接"直线穿入"（那会从旁边飞走）
       if (err < 0.03 || (wh.tAlign > 12 && err < 0.1)) {
         wh.phase = 'run';
-        this.onStatus?.('虫洞对准完成 · 直线穿入');
+        this.onStatus?.(L('虫洞对准完成 · 直线穿入', 'Wormhole aligned · flying through'));
       }
     } else {
       // 机头已对准圆心：沿机头方向匀速直线前进，绝不再改航向
@@ -510,7 +523,7 @@ export class Autopilot {
 
     wh.t += dt;
     if (wh.t > 150) {
-      this.onFinish?.('虫洞未开启 · 已中止进近');
+      this.onFinish?.(L('虫洞未开启 · 已中止进近', 'Wormhole not open · approach aborted'));
       this.cancel();
     }
   }
@@ -545,7 +558,7 @@ export class Autopilot {
     if (dIns < (cfg.insertSwitch_m ?? 200e3)) {
       // 已接近轨道：转入纯追踪捕获段，最后一段沿切向贴进圆轨道
       this.mode = 'intercept-capture';
-      this.onStatus?.('接近轨道 · 入轨');
+      this.onStatus?.(L('接近轨道 · 入轨', 'Approaching orbit · capture'));
       this._updateInterceptCapture(dt);
     }
   }
@@ -587,7 +600,7 @@ export class Autopilot {
       });
       this.mode = 'intercept-chase';
       ic.catchT = 0;
-      this.onStatus?.('已进入轨道 · 沿轨道追赶');
+      this.onStatus?.(L('已进入轨道 · 沿轨道追赶', 'In orbit · chasing along orbit'));
     }
   }
 
@@ -655,7 +668,7 @@ export class Autopilot {
       this.mode = 'none';
       this.ic = null;
       this.onMatchVel?.(T, true);          // 拦截完成 → 自动进入长期速度同步
-      this.onFinish?.('已与目标同速 · 速度同步保持');
+      this.onFinish?.(L('已与目标同速 · 速度同步保持', 'Matched target velocity · holding sync'));
     }
   }
 }
