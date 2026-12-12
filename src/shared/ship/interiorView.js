@@ -1,0 +1,170 @@
+// 舰桥内饰：第一人称相机位姿 + 自动挖空柱体，编辑器与游戏共用同一套计算，
+// 保证「编辑器实时预览」和「游戏内 C 键室内视角」看到的画面一致。
+//
+// 坐标约定见 ship/shipConfig.js：+Z 船头、+Y 舰体上方、单位米、原点 = 模型包围盒中心。
+// 内饰模型按 def.interior.position / rotation_deg / scale 摆到舰体局部坐标系里；
+// 第一人称相机再相对内饰模型原点偏移 + 朝向（yaw/pitch，度）。
+
+import {
+  Box3, BoxGeometry, BufferAttribute, Euler, Matrix4, Quaternion, Vector3,
+} from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg';
+
+const D2R = Math.PI / 180;
+
+/** 内饰模型相对舰体的变换矩阵（舰体局部坐标） */
+export function interiorMatrix(def) {
+  const it = def?.interior;
+  const m = new Matrix4();
+  if (!it) return m;
+  const p = new Vector3().fromArray(it.position ?? [0, 0, 0]);
+  const e = it.rotation_deg ?? [0, 0, 0];
+  const q = new Quaternion().setFromEuler(new Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));
+  const s = Number.isFinite(it.scale) ? it.scale : 1;
+  m.compose(p, q, new Vector3(s, s, s));
+  return m;
+}
+
+/** 内饰相机的位姿（已乘上内饰变换，仍在舰体局部坐标）
+ *  yaw / pitch 单位度；yaw=0 且 pitch=0 时朝船头（+Z）平视，
+ *  yaw 增大 = 视角向左看，pitch 增大 = 抬头。 */
+export function interiorCameraPose(def) {
+  const it = def?.interior;
+  const local = new Vector3().fromArray(it?.camera?.position ?? [0, 1.6, -2.4]);
+  const yaw = (it?.camera?.yaw_deg ?? 0) * D2R;
+  const pitch = (it?.camera?.pitch_deg ?? 0) * D2R;
+  // 相机在 three 里看向自身 -Z，所以额外转 180° 让 yaw=0 时朝 +Z
+  const qLocal = new Quaternion().setFromEuler(new Euler(pitch, yaw + Math.PI, 0, 'YXZ'));
+  const m = interiorMatrix(def);
+  const position = local.clone().applyMatrix4(m);
+  const parentQ = new Quaternion();
+  const parentS = new Vector3();
+  m.decompose(new Vector3(), parentQ, parentS);
+  const quaternion = parentQ.multiply(qLocal);
+  return { position, quaternion };
+}
+
+/** 内饰模型的包围盒：base 给定时返回相对 base 的局部包围盒（默认世界空间） */
+export function interiorBox(object, base = null) {
+  const box = new Box3();
+  if (!object) return box;
+  object.updateMatrixWorld(true);
+  if (!base) {
+    box.setFromObject(object);
+    return box;
+  }
+  base.updateMatrixWorld(true);
+  const inv = new Matrix4().copy(base.matrixWorld).invert();
+  const m = new Matrix4();
+  object.traverse((o) => {
+    if (!o.isMesh || !o.geometry) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    m.multiplyMatrices(inv, o.matrixWorld);
+    box.union(o.geometry.boundingBox.clone().applyMatrix4(m));
+  });
+  return box;
+}
+
+/**
+ * 自动挖空柱体（舰体局部坐标）：
+ * 取内饰模型的最大包围矩形（本地 X/Y 截面），从内饰后端起沿 +Z 向前延伸 forward_m。
+ * 返回 { center, size }，供 buildPrismGeometry 生成柱体与舰体做布尔相减。
+ */
+export function carvePrism(box, def) {
+  if (!box || box.isEmpty()) return null;
+  const pad = def?.interior?.carve?.padding_m ?? 0.6;
+  const forward = def?.interior?.carve?.forward_m ?? 3000;
+  const minX = box.min.x - pad;
+  const maxX = box.max.x + pad;
+  const minY = box.min.y - pad;
+  const maxY = box.max.y + pad;
+  const z0 = box.min.z;
+  const z1 = Math.max(box.max.z, z0 + 1) + forward;
+  return {
+    center: [(minX + maxX) / 2, (minY + maxY) / 2, (z0 + z1) / 2],
+    size: [Math.max(0.1, maxX - minX), Math.max(0.1, maxY - minY), Math.max(0.1, z1 - z0)],
+  };
+}
+
+/** 由 carvePrism 结果生成柱体几何 */
+export function buildPrismGeometry(prism) {
+  const g = new BoxGeometry(prism.size[0], prism.size[1], prism.size[2]);
+  g.translate(prism.center[0], prism.center[1], prism.center[2]);
+  return g;
+}
+
+/** 把舰体所有网格合并成一份「可参与布尔」的几何（保留逐网格材质分组）
+ *  inv × mesh.matrixWorld = 网格相对 root 的变换，输出几何因此落在 root 的局部坐标系里 */
+function mergeHull(meshes, inv, tmp) {
+  const geos = [];
+  const groupMat = [];
+  for (const mesh of meshes) {
+    const src = mesh.geometry;
+    if (!src?.getAttribute('position')) continue;
+    let g = src.index ? src.toNonIndexed() : src.clone();
+    if (inv) g.applyMatrix4(tmp.multiplyMatrices(inv, mesh.matrixWorld));
+    else g.applyMatrix4(mesh.matrixWorld);
+    for (const name of Object.keys(g.attributes)) {
+      if (!['position', 'normal', 'uv'].includes(name)) g.deleteAttribute(name);
+    }
+    if (!g.getAttribute('normal')) g.computeVertexNormals();
+    if (!g.getAttribute('uv')) {
+      const n = g.getAttribute('position').count;
+      g.setAttribute('uv', new BufferAttribute(new Float32Array(n * 2), 2));
+    }
+    geos.push(g);
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    groupMat.push(mats[0] ?? null);
+  }
+  if (!geos.length) return null;
+  const merged = mergeGeometries(geos, true);
+  for (const g of geos) g.dispose();
+  if (!merged) return null;
+  // mergeGeometries 的 group 顺序与输入顺序一致：把材质按组展开
+  const materialsOut = merged.groups.length ? groupMat.slice(0, merged.groups.length) : [groupMat[0] ?? null];
+  return { geometry: merged, materials: materialsOut };
+}
+
+/**
+ * 用柱体挖掉舰体：把传进来的 root（已按 length_m 缩放/朝向对齐）里的所有网格
+ * 合并后一次性布尔相减，返回新几何 + 材质数组。
+ * root 必须是「舰体局部坐标系」的根（与 def.interior 同一坐标系）。
+ */
+export function carveHull(root, prism) {
+  if (!root || !prism) return null;
+  root.updateMatrixWorld(true);
+  const inv = new Matrix4().copy(root.matrixWorld).invert();
+  const tmp = new Matrix4();
+  // 内饰模型、挖空结果、调试代理都不是舰体本体：这些子树整体不参与布尔
+  const isExcluded = (o) => {
+    for (let p = o; p && p !== root; p = p.parent) {
+      if (p.name === 'colliderDebug' || p.name === 'noseAxisDebug') return true;
+      if (p.name === 'bridgeInterior' || p.name === 'hullCarved') return true;
+    }
+    return false;
+  };
+  const meshes = [];
+  root.traverse((o) => {
+    if (!o.isMesh || o.visible === false) return;
+    if (o.userData?.sel) return;        // 编辑器辅助体（护盾椭球/环/标记点）不是舰体
+    if (isExcluded(o)) return;
+    meshes.push(o);
+  });
+  const merged = mergeHull(meshes, inv, tmp);
+  if (!merged) return null;
+  const brushA = new Brush(merged.geometry, merged.materials);
+  brushA.updateMatrixWorld(true);
+  const prismGeo = buildPrismGeometry(prism);
+  const brushB = new Brush(prismGeo);
+  brushB.updateMatrixWorld(true);
+  const evaluator = new Evaluator();
+  evaluator.attributes = ['position', 'normal', 'uv'];
+  const out = evaluator.evaluate(brushA, brushB, SUBTRACTION);
+  brushA.geometry.dispose();
+  prismGeo.dispose();
+  const geometry = out.geometry;
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return { geometry, materials: merged.materials };
+}

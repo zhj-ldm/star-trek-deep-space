@@ -1,5 +1,6 @@
 // 脉冲炮光弹：成对平行飞行、不追踪；命中爆一个橙红色爆炸。
-// 位置用世界坐标保存，渲染时换算成"相机相对场景坐标"。
+// 位置用 anchor(f64 锚点) + rel(相对锚点小量) 双数组保存，积分在 rel 空间做，
+// 渲染时两段精确减法换算成相机相对坐标（1e18 m 处 f32/绝对坐标会失真）。
 import {
   Group, Mesh, SphereGeometry, MeshBasicMaterial, AdditiveBlending,
   Sprite, SpriteMaterial, Color, Vector3,
@@ -13,7 +14,8 @@ class Bolt extends Group {
     super();
     this.size = size;
     this.state = 'idle';
-    this.worldPos = new Vector3();
+    this.anchor = [0, 0, 0];   // 生成时刻的渲染锚点（camRender.ax/ay/az，f64）
+    this.rel = [0, 0, 0];      // 相对锚点的位置（小量，f64 全精度积分）
     this.vel = new Vector3();
     this.life = 0;
     this.maxLife = 6;
@@ -45,8 +47,12 @@ class Bolt extends Group {
     this.visible = false;
   }
 
-  fire(pos, dir, speed, maxLife = 6, baseVel = null) {
-    this.worldPos.copy(pos);
+  fire(pos, dir, speed, maxLife = 6, baseVel = null, cam) {
+    // pos 是相机相对场景坐标：加回相机小偏移 → 相对锚点（飞船）坐标，全程小量不量化
+    this.anchor[0] = cam.ax; this.anchor[1] = cam.ay; this.anchor[2] = cam.az;
+    this.rel[0] = pos.x + cam.x;
+    this.rel[1] = pos.y + cam.y;
+    this.rel[2] = pos.z + cam.z;
     this.vel.copy(dir).normalize().multiplyScalar(speed);
     if (baseVel) this.vel.add(baseVel);       // 继承母舰速度：相对母舰仍是 speed
     this.life = 0;
@@ -60,7 +66,9 @@ class Bolt extends Group {
   advance(dt) {
     if (this.state !== 'flying') return;
     this.life += dt;
-    this.worldPos.addScaledVector(this.vel, dt);
+    this.rel[0] += this.vel.x * dt;
+    this.rel[1] += this.vel.y * dt;
+    this.rel[2] += this.vel.z * dt;
     if (this.life >= this.maxLife) this.kill();
   }
 
@@ -69,12 +77,13 @@ class Bolt extends Group {
     this.visible = false;
   }
 
-  syncScene(camWorld) {
+  syncScene(cam) {
     if (this.state !== 'flying') return;
+    // 两段精确减法：先减锚点得小量，再减相机小偏移；绝不先合成绝对世界坐标
     this.position.set(
-      this.worldPos.x - camWorld.x,
-      this.worldPos.y - camWorld.y,
-      this.worldPos.z - camWorld.z,
+      (this.anchor[0] - cam.ax) + (this.rel[0] - cam.x),
+      (this.anchor[1] - cam.ay) + (this.rel[1] - cam.y),
+      (this.anchor[2] - cam.az) + (this.rel[2] - cam.z),
     );
   }
 }
@@ -148,9 +157,9 @@ export class PulseBolts extends Group {
     this._expIdx = 0;
   }
 
-  fire(pos, dir, speed, maxLife, baseVel) {
+  fire(pos, dir, speed, maxLife, baseVel, cam) {
     const u = this.units.find((b) => b.state === 'idle') ?? this.units[0];
-    u.fire(pos, dir, speed, maxLife, baseVel);
+    u.fire(pos, dir, speed, maxLife, baseVel, cam);
     return u;
   }
 
@@ -159,10 +168,10 @@ export class PulseBolts extends Group {
     e.boom(scenePos);
   }
 
-  update(dt, camWorld) {
+  update(dt, cam) {
     for (const u of this.units) {
       u.advance(dt);
-      u.syncScene(camWorld);
+      u.syncScene(cam);
     }
     for (const e of this.explosions) e.update(dt);
   }

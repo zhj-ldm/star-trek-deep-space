@@ -241,10 +241,18 @@ export class OpsMenu {
         items: [
           { k: '1', label: '时间倍率（= / -）', input: { mode: 'int', commit: (v) => this.actions.time(v) } },
           { k: '2', label: '相机复位（/）', run: () => this.actions.camReset() },
-          { k: '3', label: `碰撞代理 ${s.colliders ? '开' : '关'}（C）`, on: s.colliders, run: () => this.actions.colliders() },
+          { k: '3', label: `碰撞代理 ${s.colliders ? '开' : '关'}`, on: s.colliders, run: () => this.actions.colliders() },
           { k: '4', label: `船头轴线 ${s.noseAxis ? '开' : '关'}（G）`, on: s.noseAxis, run: () => this.actions.noseAxis() },
           { k: '5', label: `按键音效 ${s.soundOn ? '开' : '关'}`, on: s.soundOn, run: () => this.actions.sound() },
           { k: '6', label: `视角 · ${s.cameraMode === 'lag' ? '柔性跟随' : '刚性跟随'}`, on: s.cameraMode === 'lag', run: () => this.actions.cameraMode() },
+          {
+            k: '7',
+            label: s.interior?.available
+              ? (s.interior.on ? '室内视角 · 室内（C）' : '室内视角 · 室外（C）')
+              : '室内视角 · 本舰未配置内饰',
+            on: !!s.interior?.on,
+            run: () => this.actions.interiorView?.(),
+          },
         ],
       },
       dock: {

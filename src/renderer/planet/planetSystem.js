@@ -12,7 +12,7 @@ import { selectChunks } from '../../shared/planet/lod.js';
 import { chunkKey } from '../../shared/planet/cubesphere.js';
 import { SUN_DIR } from '../../shared/planet/constants.js';
 import { CONFIG } from '../../shared/config.js';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { MeshStandardNodeMaterial, LightsNode } from 'three/webgpu';
 import { texture, uv, attribute } from 'three/tsl';
 import { makeCraterTexture } from './proceduralTexture.js';
 import { createClouds, loadCloudTexture } from './clouds.js';
@@ -113,7 +113,7 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     // 命中地表的射线不在这里叠加（天穹是半径 200 km 的球，靠深度测试只覆盖远处，
     // 一旦对地表方向也加色，就会在地面上出现一个"200 km 圆"的硬边）。
     // 地表方向的蓝色空气透视完全由地形材质负责（见下面的 hazeN）。
-    return hitGround.select(vec3(0, 0, 0), acc.mul(A.sunIntensity * 0.12));
+    return hitGround.select(vec3(0, 0, 0), acc.mul(A.sunIntensity * 0.22));
   })();
 
   // 天穹材质：几何体只负责铺满屏幕，颜色完全由 shader 的解析求交决定。
@@ -143,10 +143,12 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
 }
 
 export class PlanetSystem {
-  constructor({ scene, renderer, camera, profile, key }) {
+  constructor({ scene, renderer, camera, profile, key, lights = null }) {
     this.scene = scene;
     this.renderer = renderer;
     this.camera = camera;
+    // 行星允许吃哪几盏灯（舰载补光不在其中：补光只给飞船打光，不许照亮星球）
+    this.lights = lights;
     this.profile = profile;
     this.key = key;
     this.R = profile.radius_m;
@@ -201,7 +203,9 @@ export class PlanetSystem {
       this.cloudsDone = true;
       try {
         const tex = await loadCloudTexture(cc.texture);
-        this.clouds = createClouds({ R: this.R, cfg: cc, tex });
+        this.clouds = createClouds({ R: this.R, cfg: cc, tex, sunU: this.atmo.uSun });
+        // 云层和地表吃同一组灯：舰载补光同样不照云
+        if (this.lights && this.clouds.mat) this.clouds.mat.lightsNode = new LightsNode().setLights(this.lights);
         this.root.add(this.clouds.mesh);
         console.log('PLANET_CLOUDS loaded ' + (tex.image?.width ?? '?') + 'x' + (tex.image?.height ?? '?'));
       } catch (e) {
@@ -303,6 +307,8 @@ export class PlanetSystem {
     }
     // 双图层材质：全球 8K 提供大陆/海洋色相，4K 细节提供近地高频亮度
     const mat = new MeshStandardNodeMaterial({ roughness: 0.92, metalness: 0, side: DoubleSide });
+    // 只让恒星/半球/环境光参与行星着色：舰载补光（cameraFill）不照星球
+    if (this.lights) mat.lightsNode = new LightsNode().setLights(this.lights);
     // 行星中心在"相机相对坐标"中的位置（= -cam），每帧更新；用于逐像素等距圆柱采样
     this.uCenter = uniform(new Vector3(1e12, 1e12, 1e12));
     const duv = uv();
@@ -319,11 +325,13 @@ export class PlanetSystem {
     const tintSoft = tint.mul(w).add(1 - w);
     let albedo;
     let ocean = float(0);
+    // 球面方向（相机相对坐标 → 以行星中心为原点），所有"按经纬"的效果共用
+    const dirW = normalize(positionWorld.sub(this.uCenter));
     if (global) {
       // 逐像素采样全球贴图：低 LOD 顶点稀疏时，顶点插值的 uvG 会把大陆糊成斑块；
       // 改为按方向实时求等距圆柱 UV，任何高度都保持海岸线清晰。
       // 注意 z 取反：本工程 y=北、z=经度正方向，直接 atan2(z,x) 会得到左右镜像的地球。
-      const dir = normalize(positionWorld.sub(this.uCenter));
+      const dir = dirW;
       const uvG = equirectUV(vec3(dir.x, dir.y, dir.z.mul(-1))).add(vec2(cfg.globalUOffset ?? 0, 0));
       const macro = texture(global, uvG);
       albedo = macro.rgb.mul(lum.mul(cfg.detailContrast ?? 0.85).add(cfg.detailBase ?? 0.45)).mul(tintSoft);
@@ -336,8 +344,9 @@ export class PlanetSystem {
     mat.roughnessNode = mix(float(0.92), float(0.2), ocean);
     mat.metalnessNode = ocean.mul(0.05);
     // --- 空气透视：无大气天体（月球）跳过
+    let surf;
     if (this.airless) {
-      mat.colorNode = albedo;
+      surf = albedo;
     } else {
       const camU = this.atmo.uCam;
       const distN = length(positionWorld);
@@ -349,10 +358,20 @@ export class PlanetSystem {
       const hgtN = max(length(positionWorld.add(camU)).sub(this.R), 0.0);
       // 指数消光：掠射角光程极长 → 接近全雾；天顶方向几乎无雾。
       // 用 1-exp(-tau) 保证早地平线处平滑过渡到大气辉光，不会出现硬边。
-      const tauN = airPathN.mul(exp(hgtN.div(-8000.0))).mul(2.6e-7);
+      const tauN = airPathN.mul(exp(hgtN.div(-8000.0))).mul(3.6e-7);
       const hazeN = min(oneMinus(exp(tauN.negate())), 0.85);
-      mat.colorNode = mix(albedo, vec3(0.44, 0.60, 0.90), hazeN);
+      surf = mix(albedo, vec3(0.44, 0.60, 0.90), hazeN);
     }
+    // 夜面压暗：背对恒星的一侧只留一点点自发光级别的基础亮度，不是纯黑。
+    // 把向阳系数乘进反照率，半球光/环境光/镜头补光的漫反射会一起衰减（云层单独算）。
+    // uNight 由主循环按高度控制：轨道上=1 按恒星方向压到很低，贴地时淡出，
+    // 免得夜间地表一片漆黑没有参照。
+    // NIGHT_FLOOR：夜面残留反照率比例（0=全黑，0.15 约等于"白天亮度的 15%"）
+    const NIGHT_FLOOR = 0.15;
+    this.uNight = uniform(0);
+    const sunDot = dot(normalize(positionWorld.sub(this.uCenter)), this.atmo.uSun);
+    const dayMask = smoothstep(-0.02, 0.24, sunDot).mul(1 - NIGHT_FLOOR).add(NIGHT_FLOOR);
+    mat.colorNode = surf.mul(mix(float(1), dayMask, this.uNight));
     if (nor) {
       // 法线扰动同样按足迹淡出：远距离/掠射角不参与高频光照，消除"亮暗条带闪"
       const ns = float(cfg.normalScale ?? 0.8).mul(oneMinus(detailFade));
@@ -449,8 +468,11 @@ export class PlanetSystem {
     this._drainQueue(this.lodCfg.chunkBuildMsPerFrame ?? 3.5, 10);
     this.perfDrainMax = Math.max(this.perfDrainMax, performance.now() - tDrain);
     // 相机相对渲染：本星球局部坐标 = 世界 - 星球中心 - 相机
+    // cam=渲染相机帧（anchor+小偏移）：先减行星中心（精确），再加相机小偏移
     const cam = [
-      camWorldPos.x - this.center[0], camWorldPos.y - this.center[1], camWorldPos.z - this.center[2],
+      (camWorldPos.ax - this.center[0]) + camWorldPos.x,
+      (camWorldPos.ay - this.center[1]) + camWorldPos.y,
+      (camWorldPos.az - this.center[2]) + camWorldPos.z,
     ];
     // LOD 选择限频（约 8 次/秒）：每帧重选会在缩放/移动时触发大量区块增删 → 卡顿
     const nowSel = performance.now();
@@ -589,6 +611,7 @@ export class PlanetSystem {
     // 云层：与地形同坐标系（相机相对），缓慢自转
     if (this.clouds) {
       this.clouds.mesh.position.set(-cam[0], -cam[1], -cam[2]);
+      if (this.clouds.uCenter) this.clouds.uCenter.value.copy(this.clouds.mesh.position);
       const tNow = performance.now();
       const cdt = Math.min(0.1, (tNow - (this._cloudT ?? tNow)) / 1000);
       this._cloudT = tNow;

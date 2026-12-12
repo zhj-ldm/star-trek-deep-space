@@ -13,7 +13,12 @@ import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { loadShip } from '../ship/shipModel.js';
 import { buildHullSurface, ringHullPoint } from '../ship/hullSurface.js';
-import { normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii } from '../../shared/ship/shipConfig.js';
+import {
+  normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii, shipFileUrl,
+} from '../../shared/ship/shipConfig.js';
+import {
+  interiorCameraPose, interiorBox, carvePrism, carveHull,
+} from '../../shared/ship/interiorView.js';
 
 const $ = (id) => document.getElementById(id);
 const D2R = Math.PI / 180;
@@ -27,10 +32,10 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 0.85;
+renderer.toneMappingExposure = 1.0;
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x03050a);
+scene.background = new THREE.Color(0xe9edf2);
 
 const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.5, 200000);
 camera.position.set(900, 450, 1100);
@@ -44,12 +49,12 @@ controls.maxDistance = 9000;
 controls.maxPolarAngle = Math.PI * 0.98;
 controls.update();
 
-const ambient = new THREE.AmbientLight(0x33465e, 0.8);
+const ambient = new THREE.AmbientLight(0xffffff, 1.0);
 scene.add(ambient);
-const key = new THREE.DirectionalLight(0xa9c2e2, 1.7);
+const key = new THREE.DirectionalLight(0xffffff, 2.2);
 key.position.set(-600, 900, 500);
 scene.add(key);
-const rim = new THREE.DirectionalLight(0x3a5a8a, 0.75);
+const rim = new THREE.DirectionalLight(0xdfe8ff, 0.8);
 rim.position.set(500, 220, -700);
 scene.add(rim);
 
@@ -58,15 +63,15 @@ const interiorLight = new THREE.PointLight(0xdfe9ff, 0, 0, 0);
 camera.add(interiorLight);
 scene.add(camera);
 
-const grid = new THREE.GridHelper(4000, 40, 0x1c2836, 0x0f151d);
+const grid = new THREE.GridHelper(4000, 40, 0xc3ccd6, 0xdde3ea);
 grid.position.y = -260;
 grid.material.transparent = true;
-grid.material.opacity = 0.4;
+grid.material.opacity = 0.55;
 scene.add(grid);
 
 const composer = new EffectComposer(renderer);
 composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.22, 0.25, 1.0);
+const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.15, 0.25, 1.0);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
 
@@ -77,7 +82,11 @@ tc.addEventListener('dragging-changed', (e) => {
   controls.enabled = !e.value;
   if (e.value) return;
   if (state.wholeShip) commitWholeShip();
-  else updateProperties();
+  else {
+    updateProperties();
+    // 内饰挪完位置后挖空区域会变，松手时重算一次
+    if (state.selected?.kind === 'interior') applyCarve();
+  }
 });
 tc.addEventListener('objectChange', () => {
   if (state.wholeShip) {
@@ -122,6 +131,11 @@ const state = {
   surfacePick: true,          // 鼠标在舰体表面悬停/点击是否直接标点（左侧开关）
   interiorLights: false,      // 内部补光（左侧开关）
   navGroup: null,             // 地面船头/上方标注
+  interiorGroup: null,        // 舰桥内饰模型（可整体拖动）
+  interiorSourcePath: null,   // 待写入类文件夹的内饰模型原始路径
+  interiorBinary: null,       // 已转好的内饰 GLB 二进制
+  hideHull: false,            // 临时隐藏主舰体（只在编辑器里生效）
+  carvedHull: null,           // 挖空后的舰体网格（替换原舰体显示）
 };
 const URL_PARAMS = new URLSearchParams(location.search);
 const NEW_MODE = URL_PARAMS.get('new') === '1';
@@ -137,7 +151,7 @@ scene.add(state.pivot);
 /* ---------------------------------------------------------------- 工具 */
 function setStatus(html, ok = true) {
   const el = $('ed-status');
-  el.innerHTML = ok ? html : `<b style="color:#ff9b8a">${html}</b>`;
+  el.innerHTML = ok ? html : `<b style="color:#dc2626">${html}</b>`;
 }
 
 function round(v, n = 2) {
@@ -173,6 +187,11 @@ function clearSceneObjects() {
   state.hullField = undefined;
   if (state.shieldProxy) { state.shieldProxy.parent?.remove(state.shieldProxy); disposeObject(state.shieldProxy); state.shieldProxy = null; }
   if (state.bowGroup) { scene.remove(state.bowGroup); disposeObject(state.bowGroup); state.bowGroup = null; }
+  if (state.interiorGroup) { state.shipRoot?.remove(state.interiorGroup); disposeObject(state.interiorGroup); state.interiorGroup = null; }
+  if (state.carvedHull) { state.carvedHull.parent?.remove(state.carvedHull); state.carvedHull.geometry?.dispose(); state.carvedHull = null; }
+  state.hideHull = false;
+  state.interiorSourcePath = null;
+  state.interiorBinary = null;
   state.markerProxies = [];
   state.selectables = [];
   if (state.modelGroup) {
@@ -275,9 +294,11 @@ async function openClass(classId) {
     buildRing();
     buildShield();
     buildBow();
+    void loadInteriorModel();
     $('new-class-form').classList.add('hidden');
     $('hull-section').classList.remove('hidden');
     syncClassFields();
+    updateModelLabel();
     renderAudioFields();
     renderInstanceSelect();
     renderInstanceFields();
@@ -303,16 +324,6 @@ async function loadModel() {
   );
   // 编辑器不显示碰撞代理
   if (colliderGroup) colliderGroup.parent?.remove(colliderGroup);
-  // 舰体舷窗是自发光，编辑时压暗，避免一片点往外冒光挡住标点
-  group.traverse((o) => {
-    if (!o.isMesh) return;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    for (const m of mats) {
-      if (m && m.emissive) {
-        m.emissiveIntensity = Math.min(m.emissiveIntensity ?? 1, 0.06);
-      }
-    }
-  });
   state.modelGroup = group;
   state.shipRoot.add(group);
   state.pickMeshes = [];
@@ -320,6 +331,13 @@ async function loadModel() {
   state.bbox.setFromObject(group);
   buildNavLabels();
   resetCamera();
+}
+
+/** 舰体页显示当前使用的模型文件名 */
+function updateModelLabel() {
+  const el = $('model-file');
+  if (!el) return;
+  el.textContent = state.def?.model ? `当前模型：${state.def.model}` : '当前模型：—';
 }
 
 function resetCamera() {
@@ -357,6 +375,26 @@ function markerMesh(sel, geometry, material, position) {
   return m;
 }
 
+// 实体 + X 光双通道标记：看得见时是受光的实体球/柱；被舰体挡住时，
+// GreaterDepth 只在被遮挡处通过深度测试，透出淡色轮廓——前后层次一目了然。
+// 返回 holder（Group），调用方可继续设置 rotation。
+function solidMarker(sel, geometry, color, position) {
+  const holder = new THREE.Group();
+  holder.position.copy(position);
+  const c = new THREE.Color(color);
+  const solid = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+    color: c, roughness: 0.4, metalness: 0.05, emissive: c, emissiveIntensity: 0.25,
+  }));
+  solid.userData.sel = sel;
+  const xray = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+    color: c, transparent: true, opacity: 0.3, depthWrite: false, depthFunc: THREE.GreaterDepth,
+  }));
+  xray.renderOrder = 3;
+  xray.userData.sel = sel;
+  holder.add(solid, xray);
+  return holder;
+}
+
 function buildMarkers() {
   if (state.markerGroup) { state.markerGroup.parent?.remove(state.markerGroup); disposeObject(state.markerGroup); }
   const g = new THREE.Group();
@@ -368,16 +406,9 @@ function buildMarkers() {
   nSel.forEach((n, i) => {
     const proxy = new THREE.Group();
     proxy.position.fromArray(n.position);
-    const col = new THREE.Color(n.color);
-    const glow = markerMesh({ kind: 'warp', index: i },
-      new THREE.SphereGeometry(n.radius_m, 18, 14),
-      new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false }),
-      new THREE.Vector3());
-    const core = markerMesh({ kind: 'warp', index: i },
-      new THREE.SphereGeometry(Math.max(1.5, n.radius_m * 0.38), 12, 10),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(1.8, 2.2, 3.0), depthTest: false }),
-      new THREE.Vector3());
-    proxy.add(glow, core);
+    const ball = solidMarker({ kind: 'warp', index: i },
+      new THREE.SphereGeometry(n.radius_m, 24, 18), n.color, new THREE.Vector3());
+    proxy.add(ball);
     g.add(proxy);
     state.markerProxies.push({ kind: 'warp', index: i, proxy });
   });
@@ -386,9 +417,8 @@ function buildMarkers() {
     const proxy = new THREE.Group();
     proxy.position.fromArray(l.position);
     // 发射点只用一个标准圆球标记：位置仍是编辑好的坐标，不再画方向锥
-    const ball = markerMesh({ kind: 'torpedo', index: i },
-      new THREE.SphereGeometry(12, 18, 14),
-      new THREE.MeshBasicMaterial({ color: 0xffb86b, depthTest: false }), new THREE.Vector3());
+    const ball = solidMarker({ kind: 'torpedo', index: i },
+      new THREE.SphereGeometry(12, 24, 18), 0xf59e0b, new THREE.Vector3());
     proxy.add(ball);
     g.add(proxy);
     state.markerProxies.push({ kind: 'torpedo', index: i, proxy });
@@ -401,19 +431,16 @@ function buildMarkers() {
     const r = Math.max(0.8, p.radius_m ?? 8);
     const hBulk = Math.max(2, r * 1.6);       // 粗：贴在舰体上的底座
     const hFace = Math.max(1.2, r * 0.7);     // 细：对外对接面
-    const bulk = markerMesh({ kind: 'dock', index: i },
-      new THREE.CylinderGeometry(r, r, hBulk, 24),
-      new THREE.MeshBasicMaterial({ color: 0xffb86b, transparent: true, opacity: 0.55, depthTest: false }),
+    const bulk = solidMarker({ kind: 'dock', index: i },
+      new THREE.CylinderGeometry(r, r, hBulk, 24), 0xf59e0b,
       new THREE.Vector3(0, 0, -hBulk / 2));
     bulk.rotation.x = Math.PI / 2;
-    const face = markerMesh({ kind: 'dock', index: i },
-      new THREE.CylinderGeometry(r * 0.45, r * 0.45, hFace, 20),
-      new THREE.MeshBasicMaterial({ color: 0x5fe08a, transparent: true, opacity: 0.9, depthTest: false }),
+    const face = solidMarker({ kind: 'dock', index: i },
+      new THREE.CylinderGeometry(r * 0.45, r * 0.45, hFace, 20), 0x22c55e,
       new THREE.Vector3(0, 0, hFace / 2));
     face.rotation.x = Math.PI / 2;
-    const tip = markerMesh({ kind: 'dock', index: i },
-      new THREE.ConeGeometry(r * 0.28, r * 0.9, 12),
-      new THREE.MeshBasicMaterial({ color: 0x5fe08a, transparent: true, opacity: 0.8, depthTest: false }),
+    const tip = solidMarker({ kind: 'dock', index: i },
+      new THREE.ConeGeometry(r * 0.28, r * 0.9, 12), 0x22c55e,
       new THREE.Vector3(0, 0, hFace + r * 0.45));
     tip.rotation.x = Math.PI / 2;
     proxy.add(bulk, face, tip);
@@ -424,13 +451,12 @@ function buildMarkers() {
   (state.def.phaser.emitters ?? []).forEach((p, i) => {
     const proxy = new THREE.Group();
     proxy.position.fromArray(p);
-    const dot = markerMesh({ kind: 'emitter', index: i },
-      new THREE.SphereGeometry(Math.max(2, state.def.length_m * 0.008), 12, 10),
-      new THREE.MeshBasicMaterial({ color: 0x6fe0ff, depthTest: false }),
+    const dot = solidMarker({ kind: 'emitter', index: i },
+      new THREE.SphereGeometry(Math.max(2, state.def.length_m * 0.008), 16, 12), 0x06b6d4,
       new THREE.Vector3());
     const halo = markerMesh({ kind: 'emitter', index: i },
       new THREE.SphereGeometry(Math.max(3, state.def.length_m * 0.014), 13, 11),
-      new THREE.MeshBasicMaterial({ color: 0x3fc8ff, transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false }),
+      new THREE.MeshBasicMaterial({ color: 0x06b6d4, transparent: true, opacity: 0.18, depthWrite: false }),
       new THREE.Vector3());
     proxy.add(dot, halo);
     g.add(proxy);
@@ -444,15 +470,13 @@ function buildMarkers() {
     const proxy = new THREE.Group();
     proxy.position.fromArray(p.position);
     for (const s of [-1, 1]) {
-      const dot = markerMesh({ kind: 'pulse', index: i },
-        new THREE.SphereGeometry(pr, 12, 10),
-        new THREE.MeshBasicMaterial({ color: 0xffe08a, depthTest: false }),
+      const dot = solidMarker({ kind: 'pulse', index: i },
+        new THREE.SphereGeometry(pr, 16, 12), 0xeab308,
         new THREE.Vector3(s * spacing / 2, 0, 0));
       proxy.add(dot);
     }
-    const bar = markerMesh({ kind: 'pulse', index: i },
-      new THREE.CylinderGeometry(pr * 0.35, pr * 0.35, Math.max(0.1, spacing), 8),
-      new THREE.MeshBasicMaterial({ color: 0xffc861, transparent: true, opacity: 0.75, depthTest: false }),
+    const bar = solidMarker({ kind: 'pulse', index: i },
+      new THREE.CylinderGeometry(pr * 0.35, pr * 0.35, Math.max(0.1, spacing), 8), 0xeab308,
       new THREE.Vector3());
     bar.rotation.z = Math.PI / 2;
     proxy.add(bar);
@@ -469,13 +493,13 @@ function buildBow() {
   const g = new THREE.Group();
   state.bowGroup = g;
   const len = Math.max(100, state.def.length_m * 0.45);
-  const arrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, 0), len, 0x5fe08a, len * 0.08, len * 0.05);
+  const arrow = new THREE.ArrowHelper(new THREE.Vector3(0, 0, 1), new THREE.Vector3(0, 0, 0), len, 0x22c55e, len * 0.08, len * 0.05);
   g.add(arrow);
   const axes = new THREE.AxesHelper(Math.max(80, state.def.length_m * 0.22));
   g.add(axes);
   const stern = new THREE.Mesh(
     new THREE.SphereGeometry(Math.max(4, state.def.length_m * 0.012), 10, 8),
-    new THREE.MeshBasicMaterial({ color: 0xff6b5a }),
+    new THREE.MeshBasicMaterial({ color: 0xef4444 }),
   );
   stern.position.set(0, 0, -state.def.length_m * 0.5);
   g.add(stern);
@@ -485,7 +509,7 @@ function buildBow() {
 
 /* ---------------------------------------------------------------- 地面朝向标注：哪边是船头 / 哪边是上 */
 function makeLabelSprite(text, color, worldHeight) {
-  const font = '700 44px ui-monospace, Menlo, monospace';
+  const font = '700 44px -apple-system, "SF Pro Text", "PingFang SC", sans-serif';
   const probe = document.createElement('canvas').getContext('2d');
   probe.font = font;
   const w = Math.ceil(probe.measureText(text).width) + 52;
@@ -496,7 +520,7 @@ function makeLabelSprite(text, color, worldHeight) {
   const g = c.getContext('2d');
   g.font = font;
   g.textBaseline = 'middle';
-  g.fillStyle = 'rgba(3,5,10,0.78)';
+  g.fillStyle = 'rgba(255,255,255,0.94)';
   g.strokeStyle = color;
   g.lineWidth = 3;
   g.beginPath();
@@ -527,26 +551,26 @@ function buildNavLabels() {
   const stripLen = L * 0.42;
   const strip = new THREE.Mesh(
     new THREE.PlaneGeometry(stripW, stripLen),
-    new THREE.MeshBasicMaterial({ color: 0x35d07f, transparent: true, opacity: 0.3, depthWrite: false }),
+    new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.5, depthWrite: false }),
   );
   strip.rotation.x = -Math.PI / 2;
   strip.position.set(0, gy + 0.6, L * 0.12 + stripLen / 2);
   g.add(strip);
   const tip = new THREE.Mesh(
     new THREE.ConeGeometry(stripW * 1.7, L * 0.09, 4),
-    new THREE.MeshBasicMaterial({ color: 0x35d07f, transparent: true, opacity: 0.5, depthWrite: false }),
+    new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.7, depthWrite: false }),
   );
   tip.rotation.x = Math.PI / 2;
   tip.position.set(0, gy + 0.6, L * 0.12 + stripLen + L * 0.045);
   g.add(tip);
 
-  const headLabel = makeLabelSprite('船头 +Z', '#5fe08a', L * 0.055);
+  const headLabel = makeLabelSprite('船头 +Z', '#16a34a', L * 0.055);
   headLabel.position.set(0, gy + L * 0.075, L * 0.12 + stripLen + L * 0.16);
   g.add(headLabel);
-  const sternLabel = makeLabelSprite('船尾 −Z', '#7c93aa', L * 0.04);
+  const sternLabel = makeLabelSprite('船尾 −Z', '#64748b', L * 0.04);
   sternLabel.position.set(0, gy + L * 0.05, -L * 0.66);
   g.add(sternLabel);
-  const portLabel = makeLabelSprite('+X 右舷', '#7c93aa', L * 0.04);
+  const portLabel = makeLabelSprite('+X 右舷', '#64748b', L * 0.04);
   portLabel.position.set(L * 0.7, gy + L * 0.05, 0);
   g.add(portLabel);
 
@@ -554,9 +578,9 @@ function buildNavLabels() {
   const upLen = Math.max(80, L * 0.38);
   const upX = -L * 0.52;
   const upZ = -L * 0.44;
-  const upArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(upX, gy, upZ), upLen, 0x6fb6ff, upLen * 0.12, upLen * 0.07);
+  const upArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(upX, gy, upZ), upLen, 0x3b82f6, upLen * 0.12, upLen * 0.07);
   g.add(upArrow);
-  const upLabel = makeLabelSprite('上方 +Y', '#6fb6ff', L * 0.045);
+  const upLabel = makeLabelSprite('上方 +Y', '#2563eb', L * 0.045);
   upLabel.position.set(upX, gy + upLen + L * 0.055, upZ);
   g.add(upLabel);
 
@@ -700,7 +724,7 @@ function syncRingScale(proxy, r) {
 function rebuildRingGeometry() {
   const proxy = state.ringProxy;
   if (!proxy) return;
-  for (const key of ['ringMesh', 'ringHalo']) {
+  for (const key of ['ringMesh', 'ringXray', 'ringHalo']) {
     const mesh = proxy.userData[key];
     if (!mesh) continue;
     mesh.geometry.dispose();
@@ -715,40 +739,51 @@ function buildRing() {
   proxy.position.fromArray(r.center);
   proxy.rotation.set(r.rotation_deg[0] * D2R, r.rotation_deg[1] * D2R, r.rotation_deg[2] * D2R);
   syncRingScale(proxy, r);
+  const ringCol = new THREE.Color(r.color);
   const mesh = new THREE.Mesh(
     ringGeometry(r),
-    new THREE.MeshBasicMaterial({
-      color: new THREE.Color(r.color), transparent: true, opacity: 0.92,
-      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
+    new THREE.MeshStandardMaterial({
+      color: ringCol, roughness: 0.35, metalness: 0.05,
+      emissive: ringCol, emissiveIntensity: 0.2, side: THREE.DoubleSide,
     }),
   );
-  mesh.renderOrder = 6;
   mesh.userData.sel = { kind: 'ring', index: 0 };
+  // 被舰体挡住的部分透出淡色轮廓，看清环在舰体前后的层次
+  const xray = new THREE.Mesh(
+    ringGeometry(r),
+    new THREE.MeshBasicMaterial({
+      color: ringCol, transparent: true, opacity: 0.3,
+      depthWrite: false, depthFunc: THREE.GreaterDepth, side: THREE.DoubleSide,
+    }),
+  );
+  xray.renderOrder = 3;
+  xray.userData.sel = { kind: 'ring', index: 0 };
   const halo = new THREE.Mesh(
     ringHaloGeometry(r),
     new THREE.MeshBasicMaterial({
-      color: new THREE.Color(r.color), transparent: true, opacity: 0.14,
-      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, side: THREE.DoubleSide,
+      color: ringCol, transparent: true, opacity: 0.18,
+      depthWrite: false, side: THREE.DoubleSide,
     }),
   );
-  halo.renderOrder = 5;
   halo.raycast = () => {};   // 光晕不参与拾取
   proxy.userData.ringMesh = mesh;
+  proxy.userData.ringXray = xray;
   proxy.userData.ringHalo = halo;
-  proxy.add(halo, mesh);
+  proxy.add(halo, xray, mesh);
 
   // 法线（本地 +Z）与角度零点（本地 +X）指示器
-  const indMat = new THREE.MeshBasicMaterial({ color: 0x7fc4ff, depthTest: false });
+  const indMat = new THREE.MeshBasicMaterial({ color: 0x2563eb, depthTest: false });
   const normalCone = new THREE.Mesh(new THREE.ConeGeometry(0.035, 0.22, 12), indMat);
   normalCone.position.set(0, 0, 0.21);
   normalCone.rotation.x = Math.PI / 2;
   normalCone.userData.sel = { kind: 'ring', index: 0 };
-  const zeroDot = new THREE.Mesh(new THREE.SphereGeometry(0.045, 12, 10), new THREE.MeshBasicMaterial({ color: 0xffd66b, depthTest: false }));
+  const zeroDot = new THREE.Mesh(new THREE.SphereGeometry(0.045, 12, 10), new THREE.MeshBasicMaterial({ color: 0xf59e0b, depthTest: false }));
   zeroDot.position.set(1, 0, 0);
   zeroDot.userData.sel = { kind: 'ring', index: 0 };
   proxy.add(normalCone, zeroDot);
 
-  state.modelGroup.add(proxy);
+  // 辅助体挂 shipRoot（不是 modelGroup）：modelGroup 只代表舰体本身，自动挖空只对它做布尔
+  state.shipRoot.add(proxy);
   state.ringProxy = proxy;
   refreshSelectables();
   applyPageVisibility();
@@ -786,7 +821,7 @@ function ensureRingPreview() {
   const mk = () => {
     const line = new THREE.LineLoop(
       new THREE.BufferGeometry(),
-      new THREE.LineBasicMaterial({ color: 0xffd66b, transparent: true, opacity: 0.95, depthWrite: false }),
+      new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: 0.95, depthWrite: false }),
     );
     line.frustumCulled = false;
     g.add(line);
@@ -794,8 +829,8 @@ function ensureRingPreview() {
   };
   state.ringPreviewUpper = mk();
   state.ringPreviewLower = mk();
-  state.ringPreviewLower.material.color.set(0x7fc4ff);
-  state.modelGroup.add(g);
+  state.ringPreviewLower.material.color.set(0x3b82f6);
+  state.shipRoot.add(g);
   state.ringPreviewGroup = g;
   return g;
 }
@@ -840,18 +875,18 @@ function buildShield() {
   proxy.position.fromArray(s.center);
   proxy.scale.fromArray(s.radius);
   const geo = new THREE.SphereGeometry(1, 48, 32);
-  const solid = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
-    color: new THREE.Color(s.color), transparent: true, opacity: 0.09,
-    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+  const solid = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
+    color: new THREE.Color(s.color), transparent: true, opacity: 0.13,
+    shininess: 90, specular: 0xffffff, depthWrite: false, side: THREE.FrontSide,
   }));
   solid.userData.sel = { kind: 'shield', index: 0 };
   const wire = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), new THREE.MeshBasicMaterial({
-    color: new THREE.Color(s.color), wireframe: true, transparent: true, opacity: 0.2, depthWrite: false,
+    color: new THREE.Color(s.color), wireframe: true, transparent: true, opacity: 0.16, depthWrite: false,
   }));
   wire.userData.sel = { kind: 'shield', index: 0 };
   proxy.add(solid, wire);
   state.shieldProxy = proxy;
-  state.modelGroup.add(proxy);
+  state.shipRoot.add(proxy);
   refreshSelectables();
   applyPageVisibility();
 }
@@ -905,6 +940,7 @@ function proxyForSel(sel) {
   if (!sel) return null;
   if (sel.kind === 'ring') return state.ringProxy;
   if (sel.kind === 'shield') return state.shieldProxy;
+  if (sel.kind === 'interior') return state.interiorGroup;
   return state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index)?.proxy ?? null;
 }
 
@@ -931,6 +967,8 @@ function configureTC() {
   tc.showX = true;
   tc.showY = true;
   tc.showZ = true;
+  // 内饰模型是按舰体局部坐标摆放的，手柄用世界轴即可（shipRoot 在编辑时是单位变换）
+  if (kind === 'interior') tc.setSpace('world');
   // 环是平面物体：法线方向（本地 Z）缩放没有意义，只留环面内的 X/Y 两个方向
   if (kind === 'ring' && mode === 'scale') tc.showZ = false;
 }
@@ -981,6 +1019,13 @@ function applyGizmo() {
     state.def.pulse.pairs[sel.index].position = [
       round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2),
     ];
+  } else if (sel.kind === 'interior') {
+    const g = state.interiorGroup;
+    if (!g) return;
+    const it = state.def.interior;
+    it.position = [round(g.position.x, 3), round(g.position.y, 3), round(g.position.z, 3)];
+    it.rotation_deg = [round(g.rotation.x * R2D, 3), round(g.rotation.y * R2D, 3), round(g.rotation.z * R2D, 3)];
+    it.scale = Math.max(0.001, round(Math.abs(g.scale.x), 4));
   } else {
     const mp = state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index);
     if (!mp) return;
@@ -996,6 +1041,7 @@ function applyGizmo() {
 const PAGES = {
   ship: { title: '飞船类与舰体', sub: '导入自己的模型制作新飞船；选择已有类只是复查/修改参数。', mode: 'view' },
   instance: { title: '同级舰实例', sub: '同一类下的每一艘：名字、角色、轨道、单舰武器覆盖。', mode: 'view' },
+  interior: { title: '舰桥内饰 / 室内视角', sub: '导入第一人称内饰，摆到舰体上并对准相机；游戏里按 C 键切室内。', mode: 'view', kind: 'interior' },
   warp: { title: '曲速灯', sub: '曲速开始那一下闪的发光点，位置手动标。', mode: 'warp', kind: 'warp' },
   ring: { title: '相位发射', sub: '相位炮发射方式：圆环阵列，或逐点/阵列发射点。两种都可在下面切换。', mode: 'ring', kind: 'ring' },
   torpedo: { title: '鱼雷点', sub: '光子鱼雷的发射点。', mode: 'torpedo', kind: 'torpedo' },
@@ -1017,6 +1063,8 @@ function applyPageVisibility() {
   if (state.ringPreviewGroup) state.ringPreviewGroup.visible = show.ring && ringMode;
   if (state.shieldProxy) state.shieldProxy.visible = show.shield;
   if (state.bowGroup) state.bowGroup.visible = page === 'ship';
+  if (state.interiorGroup) state.interiorGroup.visible = page === 'interior';
+  refreshHullVisibility();
 }
 
 function setPage(page) {
@@ -1043,7 +1091,14 @@ function setPage(page) {
   rebuildRingProjection();
   // 选中对象只保留本页那一类；环和护盾只有一份，进入页面直接选中
   if (meta.kind === 'ring' || meta.kind === 'shield') selectSel({ kind: meta.kind, index: 0 });
+  else if (meta.kind === 'interior') selectSel(state.interiorGroup ? { kind: 'interior', index: 0 } : null);
   else selectSel(state.selected?.kind === meta.kind ? state.selected : null);
+  if (page === 'interior') {
+    syncInteriorFields();
+    // 进页时按当前配置重新挖一次，直接看到“向前视线是否通”
+    if (state.interiorGroup) applyCarve();
+    else refreshHullVisibility();
+  }
   renderMarkerLists();
 }
 
@@ -1151,8 +1206,19 @@ function updateProperties() {
   sec.classList.toggle('hidden', !show);
   body.innerHTML = '';
   if (!show) return;
-  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对' }[sel.kind] ?? sel.kind;
-  if (sel.kind === 'emitter') {
+  title.textContent = { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', interior: '舰桥内饰模型' }[sel.kind] ?? sel.kind;
+  if (sel.kind === 'interior') {
+    const it = state.def.interior;
+    addVecRow(body, '位置', it.position, () => applyInteriorTransform());
+    addVecRow(body, '旋转°', it.rotation_deg, () => applyInteriorTransform(), 1);
+    addRow(body, '缩放', it.scale, (v) => {
+      it.scale = Math.max(0.001, v);
+      applyInteriorTransform();
+    }, 0.01);
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = '这块内饰整体按舰体局部坐标摆放：把座舱拖到舰体上该在的位置，再去上面调相机。改完点“重新计算”刷新挖空结果。';
+    addBtnRow(body, [['重新计算挖空', () => { applyCarve(); }, 'primary']]);
+  } else if (sel.kind === 'emitter') {
     const mp = state.markerProxies.find((m) => m.kind === 'emitter' && m.index === sel.index);
     addVecRow(body, '位置', state.def.phaser.emitters[sel.index], () => mp && mp.proxy.position.fromArray(state.def.phaser.emitters[sel.index]));
     body.appendChild(document.createElement('div')).className = 'hint';
@@ -1281,7 +1347,7 @@ let ghost = null;
 function buildGhost() {
   ghost = new THREE.Mesh(
     new THREE.SphereGeometry(1, 16, 12),
-    new THREE.MeshBasicMaterial({ color: 0x5fe08a, transparent: true, opacity: 0.55, depthTest: false }),
+    new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.55, depthTest: false }),
   );
   ghost.visible = false;
   ghost.renderOrder = 99;
@@ -1313,7 +1379,7 @@ function setSurfacePick(on) {
 function setInteriorLights(on) {
   state.interiorLights = on;
   interiorLight.intensity = on ? 1.8 : 0;
-  ambient.intensity = on ? 1.6 : 0.8;
+  ambient.intensity = on ? 1.8 : 1.0;
   const b = $('ed-toggle-light');
   if (b) {
     b.textContent = `内部灯光：${on ? '开' : '关'}`;
@@ -1517,6 +1583,7 @@ function syncClassFields() {
 }
 
 function bindClassFields() {
+  $('btn-replace-model')?.addEventListener('click', replaceModel);
   $('ship-length').addEventListener('change', async () => {
     const v = Math.max(1, Number($('ship-length').value) || 1);
     state.def.length_m = v;
@@ -1906,14 +1973,21 @@ async function saveClass() {
     modelBinary: state.newModelBinary || null,
     modelName: state.newModelBinary ? 'model.glb' : null,
     audioSources,
+    // 内饰模型：GLB 直接复制，其它格式已转成 GLB 二进制
+    interiorSourcePath: state.interiorSourcePath || null,
+    interiorBinary: state.interiorBinary || null,
+    interiorName: state.interiorBinary ? 'interior.glb' : null,
   };
   const r = await API.saveClass(payload);
   if (!r?.ok) { setStatus('保存失败：' + (r?.error || '未知错误'), false); return; }
   const usedNewModel = !!state.newClassModelPath || !!state.newModelBinary;
+  const usedNewInterior = !!state.interiorSourcePath || !!state.interiorBinary;
   state.newClassModelPath = null;
   state.newModelBinary = null;
   state.modelSourcePath = null;
   state.audioSources = {};
+  state.interiorSourcePath = null;
+  state.interiorBinary = null;
   const keepSel = state.selected;
   state.def = normalizeShipDef(r.classDef);
   cleanMark();
@@ -1923,10 +1997,54 @@ async function saveClass() {
     await reloadModelOnly();
     state.selected = keepSel;
   }
+  if (usedNewInterior) await loadInteriorModel();
+  else syncInteriorFields();
   setPage(state.page);
   setStatus(`已保存 <b>ships/${state.classId}/ship.json</b>（模型与音效已复制进文件夹）`);
   await refreshClassList(false);
   $('class-select').value = state.classId;
+}
+
+/**
+ * 用指定模型路径替换当前类（按钮与自动化共用）。
+ * 模型复制进 ships/<classId>/ 并立刻保存当前参数；长度、朝向与已标标记保持不变。
+ */
+async function applyModelReplacement(filePath) {
+  if (!state.def || !state.classId) throw new Error('请先选择一个飞船类');
+  if (extOf(filePath) === 'glb') {
+    state.newClassModelPath = filePath;
+    state.newModelBinary = null;
+  } else {
+    setStatus('正在把模型转换为 GLB…');
+    state.newModelBinary = await convertToGlb(filePath);
+    state.newClassModelPath = null;
+  }
+  await saveClass();
+  updateModelLabel();
+  setStatus(`模型已更换为 <b>${state.def.model}</b>；请复查长度/朝向与标记点`, true);
+  return state.def.model;
+}
+
+async function replaceModel() {
+  if (!state.def || !state.classId) { setStatus('请先选择一个飞船类', false); return; }
+  if (!API?.pickFile || !API?.saveClass) { setStatus('浏览器模式无法更换模型', false); return; }
+  const r = await API.pickFile({
+    filters: [{ name: '3D 模型', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
+  });
+  if (!r?.ok || !r.path) return;
+  const fileName = String(r.path).split(/[\\/]/).pop();
+  if (!confirm(
+    `用「${fileName}」替换当前 3D 模型？\n\n`
+    + `模型会立即写入 ships/${state.classId}/ 并保存当前参数；`
+    + '长度、朝向和已标标记保持不变，新模型外形不同的话请复查标记点。',
+  )) return;
+  try {
+    await applyModelReplacement(r.path);
+  } catch (e) {
+    state.newClassModelPath = null;
+    state.newModelBinary = null;
+    setStatus('更换模型失败：' + (e?.message || e), false);
+  }
 }
 
 /* ---------------------------------------------------------------- 新建飞船（导入模型） */
@@ -1989,6 +2107,8 @@ function beginNewShip() {
   $('nc-length').value = '641';
   $('nc-model').textContent = '未选择模型';
   $('hull-section').classList.add('hidden');
+  updateModelLabel();
+  syncInteriorFields();
   setPage('ship');
   setStatus('导入一个模型（GLB / FBX / OBJ / STL），填写类 id 与名称，然后创建新飞船');
   $('nc-id')?.focus();
@@ -2058,6 +2178,418 @@ function bindNewClass() {
   });
 }
 
+/** 挖空结果的材质是舰体原来的材质对象，只能销毁几何，不能跟着销毁材质 */
+function disposeCarved() {
+  if (!state.carvedHull) return;
+  state.carvedHull.parent?.remove(state.carvedHull);
+  state.carvedHull.geometry?.dispose();
+  state.carvedHull = null;
+}
+
+/* ---------------------------------------------------------------- 舰桥内饰 / 室内视角 */
+const previewCamera = new THREE.PerspectiveCamera(60, 1, 0.05, 200000);
+let pvOn = false;
+let pvYaw = 0;
+let pvPitch = 0;
+
+function interiorUrl() {
+  const it = state.def?.interior;
+  if (!it?.model) return '';
+  if (/^(app|https?):\/\//.test(it.model)) return it.model;
+  return shipFileUrl(state.def, it.model);
+}
+
+/** 主舰体是否显示：临时隐藏开关，或本页正在看挖空效果（内饰页）时才收起原舰体 */
+function refreshHullVisibility() {
+  if (!state.modelGroup) return;
+  const showCarved = !!state.carvedHull && state.page === 'interior';
+  if (state.carvedHull) state.carvedHull.visible = showCarved;
+  state.modelGroup.visible = !(state.hideHull || showCarved);
+}
+
+function setHideHull(on) {
+  state.hideHull = !!on;
+  refreshHullVisibility();
+  syncInteriorFields();
+}
+
+function applyInteriorTransform() {
+  const g = state.interiorGroup;
+  const it = state.def?.interior;
+  if (!g || !it) return;
+  g.position.fromArray(it.position);
+  g.rotation.set(it.rotation_deg[0] * D2R, it.rotation_deg[1] * D2R, it.rotation_deg[2] * D2R);
+  g.scale.setScalar(it.scale ?? 1);
+}
+
+/** 把解析好的内饰场景装进编辑器（导入后立刻能预览，不必先保存） */
+function setInteriorObject(scene3d) {
+  if (state.interiorGroup) {
+    state.shipRoot.remove(state.interiorGroup);
+    disposeObject(state.interiorGroup);
+  }
+  const group = new THREE.Group();
+  group.name = 'bridgeInterior';
+  group.add(scene3d);
+  // 内饰模型完全按原样渲染：不改自发光、不改材质，所见即游戏里所见
+  state.interiorGroup = group;
+  state.shipRoot.add(group);
+  applyInteriorTransform();
+  applyPageVisibility();
+  applyCarve();
+  selectSel({ kind: 'interior', index: 0 });
+  syncInteriorFields();
+}
+
+function removeInterior() {
+  if (state.selected?.kind === 'interior') tc.detach();
+  if (state.interiorGroup) {
+    state.shipRoot.remove(state.interiorGroup);
+    disposeObject(state.interiorGroup);
+    state.interiorGroup = null;
+  }
+  if (state.carvedHull) {
+    disposeCarved();
+  }
+  refreshHullVisibility();
+  syncInteriorFields();
+}
+
+async function loadInteriorModel() {
+  removeInterior();
+  const url = interiorUrl();
+  if (!url) return;
+  try {
+    setStatus('加载内饰模型…');
+    const gltf = await new GLTFLoader().loadAsync(url);
+    setInteriorObject(gltf.scene);
+    setStatus(`内饰模型：${state.def.interior.model}`);
+  } catch (e) {
+    setStatus('内饰模型加载失败：' + (e?.message || e), false);
+  }
+}
+
+/** 自动挖空：内饰最大包围矩形 → 沿 +Z 延伸柱体 → 与主舰体布尔相减 */
+function applyCarve() {
+  disposeCarved();
+  const it = state.def?.interior;
+  if (!it || !state.interiorGroup || !state.modelGroup) { refreshHullVisibility(); return null; }
+  if (it.carve?.enabled === false) { refreshHullVisibility(); return null; }
+  const box = interiorBox(state.interiorGroup);
+  if (box.isEmpty()) { refreshHullVisibility(); return null; }
+  const prism = carvePrism(box, state.def);
+  const t0 = performance.now();
+  let r = null;
+  try {
+    r = carveHull(state.modelGroup, prism);
+  } catch (e) {
+    setStatus('挖空失败：' + (e?.message || e), false);
+    refreshHullVisibility();
+    return null;
+  }
+  if (!r) { refreshHullVisibility(); return null; }
+  const mesh = new THREE.Mesh(r.geometry, r.materials.length > 1 ? r.materials : r.materials[0]);
+  mesh.name = 'hullCarved';
+  state.shipRoot.add(mesh);
+  state.carvedHull = mesh;
+  refreshHullVisibility();
+  setStatus(`已挖空：柱体 ${prism.size.map((v) => v.toFixed(1)).join(' × ')} m（${(performance.now() - t0).toFixed(0)} ms）`);
+  return prism;
+}
+
+/* -------- 相机微调：方向键 + P/L（按相机朝向的前后/左右/上下微移） -------- */
+function nudgeInteriorCamera(which, fast) {
+  const it = state.def?.interior;
+  if (!it) return;
+  const step = fast ? 1 : 0.1;
+  const yaw = it.camera.yaw_deg * D2R;
+  const pitch = it.camera.pitch_deg * D2R;
+  const fwd = new THREE.Vector3(
+    Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch),
+  ).normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+  const p = new THREE.Vector3().fromArray(it.camera.position);
+  if (which === 'fwd') p.addScaledVector(fwd, step);
+  else if (which === 'back') p.addScaledVector(fwd, -step);
+  else if (which === 'left') p.addScaledVector(right, -step);
+  else if (which === 'right') p.addScaledVector(right, step);
+  else if (which === 'up') p.y += step;
+  else if (which === 'down') p.y -= step;
+  it.camera.position = [round(p.x, 3), round(p.y, 3), round(p.z, 3)];
+  markDirty();
+  renderInteriorCamFields();
+}
+
+function renderInteriorCamFields() {
+  const box = $('it-cam-fields');
+  if (!box || !state.def) return;
+  box.innerHTML = '';
+  const c = state.def.interior.camera;
+  addVecRow(box, '偏移 m', c.position, () => markDirty(), 0.1);
+  addRow(box, '左右 yaw°', c.yaw_deg, (v) => { c.yaw_deg = v; markDirty(); }, 1);
+  addRow(box, '上下 pitch°', c.pitch_deg, (v) => { c.pitch_deg = v; markDirty(); }, 1);
+}
+
+function syncInteriorFields() {
+  const it = state.def?.interior;
+  if ($('it-model')) {
+    $('it-model').textContent = it?.model ? `当前内饰模型：${it.model}` : '未配置内饰';
+  }
+  if ($('it-enable')) {
+    $('it-enable').textContent = it?.configured ? '标记：已配置内饰（游戏 C 键可切室内）' : '标记：未配置内饰（C 键不切室内）';
+    $('it-enable').classList.toggle('on', !!it?.configured);
+  }
+  if ($('it-hide-hull')) {
+    $('it-hide-hull').textContent = `隐藏主舰体：${state.hideHull ? '开' : '关'}`;
+    $('it-hide-hull').classList.toggle('on', state.hideHull);
+  }
+  if ($('it-carve')) {
+    const on = it?.carve?.enabled !== false;
+    $('it-carve').textContent = `挖空舰体：${on ? '开' : '关'}`;
+    $('it-carve').classList.toggle('on', on);
+  }
+  if ($('it-carve-forward')) $('it-carve-forward').value = String(round(it?.carve?.forward_m ?? 3000));
+  if ($('it-carve-pad')) $('it-carve-pad').value = String(round(it?.carve?.padding_m ?? 0.6, 2));
+  if ($('it-preview')) {
+    $('it-preview').textContent = `预览窗：${pvOn ? '开' : '关'}`;
+    $('it-preview').classList.toggle('on', pvOn);
+  }
+  renderInteriorCamFields();
+}
+
+/* -------- 实时预览窗：主渲染器在窗体内再补一次室内相机 -------- */
+function setPreview(on) {
+  pvOn = !!on;
+  $('ed-preview').classList.toggle('hidden', !pvOn);
+  if (pvOn && state.def?.interior) {
+    const it = state.def.interior;
+    pvYaw = 0;
+    pvPitch = 0;
+    // 第一次打开预览时没有内饰模型就先给个提示，不让窗口空着
+    if (!state.interiorGroup) setStatus('还没有内饰模型：先“导入内饰模型…”', false);
+    else void it;
+  }
+  syncInteriorFields();
+}
+
+function previewPose() {
+  const pose = interiorCameraPose(state.def);
+  if (!pvYaw && !pvPitch) return pose;
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(pvPitch, pvYaw, 0, 'YXZ'));
+  return { position: pose.position, quaternion: pose.quaternion.clone().multiply(q) };
+}
+
+function renderPreview() {
+  if (!pvOn || state.page !== 'interior' || !state.def?.interior?.model || !state.interiorGroup) return;
+  const el = $('pv-body');
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  if (r.width < 16 || r.height < 16) return;
+
+  const pose = previewPose();
+  previewCamera.aspect = r.width / r.height;
+  previewCamera.fov = 60;              // 与游戏内相机 fovDeg 一致
+  previewCamera.near = 0.05;
+  previewCamera.far = 200000;
+  previewCamera.updateProjectionMatrix();
+  // 编辑器 shipRoot 是单位变换，所以舰体局部坐标 == 世界坐标
+  previewCamera.position.copy(pose.position);
+  previewCamera.quaternion.copy(pose.quaternion);
+  previewCamera.updateMatrixWorld();
+
+  const hidden = [];
+  const hideList = [
+    state.markerGroup, state.ringProxy, state.ringPreviewGroup, state.shieldProxy,
+    state.bowGroup, state.navGroup, grid, tc.getHelper(),
+  ];
+  for (const o of hideList) if (o) { hidden.push([o, o.visible]); o.visible = false; }
+  const bg = scene.background;
+  scene.background = new THREE.Color(0x070b12);   // 室内看出去是太空，别用编辑器的浅灰底
+
+  const prevClear = renderer.getClearColor(new THREE.Color());
+  const prevAlpha = renderer.getClearAlpha();
+  const y = innerHeight - r.bottom;
+  renderer.setScissorTest(true);
+  renderer.setViewport(r.left, y, r.width, r.height);
+  renderer.setScissor(r.left, y, r.width, r.height);
+  renderer.render(scene, previewCamera);
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, innerWidth, innerHeight);
+  renderer.setClearColor(prevClear, prevAlpha);
+
+  scene.background = bg;
+  for (const [o, v] of hidden) o.visible = v;
+}
+
+function bindPreviewWindow() {
+  const box = $('ed-preview');
+  const head = $('pv-head');
+  const body = $('pv-body');
+  const grip = $('pv-resize');
+  if (!box || !head || !body || !grip) return;
+  let drag = null;
+  head.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const r = box.getBoundingClientRect();
+    drag = { mode: 'move', dx: e.clientX - r.left, dy: e.clientY - r.top };
+  });
+  grip.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const r = box.getBoundingClientRect();
+    drag = { mode: 'resize', x: e.clientX, y: e.clientY, w: r.width, h: r.height };
+  });
+  body.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    drag = { mode: 'look', x: e.clientX, y: e.clientY };
+    setStatus('预览环视：鼠标往左滑 = 视角往左转，往右/上/下同理');
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    if (drag.mode === 'move') {
+      box.style.left = `${e.clientX - drag.dx}px`;
+      box.style.top = `${e.clientY - drag.dy}px`;
+      box.style.bottom = 'auto';
+      box.style.transform = 'none';
+    } else if (drag.mode === 'resize') {
+      box.style.width = `${Math.max(220, drag.w + (e.clientX - drag.x))}px`;
+      box.style.height = `${Math.max(150, drag.h + (e.clientY - drag.y))}px`;
+    } else {
+      // 与游戏内一致：鼠标往左滑 = 视角往左转，往右同理；上下也是拖动方向就是视线方向
+      pvYaw -= (e.clientX - drag.x) * 0.0032;
+      pvPitch -= (e.clientY - drag.y) * 0.0026;
+      pvPitch = clamp(pvPitch, -1.45, 1.45);
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+    }
+  });
+  window.addEventListener('mouseup', () => { drag = null; });
+}
+
+/* -------- 内饰页按键：方向键微移 / P、L 上下 -------- */
+window.addEventListener('keydown', (e) => {
+  if (state.page !== 'interior' || !state.def?.interior) return;
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  const map = {
+    arrowup: 'fwd', arrowdown: 'back', arrowleft: 'left', arrowright: 'right', p: 'up', l: 'down',
+  };
+  const which = map[e.key.toLowerCase()];
+  if (!which) return;
+  e.preventDefault();
+  nudgeInteriorCamera(which, e.shiftKey);
+});
+
+function bindInteriorUI() {
+  $('it-pick')?.addEventListener('click', async () => {
+    if (!state.def) { setStatus('先创建或选择一艘飞船', false); return; }
+    if (!API?.pickFile) { setStatus('浏览器模式无法选择模型', false); return; }
+    const r = await API.pickFile({
+      filters: [{ name: '3D 模型', extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
+    });
+    if (!r?.ok || !r.path) return;
+    try {
+      setStatus('读取内饰模型…');
+      if (extOf(r.path) === 'glb') {
+        state.interiorSourcePath = r.path;
+        state.interiorBinary = null;
+        state.def.interior.model = String(r.path).split(/[\\/]/).pop();
+        const f = await API.readFile(r.path);
+        if (!f?.ok) throw new Error(f?.error || '读取模型失败');
+        const gltf = await new GLTFLoader().parseAsync(toArrayBuffer(f.data), '');
+        setInteriorObject(gltf.scene);
+      } else {
+        setStatus('正在把内饰模型转换为 GLB…');
+        const bin = await convertToGlb(r.path);
+        state.interiorBinary = bin;
+        state.interiorSourcePath = null;
+        state.def.interior.model = 'interior.glb';
+        const gltf = await new GLTFLoader().parseAsync(toArrayBuffer(bin), '');
+        setInteriorObject(gltf.scene);
+      }
+      state.def.interior.configured = true;
+      markDirty();
+      syncInteriorFields();
+      setStatus(`内饰模型已就绪：${state.def.interior.model} · 保存类文件夹后写入 ships/${state.classId}/`);
+    } catch (e) {
+      setStatus('内饰模型导入失败：' + (e?.message || e), false);
+    }
+  });
+
+  $('it-remove')?.addEventListener('click', () => {
+    if (!state.def?.interior) return;
+    state.def.interior.model = '';
+    state.def.interior.configured = false;
+    state.interiorSourcePath = null;
+    state.interiorBinary = null;
+    removeInterior();
+    markDirty();
+    setStatus('已移除内饰（保存后生效）');
+  });
+
+  $('it-enable')?.addEventListener('click', () => {
+    const it = state.def?.interior;
+    if (!it) return;
+    if (!it.model) { setStatus('先导入内饰模型，再勾“已配置内饰”', false); return; }
+    it.configured = !it.configured;
+    markDirty();
+    syncInteriorFields();
+  });
+
+  $('it-hide-hull')?.addEventListener('click', () => setHideHull(!state.hideHull));
+
+  $('it-reset-transform')?.addEventListener('click', () => {
+    const it = state.def?.interior;
+    if (!it) return;
+    it.position = [0, 0, 0];
+    it.rotation_deg = [0, 0, 0];
+    it.scale = 1;
+    applyInteriorTransform();
+    markDirty();
+    updateProperties();
+    setStatus('内饰摆放已复位到舰体原点');
+  });
+
+  $('it-carve')?.addEventListener('click', () => {
+    const c = state.def?.interior?.carve;
+    if (!c) return;
+    c.enabled = c.enabled === false;
+    markDirty();
+    applyCarve();
+    syncInteriorFields();
+  });
+
+  $('it-carve-apply')?.addEventListener('click', () => {
+    applyCarve();
+    updateProperties();
+  });
+
+  $('it-carve-forward')?.addEventListener('change', (e) => {
+    const c = state.def?.interior?.carve;
+    if (!c) return;
+    c.forward_m = Math.max(1, Number(e.target.value) || 3000);
+    markDirty();
+    applyCarve();
+  });
+
+  $('it-carve-pad')?.addEventListener('change', (e) => {
+    const c = state.def?.interior?.carve;
+    if (!c) return;
+    c.padding_m = Math.max(0, Number(e.target.value) || 0);
+    markDirty();
+    applyCarve();
+  });
+
+  $('it-preview')?.addEventListener('click', () => setPreview(!pvOn));
+  $('it-preview-reset')?.addEventListener('click', () => {
+    pvYaw = 0;
+    pvPitch = 0;
+    setStatus('预览视角已复位到保存的相机朝向');
+  });
+
+  bindPreviewWindow();
+}
+
 /* ---------------------------------------------------------------- 绑定 UI */
 function bindUI() {
   $('btn-whole-ship').addEventListener('click', () => setWholeShipMode(!state.wholeShip));
@@ -2109,6 +2641,7 @@ function bindUI() {
 
   bindClassFields();
   bindNewClass();
+  bindInteriorUI();
   renderAudioFields();
 }
 
@@ -2116,6 +2649,7 @@ function bindUI() {
 function animate() {
   controls.update();
   composer.render();
+  renderPreview();
   requestAnimationFrame(animate);
 }
 
@@ -2134,6 +2668,7 @@ loadStationDefense();
 // 自动化/截图脚本用：与界面“全选整船”旋转等价（不落盘）
 window.__shipEditor = {
   get def() { return state.def; },
+  get modelGroup() { return state.modelGroup; },
   rotateWholeShip(degX = 0, degY = 0, degZ = 0) {
     if (!state.def) return null;
     const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(degX * D2R, degY * D2R, degZ * D2R, 'XYZ'));
@@ -2153,6 +2688,16 @@ window.__shipEditor = {
     markDirty();
     return state.def.dockingPorts.length;
   },
+  // 自动化脚本用：跳过文件选择对话框，直接替换当前类的模型
+  replaceModelWithPath: (filePath) => applyModelReplacement(filePath),
+  // 内饰：切页 / 摆相机 / 开关隐藏舰体 / 重新挖空（自动化与截图脚本共用）
+  openInteriorPage() { setPage('interior'); return state.page; },
+  get interiorGroup() { return state.interiorGroup; },
+  nudgeInteriorCamera,
+  applyCarve,
+  setHideHullState: (on) => setHideHull(on),
+  setPreviewState: (on) => setPreview(on),
+  setInteriorPreviewLook(yaw = 0, pitch = 0) { pvYaw = yaw; pvPitch = pitch; },
 };
 
 if (EDIT_CLASS) {

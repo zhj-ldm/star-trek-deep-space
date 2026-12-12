@@ -5,6 +5,7 @@
 // terrain：高度场振幅（米）。craterAmp > 0 时叠加碗状撞击坑。
 // atmo.top_m = 0 表示无大气（天空纯黑、不做空气透视）。
 import { SOLAR_BODIES, SOLAR_BY_KEY } from '../solar/solarBodies.js';
+import { GALAXY_PROFILES } from '../galaxy/galaxyProfiles.js';
 
 export const PROFILES = {
   earth: {
@@ -25,16 +26,16 @@ export const PROFILES = {
     },
     sunDir: [0.62, 0.32, 0.72],
     orbitPos_m: [0, 0, 0],
-    // 明确太阳方向 + 低环境光 → 昼夜分界（terminator）清晰，夜侧接近全黑
-    lighting: { sun: 3.6, hemi: 0.16, ambient: 0.10, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
+    // 明确太阳方向 + 适中环境光 → 保留昼夜分界，同时让背光面/夜侧仍能看清细节
+    lighting: { sun: 3.6, hemi: 0.42, ambient: 0.28, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
     // 云层（程序化云图 + 球壳；受同一太阳光，昼夜与地表一致）
     // 云层：NASA 卫星云图（SSC 8K，CC BY 4.0），白=云、黑=晴
     clouds: {
       altitude_m: 11000,
       texture: 'app://bundle/assets/textures/earth_clouds_8k.jpg',
-      opacity: 0.95,
-      alphaMin: 0.05,
-      alphaMax: 0.55,
+      opacity: 1.0,
+      alphaMin: 0.04,
+      alphaMax: 0.46,
       speed_rad_s: 0.0008,
     },
     terrain: {
@@ -80,7 +81,7 @@ export const PROFILES = {
       steps: 12,
     },
     // 没有大气就没有天空补光：太阳要给得足，环境光给一点点
-    lighting: { sun: 4.0, hemi: 0.28, ambient: 0.30, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x2a2a2a },
+    lighting: { sun: 4.0, hemi: 0.40, ambient: 0.40, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x2a2a2a },
     // 太阳更靠近着陆点天顶：无大气的月面没有天空补光，光斜了会一片死黑
     sunDir: [0.88, 0.42, 0.22],
     // 世界坐标位置（地月平均距离 384 400 km）
@@ -150,7 +151,7 @@ function makeBodyProfile(b) {
       top_m: 0, hR_m: 8e3, hM_m: 1.2e3,
       betaR: [0, 0, 0], betaM: 0, mieG: 0.76, sunIntensity: 22.0, steps: 12,
     },
-    lighting: { sun: 3.6, hemi: 0.16, ambient: 0.10, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
+    lighting: { sun: 3.6, hemi: 0.36, ambient: 0.26, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
     sunDir: [0.62, 0.32, 0.72],
     orbitPos_m: b.orbitPos_m,
     terrain,
@@ -190,6 +191,10 @@ for (const b of SOLAR_BODIES) {
   if (PROFILES[b.key]) continue;
   PROFILES[b.key] = makeBodyProfile(b);
 }
+
+// 六星系 88 颗行星 + 6 颗主星：加入 PROFILES 后，飞行环境/导航/星图搜索直接可用。
+// key 统一为 gx:<星系>:<行星>，主星为 gx:<星系>:star。
+Object.assign(PROFILES, GALAXY_PROFILES);
 
 export function getProfile(name) {
   return PROFILES[name] || PROFILES.earth;

@@ -239,6 +239,7 @@ export class WarpFx {
     this.streakPending = false; // 切回追尾后再亮拉丝
     this.farNow = CONFIG.camera.far;
     this.fovNow = CONFIG.camera.fovDeg;
+    this.interiorMode = false;  // 室内视角：不拉伸/不飞走，改成拉丝慢慢拉长
 
     this._buildBurst();
     this._buildStreaks();
@@ -246,6 +247,89 @@ export class WarpFx {
   }
 
   get active() { return this.state !== 'idle'; }
+
+  /**
+   * 室内视角开关。室内时：
+   * 1) 拉丝参与深度测试 → 被座舱壁挡住，只能从窗户看到外面；室外保持原来的“永远最前”观感
+   * 2) 拉丝体积按固定的较远距离算 → 不会生成在座舱里面
+   */
+  setInteriorMode(on) {
+    this.interiorMode = !!on;
+    if (this.streakMat) {
+      // 室内：参与深度测试（被舱壁挡住，只从窗户看到）；室外：保持原来的“永远最前”观感
+      this.streakMat.depthTest = this.interiorMode;
+      this.streakMat.needsUpdate = true;
+    }
+    if (this.interiorMode) {
+      this.streakGroup.position.copy(this.shipRoot.position);
+      this.streakGroup.quaternion.copy(this.shipRoot.quaternion);
+      this._vol = this._volFor(this._interiorDist());
+    }
+  }
+
+  /** 室内时拉丝体积用的“等效相机距离”（座舱贴着舰体中心，不能用真实距离，否则拉丝全生成在舱内） */
+  _interiorDist() {
+    return this.cfg.streaks?.interiorDist_m ?? 1200;
+  }
+
+  /**
+   * 室内拉丝体积：在等效距离体积的基础上，把整段往前推，
+   * 保证最近的光条也在舱前 interiorAhead_m 米之外 —— 不会贴着镜头生成、看起来像插进舱里。
+   */
+  _volForInterior() {
+    const v = this._volFor(this._interiorDist());
+    const ahead = this.cfg.streaks?.interiorAhead_m ?? 40;
+    const span = Math.max(1, v.zFront - v.zBack);
+    v.zBack = ahead;
+    v.zFront = ahead + span;
+    return v;
+  }
+
+  /** 室内启动：把拉丝摆到舱外、从很短的线开始，等音效放完拉到最长 */
+  _prepInteriorStreaks() {
+    this._vol = this._volForInterior();
+    this.streakGroup.visible = true;
+    this.streakGroup.position.copy(this.shipRoot.position);
+    this.streakGroup.quaternion.copy(this.shipRoot.quaternion);
+    for (const m of this.streaks) {
+      this._respawnStreak(m, true);
+      m.userData.fullLen = m.scale.z;
+      m.userData.fullW = m.scale.x;
+      m.scale.set(m.scale.x, m.scale.x, Math.max(0.001, m.scale.z * 0.04));
+    }
+    this.streakMat.opacity = 0;
+  }
+
+  /**
+   * 室内启动段：人一直留在座舱里，不拉伸、不飞走、不闪十字星芒；
+   * 白色拉丝随进入音效慢慢拉长，音效结束刚好拉到最长，然后直接接正常巡航效果。
+   */
+  _updateInteriorEngage(dt) {
+    const cfg = this.cfg;
+    const c = cfg.camera ?? {};
+    // 与室外启动完全同长：charge + stretch + launch ≈ 进入音效时长
+    const total = Math.max(0.2, (cfg.charge_s ?? 0.6) + (cfg.stretch_s ?? 0.95) + (c.launch_s ?? 0.45));
+    const p = clamp01(this.t / total);
+    const g = easeOut(p);
+    this.streakGroup.position.copy(this.shipRoot.position);
+    this.streakGroup.quaternion.copy(this.shipRoot.quaternion);
+    for (const m of this.streaks) {
+      const full = m.userData.fullLen ?? m.scale.z;
+      m.userData.fullLen = full;
+      const w = m.userData.fullW ?? m.scale.x;
+      m.scale.set(w, w, Math.max(0.001, full * (0.04 + 0.96 * g)));
+    }
+    this.streakMat.opacity += (cfg.streaks.opacity - this.streakMat.opacity) * Math.min(1, dt / 0.25);
+    if (this.t >= total) {
+      // 拉满即进入巡航：镜头一直在座舱里，不需要再等闪光/切镜
+      this.state = 'cruising';
+      this.t = 0;
+      this.streakPending = true;
+      this.onEngaged?.();
+      this.shipRoot.scale.set(1, 1, 1);
+      this.shipRoot.visible = true;
+    }
+  }
 
   // ---------------------------------------------------------------- 构建（只做一次）
   _buildBurst() {
@@ -374,6 +458,8 @@ export class WarpFx {
     this.streakMat.opacity = 0;
     this.burstT = -1;
     this.burstGroup.visible = false;
+    // 室内启动：不走“拉伸/飞走”，从一束短拉丝开始慢慢拉长
+    if (this.interiorMode) this._prepInteriorStreaks();
   }
 
   /** 开始退出；返回 true 表示确实从曲速状态切了出来（用于触发退出音效） */
@@ -575,6 +661,13 @@ export class WarpFx {
     const cfg = this.cfg;
 
     if (this.state === 'engaging') {
+      // 室内：完全留在座舱里，拉丝慢慢拉长（不拉伸船体、不飞走、不闪星芒）
+      if (this.interiorMode) {
+        this._updateInteriorEngage(dt);
+        this._updateBurst(dt);
+        this._updateCamera(dt, warpSpeed_mps);
+        return;
+      }
       const charge = cfg.charge_s;
       const stretch = cfg.stretch_s;
       const t = this.t;
@@ -650,7 +743,7 @@ export class WarpFx {
         this.streakPending = false;
         this.streakGroup.visible = true;
         this._lastStreakScale = -1;
-        this._vol = this._volFor(this.shipRoot.position.length());
+        this._vol = this.interiorMode ? this._volForInterior() : this._volFor(this.shipRoot.position.length());
         for (const m of this.streaks) this._respawnStreak(m, true);
       }
       // 飞走后镜头切回追尾：飞船以正常比例重新出现
@@ -704,8 +797,9 @@ export class WarpFx {
 
   _updateCruiseStreaks(dt) {
     const c = this.cfg.streaks;
-    // 体积随相机距离自适应：拉近/拉远都保持同样的包裹密度，且不会跑到镜头后
-    const dist = this.shipRoot.position.length();
+    // 体积随相机距离自适应：拉近/拉远都保持同样的包裹密度，且不会跑到镜头后。
+    // 室内用固定等效距离：座舱贴着舰体中心，真实距离接近 0 会把拉丝全塞进舱里。
+    const dist = this.interiorMode ? this._interiorDist() : this.shipRoot.position.length();
     const s = Math.max(0.35, Math.min(6, dist / (c.refDist_m ?? 800)));
     if (this._lastStreakScale > 0 && Math.abs(s / this._lastStreakScale - 1) > 0.02) {
       // 缩放突变时按比例重排已有光条，避免瞬间只剩中间一团
@@ -713,7 +807,7 @@ export class WarpFx {
       for (const m of this.streaks) m.position.multiplyScalar(k);
     }
     this._lastStreakScale = s;
-    this._vol = this._volFor(dist);
+    this._vol = this.interiorMode ? this._volForInterior() : this._volFor(dist);
 
     this.streakGroup.position.copy(this.shipRoot.position);
     this.streakGroup.quaternion.copy(this.shipRoot.quaternion);

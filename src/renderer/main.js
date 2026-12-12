@@ -1,14 +1,14 @@
 // 渲染层入口：行星（cube-sphere LOD + 大气单次散射）+ 企业号 D + 飞行控制 + HUD
 import {
   Scene, PerspectiveCamera, Color, Vector3, Quaternion, Group, Matrix4,
-  DirectionalLight, HemisphereLight, AmbientLight, ACESFilmicToneMapping,
-  Mesh, SphereGeometry, MeshStandardMaterial, MeshBasicMaterial,
+  DirectionalLight, HemisphereLight, AmbientLight, PointLight, ACESFilmicToneMapping,
+  Mesh, SphereGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
 } from 'three';
 import { WebGPURenderer } from 'three/webgpu';
 import { CONFIG, warpSpeed } from '../shared/config.js';
 import { FlightController } from '../shared/flightController.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
-import { loadShip } from './ship/shipModel.js';
+import { loadShip, loadShipInterior, buildCarvedHull } from './ship/shipModel.js';
 import { ShipInstancer } from './ship/shipInstancing.js';
 import { PlanetSystem } from './planet/planetSystem.js';
 import { PlanetFlight } from '../shared/planet/flightEnv.js';
@@ -17,6 +17,8 @@ import { PROFILES } from '../shared/planet/profiles.js';
 import { terrainHeight } from '../shared/planet/terrain.js';
 import { createStarfieldTexture } from './space/starfield.js';
 import { SolarView } from './space/solarView.js';
+import { GalaxySystemsView } from './space/galaxySystemsView.js';
+import { galaxyProfileKey, galaxySystemOfProfile } from '../shared/galaxy/galaxyProfiles.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../shared/solar/solarBodies.js';
 import { WarpFx } from './effects/warpFx.js';
 import { ShipAudio } from './audio/shipAudio.js';
@@ -27,12 +29,15 @@ import { NpcCombat } from './combat/npcCombat.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { ShipExplosion } from './combat/shipExplosion.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
+import { interiorCameraPose } from '../shared/ship/interiorView.js';
 import {
   placementOf, defaultOrbitKm, orbitBasis, bodyGamePos,
   helioToGame, gameToHelio, nearestBodyKeyHelio, detectionRadiusM,
 } from '../shared/scenario/scenario.js';
 import { OpsMenu } from './opsMenu.js';
 import { DockingSystem, dockingPose } from './docking.js';
+import { GalaxyMap, galaxyFmt } from './starmap/galaxyMap.js';
+import { GALAXY_SYSTEMS } from '../shared/galaxy/galaxyData.js';
 
 const canvas = document.getElementById('view');
 const el = {
@@ -41,6 +46,7 @@ const el = {
   vspeed: document.getElementById('hud-vspeed'),
   alt: document.getElementById('hud-alt'),
   warp: document.getElementById('hud-warp'),
+  eta: document.getElementById('hud-eta'),
   time: document.getElementById('hud-time'),
   banner: document.getElementById('hud-msg'),
 };
@@ -256,9 +262,12 @@ sun.position.copy(sunDir).multiplyScalar(1e5);
 scene.add(sun);
 scene.add(sun.target);
 // 无大气天体：没有天空补光，环境光弱、反差硬（数值来自 profile）
-const hemi = new HemisphereLight(LIGHT.sky ?? 0x9fc4ff, LIGHT.ground ?? 0x1a2233, LIGHT.hemi ?? (AIRLESS ? 0.16 : 0.35));
+const hemi = new HemisphereLight(LIGHT.sky ?? 0x9fc4ff, LIGHT.ground ?? 0x1a2233, LIGHT.hemi ?? (AIRLESS ? 0.34 : 0.42));
 scene.add(hemi);
-scene.add(new AmbientLight(LIGHT.ambientColor ?? (AIRLESS ? 0x2a2a2a : 0x223344), LIGHT.ambient ?? (AIRLESS ? 0.16 : 0.25)));
+const ambient = new AmbientLight(LIGHT.ambientColor ?? (AIRLESS ? 0x2a2a2a : 0x223344), LIGHT.ambient ?? (AIRLESS ? 0.28 : 0.30));
+scene.add(ambient);
+// 行星只吃这三盏灯（舰载补光见下方 cameraFill，不参与行星着色）
+const PLANET_LIGHTS = [sun, hemi, ambient];
 
 // ---------------- 星空背景（equirect 贴图，WebGPU 下 Points 点精灵不可用）
 scene.background = createStarfieldTexture(2048, 1024);
@@ -279,9 +288,47 @@ function updateStarVisibility() {
 
 // ---------------- 太阳本体：由太阳系渲染层统一提供（真实位置/真实视直径）
 
+// 六星系：场景主光方向要跟着当前星系的恒星走。
+// 否则在贝久星贴地时地表被"太阳系那盏灯"照亮，昼夜分界与星空里的恒星方向对不上。
+function updateSunDirection() {
+  const nb = env.nearestBody().body;
+  const g = nb.profile?.galaxy;
+  if (!g) {
+    sun.position.copy(sunDir).multiplyScalar(1e5);
+    syncPlanetSun(sunDir);
+    return;
+  }
+  const star = PROFILES[`gx:${g.systemId}:star`]?.orbitPos_m;
+  if (!star) return;
+  const dx = star[0] - nb.center[0];
+  const dy = star[1] - nb.center[1];
+  const dz = star[2] - nb.center[2];
+  const l = Math.hypot(dx, dy, dz);
+  if (!(l > 1)) return;   // 本体就是主星：保持上一次方向
+  sun.position.set((dx / l) * 1e5, (dy / l) * 1e5, (dz / l) * 1e5);
+  syncPlanetSun(sun.position.clone().normalize());
+}
+
+// 行星本体材质与大气散射共用同一个太阳方向（否则昼界/辉光和主光对不上），
+// 并按高度给夜面压暗系数：轨道上（>3% R）完全压黑，贴地时淡出保留夜间参照。
+function syncPlanetSun(dir) {
+  const nb = env.nearestBody().body;
+  const altR = Math.max(0, env.altitude) / Math.max(1, nb.profile?.radius_m ?? 1);
+  const nightK = Math.max(0, Math.min(1, (altR - 0.005) / 0.025));
+  for (const ps of planets.values()) {
+    if (ps.atmo?.uSun) ps.atmo.uSun.value.copy(dir);
+    if (ps.uNight) ps.uNight.value = nightK;
+  }
+}
 // ---------------- 飞船 / 行星物理
 const shipRoot = new Group();
 scene.add(shipRoot);
+// 镜头补光：一盏很弱的白光，方向永远是"从相机照向飞船"。
+// 渲染是相机在原点，所以灯放原点、target 指向 shipRoot 即可；只抬背光面，不改任何材质。
+const cameraFill = new DirectionalLight(0xffffff, 0.55);
+cameraFill.position.set(0, 0, 0);       // 相机在原点
+cameraFill.target = shipRoot;
+scene.add(cameraFill);
 // 曲速表现层：视觉（不接管任何玩法状态，只读 env.warpActive）+ 音效
 const shipAudio = new ShipAudio(CONFIG.audio);
 shipAudio.init();
@@ -310,6 +357,17 @@ let playerDef = null;
 let playerGroup = null;
 let combat = null;
 let npcCombat = null;
+// 舰桥内饰状态放在这里：opsMenu 的 state() 在模块初始化阶段就会读它，不能等到相机段才声明
+let interiorGroup = null;          // 玩家舰的内饰模型（null = 这艘船没配置内饰）
+let interiorCarved = null;         // 挖空后的舰体（替换原舰体显示）
+let interiorOn = false;            // 当前是否处于室内视角
+const interiorLook = { yaw: 0, pitch: 0 };
+let interiorFov = CONFIG.camera.fovDeg;   // 室内视角滚轮缩放（视野角）
+// 座舱补光：只给室内视角用。渲染是“相机在原点”，所以灯放在原点就等于放在镜头位置；
+// 只照亮舱内附近，不改任何模型材质（内饰模型保持原样）。
+const interiorCabLight = new PointLight(0xdfe9ff, 0, 45, 2);
+scene.add(interiorCabLight);
+const INTERIOR_CAB_LIGHT_INTENSITY = 20;
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
   { alt_m: 2600e3, inc_deg: 57, node_deg: 140, phase: 2.4 },
@@ -510,10 +568,11 @@ async function buildAiShips(otherDefs, playerModelGroup) {
     }
     aiShips.push(ent);
   }
+
   // 初始停靠在某个对接口上的舰（例如奥德赛号停在 DS9）：先算好位姿
   resolveDockedPoses();
   for (const s of aiShips) {
-    s.group.position.set(s.pos[0], s.pos[1], s.pos[2]);
+    s.group.visible = false; // 首帧 updateAiShips 相机相对定位
     s.group.quaternion.copy(s.quat);
   }
   refreshSmFocusUi();
@@ -659,9 +718,19 @@ function resolveDockedPoses() {
 }
 
 /** 相机相对渲染：AI 舰组位置从世界位姿换算 */
-function updateAiShips(camWorld) {
+function updateAiShips(cam) {
   for (const s of aiShips) {
-    s.group.position.set(s.pos[0] - camWorld.x, s.pos[1] - camWorld.y, s.pos[2] - camWorld.z);
+    // 两段精确减法：先减飞船锚点（同为 ~1e18，差值精确），再减相机小偏移
+    const dx = (s.pos[0] - cam.ax) - cam.x;
+    const dy = (s.pos[1] - cam.ay) - cam.y;
+    const dz = (s.pos[2] - cam.az) - cam.z;
+    // 星系之间是 ly 级距离：别的星系的舰不参与渲染，避免 1e18 的 f32 网格坐标
+    if (Math.hypot(dx, dy, dz) > 1e13) {
+      s.group.visible = false;
+      continue;
+    }
+    s.group.visible = true;
+    s.group.position.set(dx, dy, dz);
     s.group.quaternion.copy(s.quat);
   }
 }
@@ -863,6 +932,7 @@ function rebuildCombat() {
     hullWidth_m: shipMetrics?.hullWidth_m ?? playerDef.length_m * 0.7,
     def: playerDef,
     getCamWorld: () => camWorld,
+    getCamRender: () => camRender,
     getShipQuat: () => controller.quaternion,
     getShipVel: () => env.v,
     aiShips,
@@ -954,6 +1024,7 @@ function switchPlayerTo(id) {
   docking.selectTarget(null);
   axisLine = null;
   colliderGroup = null;
+  void refreshPlayerInterior(playerGroup, playerDef);
   rebuildCombat();
   if (window.__flight) {
     window.__flight.playerDef = playerDef;
@@ -1013,7 +1084,7 @@ function onPlayerShipDestroyed() {
       scene,
       shipGroup: playerGroup,
       worldVel: env.v,
-      camWorld,
+      camWorld: camRender,
       length_m: playerDef?.length_m ?? 300,
     }));
     playerGroup.parent?.remove(playerGroup);
@@ -1109,6 +1180,7 @@ function takeOverShipAfterDeath(id) {
   setPlayerPose(target);
   axisLine = null;
   colliderGroup = null;
+  void refreshPlayerInterior(playerGroup, playerDef);
 
   // 结束死亡状态
   playerDead = false;
@@ -1162,18 +1234,40 @@ window.__dockTest = {
 // 每个天体一个 PlanetSystem（近看都有自己的 cube-sphere 地形 LOD）；
 // 远景天体按需初始化（靠近才启动 worker/区块），远离时挂起释放内存
 const planets = new Map();
+// 六星系行星（88 颗）不常驻：远景用 GalaxySystemsView 的轻量球，
+// 但它只有 48×32 分段，贴地时面片弦高可达十几公里，相机会钻进面片内部
+// → 地表时隐时现、疯狂闪烁、怎么也落不到地面。
+// 所以飞近某颗时按需建一个与太阳系完全相同的 cube-sphere LOD PlanetSystem 接管近景。
+const GALAXY_PLANET_KEYS = Object.keys(PROFILES)
+  .filter((k) => k.startsWith('gx:') && PROFILES[k].type === 'planet');
+const GALAXY_DETAIL_WARM_K = 8;    // 距中心 < 8R 开始建精细地表（留足流式时间）
+const GALAXY_DETAIL_SLEEP_K = 16;  // > 16R 挂起，释放区块与 worker
+const galaxyPlanetSystems = new Map();
+const galaxyDetailLatched = new Set();   // 已由精细地表接管的行星（避免两套渲染来回切）
+function galaxyPlanetSystem(key) {
+  let ps = galaxyPlanetSystems.get(key);
+  if (!ps) {
+    ps = new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key, lights: PLANET_LIGHTS });
+    galaxyPlanetSystems.set(key, ps);
+    planets.set(key, ps);   // 复用主循环里的 planets.update（相机相对定位/LOD）
+  }
+  return ps;
+}
 for (const key of Object.keys(PROFILES)) {
-  planets.set(key, new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key }));
+  if (key.startsWith('gx:')) continue;
+  planets.set(key, new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key, lights: PLANET_LIGHTS }));
 }
 const planet = planets.get(PLANET_KEY);
 window.__planetSystems = planets;
 const solarView = new SolarView({ scene, camera });
+const galaxyView = new GalaxySystemsView({ scene, camera });
 
 // 远景天体：靠近时按需启动精细地形，远离时挂起（只保留贴图）
 const PLANET_WARM_D_m = 1.2e10;  // 1200 万公里内开始流式加载地形（接近段提前准备）
 const PLANET_SLEEP_D_m = 2.4e10; // 2400 万公里外释放区块几何 + 终止 worker
 function updatePlanetStreaming(camWorld) {
   for (const [k, ps] of planets) {
+    if (k.startsWith('gx:')) continue;
     if (k === 'earth' || k === 'moon' || k === PLANET_KEY) continue;  // 常驻
     const c = PROFILES[k].orbitPos_m;
     if (!c) continue;
@@ -1187,6 +1281,24 @@ function updatePlanetStreaming(camWorld) {
     } else if (d > PLANET_SLEEP_D_m) {
       ps.suspend();
     }
+  }
+  // 六星系行星：飞近才建精细地表，离开挂起；精细地表就绪后由它接管渲染
+  for (const key of GALAXY_PLANET_KEYS) {
+    const c = PROFILES[key].orbitPos_m;
+    if (!c) continue;
+    const R = PROFILES[key].radius_m;
+    const d = Math.hypot(c[0] - camWorld.x, c[1] - camWorld.y, c[2] - camWorld.z);
+    let ps = galaxyPlanetSystems.get(key);
+    if (d < R * GALAXY_DETAIL_WARM_K) {
+      if (!ps) ps = galaxyPlanetSystem(key);
+      if (!ps.started) ps.ensureInit(2);
+    } else if (ps?.started && d > R * GALAXY_DETAIL_SLEEP_K) {
+      ps.suspend();
+    }
+    // 有区块可画时才隐藏轻量球；一旦接管就锁住，避免区块数在 0/非0 之间跳时两套交替出现（闪）
+    if (!ps?.started) galaxyDetailLatched.delete(key);
+    else if (ps.chunkCount > 0) galaxyDetailLatched.add(key);
+    galaxyView.setDetailActive(key, galaxyDetailLatched.has(key));
   }
 }
 
@@ -1211,17 +1323,62 @@ const smStatus = document.getElementById('starmap-status');
 const smSearch = document.getElementById('starmap-search');
 const smResults = document.getElementById('starmap-results');
 let smHits = [];   // 命中测试：{kind, key|idx, x, y, r}
-let smFocus = null;    // 聚焦的星球 key（null = 星系视图）
+let smFocus = null;    // 太阳系里聚焦的星球 key（null = 未选）
 let smShipSel = -1;    // 聚焦视图里选中的舰船（aiShips 下标）
 let smDockExpanded = null;   // 星图上展开对接子舰的母舰/空间站 id
+
+// 星图三级视图：galaxy（银河系）/ system（星系）/ planet（星球轨道）
+let smLevel = 'system';
+let smSystemId = 'sol';    // 'sol' 或六星系 id
+let smPlanetId = null;     // 六星系里的行星 id
+let smDrawPending = false;
+const smLevelBtns = [...document.querySelectorAll('#starmap [data-sm-level]')];
+const smPlanetCard = document.getElementById('sm-planet-card');
+const galaxyMap = new GalaxyMap();
+// 只有银河系一级是固定示意图；星系/星球视图（含六星系）与太阳系一样可拖动/缩放
+function smGalaxyMode() { return smLevel === 'galaxy'; }
+/** 合并同一帧内的多次重绘请求（拖动/贴图异步加载时避免重复绘制） */
+function smScheduleDraw() {
+  if (smDrawPending) return;
+  smDrawPending = true;
+  requestAnimationFrame(() => {
+    smDrawPending = false;
+    if (!smPanel.classList.contains('hidden')) drawStarMap();
+  });
+}
 
 // 星图视图：拖动平移 + 滚轮缩放（zoom = 相对 30 AU 全图的倍率）
 const SM_FIT_AU = 30.1;
 const SM_ZOOM_MAX = 2e6;   // 聚焦行星时倍率很大，滚轮不能再把它夹回系统视图
 const smView = { zoom: 1, cx: 0, cz: 0, drag: null, moved: 0 };
+let smFitAU = SM_FIT_AU;   // 当前星系的「全图半径」（AU）：太阳系 30.1，六星系按最远行星轨道
+function smSystemFitAU(sysId) {
+  if (sysId === 'sol') return SM_FIT_AU;
+  const sys = galaxyMap.system(sysId);
+  let maxAU = 1;
+  for (const p of sys?.planets ?? []) maxAU = Math.max(maxAU, p.orbit_au || 0);
+  return maxAU * 1.25;
+}
+/** 当前星系的绘制框架：主星 key / 中心（日心坐标）/ 行星 keys —— 太阳系与六星系共用同一套画法 */
+function smSystemFrame() {
+  if (smSystemId === 'sol') {
+    return {
+      starKey: 'sun',
+      center: [0, 0, 0],
+      keys: Object.keys(PROFILES).filter((k) => !k.startsWith('gx:') && k !== 'sun'),
+    };
+  }
+  const prefix = `gx:${smSystemId}:`;
+  const starKey = prefix + 'star';
+  return {
+    starKey,
+    center: gameToHelio(PROFILES[starKey].orbitPos_m),
+    keys: Object.keys(PROFILES).filter((k) => k.startsWith(prefix) && k !== starKey),
+  };
+}
 function smFitScale() {
   const W = smCanvas.width, H = smCanvas.height;
-  return (Math.min(W, H) / 2 - 26) / (SM_FIT_AU * AU_m) * smView.zoom;
+  return (Math.min(W, H) / 2 - 26) / (smFitAU * AU_m) * smView.zoom;
 }
 function smProj(p) {
   const W = smCanvas.width, H = smCanvas.height;
@@ -1248,6 +1405,25 @@ function fmtDist(m) {
   return m.toFixed(0) + ' m';
 }
 
+/** 导航剩余时间（真实秒）：按当前曲速 + 时间倍率折算；不在曲速中返回 null */
+function navEtaRealSeconds() {
+  if (!nav.target || nav.state === 'arrived') return env.warpActive ? 0 : null;
+  const remain = Math.max(0, distanceTo(nav.target) - arrivalDistance(nav.target));
+  if (remain <= 0) return env.warpActive ? 0 : null;
+  if (!env.warpActive) return null;
+  const ws = Math.max(1, Math.min(warpSpeed(env.warpFactor), env.warpSpeedLimit));
+  return remain / ws / Math.max(1, timeAccel);
+}
+
+function fmtDuration(sec) {
+  if (!(sec >= 0) || !Number.isFinite(sec)) return '—';
+  if (sec < 1) return '<1 秒';
+  if (sec < 60) return `${sec.toFixed(1)} 秒`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${Math.round(sec % 60)} 秒`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时 ${Math.round((sec % 3600) / 60)} 分`;
+  return `${(sec / 86400).toFixed(1)} 天`;
+}
+
 function buildStarMap() { drawStarMap(); }
 
 /** 玩家飞船在日心坐标里的屏幕位置（连线必须锚在这里，不能用屏幕中心） */
@@ -1259,13 +1435,20 @@ function smShipScreenPos() {
   ]);
 }
 
-/** 太阳系星图：俯视黄道面，可拖动平移、滚轮缩放；点击星球进入聚焦视图 */
+/** 星图总入口：银河系 / 星系 / 星球轨道三级；太阳系仍用原来的黄道面视图 */
 function drawStarMap() {
   const ctx = smCanvas.getContext('2d');
   const W = smCanvas.width, H = smCanvas.height;
 
   ctx.clearRect(0, 0, W, H);
 
+  // ---- 一级：银河系（七个星系相对位置）
+  if (smLevel === 'galaxy') {
+    smHits = galaxyMap.drawGalaxy(ctx, W, H);
+    drawGalaxyHeader(ctx, W, H);
+    return;
+  }
+  // ---- 星系 / 星球轨道：太阳系与六星系共用同一套画法（真实轨道 + 拖动缩放 + 舰船轨道）
   // 背景星点（固定伪随机，避免闪烁）
   let seed = 12345;
   const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
@@ -1278,7 +1461,7 @@ function drawStarMap() {
   const [shipX, shipY] = smShipScreenPos();
   smHits = [];
 
-  if (smFocus) drawFocusView(ctx, W, H, shipX, shipY);
+  if (smLevel === 'planet' && smFocus) drawFocusView(ctx, W, H, shipX, shipY);
   else drawSystemView(ctx, W, H, shipX, shipY);
 
   // 玩家飞船（世界坐标以地球为原点 → 换到日心坐标显示）
@@ -1298,20 +1481,44 @@ function drawStarMap() {
   drawSmScaleBar(ctx, W, H);
   ctx.fillStyle = 'rgba(120,170,220,0.4)';
   ctx.font = '11px ui-monospace, Menlo, monospace';
-  ctx.fillText(smFocus ? `${PROFILES[smFocus]?.name ?? ''} · 轨道视图 · 点击舰船选择` : '俯视 · 黄道面 · 拖动平移 / 滚轮缩放', 14, 16);
+  const sysName = smSystemId === 'sol' ? '太阳系' : (galaxyMap.system(smSystemId)?.name ?? '');
+  ctx.fillText(smLevel === 'planet' && smFocus
+    ? `${PROFILES[smFocus]?.name ?? ''} · 轨道视图 · 点击舰船选择`
+    : `${sysName} · 俯视轨道面 · 拖动平移 / 滚轮缩放`, 14, 16);
+}
+
+/** 六星系视图的标题 / 返回提示（太阳系仍用原有文字） */
+function drawGalaxyHeader(ctx, W, H) {
+  ctx.save();
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '11px ui-monospace, Menlo, monospace';
+  ctx.fillStyle = 'rgba(120,170,220,0.5)';
+  const title = '银河系 · 7 个星系 · 点击星系进入';
+  const hint = '圆圈为银河系示意 · 星系按真实相对位置标注 · α/β 象限划分';
+  ctx.fillText(title, 14, 17);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(120,170,220,0.34)';
+  ctx.fillText(hint, W - 14, H - 9);
+  ctx.restore();
 }
 
 /** 星系视图：太阳与各行星轨道（点击星球 = 聚焦，不直接设为目标） */
 function drawSystemView(ctx, W, H, shipX, shipY) {
   const cx = W / 2, cy = H / 2;
   const s = smFitScale();
+  // 太阳系与六星系共用同一套画法：以本星系主星为圆心，真实轨道半径
+  const frame = smSystemFrame();
+  const inSystem = (bk) => smSystemId === 'sol'
+    ? !(bk ?? '').startsWith('gx:')
+    : (bk ?? '').startsWith(`gx:${smSystemId}:`);
 
   // 各星球附近的舰船数量（用于低倍率下的「友 / 敌」徽标）
   const shipCount = new Map();
   for (const sh of aiShips) {
     const key = sh.bodyKey;
     const p = PROFILES[key];
-    if (!key || !p?.orbitPos_m) continue;
+    if (!key || !p?.orbitPos_m || !inSystem(key)) continue;
     const d = Math.hypot(
       sh.pos[0] - p.orbitPos_m[0], sh.pos[1] - p.orbitPos_m[1], sh.pos[2] - p.orbitPos_m[2]);
     if (d > detectionRadiusM(key)) continue;
@@ -1320,13 +1527,13 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
     shipCount.set(key, c);
   }
 
-  // 轨道圈（以太阳为圆心，用日心坐标绘制）
-  const [sunX, sunY] = smProj([0, 0, 0]);
-  for (const k of Object.keys(PROFILES)) {
+  // 轨道圈（以本星系主星为圆心，用日心坐标绘制）
+  const [sunX, sunY] = smProj(frame.center);
+  for (const k of frame.keys) {
     const p = PROFILES[k];
-    const pos = p.solar?.helioPos_m ?? p.orbitPos_m;
+    const pos = p.solar?.helioPos_m ?? gameToHelio(p.orbitPos_m);
     if (!pos) continue;
-    const r = Math.hypot(pos[0], pos[2]);
+    const r = Math.hypot(pos[0] - frame.center[0], pos[2] - frame.center[2]);
     if (r < 1e7) continue;
     const rr = r * s;
     if (rr < 5 || rr > Math.max(W, H) * 3) continue;
@@ -1338,24 +1545,26 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
   }
   ctx.setLineDash([]);
 
-  // 太阳
+  // 主星
+  const star = PROFILES[frame.starKey];
+  const sc = (star?.mapColor ?? [1, 0.85, 0.5]).map((v) => Math.round(v * 255)).join(',');
   const sg = ctx.createRadialGradient(sunX, sunY, 0, sunX, sunY, 18);
-  sg.addColorStop(0, 'rgba(255,242,205,0.95)');
-  sg.addColorStop(1, 'rgba(255,190,90,0)');
+  sg.addColorStop(0, `rgba(${sc},0.95)`);
+  sg.addColorStop(1, `rgba(${sc},0)`);
   ctx.fillStyle = sg;
   ctx.beginPath(); ctx.arc(sunX, sunY, 18, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#ffdf9a';
+  ctx.fillStyle = `rgb(${sc})`;
   ctx.beginPath(); ctx.arc(sunX, sunY, 4.5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = 'rgba(255,225,160,0.9)';
   ctx.font = '14px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
-  ctx.fillText('太阳', sunX + 10, sunY - 8);
-  smHits.push({ kind: 'body', key: 'sun', x: sunX, y: sunY, r: 12 });
+  ctx.fillText(star?.name ?? '恒星', sunX + 10, sunY - 8);
+  smHits.push({ kind: 'body', key: frame.starKey, x: sunX, y: sunY, r: 12 });
 
   // 天体
-  for (const k of Object.keys(PROFILES)) {
+  for (const k of frame.keys) {
     const p = PROFILES[k];
-    const pos = p.solar?.helioPos_m ?? p.orbitPos_m;
-    if (!pos || k === 'sun') continue;
+    const pos = p.solar?.helioPos_m ?? gameToHelio(p.orbitPos_m);
+    if (!pos) continue;
     const [x, y] = smProj(pos);
     if (x < -50 || x > W + 50 || y < -30 || y > H + 30) continue;
     const isActive = k === PLANET_KEY;
@@ -1426,6 +1635,7 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
   const labelRects = [];
   for (let i = 0; i < aiShips.length; i++) {
     const sh = aiShips[i];
+    if (!inSystem(sh.bodyKey)) continue;
     const col = shipRoleColor(sh);
 
     if (sh.patrol?.pts?.length >= 2) {
@@ -1486,7 +1696,7 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
 /** 聚焦视图：星球移到中央并放大，显示轨道图 + 轨道上的所有舰船 */
 function drawFocusView(ctx, W, H, shipX, shipY) {
   const p = PROFILES[smFocus];
-  const pos = p?.solar?.helioPos_m ?? p?.orbitPos_m;
+  const pos = p?.solar?.helioPos_m ?? (p?.orbitPos_m ? gameToHelio(p.orbitPos_m) : null);
   if (!p || !pos) return;
   const s = smFitScale();
   const [px, py] = smProj(pos);
@@ -1677,6 +1887,9 @@ function onStarMapClick(ev) {
   const y = (ev.clientY - rect.top) * (smCanvas.height / rect.height);
   const h = smHitTest(x, y);
   if (h) {
+    // 银河系：点星系 → 星系视图；星系里点星球 → 星球轨道
+    if (h.kind === 'system') { smGotoSystem(h.id); return; }
+    if (h.kind === 'planet') { smGotoPlanet(smSystemId, h.id); return; }
     if (h.kind === 'ship') {
       const s = aiShips[h.idx];
       const parent = s ? dockParentOf(s) : null;
@@ -1697,7 +1910,7 @@ function onStarMapClick(ev) {
       smShipSel = h.idx;
       refreshSmFocusUi();
       drawStarMap();
-    } else if (h.key === 'sun') {
+    } else if (h.key === smSystemFrame().starKey) {
       resetSystemView();
     } else {
       focusPlanet(h.key);
@@ -1708,15 +1921,30 @@ function onStarMapClick(ev) {
   if (smFocus && smShipSel >= 0) { smShipSel = -1; refreshSmFocusUi(); drawStarMap(); }
 }
 
-/** 搜索匹配：天体（中文名 / 英文名 / key）+ AI 飞船（名称 / 别名） */
+/** 搜索匹配：太阳系天体 + 六星系 / 行星 + AI 飞船（名称 / 别名） */
 function smSearchMatches(q) {
-  const s = (q ?? '').trim().toLowerCase();
+  const raw = (q ?? '').trim();
+  const s = raw.toLowerCase();
   if (!s) return [];
   const out = [];
   for (const k of Object.keys(PROFILES)) {
+    if (k.startsWith('gx:')) continue;   // 六星系由下面的专门条目处理，避免重复
     const p = PROFILES[k];
     if ((p.name ?? '').toLowerCase().includes(s) || k.includes(s)) {
       out.push({ kind: 'body', key: k, name: p.name });
+    }
+  }
+  for (const sys of GALAXY_SYSTEMS) {
+    if (sys.name.includes(raw) || sys.en.toLowerCase().includes(s) || sys.sector.includes(raw)) {
+      out.push({ kind: 'galaxySystem', id: sys.id, name: sys.name, dist: sys.distance_ly });
+    }
+    for (const p of sys.planets) {
+      if (p.name.toLowerCase().includes(s) || p.id.includes(s) || p.note.includes(raw)) {
+        out.push({
+          kind: 'galaxyPlanet', sys: sys.id, id: p.id,
+          name: `${p.name} · ${sys.name}`, dist: sys.distance_ly, orbit: p.orbit_au,
+        });
+      }
     }
   }
   for (let i = 0; i < aiShips.length; i++) {
@@ -1730,8 +1958,18 @@ function smSearchMatches(q) {
 
 function searchItemDist(it) {
   if (it.kind === 'body') return fmtDist(distanceTo(it.key));
+  if (it.kind === 'galaxySystem') return `${it.dist.toFixed(1)} ly`;
+  if (it.kind === 'galaxyPlanet') return `${it.dist.toFixed(1)} ly · ${galaxyFmt.au(it.orbit)} AU`;
   const sh = aiShips[it.idx];
   return fmtDist(Math.hypot(sh.pos[0] - env.p[0], sh.pos[1] - env.p[1], sh.pos[2] - env.p[2]));
+}
+
+/** 搜索结果定位：天体 / 星系 / 行星 / 舰船走同一入口 */
+function smOpenSearchItem(it) {
+  if (it.kind === 'body') focusBody(it.key);
+  else if (it.kind === 'galaxySystem') smGotoSystem(it.id);
+  else if (it.kind === 'galaxyPlanet') smGotoPlanet(it.sys, it.id);
+  else focusShip(it.idx);
 }
 
 function renderSearchResults() {
@@ -1748,19 +1986,29 @@ function renderSearchResults() {
     div.addEventListener('click', () => {
       smSearch.value = '';
       smResults.classList.add('hidden');
-      if (it.kind === 'body') focusBody(it.key);
-      else focusShip(it.idx);   // 舰船：先聚焦所在星球，再选中该舰
+      smOpenSearchItem(it);   // 舰船：先聚焦所在星球，再选中该舰
     });
     smResults.appendChild(div);
   }
   smResults.classList.remove('hidden');
 }
 
-/** 聚焦星球：移到星图中央、放大，并显示轨道图与轨道上的舰船（不直接设为目标） */
+/** 聚焦太阳系行星：移到星图中央、放大，并显示轨道图与轨道上的舰船（不直接设为目标） */
 function focusPlanet(key) {
   const p = PROFILES[key];
-  const pos = p?.solar?.helioPos_m ?? p?.orbitPos_m;
+  const pos = p?.solar?.helioPos_m ?? (p?.orbitPos_m ? gameToHelio(p.orbitPos_m) : null);
   if (!p || !pos || key === 'sun') return;
+  smLevel = 'planet';
+  // 六星系行星与太阳系行星走同一套聚焦视图（星球主体 + 轨道 + 舰船轨道）
+  if (key.startsWith('gx:')) {
+    const parts = key.split(':');
+    smSystemId = parts[1];
+    smPlanetId = parts[2];
+  } else {
+    smSystemId = 'sol';
+    smPlanetId = null;
+  }
+  smFitAU = smSystemFitAU(smSystemId);
   smFocus = key;
   smShipSel = -1;
   smDockExpanded = null;
@@ -1768,9 +2016,13 @@ function focusPlanet(key) {
   smView.cz = pos[2];
   // 视野半径 = 3 个行星半径：星球放大后占屏幕约 1/3，外围留给轨道图
   const pr_m = p.radius_m ?? 6e6;
-  smView.zoom = Math.max(0.5, Math.min(SM_ZOOM_MAX, (SM_FIT_AU * AU_m) / (3 * pr_m)));
+  smView.zoom = Math.max(0.5, Math.min(SM_ZOOM_MAX, (smFitAU * AU_m) / (3 * pr_m)));
   refreshSmFocusUi();
+  refreshSmLevelButtons();
+  refreshSmPlanetCard();
+  refreshSmCanvasCursor();
   drawStarMap();
+  updateStarStatus();
 }
 
 function focusShip(idx) {
@@ -1789,12 +2041,169 @@ function focusBody(key) {
   focusPlanet(key);
 }
 
+// ---------------- 星图三级视图切换：银河系 / 星系 / 星球轨道
+function refreshSmLevelButtons() {
+  const hasPlanet = !!(smFocus || smPlanetId);
+  for (const b of smLevelBtns) {
+    const lv = b.dataset.smLevel;
+    b.classList.toggle('on', lv === smLevel);
+    b.disabled = lv === 'planet' ? !hasPlanet : false;
+  }
+}
+
+function refreshSmCanvasCursor() {
+  smCanvas.style.cursor = smGalaxyMode() ? (galaxyMap.hover ? 'pointer' : 'default') : '';
+}
+
+/** 行星信息卡：只在六星系的“行星轨道”视图显示（太阳系沿用原来的聚焦面板） */
+function refreshSmPlanetCard() {
+  if (!smPlanetCard) return;
+  const show = smLevel === 'planet' && smSystemId !== 'sol';
+  const sys = show ? galaxyMap.system(smSystemId) : null;
+  const p = show ? galaxyMap.planet(smSystemId, smPlanetId) : null;
+  if (!show || !sys || !p) {
+    smPlanetCard.classList.add('hidden');
+    return;
+  }
+  const set = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  smPlanetCard.classList.remove('hidden');
+  set('sm-pc-name', p.name);
+  const badge = document.getElementById('sm-pc-class');
+  if (badge) {
+    badge.textContent = galaxyFmt.cls(p.cls);
+    badge.style.color = p.color;
+    badge.style.borderColor = p.color;
+  }
+  set('sm-pc-sub', `${sys.name} · ${sys.quadrant} 象限 · ${sys.sector} · 距太阳 ${sys.distance_ly} ly`);
+  set('sm-pc-dia', `${galaxyFmt.int(p.diameter_km)} km`);
+  set('sm-pc-grav', `${p.gravity_g.toFixed(2)} g`);
+  set('sm-pc-orbit', `${galaxyFmt.au(p.orbit_au)} AU`);
+  set('sm-pc-period', galaxyFmt.period(p.period_days));
+  set('sm-pc-moons', `${p.moons} 颗`);
+  set('sm-pc-atmo', p.atmosphere);
+  set('sm-pc-note', p.note);
+  const key = galaxyProfileKey(smSystemId, smPlanetId);
+  const warpBtn = document.getElementById('sm-pc-warp');
+  if (warpBtn) {
+    const isTarget = nav.target === key;
+    warpBtn.textContent = isTarget ? '导航目标' : '曲速导航';
+    warpBtn.disabled = isTarget;
+  }
+
+  // 轨道舰船：和太阳系聚焦面板一样，可以选中后拦截 / 曲速拦截
+  const list = shipsAround(key);
+  const roots = list.filter(({ s }) => !dockParentOf(s));
+  set('sm-pc-ship-count', String(roots.length));
+  // 只有一艘/没有选中时默认选第一艘，按钮不用先点一下才亮
+  if (roots.length && !roots.some(({ i }) => i === smShipSel)) smShipSel = roots[0].i;
+  const center = PROFILES[key]?.orbitPos_m ?? [0, 0, 0];
+  const wrap = document.getElementById('sm-pc-ships');
+  if (wrap) {
+    wrap.innerHTML = '';
+    if (!roots.length) {
+      const d = document.createElement('div');
+      d.className = 'sm-empty';
+      d.textContent = '该行星轨道上暂无舰船';
+      wrap.appendChild(d);
+    }
+    for (const { s, i } of roots) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sm-ship-row' + (i === smShipSel ? ' on' : '');
+      const nm = document.createElement('b');
+      nm.textContent = s.short;
+      nm.style.color = shipRoleColor(s);
+      const ds = document.createElement('span');
+      // 离行星的距离（不是离玩家）：远在太阳系看卡片时也不会显示成 5 亿 Gm
+      ds.textContent = fmtDist(Math.hypot(
+        s.pos[0] - center[0], s.pos[1] - center[1], s.pos[2] - center[2],
+      ));
+      b.append(nm, ds);
+      b.addEventListener('click', () => {
+        smShipSel = i;
+        refreshSmPlanetCard();
+        drawStarMap();
+      });
+      wrap.appendChild(b);
+    }
+  }
+  const sel = aiShips[smShipSel];
+  const inFocus = !!(sel && list.some((x) => x.s === sel));
+  const ic = document.getElementById('sm-pc-intercept');
+  if (ic) ic.disabled = !inFocus;
+  const wic = document.getElementById('sm-pc-warp-intercept');
+  if (wic) wic.disabled = !inFocus;
+}
+
+function smGotoGalaxy() {
+  smLevel = 'galaxy';
+  // 保留上一次选中的星系/星球：三个按钮相当于三级面包屑，随时可以切回去
+  smShipSel = -1;
+  smDockExpanded = null;
+  galaxyMap.hover = null;
+  refreshSmLevelButtons();
+  refreshSmFocusUi();
+  refreshSmPlanetCard();
+  refreshSmCanvasCursor();
+  drawStarMap();
+  updateStarStatus();
+}
+
+function smGotoSystem(id) {
+  if (id !== 'sol' && !galaxyMap.system(id)) return;
+  if (id !== smSystemId) smPlanetId = null;
+  smLevel = 'system';
+  smSystemId = id;
+  smFocus = null;
+  smShipSel = -1;
+  smDockExpanded = null;
+  galaxyMap.hover = null;
+  smFitAU = smSystemFitAU(id);
+  if (id === 'sol') {
+    smView.cx = 0;
+    smView.cz = 0;
+  } else {
+    const c = gameToHelio(PROFILES[`gx:${id}:star`].orbitPos_m);
+    smView.cx = c[0];
+    smView.cz = c[2];
+    galaxyView.preloadSystem(id);
+  }
+  smView.zoom = 1;
+  refreshSmLevelButtons();
+  refreshSmFocusUi();
+  refreshSmPlanetCard();
+  refreshSmCanvasCursor();
+  drawStarMap();
+  updateStarStatus();
+}
+
+function smGotoPlanet(sysId, planetId) {
+  if (sysId === 'sol') { focusPlanet(planetId); return; }
+  const p = galaxyMap.planet(sysId, planetId);
+  if (!p) return;
+  galaxyView.preloadSystem(sysId);
+  // 与太阳系行星完全相同的聚焦视图（星球主体 + 轨道 + 舰船轨道）
+  focusPlanet(galaxyProfileKey(sysId, planetId));
+}
+
+function smSetLevel(level) {
+  if (level === 'galaxy') { smGotoGalaxy(); return; }
+  if (level === 'system') { smGotoSystem(smSystemId || 'sol'); return; }
+  if (level === 'planet') {
+    if (smFocus) focusPlanet(smFocus);
+    else if (smPlanetId) smGotoPlanet(smSystemId, smPlanetId);
+  }
+}
+
 /** 面板尺寸（普通 / 放大）+ 画布分辨率 */
 function smResize() {
   const big = smPanel.classList.contains('big');
   const panelW = smPanel.clientWidth || 460;
   const cssW = Math.max(320, panelW - 28);
-  const maxCssH = Math.max(220, window.innerHeight * (big ? 0.6 : 0.5) - 100);
+  const maxCssH = Math.max(220, window.innerHeight * (big ? 0.72 : 0.5) - 100);
   const cssH = Math.min(cssW * 0.68, maxCssH);
   smCanvas.width = Math.round(cssW);
   smCanvas.height = Math.round(cssH);
@@ -1806,18 +2215,17 @@ function selectTarget(key) {
   nav.target = key;
   nav.minDist = distanceTo(key);
   nav.state = 'aligning';   // 先自动把船头对准目标
+  // 六星系目标：先把该星系的行星贴图预载好，到了就能看见
+  const gsys = galaxySystemOfProfile(key);
+  if (gsys) galaxyView.preloadSystem(gsys);
   buildStarMap();
   updateStarStatus();
+  refreshSmPlanetCard();
 }
 
-function updateStarStatus() {
-  if (!nav.target) {
-    smStatus.textContent = smFocus
-      ? `${PROFILES[smFocus]?.name ?? smFocus} · 区域识别 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截 / 曲速拦截`
-      : '点击星球查看区域舰船 · 放大后显示全舰标注（友绿 / 敌红）';
-    return;
-  }
+function navStatusText() {
   const p = PROFILES[nav.target];
+  if (!p) return '未选择目标';
   const d = distanceTo(nav.target);
   const arr = arrivalDistance(nav.target);
   const st = nav.state === 'arriving' ? '接近中' : nav.state === 'overshoot' ? '已越过最近点 · 已停止' :
@@ -1825,9 +2233,40 @@ function updateStarStatus() {
       : env.warpActive
         ? (env.warpSpeedLimit < warpSpeed(env.warpFactor) ? '自动减速接近' : '曲速航行')
         : '已对准 · 按 Z 开始曲速';
-  smStatus.textContent =
-    `${p.name} · R ${(p.radius_m / 1e3).toFixed(0)} km · g ${p.gravity_surface.toFixed(2)} · ` +
-    `距离 ${fmtDist(d)} / 阈值 ${fmtDist(arr)} · ${st}`;
+  const eta = env.warpActive ? navEtaRealSeconds() : null;
+  return `${p.name} · R ${(p.radius_m / 1e3).toFixed(0)} km · g ${p.gravity_surface.toFixed(2)} · `
+    + `距离 ${fmtDist(d)} / 阈值 ${fmtDist(arr)} · ${st}`
+    + (eta != null ? ` · 预计 ${fmtDuration(eta)}` : '');
+}
+
+function updateStarStatus() {
+  if (smLevel === 'galaxy') {
+    smStatus.textContent = '银河视图 · 点击星系查看行星';
+    return;
+  }
+  if (smSystemId !== 'sol') {
+    const sys = galaxyMap.system(smSystemId);
+    const p = smLevel === 'planet' && smPlanetId ? galaxyMap.planet(smSystemId, smPlanetId) : null;
+    if (sys && p) {
+      const key = galaxyProfileKey(smSystemId, smPlanetId);
+      smStatus.textContent = nav.target === key
+        ? navStatusText()
+        : `${sys.name} / ${p.name} · ${galaxyFmt.cls(p.cls)} · 轨道 ${galaxyFmt.au(p.orbit_au)} AU · `
+          + `周期 ${galaxyFmt.period(p.period_days)} · 可曲速导航`;
+    } else if (sys) {
+      smStatus.textContent =
+        `${sys.name} · ${sys.planets.length} 颗行星 · 距太阳 ${sys.distance_ly} ly · ` +
+        `主星 ${sys.star.name}（${sys.star.label}）`;
+    }
+    return;
+  }
+  if (!nav.target) {
+    smStatus.textContent = smLevel === 'planet' && smFocus
+      ? `${PROFILES[smFocus]?.name ?? smFocus} · 区域识别 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截 / 曲速拦截`
+      : '点击星球查看区域舰船 · 放大后显示全舰标注（友绿 / 敌红）';
+    return;
+  }
+  smStatus.textContent = navStatusText();
 }
 
 /** 精确停靠：结束曲速；若离到达球面很近则贴合到球面（消除低速爬行/冲过头） */
@@ -1840,6 +2279,9 @@ function stopWarpAt(key, snap = true) {
   const closeEnough = Math.abs(l - arr) <= Math.max(50e3, arr * 0.25);
   env.setWarp(false);
   env.v = [0, 0, 0];
+  env.navTargetPos = null;
+  env.navArrive = Infinity;
+  env.navReached = false;
   if (snap && closeEnough) {
     env.p = [c[0] + (rel[0] / l) * arr, c[1] + (rel[1] / l) * arr, c[2] + (rel[2] / l) * arr];
     controller.position.set(env.p[0], env.p[1], env.p[2]);
@@ -1857,16 +2299,27 @@ function stopWarpAt(key, snap = true) {
 
 /** 每帧：自动转向 + 曲速自动停止（含"距离变大也停"） */
 function updateNav(dt) {
-  if (!nav.target) return;
+  if (!nav.target) {
+    env.navTargetPos = null;
+    env.navArrive = Infinity;
+    return;
+  }
   const t = targetOrbit(nav.target);
   const s = shipSystemPos();
   const dir = [t[0] - s[0], t[1] - s[1], t[2] - s[2]];
   const d = Math.hypot(dir[0], dir[1], dir[2]) || 1;
   const arr = arrivalDistance(nav.target);
-
-  // 1. 自动转向（只有还没到才转；玩家手动操作时让位）
+  // 曲速子步到达保护：物理在一帧内会跑很多子步，必须把目标/到达距离交给物理层
+  env.navTargetPos = [t[0], t[1], t[2]];
+  env.navArrive = arr;
+  if (env.navReached) {
+    env.navReached = false;
+    stopWarpAt(nav.target, true);
+    return;
+  }
   const manual = keys.pitchDown || keys.pitchUp || keys.rollLeft || keys.rollRight || keys.yawLeft || keys.yawRight;
-  const turnRate = env.warpActive ? 60 : nav.turnRateDeg_s;   // 曲速中转向更快，保证对准目标
+  // 曲速中快速对准：高时间倍率下每秒要飞几光年，转向太慢会飞出一条大弧线错过目标
+  const turnRate = env.warpActive ? 360 : nav.turnRateDeg_s;
   if (nav.state !== 'arrived' && d > arr * 0.9 && !manual) {
     controller.aimAt(dir, (turnRate * Math.PI / 180) * dt);
   }
@@ -1905,6 +2358,9 @@ document.getElementById('starmap-btn').addEventListener('click', () => {
   if (wasHidden) {
     smResize();
     refreshSmFocusUi();
+    refreshSmLevelButtons();
+    refreshSmPlanetCard();
+    refreshSmCanvasCursor();
     updateStarStatus();
   }
 });
@@ -1913,6 +2369,51 @@ document.getElementById('starmap-size').addEventListener('click', () => {
   smPanel.classList.toggle('big');
   smResize();
 });
+// 三级视图按钮：银河系 / 星系 / 星球轨道
+for (const b of smLevelBtns) {
+  b.addEventListener('click', () => smSetLevel(b.dataset.smLevel));
+}
+const smPcBack = document.getElementById('sm-pc-back');
+if (smPcBack) smPcBack.addEventListener('click', () => smGotoSystem(smSystemId || 'sol'));
+const smPcWarp = document.getElementById('sm-pc-warp');
+if (smPcWarp) {
+  smPcWarp.addEventListener('click', () => {
+    if (!smSystemId || !smPlanetId) return;
+    const key = galaxyProfileKey(smSystemId, smPlanetId);
+    if (!PROFILES[key]) return;
+    galaxyView.preloadSystem(smSystemId);
+    selectTarget(key);
+    flashBanner(`曲速导航 · ${PROFILES[key].name}`);
+  });
+}
+const smPcIntercept = document.getElementById('sm-pc-intercept');
+if (smPcIntercept) {
+  smPcIntercept.addEventListener('click', () => {
+    const s = aiShips[smShipSel];
+    if (!s) return;
+    autopilot.startIntercept(s);
+    flashBanner(`拦截航线 · ${s.name}`);
+    smPanel.classList.add('hidden');
+    refreshSmPlanetCard();
+  });
+}
+const smPcWarpIntercept = document.getElementById('sm-pc-warp-intercept');
+if (smPcWarpIntercept) {
+  smPcWarpIntercept.addEventListener('click', () => {
+    const s = aiShips[smShipSel];
+    if (!s) return;
+    nav.target = null;
+    nav.minDist = Infinity;
+    nav.state = 'idle';
+    updateStarStatus();
+    buildStarMap();
+    if (autopilot.startWarpIntercept(s)) {
+      flashBanner(`曲速拦截 · ${s.name}`);
+      smPanel.classList.add('hidden');
+    }
+    refreshSmPlanetCard();
+  });
+}
 smSearch.addEventListener('input', renderSearchResults);
 smSearch.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter') {
@@ -1920,9 +2421,7 @@ smSearch.addEventListener('keydown', (ev) => {
     if (list.length) {
       smSearch.value = '';
       smResults.classList.add('hidden');
-      const it = list[0];
-      if (it.kind === 'body') focusBody(it.key);
-      else focusShip(it.idx);
+      smOpenSearchItem(list[0]);
       smSearch.blur();
     }
   } else if (ev.key === 'Escape') {
@@ -1934,15 +2433,26 @@ document.addEventListener('pointerdown', (ev) => {
   if (!smResults.contains(ev.target) && ev.target !== smSearch) smResults.classList.add('hidden');
 });
 
-// 拖动平移
+// 拖动平移（只有太阳系视图可拖动；银河系/外星系/行星轨道都是固定取景）
 smCanvas.addEventListener('pointerdown', (ev) => {
+  smView.moved = 0;
+  if (smGalaxyMode()) { smView.drag = null; return; }
   smCanvas.setPointerCapture(ev.pointerId);
   smView.drag = { x: ev.clientX, y: ev.clientY };
-  smView.moved = 0;
   smCanvas.classList.add('dragging');
 });
 smCanvas.addEventListener('pointermove', (ev) => {
-  if (!smView.drag) return;
+  if (!smView.drag) {
+    if (!smGalaxyMode()) return;
+    const rect = smCanvas.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) * (smCanvas.width / rect.width);
+    const y = (ev.clientY - rect.top) * (smCanvas.height / rect.height);
+    if (galaxyMap.setHover(x, y)) {
+      refreshSmCanvasCursor();
+      smScheduleDraw();
+    }
+    return;
+  }
   const k = smCanvas.width / smCanvas.getBoundingClientRect().width;
   const dx = (ev.clientX - smView.drag.x) * k;
   const dy = (ev.clientY - smView.drag.y) * k;
@@ -1952,7 +2462,7 @@ smCanvas.addEventListener('pointermove', (ev) => {
   const s = smFitScale();
   smView.cx -= dx / s;
   smView.cz += dy / s;
-  drawStarMap();
+  smScheduleDraw();
 });
 smCanvas.addEventListener('pointerup', (ev) => {
   smCanvas.classList.remove('dragging');
@@ -1964,9 +2474,17 @@ smCanvas.addEventListener('pointercancel', () => {
   smView.drag = null;
   smCanvas.classList.remove('dragging');
 });
+smCanvas.addEventListener('pointerleave', () => {
+  if (smGalaxyMode() && galaxyMap.hover) {
+    galaxyMap.hover = null;
+    refreshSmCanvasCursor();
+    smScheduleDraw();
+  }
+});
 
-// 滚轮缩放（以鼠标位置为中心）
+// 滚轮缩放（只有太阳系视图；银河系/外星系/行星轨道不缩放，滚轮留给面板滚动）
 smCanvas.addEventListener('wheel', (ev) => {
+  if (smGalaxyMode()) return;
   ev.preventDefault();
   const rect = smCanvas.getBoundingClientRect();
   const k = smCanvas.width / rect.width;
@@ -2157,7 +2675,10 @@ function dockDescendants(id) {
 function refreshSmFocusUi() {
   const box = document.getElementById('starmap-focus');
   if (!box) return;
-  if (!smFocus) { box.classList.add('hidden'); return; }
+  if (!smFocus || smLevel !== 'planet') {
+    box.classList.add('hidden');
+    return;
+  }
   box.classList.remove('hidden');
 
   const p = PROFILES[smFocus];
@@ -2247,14 +2768,8 @@ function refreshSmFocusUi() {
 }
 
 function resetSystemView() {
-  smFocus = null;
-  smShipSel = -1;
-  smDockExpanded = null;
-  smView.cx = 0;
-  smView.cz = 0;
-  smView.zoom = 1;
-  refreshSmFocusUi();
-  drawStarMap();
+  // 返回当前星系的系统视图（太阳系或六星系）
+  smGotoSystem(smSystemId || 'sol');
 }
 document.getElementById('sm-focus-back').addEventListener('click', resetSystemView);
 document.getElementById('sm-focus-warp').addEventListener('click', () => {
@@ -2290,11 +2805,23 @@ document.getElementById('sm-ships-toggle').addEventListener('click', () => {
   document.getElementById('sm-ships-toggle').classList.toggle('open', !wrap.classList.contains('hidden'));
 });
 
-// 测试钩子（星图聚焦 / 截图自检）
+// 测试钩子（星图聚焦 / 三级视图 / 截图自检）
 window.__starmap = {
   focusPlanet, focusShip, selectTarget, resetSystemView, drawStarMap,
+  showGalaxy: smGotoGalaxy,
+  openSystem: smGotoSystem,
+  openPlanet: smGotoPlanet,
   hits: () => smHits,
-  state: () => ({ focus: smFocus, sel: smShipSel, expanded: smDockExpanded }),
+  state: () => ({
+    focus: smFocus, sel: smShipSel, expanded: smDockExpanded,
+    level: smLevel, system: smSystemId, planet: smPlanetId,
+  }),
+  nav: () => ({
+    target: nav.target,
+    state: nav.state,
+    dist: nav.target ? distanceTo(nav.target) : Infinity,
+    eta: navEtaRealSeconds(),
+  }),
 };
 
 // ---------------- 输入
@@ -2394,6 +2921,7 @@ opsMenu = new OpsMenu({
     time: (v) => setTimeScale(v),
     camReset: () => rig.reset(),
     cameraMode: () => toggleCameraMode(),
+    interiorView: () => toggleInteriorView(),
     colliders: () => { if (colliderGroup) colliderGroup.visible = !colliderGroup.visible; },
     noseAxis: () => { if (axisLine) axisLine.visible = !axisLine.visible; },
     sound: () => { opsSoundOn = !opsSoundOn; },
@@ -2438,6 +2966,7 @@ opsMenu = new OpsMenu({
       soundOn: opsSoundOn,
       colliders: !!colliderGroup?.visible,
       noseAxis: !!axisLine?.visible,
+      interior: { available: interiorAvailable(), on: interiorOn },
     };
   },
 });
@@ -2544,9 +3073,9 @@ window.addEventListener('keydown', (e) => {
   else if (k === '/' || e.code === 'Slash') rig.reset();
   else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'c') {
-    // 曲速中按 C 直接停止（非曲速时保留碰撞代理显示开关）
+    // 曲速中按 C 先停曲速；否则有舰桥内饰的船在室内/室外之间切换
     if (env.warpActive || warpPending) toggleWarp();
-    else if (colliderGroup) colliderGroup.visible = !colliderGroup.visible;
+    else toggleInteriorView();
   }
   else if (k === '=' || k === '+') stepTimeScale(+1);
   else if (k === '-' || k === '_') stepTimeScale(-1);
@@ -2612,12 +3141,26 @@ window.addEventListener('mousemove', (e) => {
   const dx = e.clientX - lastMouse.x;
   const dy = e.clientY - lastMouse.y;
   lastMouse = { x: e.clientX, y: e.clientY };
+  if (interiorOn && interiorAvailable()) {
+    // 室内环视：鼠标往左滑 = 视角往左转，往右同理；上下也是拖动方向就是视线方向
+    const sens = CONFIG.camera.dragYawSensitivity_degPerPx * Math.PI / 180;
+    interiorLook.yaw -= dx * sens;
+    interiorLook.pitch -= dy * sens;
+    const lim = Math.PI / 2 - 0.02;
+    interiorLook.pitch = Math.max(-lim, Math.min(lim, interiorLook.pitch));
+    return;
+  }
   rig.drag(dx, dy);
 });
 window.addEventListener('wheel', (e) => {
   if (isUiEvent(e)) return;        // 星图/面板内滚动不缩放飞船镜头
   e.preventDefault();
   if (NO_INPUT) return;
+  if (interiorOn && interiorAvailable()) {
+    // 室内：滚轮就是正常的第一人称视野缩放（往里滚 = 拉近）
+    interiorFov = Math.max(18, Math.min(90, interiorFov * Math.exp(e.deltaY * 0.0008)));
+    return;
+  }
   rig.zoom(e.deltaY);
 }, { passive: false });
 
@@ -2628,7 +3171,33 @@ window.addEventListener('resize', () => {
 });
 
 // ---------------- 相机：第三人称追尾（正后方 800 m，朝向与船头一致）
-const camWorld = new Vector3();
+// 星系尺度下（1e18 m）Vector3 的 f32 精度只有 1e11 m，必须用 f64 存相机世界坐标；
+// 场景仍然相机相对渲染（相机在原点），所有天体用 f64 相减后再放到网格上。
+class WorldPos {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  clone() { return new WorldPos(this.x, this.y, this.z); }
+  copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+  add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
+  addScaledVector(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+}
+const camWorld = new WorldPos();
+const _shipWorld = new WorldPos();
+// 渲染相机帧：anchor=飞船世界坐标（f64），xyz=相机相对飞船的偏移（小量，全精度）。
+// 1e18 m 处绝对坐标 ULP≈128 m，camWorld=船+偏移 会被量化成 128 m 台阶；
+// 所有渲染定位必须用 (世界坐标 - anchor) - 偏移 两段精确减法，否则拖动视角画面来回跳。
+// 渲染相机帧：anchor=飞船所在天体中心（常量，f64），xyz=相机相对该中心的偏移，
+// sxyz=飞船相对该中心的偏移，pxyz=飞船相对相机的偏移（= -相机小偏移，永远精确）。
+// 舰体/座舱必须用 pxyz 摆放：星系间曲速时相对偏移可达 1e17~1e18，
+// 用 s-x 相减会重新引入 64~2048 m 量化 → 船体和舱内视角一直抖。
+const camRender = {
+  ax: 0, ay: 0, az: 0,
+  x: 0, y: 0, z: 0,
+  sx: 0, sy: 0, sz: 0,
+  px: 0, py: 0, pz: 0,
+};
+const _lookFrom = new Vector3();
+const _lookTo = new Vector3();
 const lookMat = new Matrix4();
 const camForward = new Vector3();
 const camRight = new Vector3();
@@ -2638,14 +3207,163 @@ const shakeQ = new Quaternion();
 const shakeAxis = new Vector3();
 const camFollowQ = new Quaternion();    // 延迟跟随模式下的相机姿态
 let camFollowInit = false;
+let camGroundT = 1;                     // 相机贴地夹取比例（1 = 不夹；收紧立即、放松平滑）
 let camFovDeg = CONFIG.camera.fovDeg;
-let camGroundT = 1;                 // 贴地时相机沿视线段的可用比例（平滑，避免来回闪）
-const guardP = new Vector3();
-const _camShipPos = new Vector3();
 const _camTmp = new Vector3();
 
-function placeCamera(dt = 0) {
-  const shipPos = _camShipPos.set(env.p[0], env.p[1], env.p[2]);
+// ---------------- 舰桥内饰 / 室内视角（C 键切换）
+const _interiorQ = new Quaternion();
+const _lookQ = new Quaternion();
+
+function interiorAvailable() {
+  return !!interiorGroup && playerDef?.interior?.configured === true;
+}
+
+/** 舰体模型根节点（几何都在它下面，挖空时整体替换显示） */
+function hullModelRoot(group) {
+  return group?.children?.find((c) => c.name === 'modelRot') ?? null;
+}
+
+/**
+ * 室内 / 室外只切显示：室外 = 原始舰体（内饰与挖空结果都隐藏），
+ * 室内 = 内饰 + 挖空后的舰体（保证从舰桥窗户往前能看出去）。
+ */
+function applyInteriorScene(on) {
+  const modelRot = hullModelRoot(playerGroup);
+  if (interiorGroup) interiorGroup.visible = on;
+  if (interiorCarved) interiorCarved.visible = on;
+  // 还没算过挖空时，室内也只能先显示原始舰体，至少不会丢模型
+  if (modelRot) modelRot.visible = !on || !interiorCarved;
+}
+
+/** 首次进室内才做挖空（一次性，之后缓存），室外视角永远看不到挖空痕迹 */
+function ensureInteriorCarve() {
+  if (interiorCarved) return true;
+  if (!interiorGroup || !playerGroup) return false;
+  const carved = buildCarvedHull(playerGroup, interiorGroup, playerDef);
+  if (!carved) return false;
+  carved.visible = false;
+  playerGroup.add(carved);
+  interiorCarved = carved;
+  console.log('INTERIOR_CARVE_READY ' + (playerDef?.classId ?? playerDef?.id));
+  return true;
+}
+
+/** C 键：室内 / 室外。没有内饰配置的飞船不允许切室内 */
+function toggleInteriorView(force) {
+  const want = force === undefined ? !interiorOn : !!force;
+  if (want && !interiorAvailable()) {
+    flashBanner('这艘船没有配置舰桥内饰');
+    return interiorOn;
+  }
+  if (want === interiorOn) return interiorOn;
+  interiorOn = want;
+  if (want) {
+    interiorLook.yaw = 0;
+    interiorLook.pitch = 0;
+    interiorFov = CONFIG.camera.fovDeg;
+    ensureInteriorCarve();          // 第一次切室内才挖，室外视角保持原样
+    applyInteriorScene(true);
+    warpFx?.setInteriorMode?.(true);   // 室内曲速：拉丝只从窗户看见，启动改成慢慢拉长
+    interiorCabLight.intensity = INTERIOR_CAB_LIGHT_INTENSITY;   // 舱内补光（不改模型材质）
+    camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
+    camera.updateProjectionMatrix();
+    flashBanner('室内视角 · 拖动鼠标环视 · 滚轮缩放 · C 切回室外');
+  } else {
+    applyInteriorScene(false);
+    warpFx?.setInteriorMode?.(false);
+    interiorCabLight.intensity = 0;
+    camera.near = CONFIG.camera.near;
+    camera.updateProjectionMatrix();
+    camFollowInit = false;          // 回到室外后重新对齐，不会从舱内姿态甩一下
+    flashBanner('室外视角');
+  }
+  opsMenu?.render();
+  return interiorOn;
+}
+
+/**
+ * 给玩家舰装载内饰（开机与切船时都走这里）。
+ * 内饰模型只在室内视角显示；没有配置内饰的飞船 interiorGroup 保持 null，C 键不切室内。
+ */
+async function refreshPlayerInterior(group, def) {
+  if (interiorOn) toggleInteriorView(false);
+  if (interiorGroup) { interiorGroup.parent?.remove(interiorGroup); interiorGroup = null; }
+  if (interiorCarved) { interiorCarved.parent?.remove(interiorCarved); interiorCarved = null; }
+  const modelRot = hullModelRoot(group);
+  if (modelRot) modelRot.visible = true;
+  if (!group || def?.interior?.configured !== true) return;
+  try {
+    const it = await loadShipInterior(def);
+    if (!it) return;
+    it.visible = false;             // 室外视角不显示内饰
+    group.add(it);
+    interiorGroup = it;
+    console.log('INTERIOR_READY ' + (def.classId ?? def.id));
+  } catch (e) {
+    console.warn('INTERIOR_LOAD_FAIL ' + (e?.message || e));
+  }
+}
+
+/** 室内定点视角：相机固定在舰体局部点，朝向由鼠标环视给出；无柔性跟随、无延迟、无抖动
+ *  groundLift：近地时舰体被整体抬起的位移，相机要一起抬，否则会像被往前拉 */
+function placeInteriorCamera(groundLift = null) {
+  if (env._relDirty) env.resyncRel();
+  const pose = interiorCameraPose(playerDef);
+  const shipQ = controller.quaternion;
+  const off = _camTmp.copy(pose.position).applyQuaternion(shipQ);
+  let ox = off.x, oy = off.y, oz = off.z;
+  if (groundLift) { ox += groundLift[0]; oy += groundLift[1]; oz += groundLift[2]; }
+  // 与第三人称同样的锚点规则：天体中心 + 高精度相对偏移（见 camRender 注释）
+  const anchorBody = env.relBase ?? env.nearestBody().body;
+  const A = anchorBody.center;
+  const rx = env.rel?.[0] ?? (env.p[0] - A[0]);
+  const ry = env.rel?.[1] ?? (env.p[1] - A[1]);
+  const rz = env.rel?.[2] ?? (env.p[2] - A[2]);
+  camRender.ax = A[0]; camRender.ay = A[1]; camRender.az = A[2];
+  camRender.x = rx + ox; camRender.y = ry + oy; camRender.z = rz + oz;
+  camRender.sx = rx; camRender.sy = ry; camRender.sz = rz;
+  camRender.px = -ox; camRender.py = -oy; camRender.pz = -oz;
+  camWorld.set(env.p[0] + ox, env.p[1] + oy, env.p[2] + oz);
+  _lookQ.setFromEuler(new Euler(interiorLook.pitch, interiorLook.yaw, 0, 'YXZ'));
+  _interiorQ.copy(shipQ).multiply(pose.quaternion).multiply(_lookQ);
+
+  camera.position.set(0, 0, 0);
+  camera.quaternion.copy(_interiorQ);
+  camera.updateMatrixWorld();
+  camera.getWorldDirection(camForward);
+  camUpW.set(0, 1, 0).applyQuaternion(_interiorQ).normalize();
+  camRight.crossVectors(camForward, camUpW).normalize();
+  camUp.crossVectors(camRight, camForward).normalize();
+
+  // 定点模式：直接把延迟跟随姿态锁到当前船体，退出室内时不会继承旧姿态
+  camFollowQ.copy(shipQ);
+  camFollowInit = true;
+  if (Math.abs(camera.fov - interiorFov) > 1e-3) {
+    camFovDeg = interiorFov;
+    camera.fov = interiorFov;
+    camera.updateProjectionMatrix();
+  }
+}
+
+/** 近地表现抬升：物理中心只限制机腹，大俯仰时机头/翼尖会低于地表；按姿态把整船抬起 */
+function computeGroundLift() {
+  const nbv = env.nearestBody();
+  const upv = env.up;
+  const surfR = env.surfaceRadiusOf(nbv.body, upv);
+  const lift = env.orientedRestHeight(upv) - (nbv.dist - surfR);
+  if (!(lift > 0)) return null;
+  return [upv[0] * lift, upv[1] * lift, upv[2] * lift];
+}
+
+function placeCamera(dt = 0, groundLift = null) {
+  if (interiorOn && interiorAvailable()) {
+    placeInteriorCamera(groundLift);
+    return;
+  }
+  // 外部刚改过 env.p（停靠同步/换船/传送）：先把高精度相对位置重建出来
+  if (env._relDirty) env.resyncRel();
+  const shipPos = _shipWorld.set(env.p[0], env.p[1], env.p[2]);
   // 刚性追尾：相机位置/朝向由飞船四元数直接驱动，滚转、俯仰、翻转都会连续跟随。
   // 延迟跟随：相机姿态用四元数 slerp 慢慢追飞船，转弯时能看到飞船在画面里先转过去。
   const shipQ = controller.quaternion;
@@ -2657,65 +3375,89 @@ function placeCamera(dt = 0) {
     camFollowQ.copy(shipQ);
   }
   const camQ = camFollowQ;
-  // 贴地保护用最近天体（不写死地球，否则在别的星球会钻地）
-  const nb = env.nearestBody();
-  const bc = nb.body.center;
 
+  // 相机偏移全程在「飞船相对空间」里算（小量，f64 全精度），最后才合成 camWorld 供逻辑用。
+  // 若先合成 camWorld 再反推偏移，1e18 m 处 ULP≈128 m 会把偏移量化成台阶 → 拖动视角抖闪。
+  let ox = 0, oy = 0, oz = 0;
   const build = () => {
     const local = rig.getLocalFrame();
-    camWorld.copy(shipPos).add(_camTmp.copy(local.dir).applyQuaternion(camQ).multiplyScalar(rig.distance));
+    const off = _camTmp.copy(local.dir).applyQuaternion(camQ).multiplyScalar(rig.distance);
+    ox = off.x; oy = off.y; oz = off.z;
     camUpW.copy(local.up).applyQuaternion(camQ).normalize();
   };
   build();
 
-  // 贴地保护按“相机所在方向”的实际地形高度算（写死船下地形会让相机钻山）
-  const MARGIN = 5;
-  const groundRAt = (x, y, z) => {
-    const dx = x - bc[0], dy = y - bc[1], dz = z - bc[2];
-    const r = Math.hypot(dx, dy, dz) || 1;
-    return nb.body.R + terrainHeight(dx / r, dy / r, dz / r, nb.body.profile, nb.body.R) + MARGIN;
-  };
-  // 贴地保护：沿"船 → 期望机位"的视线段找最远不穿地的位置（二分）。
-  // 位置随几何连续变化，不再做"抬高俯仰 + 径向硬抬"那种每帧跳变；
-  // 相机只会稳定地停在贴地位置，不会反复前后缩放/闪。
-  const groundBelow = (x, y, z) => {
-    const dx = x - bc[0], dy = y - bc[1], dz = z - bc[2];
-    return Math.hypot(dx, dy, dz) < groundRAt(x, y, z);
-  };
-  const segX = camWorld.x - shipPos.x;
-  const segY = camWorld.y - shipPos.y;
-  const segZ = camWorld.z - shipPos.z;
-  let tTarget = 1;
-  if (groundBelow(camWorld.x, camWorld.y, camWorld.z)) {
-    let lo = 0.04, hi = 1;
-    for (let i = 0; i < 14; i++) {
-      const mid = (lo + hi) * 0.5;
-      guardP.set(shipPos.x + segX * mid, shipPos.y + segY * mid, shipPos.z + segZ * mid);
-      if (groundBelow(guardP.x, guardP.y, guardP.z)) hi = mid; else lo = mid;
-    }
-    tTarget = lo;
-  }
-  // 收紧立即生效（几何连续，不会跳）；放松缓慢过渡（离开地面时不弹）
-  if (tTarget < camGroundT) camGroundT = tTarget;
-  else if (dt > 0) camGroundT += (tTarget - camGroundT) * Math.min(1, dt * 2.2);
-  else camGroundT = tTarget;
-  if (tTarget >= 1 && camGroundT > 0.999) camGroundT = 1;
-  if (camGroundT !== 1) {
-    camWorld.set(shipPos.x + segX * camGroundT, shipPos.y + segY * camGroundT, shipPos.z + segZ * camGroundT);
-  }
-  // 兜底：船贴地时视线段本身可能略低于地表，沿径向最小抬起（连续，不会闪）
+  // 渲染帧锚点：飞船所在天体中心（飞行中不变）+ 飞船相对该中心的高精度偏移 env.rel。
+  // 1e17~1e19 m 处绝对坐标的 ULP 是 64~2048 m，拿绝对坐标做贴地/接触判断会变成台阶：
+  // 镜头一跳一跳地闪，飞船也压不到地面。
+  const anchorBody = env.relBase ?? env.nearestBody().body;
+  const A = anchorBody.center;
+  const rx = env.rel?.[0] ?? (env.p[0] - A[0]);
+  const ry = env.rel?.[1] ?? (env.p[1] - A[1]);
+  const rz = env.rel?.[2] ?? (env.p[2] - A[2]);
+
+  // ---- 相机贴地碰撞：碰地就停，绝不穿地 ----
+  // 收紧（被地面挡住）立即生效；放松（离开地面）缓慢过渡。
+  // 纯几何夹取在"临界高度"上会每帧夹/不夹来回切，镜头就在两个位置之间闪，
+  // 所以恢复上一版的 camGroundT 平滑（收紧快、放松慢）。
   {
-    const crx = camWorld.x - bc[0], cry = camWorld.y - bc[1], crz = camWorld.z - bc[2];
-    const crl = Math.hypot(crx, cry, crz) || 1;
-    const need = groundRAt(camWorld.x, camWorld.y, camWorld.z);
-    if (crl < need) {
-      const k = need / crl;
-      camWorld.set(bc[0] + crx * k, bc[1] + cry * k, bc[2] + crz * k);
+    const cb = env.nearestBody().body;
+    const bc = cb.center;
+    const MARGIN = 5;
+    // 天体中心相对锚点的偏移（同一颗天体时精确为 0）
+    const b0x = bc[0] - A[0], b0y = bc[1] - A[1], b0z = bc[2] - A[2];
+    const groundRAt = (x, y, z) => {
+      const dx = x - b0x, dy = y - b0y, dz = z - b0z;
+      const r = Math.hypot(dx, dy, dz) || 1;
+      return cb.R + terrainHeight(dx / r, dy / r, dz / r, cb.profile, cb.R) + MARGIN;
+    };
+    const belowGround = (x, y, z) => {
+      const dx = x - b0x, dy = y - b0y, dz = z - b0z;
+      return Math.hypot(dx, dy, dz) < groundRAt(x, y, z);
+    };
+    let tTarget = 1;
+    if (belowGround(rx + ox, ry + oy, rz + oz)) {
+      // 从船（地面以上）到机位的线段上二分，取最远的非穿地点：贴地即停
+      let lo = 0.02;
+      let hi = 1;
+      for (let i = 0; i < 14; i++) {
+        const mid = (lo + hi) * 0.5;
+        if (belowGround(rx + ox * mid, ry + oy * mid, rz + oz * mid)) hi = mid;
+        else lo = mid;
+      }
+      tTarget = lo;
+    }
+    if (tTarget < camGroundT) camGroundT = tTarget;                 // 收紧立即生效
+    else if (dt > 0) camGroundT += (tTarget - camGroundT) * Math.min(1, dt * 2.2);
+    else camGroundT = tTarget;
+    if (tTarget >= 1 && camGroundT > 0.999) camGroundT = 1;
+    if (camGroundT !== 1) {
+      ox *= camGroundT; oy *= camGroundT; oz *= camGroundT;
+      // 兜底：视线段本身贴着地形时，按机位自身方向再抬到地表以上
+      const crx = rx + ox - b0x;
+      const cry = ry + oy - b0y;
+      const crz = rz + oz - b0z;
+      const crl = Math.hypot(crx, cry, crz) || 1;
+      const need = groundRAt(rx + ox, ry + oy, rz + oz);
+      if (crl < need) {
+        const k = need / crl;
+        ox = b0x + crx * k - rx;
+        oy = b0y + cry * k - ry;
+        oz = b0z + crz * k - rz;
+      }
     }
   }
-  // 相机相对渲染：相机在原点
+  camRender.ax = A[0]; camRender.ay = A[1]; camRender.az = A[2];
+  camRender.x = rx + ox; camRender.y = ry + oy; camRender.z = rz + oz;
+  camRender.sx = rx; camRender.sy = ry; camRender.sz = rz;
+  camRender.px = -ox; camRender.py = -oy; camRender.pz = -oz;
+  camWorld.set(shipPos.x + ox, shipPos.y + oy, shipPos.z + oz);
+  // 相机相对渲染：相机在原点；朝向直接用精确的相机偏移取反，
+  // 否则 1e18 m 处量化后的差向量会让视线方向随拖动来回跳。
   camera.position.set(0, 0, 0);
-  lookMat.lookAt(camWorld, shipPos, camUpW);
+  _lookFrom.set(0, 0, 0);
+  _lookTo.set(-ox, -oy, -oz);
+  lookMat.lookAt(_lookFrom, _lookTo, camUpW);
   camera.quaternion.setFromRotationMatrix(lookMat);
   camera.updateMatrixWorld();
   camera.getWorldDirection(camForward);
@@ -2805,11 +3547,21 @@ function updateHud() {
     const decel = env.warpActive && env.warpSpeedLimit < warpSpeed(env.warpFactor);
     setText(el.warp, env.warpActive ? `WARP ${env.warpFactor}${decel ? ' · 减速' : ''}` : '关闭');
   }
+  if (el.eta) {
+    let text = '—';
+    if (nav.target) {
+      if (nav.state === 'arrived') text = '已抵达';
+      else if (!env.warpActive) text = '待曲速';
+      else text = fmtDuration(navEtaRealSeconds());
+    }
+    setText(el.eta, text);
+  }
   if (hudTick++ % 15 === 0) {
     opsMenu?.render();
     refreshSmFocusUi();
     if (!smPanel.classList.contains('hidden')) {
-      drawStarMap();
+      // 银河/外星系没有移动的舰船，只有太阳系视图需要定时重绘（省 CPU）
+      if (!smGalaxyMode()) drawStarMap();
       updateStarStatus();
     }
   }
@@ -2828,6 +3580,9 @@ function frame(now) {
   const raw = Math.min((now - last) / 1000, 0.1);
   last = now;
   acc += raw;
+
+  // 室内视角只在被摧毁时退回室外；曲速可以在室内直接起（起后仍留在室内）
+  if (interiorOn && playerDead) toggleInteriorView(false);
 
   const pitchDir = (keys.pitchDown ? +1 : 0) + (keys.pitchUp ? -1 : 0);
   const rollDir = (keys.rollLeft ? +1 : 0) + (keys.rollRight ? -1 : 0);
@@ -2868,35 +3623,45 @@ function frame(now) {
   autopilot.postUpdate();
   docking.syncDocked();
   resolveDockedPoses();
-  placeCamera(raw);
-  // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）
-  warpFx.holdCamera(camWorld, camera);
-  shipRoot.position.set(env.p[0] - camWorld.x, env.p[1] - camWorld.y, env.p[2] - camWorld.z);
+  // 近地视觉抬升先算出来：室内相机要跟着一起抬，否则舰体被抬起、相机不动，看着像视角被往前拉。
+  // 只影响表现，不改物理。
+  const groundLift = computeGroundLift();
+  placeCamera(raw, groundLift);
+  // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）。
+  // 室内视角不接管：人坐在舰桥里，镜头必须跟着座舱，不能被拉出去看飞走的船。
+  if (!interiorOn && warpFx.holdCamera(camWorld, camera)) {
+    // 镜头导演接管：camWorld 被冻结/改写，渲染偏移随之同步（冻结期间为常量，不会抖）
+    camRender.x = camWorld.x - camRender.ax;
+    camRender.y = camWorld.y - camRender.ay;
+    camRender.z = camWorld.z - camRender.az;
+    // 冻结镜头时飞船要按"相对被冻结的机位"摆放（飞走段），这里才用大偏移相减
+    camRender.px = camRender.sx - camRender.x;
+    camRender.py = camRender.sy - camRender.y;
+    camRender.pz = camRender.sz - camRender.z;
+  }
+  // 舰体渲染位置：常规帧直接用相机小偏移的取反（全精度，曲速到 1e18 也不抖）
+  shipRoot.position.set(
+    (groundLift ? groundLift[0] : 0) + camRender.px,
+    (groundLift ? groundLift[1] : 0) + camRender.py,
+    (groundLift ? groundLift[2] : 0) + camRender.pz,
+  );
   shipRoot.quaternion.copy(controller.quaternion);
-  // 近地视觉保护：物理中心只按机腹高度限制，大俯仰/俯冲时机头或翼尖会低于地表。
-  // 按当前姿态算船体真实最低点，若低于地表就把整船沿天顶方向抬起来（只影响表现，不改物理）。
-  {
-    const nbv = env.nearestBody();
-    const upv = env.up;
-    const surfR = env.surfaceRadiusOf(nbv.body, upv);
-    const lift = env.orientedRestHeight(upv) - (nbv.dist - surfR);
-    if (lift > 0) {
-      shipRoot.position.x += upv[0] * lift;
-      shipRoot.position.y += upv[1] * lift;
-      shipRoot.position.z += upv[2] * lift;
-    }
+  if (interiorOn) {
+    // 曲速的“沿船头拉伸/整船消失”是给第三人称看的：室内要保持座舱原样
+    shipRoot.visible = true;
+    shipRoot.scale.set(1, 1, 1);
   }
   // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）
-  npcCombat?.update(raw, camWorld);
+  npcCombat?.update(raw, camRender);
   // AI 舰（相机相对渲染）
-  updateAiShips(camWorld);
+  updateAiShips(camRender);
   shipInstancer.update();
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
   combat?.update(raw);
   // 本舰被摧毁：爆炸碎片；10 秒安静期结束后才弹出死亡/接管界面
   for (let i = deathExplosions.length - 1; i >= 0; i--) {
-    if (!deathExplosions[i].update(raw, camWorld)) deathExplosions.splice(i, 1);
+    if (!deathExplosions[i].update(raw, camRender)) deathExplosions.splice(i, 1);
   }
   if (playerDead && !deathReady && performance.now() - deathShownAt >= 10000) {
     deathReady = true;
@@ -2904,10 +3669,12 @@ function frame(now) {
     deathEl.root?.classList.add('show', 'ready');
     if (deathEl.hint) deathEl.hint.textContent = '选择一艘飞船继续当前世界（当前进度保留），或退出到主界面';
   }
-  for (const p of planets.values()) p.update(camWorld, [camForward.x, camForward.y, camForward.z]);
+  for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
   updatePlanetStreaming(camWorld);
-  solarView.update(camWorld, env.time, env.up, env.altitude);
+  solarView.update(camRender, env.time, env.up, env.altitude);
+  galaxyView.update(camRender, env.time);
   updateStarVisibility();
+  updateSunDirection();
   perfAccum(pAcc, 'world');
 
   // 曲速表现层 + 音效（只读 env.warpActive 等状态，不参与任何玩法判定）
@@ -3106,6 +3873,11 @@ async function boot() {
   );
   shipRoot.add(group);
   playerGroup = group;
+  // 舰桥内饰：配置了就加载 + 自动挖空（没配置的船 C 键不切室内）
+  const wantInterior = new URLSearchParams(location.search).get('interior') === '1';
+  void refreshPlayerInterior(group, selected).then(() => {
+    if (wantInterior) toggleInteriorView(true);   // ?interior=1：截图/巡检直接进室内
+  });
   // 同级舰共享模型；其它 AI 舰按各自 class 文件夹加载（或克隆玩家模型）
   // 场景只放 index.json 里显式配置的舰；未配置的类只在开始列表里可选，不自动刷进场景
   const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
@@ -3133,6 +3905,7 @@ async function boot() {
     hullWidth_m: metrics.hullWidth_m,
     def: selected,
     getCamWorld: () => camWorld,
+    getCamRender: () => camRender,
     getShipQuat: () => controller.quaternion,
     getShipVel: () => env.v,
     aiShips,
@@ -3158,6 +3931,7 @@ async function boot() {
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
     }),
     getCamWorld: () => camWorld,
+    getCamRender: () => camRender,
     damageShip: (t, sh, h) => combat?.damageShip(t, sh, h),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
@@ -3225,6 +3999,20 @@ async function boot() {
   };
   window.__warpToggle = toggleWarp;      // 调试/巡检入口（--warpdemo）
   window.__warpState = () => ({ state: warpFx.state, fov: camera.fov, far: camera.far, scaleZ: +shipRoot.scale.z.toFixed(3) });
+  // 舰桥内饰：自动化自检入口
+  window.__interior = {
+    toggle: (v) => toggleInteriorView(v),
+    look: (yaw, pitch) => { interiorLook.yaw = yaw; interiorLook.pitch = pitch; },
+    get state() {
+      return {
+        on: interiorOn,
+        available: interiorAvailable(),
+        hasModel: !!interiorGroup,
+        carved: !!interiorCarved,
+        near: camera.near,
+      };
+    },
+  };
 }
 
 boot().catch((e) => {

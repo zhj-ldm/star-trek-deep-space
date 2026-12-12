@@ -257,6 +257,10 @@ export const CONFIG = {
       speed_mps: 2400,              // 相对飞船向后掠过（慢一点）
       opacity: 0.15,
       fadeIn_s: 0.25,
+      // 室内视角：座舱贴着舰体中心，用固定“等效距离”算体积，拉丝才不会生成在座舱里；
+      // interiorAhead_m = 光条最近也生成在舱前这么远（再配合深度测试，舱壁会挡住它们）
+      interiorDist_m: 1200,
+      interiorAhead_m: 40,
     },
     // 星芒：一次完整闪光（出现 → 峰值 → 整体往外放光并消散，约 1.4 s）
     burst: {

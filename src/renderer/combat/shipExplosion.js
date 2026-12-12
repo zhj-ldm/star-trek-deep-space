@@ -1,5 +1,6 @@
 // 飞船被摧毁：按空间聚类把模型网格拆成若干碎片，短暂停顿后向四周炸开，带舰体尘，飞远淡出。
-// 碎片保留原始材质与几何（只克隆网格节点与材质），位置用世界坐标保存，渲染时换算成相机相对坐标。
+// 碎片保留原始材质与几何（只克隆网格节点与材质）。位置用 anchor(f64 锚点)+rel(相对锚点小量)
+// 双数组保存，积分在 rel 空间做，渲染时两段精确减法换算成相机相对坐标（1e18 m 处不失真）。
 import {
   Group, Sprite, SpriteMaterial, AdditiveBlending, NormalBlending, Color,
   Vector3, Quaternion, Matrix4,
@@ -31,7 +32,7 @@ export class ShipExplosion {
    * @param {import('three').Scene} o.scene 主场景（相机相对坐标）
    * @param {import('three').Group} o.shipGroup 被摧毁飞船的模型组
    * @param {number[]} o.worldVel 飞船世界速度（碎片作为基础速度继承）
-   * @param {{x:number,y:number,z:number}} o.camWorld 当前相机世界坐标
+   * @param {{ax:number,ay:number,az:number,x:number,y:number,z:number}} o.camWorld 渲染相机帧 camRender（锚点+相机小偏移）
    * @param {number} o.length_m 船长（用于碎片速度、火光/尘雾尺寸）
    */
   constructor({ scene, shipGroup, worldVel = [0, 0, 0], camWorld, length_m = 300 }) {
@@ -50,8 +51,14 @@ export class ShipExplosion {
 
     // 舰体所在场景坐标：玩家舰挂在 shipRoot 下，不能直接用 group.position（局部原点）
     shipGroup.updateWorldMatrix(true, true);
-    this.centerWorld = new Vector3().setFromMatrixPosition(shipGroup.matrixWorld)
-      .add(new Vector3(camWorld.x, camWorld.y, camWorld.z));
+    // 锚点=生成时刻的飞船世界坐标(f64)；中心位置存相对锚点小量，积分不量化
+    this.anchor = [camWorld.ax, camWorld.ay, camWorld.az];
+    const centerScene = new Vector3().setFromMatrixPosition(shipGroup.matrixWorld);
+    this.centerRel = [
+      centerScene.x + camWorld.x,
+      centerScene.y + camWorld.y,
+      centerScene.z + camWorld.z,
+    ];
 
     const invGroup = new Matrix4().copy(shipGroup.matrixWorld).invert();
     const shipQuat = new Quaternion();
@@ -127,7 +134,12 @@ export class ShipExplosion {
       center.multiplyScalar(1 / cluster.length);
 
       const sceneCenter = center.clone().applyMatrix4(shipGroup.matrixWorld);
-      const worldCenter = sceneCenter.clone().add(new Vector3(camWorld.x, camWorld.y, camWorld.z));
+      // 碎片中心相对锚点的位置（相机相对坐标 + 相机小偏移，全程小量）
+      const relCenter = [
+        sceneCenter.x + camWorld.x,
+        sceneCenter.y + camWorld.y,
+        sceneCenter.z + camWorld.z,
+      ];
 
       const root = new Group();
       root.position.copy(sceneCenter);
@@ -179,11 +191,13 @@ export class ShipExplosion {
       // 爆开前先裂开一点点，避免看起来像整船瞬移
       const jitter = out.clone().multiplyScalar(length_m * (0.006 + Math.random() * 0.014));
       root.position.add(jitter);
-      worldCenter.add(jitter);
+      relCenter[0] += jitter.x;
+      relCenter[1] += jitter.y;
+      relCenter[2] += jitter.z;
       this.frags.push({
         root,
         mats,
-        worldPos: worldCenter,
+        rel: relCenter,
         worldQuat: shipQuat.clone(),
         vel,
         axis,
@@ -204,7 +218,12 @@ export class ShipExplosion {
     }));
     this.flashBase = Math.max(20, length_m * 0.45);
     this.flash.scale.setScalar(this.flashBase);
-    this.flash.position.copy(this.centerWorld).sub(camWorld);
+    // 生成时刻锚点与 camRender.ax 相同，直接减相机小偏移即场景坐标
+    this.flash.position.set(
+      this.centerRel[0] - camWorld.x,
+      this.centerRel[1] - camWorld.y,
+      this.centerRel[2] - camWorld.z,
+    );
     scene.add(this.flash);
 
     // 中心爆炸火花
@@ -237,23 +256,28 @@ export class ShipExplosion {
     this.dust.material.opacity = 0.38;
   }
 
-  /** 返回 false 表示已结束（调用方负责从列表移除） */
-  update(dt, camWorld) {
+  /** 返回 false 表示已结束（调用方负责从列表移除）；cam 为 camRender（锚点+相机小偏移） */
+  update(dt, cam) {
     if (this.dead) return false;
     this.time += dt;
-    this.centerWorld.addScaledVector(this.vel0, dt);
+    this.centerRel[0] += this.vel0.x * dt;
+    this.centerRel[1] += this.vel0.y * dt;
+    this.centerRel[2] += this.vel0.z * dt;
     if (!this.burst && this.time >= this.burstT) this.burst = true;
 
     const fade = Math.max(0, Math.min(1, (this.life - this.time) / this.fadeT));
     for (const f of this.frags) {
       if (this.burst) {
-        f.worldPos.addScaledVector(f.vel, dt);
+        f.rel[0] += f.vel.x * dt;
+        f.rel[1] += f.vel.y * dt;
+        f.rel[2] += f.vel.z * dt;
         f.worldQuat.multiply(new Quaternion().setFromAxisAngle(f.axis, f.spin * dt));
       }
+      // 两段精确减法：先减锚点得小量，再减相机小偏移
       f.root.position.set(
-        f.worldPos.x - camWorld.x,
-        f.worldPos.y - camWorld.y,
-        f.worldPos.z - camWorld.z,
+        (this.anchor[0] - cam.ax) + (f.rel[0] - cam.x),
+        (this.anchor[1] - cam.ay) + (f.rel[1] - cam.y),
+        (this.anchor[2] - cam.az) + (f.rel[2] - cam.z),
       );
       f.root.quaternion.copy(f.worldQuat);
       for (const m of f.mats) {
@@ -267,9 +291,9 @@ export class ShipExplosion {
     const t = this.time;
     const ft = t - this.burstT;
     this.flash.position.set(
-      this.centerWorld.x - camWorld.x,
-      this.centerWorld.y - camWorld.y,
-      this.centerWorld.z - camWorld.z,
+      (this.anchor[0] - cam.ax) + (this.centerRel[0] - cam.x),
+      (this.anchor[1] - cam.ay) + (this.centerRel[1] - cam.y),
+      (this.anchor[2] - cam.az) + (this.centerRel[2] - cam.z),
     );
     this.flash.material.opacity = ft < 0
       ? 0.5 * (t / this.burstT)

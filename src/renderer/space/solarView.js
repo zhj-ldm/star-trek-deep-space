@@ -10,7 +10,7 @@ import {
   MeshBasicMaterial, MeshBasicNodeMaterial, CanvasTexture, SRGBColorSpace,
   AdditiveBlending, DoubleSide, Vector3, TextureLoader,
 } from 'three';
-import { texture, uv, positionWorld, uniform, normalize, dot, max, vec3 } from 'three/tsl';
+import { texture, uv, positionWorld, uniform, normalize, dot, max, vec3, smoothstep, oneMinus } from 'three/tsl';
 import { SOLAR_BODIES, SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
 
 const DEG = Math.PI / 180;
@@ -40,8 +40,35 @@ function createGlowTexture(size = 256) {
   return tex;
 }
 
-/** 行星材质：贴图 + 朝向太阳的昼夜明暗（uSun 为相机系下的太阳方向） */
-function makePlanetMaterial(tex, fallbackColor) {
+// 昼夜明暗：与六星系视图同一套（夜面几乎全黑，向阳面提亮 + 大气边缘散射）
+const DAY_GAIN = 1.45;                      // 直射面亮度增益
+const NIGHT_FLOOR = 0.012;                  // 夜面地表残留（反照率倍数）
+const NIGHT_TINT = [0.0025, 0.0035, 0.0065]; // 夜面偏冷的微光（空气辉光/星光反射）
+
+/**
+ * 各天体的「大气反射」参数（颜色 / 边缘散射强度 / 正面薄霾）。
+ * 轻量球没有场景灯光，这一层近似大气：
+ * 正对太阳时整面偏亮偏暖/偏蓝，视线越贴近球边缘菲涅尔越强 → 亮色描边。
+ */
+const SOLAR_ATMO = {
+  mercury: { color: [0.74, 0.71, 0.66], strength: 0.12, haze: 0.01 },   // 几乎无大气，只留轮廓
+  venus: { color: [0.98, 0.87, 0.6], strength: 0.85, haze: 0.10 },      // 硫酸云厚霾
+  mars: { color: [0.92, 0.66, 0.48], strength: 0.32, haze: 0.025 },     // 稀薄含尘
+  jupiter: { color: [0.94, 0.87, 0.74], strength: 0.7, haze: 0.09 },
+  saturn: { color: [0.96, 0.91, 0.78], strength: 0.65, haze: 0.08 },
+  uranus: { color: [0.66, 0.9, 0.98], strength: 0.6, haze: 0.07 },
+  neptune: { color: [0.52, 0.72, 1.0], strength: 0.62, haze: 0.07 },
+};
+/** 矮行星 / 无大气天体：只给一点极弱的边缘轮廓光（与星系视图的默认档一致） */
+function atmoForSolar(b) {
+  if (SOLAR_ATMO[b.key]) return SOLAR_ATMO[b.key];
+  const c = b.mapColor ?? [0.6, 0.6, 0.6];
+  const lighten = (v) => v + (1 - v) * 0.3;
+  return { color: [lighten(c[0]), lighten(c[1]), lighten(c[2])], strength: 0.14, haze: 0.012 };
+}
+
+/** 行星材质：贴图 + 朝向太阳的昼夜明暗 + 大气边缘散射（uSun 为相机系下的太阳方向） */
+function makePlanetMaterial(tex, fallbackColor, atmo = null) {
   const uCenter = uniform(new Vector3(0, 0, 0));
   const uSun = uniform(new Vector3(1, 0, 0));
   const mat = new MeshBasicNodeMaterial();
@@ -51,9 +78,21 @@ function makePlanetMaterial(tex, fallbackColor) {
   if (tex) {
     const albedo = texture(tex, uv());
     const n = normalize(positionWorld.sub(uCenter));
-    const ndl = max(dot(n, uSun), 0.0);
-    const shade = ndl.mul(0.94).add(0.08);
-    mat.colorNode = albedo.rgb.mul(shade);
+    // 相机在原点（相机相对渲染）：片元指向相机的方向
+    const viewDir = normalize(positionWorld.negate());
+    const ndl = dot(n, uSun);
+    // 晨昏线：夜面迅速压暗到接近全黑；大气辉光的过渡略宽（晨昏线外侧还有薄霾）
+    const day = smoothstep(-0.04, 0.30, ndl);
+    const glowDay = smoothstep(-0.22, 0.48, ndl);
+    let out = albedo.rgb.mul(day.mul(DAY_GAIN).add(NIGHT_FLOOR))
+      .add(vec3(NIGHT_TINT[0], NIGHT_TINT[1], NIGHT_TINT[2]));
+    if (atmo) {
+      const fres = oneMinus(max(dot(n, viewDir), 0.0)).pow(2.4);
+      const rim = fres.mul(glowDay).mul(atmo.strength).mul(1.5);
+      const veil = day.mul(atmo.haze);   // 向阳面整体一层薄霾，避免"贴图贴纸感"
+      out = out.add(vec3(atmo.color[0], atmo.color[1], atmo.color[2]).mul(rim.add(veil)));
+    }
+    mat.colorNode = out;
   } else {
     const c = fallbackColor ?? [0.6, 0.6, 0.6];
     mat.colorNode = vec3(c[0], c[1], c[2]);
@@ -122,7 +161,7 @@ export class SolarView {
         mat.depthWrite = false;
         if (!tex) mat.color.setHex(0xffdd88);
       } else {
-        const m = makePlanetMaterial(tex, b.mapColor);
+        const m = makePlanetMaterial(tex, b.mapColor, atmoForSolar(b));
         mat = m.mat; uCenter = m.uCenter; uSun = m.uSun;
       }
 
@@ -190,7 +229,7 @@ export class SolarView {
     const cam = camWorld;
     // 相机系下的太阳方向（太阳在地球相对坐标中的位置 = SUN_DIR × 1 AU）
     const sunPos = SOLAR_BY_KEY.sun.orbitPos_m;
-    TMP_A.set(sunPos[0] - cam.x, sunPos[1] - cam.y, sunPos[2] - cam.z);
+    TMP_A.set((sunPos[0] - cam.ax) - cam.x, (sunPos[1] - cam.ay) - cam.y, (sunPos[2] - cam.az) - cam.z);
     if (TMP_A.lengthSq() < 1) TMP_A.set(1, 0, 0);
     TMP_A.normalize();
     const sunDirCam = TMP_A;
@@ -206,7 +245,7 @@ export class SolarView {
     for (const it of this.items) {
       const b = it.b;
       const rel = TMP_B.set(
-        b.orbitPos_m[0] - cam.x, b.orbitPos_m[1] - cam.y, b.orbitPos_m[2] - cam.z,
+        (b.orbitPos_m[0] - cam.ax) - cam.x, (b.orbitPos_m[1] - cam.ay) - cam.y, (b.orbitPos_m[2] - cam.az) - cam.z,
       );
       const d = Math.max(1, rel.length());
       const R = b.radius_m;

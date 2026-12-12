@@ -160,11 +160,10 @@ export class ShipAudio {
 
   /**
    * 开始相位炮音效（播放/停止方式，和光束严格同长）。
-   * variant：'ring' = 相位阵列环（默认），'emitter' = 发射点模式（专用音效）。
+   * 单点发射 / 相位阵列环现在共用同一个相位炮音效。
    */
-  startPhaser(variant = 'ring') {
-    const key = variant === 'emitter' ? 'phaserEmitter' : 'phaser';
-    const buf = this.combat.get(key) ?? this.combat.get('phaser');
+  startPhaser() {
+    const buf = this.combat.get('phaser');
     if (!this.ctx || !buf) return this.phaserDuration();
     this.resume();
     this.stopPhaser();

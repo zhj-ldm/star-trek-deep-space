@@ -403,6 +403,33 @@ export class PhotonTorpedo extends Group {
   }
 }
 
+/** 鱼雷在 t 秒内飞过的距离（与 update 里的加速曲线完全一致） */
+export function torpedoDistanceAt(t, speed) {
+  const v0 = Math.max(10, speed) * TORP_SPEED_START;
+  const v1 = Math.max(10, speed) * TORP_SPEED_END;
+  if (t <= 0) return 0;
+  if (t <= TORP_ACCEL_T_S) {
+    // v(t) = v0 + (v1-v0)(t/T)²  →  积分 = v0·t + (v1-v0)·t³/(3T²)
+    return v0 * t + (v1 - v0) * (t * t * t) / (3 * TORP_ACCEL_T_S * TORP_ACCEL_T_S);
+  }
+  const dT = v0 * TORP_ACCEL_T_S + (v1 - v0) * TORP_ACCEL_T_S / 3;
+  return dT + v1 * (t - TORP_ACCEL_T_S);
+}
+
+/** 飞完 dist 需要的时间（二分反解；超出寿命按寿命返回） */
+export function torpedoFlightTime(dist, speed) {
+  if (dist <= 0) return 0;
+  if (torpedoDistanceAt(TORP_MAX_LIFE_S, speed) < dist) return TORP_MAX_LIFE_S;
+  let lo = 0;
+  let hi = TORP_MAX_LIFE_S;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) * 0.5;
+    if (torpedoDistanceAt(mid, speed) < dist) lo = mid;
+    else hi = mid;
+  }
+  return hi;
+}
+
 /** 鱼雷池（同时多枚在飞） */
 export class TorpedoPool extends Group {
   constructor(count = 10, size = 1, color = '#ff5a3c') {

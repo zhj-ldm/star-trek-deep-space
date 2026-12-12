@@ -85,6 +85,9 @@
     position: fixed; top: 58px; right: 18px; width: 520px; z-index: 3; padding: 12px 14px 12px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
     backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    /* 行星信息卡让面板变高：限制在窗口内，超出时面板内滚动 */
+    max-height: calc(100vh - 72px); overflow-y: auto; overscroll-behavior: contain;
+    scrollbar-width: thin;
   }
   #starmap.hidden { display: none; }
   #starmap.big {
@@ -100,15 +103,71 @@
   .sm-head .sm-tools { display: flex; gap: 6px; }
   .sm-head button { background: none; border: none; color: var(--dim); font-size: 15px; cursor: pointer; padding: 0 2px; }
   .sm-head button:hover { color: var(--fg); }
-  .sm-search { margin-bottom: 8px; }
+  .sm-search { position: relative; margin-bottom: 8px; }
   .sm-search input {
     width: 100%; box-sizing: border-box; padding: 6px 9px; outline: none;
     background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line); border-radius: 8px;
     color: var(--fg); font: 11px ui-monospace, Menlo, monospace;
   }
   .sm-search input:focus { border-color: var(--accent); }
+  /* 星图三级视图切换 */
+  .sm-levels { display: flex; gap: 5px; margin-bottom: 8px; }
+  .sm-levels button {
+    flex: 1; cursor: pointer; padding: 5px 4px; border-radius: 8px;
+    background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line); color: var(--dim);
+    font: 10.5px ui-monospace, Menlo, monospace; letter-spacing: .04em;
+  }
+  .sm-levels button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .sm-levels button.on {
+    border-color: rgba(120, 200, 255, 0.55); color: var(--accent);
+    background: rgba(60, 130, 200, 0.16);
+  }
+  .sm-levels button:disabled { opacity: .32; cursor: default; }
+
+  /* 行星轨道视图的信息卡 */
+  .sm-planet { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line); }
+  .sm-planet.hidden { display: none; }
+  .sm-pc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  #sm-pc-name { font: 12px ui-monospace, Menlo, monospace; letter-spacing: .04em; color: var(--fg); }
+  #sm-pc-class {
+    font: 10px ui-monospace, Menlo, monospace; padding: 2px 7px;
+    border: 1px solid var(--line); border-radius: 999px;
+  }
+  .sm-pc-sub { margin-top: 3px; color: var(--dim); font: 10px ui-monospace, Menlo, monospace; }
+  .sm-pc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px 8px; margin-top: 6px; }
+  .sm-pc-grid div {
+    background: rgba(8, 18, 32, 0.55); border: 1px solid rgba(90, 150, 210, 0.14);
+    border-radius: 7px; padding: 4px 7px;
+  }
+  .sm-pc-grid span { display: block; color: var(--dim); font: 9.5px ui-monospace, Menlo, monospace; }
+  .sm-pc-grid b { color: var(--fg); font: 10.5px ui-monospace, Menlo, monospace; font-weight: 600; }
+  .sm-pc-note { margin-top: 5px; color: var(--dim); font: 10px ui-monospace, Menlo, monospace; line-height: 1.5; }
+  .sm-pc-ships-head {
+    display: flex; justify-content: space-between; margin-top: 6px;
+    color: var(--dim); font: 9.5px ui-monospace, Menlo, monospace;
+  }
+  .sm-pc-ships-head b { color: var(--accent); font-weight: 600; }
+  .sm-pc-ships {
+    margin-top: 4px; max-height: 88px; overflow: auto;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .sm-pc-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 5px; }
+  .sm-pc-spacer { flex: 1; }
+  #sm-pc-back, #sm-pc-warp, #sm-pc-intercept, #sm-pc-warp-intercept {
+    cursor: pointer; padding: 5px 9px; border-radius: 8px;
+    background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line); color: var(--fg);
+    font: 10.5px ui-monospace, Menlo, monospace;
+  }
+  #sm-pc-back:hover, #sm-pc-intercept:hover:not(:disabled), #sm-pc-warp-intercept:hover:not(:disabled) {
+    border-color: var(--accent); color: var(--accent);
+  }
+  #sm-pc-warp { border-color: rgba(255, 184, 107, 0.45); color: var(--warn); }
+  #sm-pc-warp:hover:not(:disabled) { border-color: var(--warn); color: #ffd9a8; }
+  #sm-pc-warp:disabled, #sm-pc-intercept:disabled, #sm-pc-warp-intercept:disabled {
+    opacity: .4; cursor: default;
+  }
   .sm-results {
-    position: absolute; left: 14px; right: 14px; top: 78px; z-index: 6; max-height: 220px; overflow: auto;
+    position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 6; max-height: 220px; overflow: auto;
     background: #0a1526; border: 1px solid var(--line); border-radius: 9px;
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
   }
@@ -363,7 +422,9 @@
     "three": "app://bundle/node_modules/three/build/three.webgpu.js",
     "three/webgpu": "app://bundle/node_modules/three/build/three.webgpu.js",
     "three/addons/": "app://bundle/node_modules/three/examples/jsm/",
-    "three/tsl": "app://bundle/node_modules/three/build/three.tsl.js"
+    "three/tsl": "app://bundle/node_modules/three/build/three.tsl.js",
+    "three-bvh-csg": "app://bundle/node_modules/three-bvh-csg/src/index.js",
+    "three-mesh-bvh": "app://bundle/node_modules/three-mesh-bvh/src/index.js"
   }
 }
 </script>
@@ -394,6 +455,7 @@
       <div class="k">对地垂直</div><div class="v" id="hud-vspeed">0.0 m/s</div>
       <div class="k">推进</div><div class="v hi" id="hud-throttle">滑行</div>
       <div class="k">曲速</div><div class="v hi" id="hud-warp">关闭</div>
+      <div class="k">到达</div><div class="v" id="hud-eta">—</div>
       <div class="k">武器</div><div class="v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></div>
       <div class="k">护盾</div><div class="v"><div class="hud-bar shield"><i id="hud-shield"></i></div></div>
       <div class="k">舰体</div><div class="v"><div class="hud-bar hull"><i id="hud-hull"></i></div></div>
@@ -511,16 +573,21 @@
         <button id="starmap-close">×</button>
       </span>
     </div>
-    <div class="sm-search">
-      <input id="starmap-search" type="text" placeholder="搜索天体 / 飞船名称（如 火星 / 大和号 / Odyss…）" autocomplete="off" />
+    <div class="sm-levels" role="tablist" aria-label="星图视图层级">
+      <button type="button" data-sm-level="galaxy" title="银河系：查看各星系的相对位置">银河系</button>
+      <button type="button" data-sm-level="system" class="on" title="星系：查看该星系的每一颗行星">星系</button>
+      <button type="button" data-sm-level="planet" title="星球：查看选中行星的轨道" disabled>星球</button>
     </div>
-    <div id="starmap-results" class="sm-results hidden"></div>
+    <div class="sm-search">
+      <input id="starmap-search" type="text" placeholder="搜索天体 / 星系 / 行星 / 飞船（如 火星 / Bajor / 大和号）" autocomplete="off" />
+      <div id="starmap-results" class="sm-results hidden"></div>
+    </div>
     <canvas id="starmap-canvas" width="840" height="640"></canvas>
     <div id="starmap-focus" class="sm-focus hidden">
       <div class="sm-focus-head">
         <span id="sm-focus-name">—</span>
         <span class="sm-focus-actions">
-          <button id="sm-focus-back" type="button">星系视图</button>
+          <button id="sm-focus-back" type="button">星系</button>
           <button id="sm-focus-warp" type="button" class="primary">曲速导航</button>
         </span>
       </div>
@@ -532,6 +599,31 @@
         </span>
       </div>
       <div id="sm-ships" class="sm-ships hidden"></div>
+    </div>
+    <div id="sm-planet-card" class="sm-planet hidden">
+      <div class="sm-pc-head">
+        <span id="sm-pc-name">—</span>
+        <span id="sm-pc-class">—</span>
+      </div>
+      <div id="sm-pc-sub" class="sm-pc-sub">—</div>
+      <div class="sm-pc-grid">
+        <div><span>直径</span><b id="sm-pc-dia">—</b></div>
+        <div><span>重力</span><b id="sm-pc-grav">—</b></div>
+        <div><span>轨道</span><b id="sm-pc-orbit">—</b></div>
+        <div><span>公转</span><b id="sm-pc-period">—</b></div>
+        <div><span>卫星</span><b id="sm-pc-moons">—</b></div>
+        <div><span>大气</span><b id="sm-pc-atmo">—</b></div>
+      </div>
+      <div id="sm-pc-note" class="sm-pc-note">—</div>
+      <div class="sm-pc-ships-head"><span>轨道舰船 <b id="sm-pc-ship-count">0</b></span></div>
+      <div id="sm-pc-ships" class="sm-pc-ships"></div>
+      <div class="sm-pc-actions">
+        <button id="sm-pc-intercept" type="button" disabled>拦截</button>
+        <button id="sm-pc-warp-intercept" type="button" disabled>曲速拦截</button>
+        <span class="sm-pc-spacer"></span>
+        <button id="sm-pc-back" type="button">← 星系</button>
+        <button id="sm-pc-warp" type="button">曲速导航</button>
+      </div>
     </div>
     <div id="starmap-status">未选择目标</div>
   </div>

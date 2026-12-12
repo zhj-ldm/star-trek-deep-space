@@ -8,6 +8,8 @@ import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
 import { CONFIG } from '../../shared/config.js';
 import { detectNoseAxis, noseAxisToYaw } from '../../shared/noseDetect.js';
 import { colliderLocalAABB } from '../../shared/colliders.js';
+import { resolveShipInteriorUrl } from '../../shared/ship/shipConfig.js';
+import { interiorMatrix, interiorBox, carvePrism, carveHull } from '../../shared/ship/interiorView.js';
 
 const SAMPLE_STRIDE = 5;
 
@@ -102,8 +104,23 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   const hullBox = new Box3().setFromObject(ship);
   const hullWidth = hullBox.max.x - hullBox.min.x;
 
-  // 内部灯光：把贴图同时当自发光贴图，背光/夜面也能看见站体亮窗
-  if (def.interior_lights) {
+  // 自发光：保留模型自带的 emissive / emissiveMap，只把强度统一到参考渲染的档位——
+  // 1.2 × 材质原本的 emissiveStrength（GLTFLoader 已把 KHR_materials_emissive_strength 写进 emissiveIntensity）。
+  // 这样银河级这类"蓝色发光条"才会以原本的颜色亮起来，而不是被底色顶掉。
+  ship.traverse((o) => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      if (!m?.isMeshStandardMaterial) continue;
+      const strength = Number.isFinite(m.emissiveIntensity) && m.emissiveIntensity > 0
+        ? m.emissiveIntensity
+        : 1;
+      m.emissiveIntensity = 1.2 * strength;
+    }
+  });
+
+  // 空间站没有自发光贴图，仍然用“内部灯光”兜底（整站微微自发光，避免一片死黑）
+  if (def.interior_lights && def.kind === 'station') {
     ship.traverse((o) => {
       if (!o.isMesh) return;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -184,4 +201,39 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
     + ' conf=' + metrics.noseConfidence);
 
   return { group: ship, axisLine, colliderGroup, metrics, gltf };
+}
+
+/**
+ * 舰桥内饰：按类配置加载第一人称内饰模型（米制，不做 length_m 缩放），
+ * 摆到舰体局部坐标系。没有配置内饰时返回 null。
+ */
+export async function loadShipInterior(def) {
+  const url = resolveShipInteriorUrl(def);
+  if (!url) return null;
+  const loader = registerGltfCompat(new GLTFLoader());
+  const gltf = await loader.loadAsync(url);
+  const group = new Group();
+  group.name = 'bridgeInterior';
+  group.applyMatrix4(interiorMatrix(def));
+  group.add(gltf.scene);
+  group.updateMatrixWorld(true);
+  return group;
+}
+
+/**
+ * 自动挖空：内饰最大包围矩形沿 +Z 向前延伸成柱体，与舰体布尔相减。
+ * shipGroup 是舰体根（loadShip 返回的 group），interiorGroup 尚未挂进舰体时传入也能算。
+ * 返回替换舰体的新网格（调用方负责挂到 shipGroup 下并隐藏原舰体）。
+ */
+export function buildCarvedHull(shipGroup, interiorGroup, def) {
+  if (!shipGroup || !interiorGroup) return null;
+  if (def?.interior?.carve?.enabled === false) return null;
+  const box = interiorBox(interiorGroup, shipGroup);
+  if (!box || box.isEmpty()) return null;
+  const prism = carvePrism(box, def);
+  const r = carveHull(shipGroup, prism);
+  if (!r) return null;
+  const mesh = new Mesh(r.geometry, r.materials.length > 1 ? r.materials : r.materials[0]);
+  mesh.name = 'hullCarved';
+  return mesh;
 }

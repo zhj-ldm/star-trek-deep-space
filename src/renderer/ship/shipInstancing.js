@@ -108,6 +108,12 @@ export class ShipInstancer {
       for (let i = 0; i < n; i++) {
         const s = b.ships[i];
         if (!s) continue;
+        // 舰组被隐藏时（尚未定位 / 在别的星系），实例必须一起消失。
+        // 否则矩阵会停在最后写入的位置或原点，等于把整艘舰渲染在镜头里。
+        if (!s.group.visible) {
+          for (const e of b.entries) e.inst.setMatrixAt(i, _zero);
+          continue;
+        }
         s.group.updateMatrix();
         for (const e of b.entries) {
           _m.multiplyMatrices(s.group.matrix, e.local);

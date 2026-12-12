@@ -6,6 +6,7 @@
 //   - ships/index.json 里的 deep-space / patrol 坐标统一存日心坐标（helio），
 //     进入游戏时再换算成游戏世界坐标。
 import { SOLAR_BY_KEY, EARTH_HELIO_POS_m, AU_m } from '../solar/solarBodies.js';
+import { GALAXY_PROFILES } from '../galaxy/galaxyProfiles.js';
 
 /** 每颗星球推荐默认轨道高度（km）。用于编辑器默认值与无配置时的兜底。 */
 export const DEFAULT_ORBIT_KM = {
@@ -26,12 +27,17 @@ export const DEFAULT_ORBIT_KM = {
 };
 
 export function defaultOrbitKm(bodyKey) {
-  return DEFAULT_ORBIT_KM[bodyKey] ?? 600;
+  const fixed = DEFAULT_ORBIT_KM[bodyKey];
+  if (fixed) return fixed;
+  // 六星系行星：按半径给一个不会落进星球内部的默认轨道（约 0.08R，最少 300 km）
+  const gx = GALAXY_PROFILES[bodyKey];
+  if (gx?.radius_m) return Math.max(300, Math.round(gx.radius_m / 1000 * 0.08));
+  return 600;
 }
 
 /** 星球“附近区域检测”半径（米）：至少 5000 km，大行星按 3 倍半径。 */
 export function detectionRadiusM(bodyKey) {
-  const b = SOLAR_BY_KEY[bodyKey];
+  const b = SOLAR_BY_KEY[bodyKey] ?? GALAXY_PROFILES[bodyKey];
   if (!b) return 5e6;
   return Math.max(5e6, (b.radius_m ?? 0) * 3);
 }
@@ -54,14 +60,20 @@ export function gameToHelio(p) {
   ];
 }
 
-/** 星球日心位置（米） */
+/** 星球日心位置（米）：太阳系查 SOLAR_BY_KEY，六星系查 GALAXY_PROFILES（游戏坐标 → 日心） */
 export function bodyHelioPos(bodyKey) {
-  return (SOLAR_BY_KEY[bodyKey]?.helioPos_m ?? SOLAR_BY_KEY.earth.helioPos_m).slice();
+  const solar = SOLAR_BY_KEY[bodyKey]?.helioPos_m;
+  if (solar) return solar.slice();
+  const gx = GALAXY_PROFILES[bodyKey]?.orbitPos_m;
+  if (gx) return gameToHelio(gx);
+  return SOLAR_BY_KEY.earth.helioPos_m.slice();
 }
 
-/** 星球游戏坐标（米） */
+/** 星球游戏坐标（米）：太阳系查 SOLAR_BY_KEY，六星系查 GALAXY_PROFILES */
 export function bodyGamePos(bodyKey) {
-  return (SOLAR_BY_KEY[bodyKey]?.orbitPos_m ?? [0, 0, 0]).slice();
+  return (SOLAR_BY_KEY[bodyKey]?.orbitPos_m
+    ?? GALAXY_PROFILES[bodyKey]?.orbitPos_m
+    ?? [0, 0, 0]).slice();
 }
 
 /** 日心坐标里离它最近的星球 key（巡逻/深空单位用于星图归类） */

@@ -36,6 +36,37 @@ const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
 const vec3 = (v, d) => (Array.isArray(v) && v.length === 3
   ? v.map((x, i) => num(x, d[i]))
   : d.slice());
+
+/** 舰桥内饰：模型文件 + 相对舰体的摆放 + 第一人称相机 + 自动挖空参数 */
+function normalizeInterior(raw) {
+  const it = raw && typeof raw === 'object' ? raw : {};
+  const model = String(it.model ?? '');
+  const cam = it.camera && typeof it.camera === 'object' ? it.camera : {};
+  const carve = it.carve && typeof it.carve === 'object' ? it.carve : {};
+  return {
+    // 标记：只有勾了“启用内饰”且确实有模型，游戏里 C 键才能切室内
+    configured: it.configured === true && !!model,
+    model,
+    // 内饰模型相对舰体局部坐标（米）的位置 / 朝向 / 缩放
+    position: vec3(it.position, [0, 0, 0]),
+    rotation_deg: vec3(it.rotation_deg, [0, 0, 0]),
+    scale: Math.max(0.001, num(it.scale, 1)),
+    // 第一人称相机：相对内饰模型原点的偏移与朝向（度）
+    camera: {
+      position: vec3(cam.position, [0, 1.6, -2.4]),
+      yaw_deg: num(cam.yaw_deg, 0),
+      pitch_deg: num(cam.pitch_deg, 0),
+    },
+    // 自动挖空：内饰最大包围矩形沿 +Z 向前延伸成柱体，与舰体布尔相减
+    carve: {
+      enabled: carve.enabled !== false,
+      // 向前延伸长度（米）：默认足够穿透整艘船，保证视线不被挡住
+      forward_m: Math.max(1, num(carve.forward_m, 3000)),
+      // 截面外扩余量（米）
+      padding_m: Math.max(0, num(carve.padding_m, 0.6)),
+    },
+  };
+}
 const dir3 = (v, d) => {
   const a = vec3(v, d);
   const l = Math.hypot(a[0], a[1], a[2]);
@@ -222,6 +253,8 @@ export function normalizeShipDef(raw = {}) {
       torpedoHit: String(def.audio?.torpedoHit ?? ''),
       pulse: String(def.audio?.pulse ?? ''),
     },
+    // 舰桥内饰 / 室内视角（类级：模型文件在类文件夹里）
+    interior: normalizeInterior(def.interior),
     colliders: Array.isArray(def.colliders) ? def.colliders : [],
   };
 }
@@ -271,6 +304,12 @@ export function mergeShipInstance(classDef = {}, instance = {}) {
       ...(instance.health ?? {}),
       ...(o.health ?? {}),
     },
+    // 内饰是类级的（模型文件随类文件夹走）；实例只允许覆盖“是否配置”这个标记
+    interior: {
+      ...classDef.interior,
+      ...(instance.interior ?? {}),
+      ...(o.interior ?? {}),
+    },
   };
   return normalizeShipDef(merged);
 }
@@ -284,6 +323,14 @@ export function shipFileUrl(def, file) {
 /** 模型 URL：配置里的相对路径按飞船文件夹解析；绝对 app:// 原样返回 */
 export function resolveShipModelUrl(def) {
   const m = def.model || 'model.glb';
+  if (/^(app|https?):\/\//.test(m)) return m;
+  return shipFileUrl(def, m);
+}
+
+/** 舰桥内饰模型 URL：没配置 / 没模型文件时返回空串（游戏里 C 键不切室内） */
+export function resolveShipInteriorUrl(def) {
+  const m = def?.interior?.model || '';
+  if (!m || def?.interior?.configured !== true) return '';
   if (/^(app|https?):\/\//.test(m)) return m;
   return shipFileUrl(def, m);
 }

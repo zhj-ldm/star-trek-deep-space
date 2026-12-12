@@ -39,7 +39,7 @@ const norm3 = (v) => {
 
 export class NpcCombat {
   constructor({
-    scene, camera, fx, aiShips, getPlayer, getCamWorld,
+    scene, camera, fx, aiShips, getPlayer, getCamWorld, getCamRender,
     damageShip, damagePlayer, hitShield, onBanner,
   }) {
     this.scene = scene;
@@ -48,6 +48,11 @@ export class NpcCombat {
     this.aiShips = aiShips;
     this.getPlayer = getPlayer || (() => null);
     this.getCamWorld = getCamWorld || (() => ({ x: 0, y: 0, z: 0 }));
+    // 渲染相机帧（锚点+相机小偏移）；缺省时由 getCamWorld 退化合成
+    this.getCamRender = getCamRender || (() => {
+      const c = this.getCamWorld();
+      return { ax: c.x, ay: c.y, az: c.z, x: 0, y: 0, z: 0 };
+    });
     this.damageShip = damageShip || (() => {});
     this.damagePlayer = damagePlayer || (() => {});
     this.hitShield = hitShield || (() => {});
@@ -120,16 +125,21 @@ export class NpcCombat {
     return best;
   }
 
-  /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却） */
+  /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却）；camWorld 实为 camRender */
   _fire(s, st, targetPos, camWorld, player) {
     const cfg = CONFIG.aiCombat;
     const len = s.def?.length_m ?? 300;
     // AI 舰与玩家共用同一套 ship.json 标记点：本地坐标 → 场景（相机相对）坐标
+    // 两段精确减法：先减锚点(f64)得小量，再减相机小偏移，避免 1e18 m 处量化抖动
     const shipPos = new Vector3(
-      s.pos[0] - camWorld.x, s.pos[1] - camWorld.y, s.pos[2] - camWorld.z,
+      (s.pos[0] - camWorld.ax) - camWorld.x,
+      (s.pos[1] - camWorld.ay) - camWorld.y,
+      (s.pos[2] - camWorld.az) - camWorld.z,
     );
     const to = new Vector3(
-      targetPos[0] - camWorld.x, targetPos[1] - camWorld.y, targetPos[2] - camWorld.z,
+      (targetPos[0] - camWorld.ax) - camWorld.x,
+      (targetPos[1] - camWorld.ay) - camWorld.y,
+      (targetPos[2] - camWorld.az) - camWorld.z,
     );
     // 相位炮发射点：优先用编辑器里标好的发射点，挑最朝向目标的一个（与玩家逻辑一致）
     const ph = s.def?.phaser ?? {};
@@ -200,8 +210,10 @@ export class NpcCombat {
           ? this.getPlayer()?.pos
           : fireTarget.ship?.pos;
         if (!tp) return null;
-        const cw = this.getCamWorld();
-        return new Vector3(tp[0] - cw.x, tp[1] - cw.y, tp[2] - cw.z);
+        const cw = this.getCamRender();
+        return new Vector3(
+          (tp[0] - cw.ax) - cw.x, (tp[1] - cw.ay) - cw.y, (tp[2] - cw.az) - cw.z,
+        );
       };
       this.torpedoes.fire(
         fromTorp.clone(), to.clone(), cfg.torpedoSpeed_mps, targetFn,
@@ -280,7 +292,11 @@ export class NpcCombat {
         ? this.getPlayer()?.pos
         : st.aim.ship?.pos;
       if (!aimPos) continue;
-      _bp.set(s.pos[0] - camWorld.x, s.pos[1] - camWorld.y, s.pos[2] - camWorld.z);
+      _bp.set(
+        (s.pos[0] - camWorld.ax) - camWorld.x,
+        (s.pos[1] - camWorld.ay) - camWorld.y,
+        (s.pos[2] - camWorld.az) - camWorld.z,
+      );
       if (st.beamLocal) {
         _bf.set(st.beamLocal[0], st.beamLocal[1], st.beamLocal[2])
           .applyQuaternion(s.quat)
@@ -290,7 +306,11 @@ export class NpcCombat {
           .multiplyScalar((st.beamLen ?? 300) * 0.45)
           .add(_bp);
       }
-      _bt.set(aimPos[0] - camWorld.x, aimPos[1] - camWorld.y, aimPos[2] - camWorld.z);
+      _bt.set(
+        (aimPos[0] - camWorld.ax) - camWorld.x,
+        (aimPos[1] - camWorld.ay) - camWorld.y,
+        (aimPos[2] - camWorld.az) - camWorld.z,
+      );
       st.beam.setEndpoints(_bf, _bt);
     }
     this.torpedoes.update(dt, this.camera);

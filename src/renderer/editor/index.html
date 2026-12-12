@@ -5,91 +5,135 @@
 <title>Ship Editor · 飞船编辑器</title>
 <style>
   :root {
-    --bg: #05070d;
-    --panel: rgba(10, 16, 28, 0.88);
-    --line: rgba(120, 170, 220, 0.2);
-    --fg: #cfe3f5;
-    --dim: #7c93aa;
-    --accent: #7fc4ff;
-    --warn: #ffb86b;
-    --good: #5fe08a;
+    --bg: #eef1f5;
+    --panel: rgba(255, 255, 255, 0.92);
+    --line: #e3e8ef;
+    --fg: #1e293b;
+    --dim: #64748b;
+    --accent: #2563eb;
+    --warn: #d97706;
+    --good: #16a34a;
+    --danger: #dc2626;
+    --shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
-  body { font: 12px/1.45 ui-sans-serif, -apple-system, "SF Pro Text", "PingFang SC", sans-serif; color: var(--fg); }
+  body {
+    font: 12px/1.5 ui-sans-serif, -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+    color: var(--fg); caret-color: var(--accent); font-variant-numeric: tabular-nums;
+  }
+  ::selection { background: rgba(37, 99, 235, 0.16); }
   #ed-view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
   .panel {
     position: fixed; top: 16px; bottom: 16px; padding: 14px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    box-shadow: var(--shadow);
     backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
     overflow-y: auto; z-index: 3;
   }
   #ed-nav { left: 16px; width: 176px; padding: 12px; }
   #ed-right { right: 16px; width: 330px; }
-  h1 { margin: 0 0 4px; font: 600 11px ui-monospace, Menlo, monospace; letter-spacing: .22em; color: var(--accent); }
-  .sub { color: var(--dim); font: 10px ui-monospace, Menlo, monospace; margin-bottom: 10px; }
-  .nav-group { margin-top: 12px; }
-  .nav-group:first-of-type { margin-top: 4px; }
+  h1 { margin: 0 0 4px; font-size: 12px; font-weight: 700; letter-spacing: .2em; color: var(--fg); }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 10px; }
+  .nav-group { margin-top: 14px; }
+  .nav-group:first-of-type { margin-top: 6px; }
   .nav-group .sec-title { margin-bottom: 5px; }
   #ed-nav button {
-    display: block; width: 100%; text-align: left; margin-bottom: 4px; padding: 7px 9px;
+    display: block; width: 100%; text-align: left; margin-bottom: 4px; padding: 7px 10px;
   }
-  .sec-title { font: 600 10px ui-monospace, Menlo, monospace; letter-spacing: .14em; color: var(--dim); text-transform: uppercase; margin-bottom: 8px; }
-  .section { padding: 11px 0; border-top: 1px solid var(--line); }
+  .sec-title { font-size: 12px; font-weight: 600; letter-spacing: .08em; color: var(--dim); text-transform: uppercase; margin-bottom: 8px; }
+  .section { padding: 12px 0; border-top: 1px solid var(--line); }
   .section:first-of-type { border-top: none; padding-top: 0; }
   .row { display: flex; gap: 6px; align-items: center; }
   .row > * { flex: 1; }
   button, select, input {
-    font: 11px ui-monospace, Menlo, monospace; color: var(--fg);
-    background: rgba(120,170,220,.08); border: 1px solid var(--line); border-radius: 7px;
+    font: 12px/1.45 ui-sans-serif, -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+    color: var(--fg);
+    background: #fff; border: 1px solid #d8dfe9; border-radius: 8px;
     padding: 5px 8px; outline: none;
+    transition: border-color .15s ease, box-shadow .15s ease, background-color .15s ease;
   }
   button { cursor: pointer; }
-  button:hover { border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #06111d; font-weight: 700; }
-  button.danger { color: #ff9b8a; border-color: rgba(255,120,90,.35); }
-  button.on { background: rgba(127,196,255,.22); border-color: var(--accent); color: var(--accent); }
+  button:hover, select:hover, input:hover { border-color: var(--accent); }
+  button:focus-visible, select:focus, input:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+  button.danger { color: var(--danger); border-color: #f0cccc; }
+  button.danger:hover { border-color: var(--danger); background: #fef2f2; color: #b91c1c; }
+  button.on { background: #eaf1fe; border-color: #b9d0f5; color: var(--accent); font-weight: 600; }
   select, input { width: 100%; }
+  input::placeholder { color: var(--dim); }
   input[type="number"] { min-width: 0; }
+  input[type="color"] { height: 26px; padding: 2px 3px; cursor: pointer; }
   .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .modes button { padding: 5px 0; text-align: center; }
   #nose-btns { grid-template-columns: repeat(4, 1fr); }
-  .hint { margin-top: 8px; color: var(--dim); font-size: 10.5px; line-height: 1.6; }
+  .hint { margin-top: 8px; color: var(--dim); font-size: 12px; line-height: 1.65; }
   .hint.tight { margin-top: 0; }
-  .prop-row { display: grid; grid-template-columns: 76px 1fr; gap: 6px; align-items: center; margin-bottom: 6px; }
-  .prop-row label { color: var(--dim); font-size: 10.5px; }
+  .prop-row { display: grid; grid-template-columns: 88px 1fr; gap: 6px; align-items: center; margin-bottom: 6px; }
+  .prop-row label { color: var(--dim); font-size: 12px; }
   .triple { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .hidden { display: none !important; }
   .page { display: none; }
   .page.on { display: block; }
   #page-title { font-size: 13px; font-weight: 600; margin-bottom: 2px; }
-  #page-sub { color: var(--dim); font-size: 10.5px; margin-bottom: 12px; line-height: 1.5; }
+  #page-sub { color: var(--dim); font-size: 12px; margin-bottom: 12px; line-height: 1.5; }
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .chips button { padding: 4px 9px; }
   #ed-top {
     position: fixed; left: 50%; top: 16px; transform: translateX(-50%);
     display: flex; gap: 8px; z-index: 4; padding: 7px 9px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
-    backdrop-filter: blur(16px);
+    box-shadow: var(--shadow);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
   }
   #ed-status {
     position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
-    z-index: 4; color: var(--dim); font: 10.5px ui-monospace, Menlo, monospace;
-    background: rgba(5,7,13,.7); padding: 5px 12px; border-radius: 8px; border: 1px solid var(--line);
+    z-index: 4; color: var(--dim); font-size: 12px;
+    background: var(--panel); padding: 5px 12px; border-radius: 999px;
+    border: 1px solid var(--line); box-shadow: var(--shadow);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
   }
-  #ed-status b { color: var(--good); font-weight: 500; }
+  #ed-status b { color: var(--good); font-weight: 600; }
   .audio-row { margin-bottom: 7px; }
-  .audio-row .label { color: var(--dim); font-size: 10px; margin-bottom: 3px; }
-  .audio-row .path { font-size: 9.5px; color: rgba(124,147,170,.8); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; }
+  .audio-row .label { color: var(--dim); font-size: 12px; margin-bottom: 3px; }
+  .audio-row .path { font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 3px; }
   .divider { height: 1px; background: var(--line); margin: 9px 0; }
+  /* 实时预览窗：body 透明，露出主渲染器在同一矩形里的室内画面 */
+  #ed-preview {
+    position: fixed; z-index: 5; width: 420px; height: 260px;
+    left: 50%; bottom: 56px; transform: translateX(-50%);
+    border: 1px solid rgba(37, 99, 235, 0.55); border-radius: 12px;
+    box-shadow: 0 12px 34px rgba(15, 23, 42, 0.32);
+    background: transparent; overflow: hidden;
+  }
+  #pv-head {
+    position: absolute; left: 0; right: 0; top: 0; height: 24px; padding: 0 8px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 600; color: #dbe6f5;
+    background: rgba(11, 17, 24, 0.86); cursor: move; user-select: none;
+  }
+  #pv-head span { font-weight: 400; font-size: 10px; color: #93a6bd; }
+  #pv-body { position: absolute; left: 0; right: 0; top: 24px; bottom: 0; cursor: grab; }
+  #pv-body:active { cursor: grabbing; }
+  #pv-resize {
+    position: absolute; right: 0; bottom: 0; width: 16px; height: 16px;
+    cursor: nwse-resize;
+    background: linear-gradient(135deg, transparent 45%, rgba(37, 99, 235, 0.85) 45%, rgba(37, 99, 235, 0.85) 62%, transparent 62%);
+  }
   ::-webkit-scrollbar { width: 8px; height: 8px; }
-  ::-webkit-scrollbar-thumb { background: rgba(120,170,220,.2); border-radius: 4px; }
+  ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
 </style>
 <script type="importmap">
 {
   "imports": {
     "three": "app://bundle/node_modules/three/build/three.module.js",
-    "three/addons/": "app://bundle/node_modules/three/examples/jsm/"
+    "three/addons/": "app://bundle/node_modules/three/examples/jsm/",
+    "three-bvh-csg": "app://bundle/node_modules/three-bvh-csg/src/index.js",
+    "three-mesh-bvh": "app://bundle/node_modules/three-mesh-bvh/src/index.js"
   }
 }
 </script>
@@ -115,6 +159,7 @@
     <div class="sec-title">飞船</div>
     <button data-page="ship" class="on">飞船类与舰体</button>
     <button data-page="instance">同级舰实例</button>
+    <button data-page="interior">舰桥内饰 / 室内视角</button>
   </div>
   <div class="nav-group">
     <div class="sec-title">辅助</div>
@@ -161,7 +206,7 @@
         </div>
         <div class="prop-row"><label>长度（米）</label><input id="nc-length" type="number" step="1" min="1" value="641" /></div>
         <div class="row"><button id="nc-pick" class="primary">选择模型文件…</button></div>
-        <div class="path" id="nc-model" style="font-size:9.5px;color:var(--dim);margin-top:4px">未选择模型</div>
+        <div class="path" id="nc-model" style="font-size:12px;color:var(--dim);margin-top:4px">未选择模型</div>
         <div class="hint">支持 GLB / GLTF / FBX / OBJ / STL。FBX/OBJ/STL 会先转成 GLB 再保存；各格式的贴图需要一起打包或内嵌。</div>
         <div class="row" style="margin-top:6px">
           <button id="nc-create" class="primary">创建并开始标点</button>
@@ -189,6 +234,10 @@
       <div class="prop-row"><label>长度（米）</label><input id="ship-length" type="number" step="1" min="1" /></div>
       <div class="prop-row"><label>护盾血量 HP</label><input id="shield-hp2" type="number" step="10" min="1" /></div>
       <div class="prop-row"><label>舰体血量 HP</label><input id="hull-hp" type="number" step="10" min="1" /></div>
+      <div class="row" style="margin:8px 0 4px">
+        <button id="btn-replace-model" class="primary">更换 3D 模型…</button>
+      </div>
+      <div id="model-file" style="font-size:12px;color:var(--dim);margin-bottom:6px">当前模型：—</div>
       <div class="prop-row"><label>船头</label>
         <div class="modes" id="nose-btns">
           <button data-nose="+Z">+Z</button>
@@ -200,7 +249,8 @@
       <div class="hint">标准坐标系：+Z 船头 / +Y 舰体上方 / 原点在包围盒中心。地面绿色箭头 = 船头，蓝色箭头 = 上方。<br/>
       <b>长度</b> = 把模型包围盒的<b>最长边</b>缩放到的米数（不一定沿船头方向）；空间站取“总高 / 最大直径”里较大的那个数。<br/>
       船头方向不对时，点顶部 <b>全选整船</b>，拖动圆环旋转（90° 吸附）：模型和已经标好的相位环、鱼雷点、曲速灯、护盾会一起转，不会白标；保存后进游戏即按新朝向飞。<br/>
-      这里改长度或 +Z/-Z/+X/-X 只会转模型本身，标记点需要复查。</div>
+      这里改长度或 +Z/-Z/+X/-X 只会转模型本身，标记点需要复查。<br/>
+      <b>更换 3D 模型</b>：只替换类文件夹里的模型文件，长度、朝向和已标标记保持不变；新模型外形不同的话，标点位置需要复查。</div>
     </div>
   </section>
 
@@ -294,6 +344,51 @@
     </div>
   </section>
 
+  <!-- 舰桥内饰 / 室内视角 -->
+  <section class="page" data-page="interior">
+    <div class="section">
+      <div class="sec-title">内饰模型</div>
+      <div class="row">
+        <button id="it-pick" class="primary">导入内饰模型…</button>
+        <button id="it-remove" class="danger">移除</button>
+      </div>
+      <div id="it-model" style="font-size:12px;color:var(--dim);margin:6px 0">未配置内饰</div>
+      <div class="row"><button id="it-enable">标记：未配置内饰</button></div>
+      <div class="hint tight">只有勾上“已配置内饰”的飞船，游戏里按 C 键才能切到室内。模型会复制进 ships/&lt;classId&gt;/，随类文件夹走。</div>
+    </div>
+    <div class="section">
+      <div class="sec-title">对位</div>
+      <div class="row">
+        <button id="it-hide-hull">隐藏主舰体：关</button>
+        <button id="it-reset-transform">摆放复位</button>
+      </div>
+      <div class="hint tight">开启隐藏主舰体只是编辑辅助（不写进配置），方便把相机对进座舱。在 3D 视图里拖内饰的移动/旋转手柄，可把整块内饰摆到舰体对应位置。</div>
+    </div>
+    <div class="section">
+      <div class="sec-title">相机微调</div>
+      <div id="it-cam-fields"></div>
+      <div class="hint tight">方向键 ↑ ↓ ← → = 前后 / 左右微移，P / L = 上下微移（按住 Shift 每次 1 米，默认 0.1 米）。相机位姿相对内饰模型保存。</div>
+    </div>
+    <div class="section">
+      <div class="sec-title">自动挖空</div>
+      <div class="row">
+        <button id="it-carve">挖空舰体：开</button>
+        <button id="it-carve-apply">重新计算</button>
+      </div>
+      <div class="prop-row"><label>向前延伸 m</label><input id="it-carve-forward" type="number" step="10" min="1" /></div>
+      <div class="prop-row"><label>截面余量 m</label><input id="it-carve-pad" type="number" step="0.1" min="0" /></div>
+      <div class="hint tight">取内饰最大包围矩形作截面，沿 +Z 向前延伸成柱体，与主舰体布尔相减：柱体覆盖到的舰体全部挖掉，保证向前的视线不被挡住。</div>
+    </div>
+    <div class="section">
+      <div class="sec-title">实时预览</div>
+      <div class="row">
+        <button id="it-preview">预览窗：关</button>
+        <button id="it-preview-reset">视角复位</button>
+      </div>
+      <div class="hint tight">预览窗可拖动标题移动、右下角缩放；窗内按住鼠标拖动就是环视（右滑 = 视角向左看），和游戏里一致。</div>
+    </div>
+  </section>
+
   <!-- 相位炮参数 -->
   <section class="page" data-page="phaser">
     <div class="section">
@@ -363,6 +458,13 @@
     </div>
   </div>
 </div>
+
+  <!-- 舰桥内饰实时预览窗：窗体透明，真正的画面由主渲染器在这个矩形内补一次室内相机 -->
+  <div id="ed-preview" class="hidden">
+    <div id="pv-head">舰桥内饰 · 实时预览<span>拖动移动 · 右下角缩放</span></div>
+    <div id="pv-body"></div>
+    <div id="pv-resize"></div>
+  </div>
 
 <div id="ed-status">读取飞船类…</div>
 

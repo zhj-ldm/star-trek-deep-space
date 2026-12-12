@@ -2,18 +2,100 @@
 //
 // 坐标：编辑器显示日心坐标（太阳 = 原点），轨道距离按真实比例 1 AU = 100 场景单位。
 // 星球/单位标记为了可读性做了视觉放大（星球按真实半径等比放大）；保存的是米制轨道高度。
-// 单位标记 = 小型实体圆球：友舰绿色、敌舰红色，按相机距离缩放保证远视距仍清晰可见。
+// 单位标记 = 沿航向的锥形箭头（飞船）/ 八面体（空间站）：友舰绿色、敌舰红色，
+// 按相机距离缩放保证远视距可见；只有选中/新建草稿才有面向相机的橙色选中环。
 import * as THREE from 'three';
 import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
 import { SOLAR_BODIES, SOLAR_BY_KEY, AU_m } from '../../shared/solar/solarBodies.js';
+import { GALAXY_SYSTEMS } from '../../shared/galaxy/galaxyData.js';
+import { GALAXY_PROFILES } from '../../shared/galaxy/galaxyProfiles.js';
 import { warpSpeed } from '../../shared/config.js';
 import {
   defaultOrbitKm, defaultOrbit, placementOf, orbitBasis,
-  bodyHelioPos, orbitPositionHelio, instanceScenePos,
+  bodyHelioPos, orbitPositionHelio, instanceScenePos, gameToHelio,
 } from '../../shared/scenario/scenario.js';
 
 const SCALE = 100 / AU_m;            // 1 AU = 100 单位
 const PLANETS = SOLAR_BODIES.filter((b) => b.type !== 'star');
+
+// 六大星系行星（88 颗）作为部署目标：可以直接把整个视图切到该星系，
+// 在星系本地坐标（主星 = 原点，1 AU = 100 单位）里部署飞船。
+const GALAXY_BODY_LIST = [];
+const GALAXY_BODY_BY_KEY = new Map();
+const GALAXY_GROUPS = GALAXY_SYSTEMS.map((sys) => {
+  const starProf = GALAXY_PROFILES[`gx:${sys.id}:star`];
+  const origin = starProf ? gameToHelio(starProf.orbitPos_m) : [0, 0, 0];
+  const planets = sys.planets.map((p) => {
+    const key = `gx:${sys.id}:${p.id}`;
+    const prof = GALAXY_PROFILES[key];
+    const entry = {
+      key,
+      name: p.name,
+      radius_m: prof?.radius_m ?? p.diameter_km * 500,
+      helioPos_m: prof ? gameToHelio(prof.orbitPos_m) : origin.slice(),
+      colorHex: p.color,
+      orbitAu: p.orbit_au,
+      systemId: sys.id,
+      systemName: sys.name,
+    };
+    GALAXY_BODY_LIST.push(entry);
+    GALAXY_BODY_BY_KEY.set(key, entry);
+    return entry;
+  });
+  const home = planets.find((p, i) => sys.planets[i].id === sys.id)
+    ?? planets.find((p, i) => sys.planets[i].cls === 'M')
+    ?? planets[0];
+  return {
+    id: sys.id,
+    name: sys.name,
+    starName: sys.star.name,
+    starColor: sys.star.color,
+    origin_m: origin,
+    homeKey: home?.key ?? null,
+    maxAu: Math.max(1, ...sys.planets.map((p) => p.orbit_au ?? 1)),
+    planets,
+  };
+});
+
+// 视图系统：太阳系 + 六大星系。各视图共同比例尺，只是坐标原点不同。
+const SOL_VIEW = {
+  id: 'sol',
+  name: '太阳系',
+  starName: '太阳',
+  starColor: '#ffdf9a',
+  origin_m: [0, 0, 0],
+  homeKey: 'earth',
+  maxAu: 31,
+  planets: PLANETS.filter((b) => b.helioPos_m).map((b) => ({
+    key: b.key,
+    name: b.name.split(' ')[0],
+    radius_m: b.radius_m,
+    helioPos_m: b.helioPos_m,
+    color: new THREE.Color(...(b.mapColor ?? [0.6, 0.6, 0.6])),
+  })),
+};
+const VIEW_SYSTEMS = [SOL_VIEW, ...GALAXY_GROUPS.map((g) => ({
+  id: g.id,
+  name: g.name,
+  starName: g.starName,
+  starColor: g.starColor,
+  origin_m: g.origin_m,
+  homeKey: g.homeKey,
+  maxAu: g.maxAu,
+  planets: g.planets.map((p) => ({
+    key: p.key,
+    name: p.name,
+    radius_m: p.radius_m,
+    helioPos_m: p.helioPos_m,
+    color: new THREE.Color(p.colorHex),
+  })),
+}))];
+const VIEW_BY_ID = new Map(VIEW_SYSTEMS.map((v) => [v.id, v]));
+function bodySystemOf(key) { return GALAXY_BODY_BY_KEY.get(key)?.systemId ?? 'sol'; }
+function defaultBodyKeyOf(view) { return view?.homeKey ?? view?.planets[0]?.key ?? 'earth'; }
+function overviewDist(view) {
+  return view?.id === 'sol' ? 3300 : Math.max(900, (view?.maxAu ?? 20) * 100 * 1.15);
+}
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -24,6 +106,7 @@ const state = {
   selectedClassId: null,           // 左侧飞船库选中的型号（右侧出现「新建飞船」按钮）
   draft: null,
   planetKey: 'earth',              // 当前部署目标星球（先在视图点星球，再点左侧飞船）
+  viewSystem: 'sol',               // 当前 3D 视图所在星系（sol | 六星系 id）
   mode: 'select',                   // select | pick-body | pick-deep | patrol-add | dock-pick
   dirty: false,
   dir: '',
@@ -75,6 +158,7 @@ function updateCamera() {
   const z = cam.dist * cp * Math.sin(cam.yaw);
   camera.position.set(cam.target.x + x, cam.target.y + y, cam.target.z + z);
   camera.lookAt(cam.target);
+  camera.updateMatrixWorld();
 }
 
 // 背景星点
@@ -95,48 +179,9 @@ function updateCamera() {
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x9fc4e8, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0.55 })));
 }
-scene.add(new THREE.AmbientLight(0xffffff, 2.2));
-
-const sun = new THREE.Mesh(
-  new THREE.SphereGeometry(16, 32, 20),
-  new THREE.MeshBasicMaterial({ color: 0xffdf9a }),
-);
-scene.add(sun);
-{
-  const glow = new THREE.Mesh(
-    new THREE.SphereGeometry(23, 24, 16),
-    new THREE.MeshBasicMaterial({ color: 0xffbf5a, transparent: true, opacity: 0.16, depthWrite: false }),
-  );
-  scene.add(glow);
-  const sunLabel = makeLabel('太阳', 'planet');
-  sunLabel.position.set(0, 22, 0);
-  scene.add(sunLabel);
-}
-
-// 黄道面刻度圈 + 径向线
-const solarRoot = new THREE.Group();
-scene.add(solarRoot);
-for (let au = 1; au <= 31; au++) {
-  const r = au * 100;
-  const pts = [];
-  for (let i = 0; i <= 160; i++) {
-    const a = i / 160 * Math.PI * 2;
-    pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r));
-  }
-  const g = new THREE.BufferGeometry().setFromPoints(pts);
-  solarRoot.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
-    color: 0x2a4a6a, transparent: true, opacity: au % 5 === 0 ? 0.35 : 0.14,
-  })));
-}
-{
-  const pts = [];
-  for (let i = 0; i < 12; i++) {
-    const a = i / 12 * Math.PI * 2;
-    pts.push(new THREE.Vector3(Math.cos(a) * 3100, 0, Math.sin(a) * 3100));
-  }
-  const g = new THREE.BufferGeometry().setFromPoints(pts);
-  solarRoot.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x2a4a6a, transparent: true, opacity: 0.12 })));
-}
+scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+// 主光源固定放在视图原点：每个星系视图的原点就是该星系主星
+scene.add(new THREE.PointLight(0xfff2d0, 2.6, 0, 0));
 
 function makeLabel(text, cls = '') {
   const div = document.createElement('div');
@@ -147,58 +192,180 @@ function makeLabel(text, cls = '') {
   return o;
 }
 
-const planetMeshes = [];
-const bodyVisual = new Map();
-const planetLabels = [];
-for (const b of PLANETS) {
-  const p = b.helioPos_m;
-  if (!p) continue;
-  const pos = new THREE.Vector3(p[0], p[1], p[2]).multiplyScalar(SCALE);
-  const rgb = b.mapColor ?? [0.6, 0.6, 0.6];
-  const color = new THREE.Color(rgb[0], rgb[1], rgb[2]);
-  // 星球尺寸 = 真实半径 × 统一放大倍数（相对大小保持真实比例），最小尺寸保证可见
-  const r = Math.max(0.85, b.radius_m * SCALE * 450);
-  // 月球真实距离仅 0.26 单位，会被地球视觉球体吞没：沿真实方向外推到地球旁边
-  if (b.key === 'moon') {
-    const e = bodyVisual.get('earth');
-    if (e) {
-      const dir = pos.clone().sub(e.pos);
-      const minDist = e.r + r + 5;
-      if (dir.length() < minDist) pos.copy(e.pos).add(dir.normalize().multiplyScalar(minDist));
-    }
+/** 面向相机的细线圆环：读作 UI 选中标记，而不是套在实体上的圆环 */
+function makeScreenRing(radius, color, opacity) {
+  const pts = [];
+  for (let i = 0; i < 64; i++) {
+    const a = i / 64 * Math.PI * 2;
+    pts.push(new THREE.Vector3(Math.cos(a) * radius, Math.sin(a) * radius, 0));
   }
-  const mesh = new THREE.Mesh(
-    new THREE.SphereGeometry(r, 20, 14),
-    new THREE.MeshBasicMaterial({ color }),
-  );
-  mesh.position.copy(pos);
-  mesh.userData.bodyKey = b.key;
-  scene.add(mesh);
-  planetMeshes.push(mesh);
-
-  // 透明的大号拾取球，方便点选小星球
-  const pick = new THREE.Mesh(
-    new THREE.SphereGeometry(Math.max(7, r * 2.2), 12, 8),
-    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
-  );
-  pick.position.copy(pos);
-  pick.userData.bodyKey = b.key;
-  scene.add(pick);
-  planetMeshes.push(pick);
-
-  const label = makeLabel(b.name.split(' ')[0], 'planet');
-  label.position.copy(pos).add(new THREE.Vector3(0, r + 4, 0));
-  scene.add(label);
-  planetLabels.push({ key: b.key, label });
-  bodyVisual.set(b.key, { pos, r });
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  return new THREE.LineLoop(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
 }
 
-// 当前部署目标星球的选中环：先在视图点星球，再点左侧飞船即放入该星球
-const planetSelRing = new THREE.Mesh(
-  new THREE.TorusGeometry(1, 0.08, 8, 64),
-  new THREE.MeshBasicMaterial({ color: 0x7fc4ff, transparent: true, opacity: 0.9 }),
-);
-planetSelRing.rotation.x = Math.PI / 2;
+// ---------------------------------------------------------------- 星系视图
+// 太阳系与六大星系共用同一比例尺（1 AU = 100 单位），各自以主星为原点。
+// 切视图只切活跃根节点与坐标原点；单位位置统一走 scenePosOfHelio()。
+const systemScenes = new Map();     // 星系 id → { root, meshes, bodymap, labels }
+let activeSystem = null;            // { view, root, meshes, bodymap, labels }
+let planetMeshes = [];
+const planetLabels = [];
+const bodyVisual = new Map();
+
+function buildSystemScene(view) {
+  const root = new THREE.Group();
+  root.visible = false;
+  scene.add(root);
+  const meshes = [];
+  const bodymap = new Map();
+  const labels = [];
+  const o = view.origin_m;
+
+  // 主星：视觉尺寸统一固定，避免真实恒星半径把视图撑成天文尺度
+  const starColor = new THREE.Color(view.starColor);
+  root.add(new THREE.Mesh(
+    new THREE.SphereGeometry(16, 32, 20),
+    new THREE.MeshBasicMaterial({ color: starColor }),
+  ));
+  root.add(new THREE.Mesh(
+    new THREE.SphereGeometry(23, 24, 16),
+    new THREE.MeshBasicMaterial({ color: starColor, transparent: true, opacity: 0.16, depthWrite: false }),
+  ));
+  const starLabel = makeLabel(view.starName, 'planet');
+  starLabel.position.set(0, 22, 0);
+  root.add(starLabel);
+  labels.push({ key: view.id === 'sol' ? 'sun' : `gx:${view.id}:star`, label: starLabel });
+
+  // 黄道面刻度圈 + 径向线（每 1 AU）
+  const ringMax = Math.max(1, Math.ceil(view.maxAu));
+  for (let au = 1; au <= ringMax; au++) {
+    const r = au * 100;
+    const pts = [];
+    for (let i = 0; i <= 160; i++) {
+      const a = i / 160 * Math.PI * 2;
+      pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r));
+    }
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    root.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
+      color: 0x2a4a6a, transparent: true, opacity: au % 5 === 0 ? 0.22 : 0.08,
+    })));
+  }
+  {
+    const rr = ringMax * 100;
+    const pts = [];
+    for (let i = 0; i < 12; i++) {
+      const a = i / 12 * Math.PI * 2;
+      pts.push(new THREE.Vector3(Math.cos(a) * rr, 0, Math.sin(a) * rr));
+    }
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    root.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x2a4a6a, transparent: true, opacity: 0.07 })));
+  }
+
+  // 行星：尺寸 = 真实半径 × 统一放大倍数（相对大小保持真实比例）
+  for (const b of view.planets) {
+    const pos = new THREE.Vector3(
+      b.helioPos_m[0] - o[0],
+      b.helioPos_m[1] - o[1],
+      b.helioPos_m[2] - o[2],
+    ).multiplyScalar(SCALE);
+    const color = b.color;
+    const r = Math.max(0.85, b.radius_m * SCALE * 450);
+    // 月球真实距离仅 0.26 单位，会被地球视觉球体吞没：沿真实方向外推到地球旁边
+    if (b.key === 'moon') {
+      const e = bodymap.get('earth');
+      if (e) {
+        const dir = pos.clone().sub(e.pos);
+        const minDist = e.r + r + 5;
+        if (dir.length() < minDist) pos.copy(e.pos).add(dir.normalize().multiplyScalar(minDist));
+      }
+    }
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(r, 32, 20),
+      new THREE.MeshPhongMaterial({
+        color, shininess: 6, specular: 0x1a1a1a,
+        emissive: color.clone().multiplyScalar(0.07),
+      }),
+    );
+    mesh.position.copy(pos);
+    mesh.userData.bodyKey = b.key;
+    root.add(mesh);
+    meshes.push(mesh);
+
+    // 透明的大号拾取球，方便点选小星球
+    const pick = new THREE.Mesh(
+      new THREE.SphereGeometry(Math.max(7, r * 2.2), 12, 8),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
+    );
+    pick.position.copy(pos);
+    pick.userData.bodyKey = b.key;
+    pick.userData.isPick = true;
+    root.add(pick);
+    meshes.push(pick);
+
+    const label = makeLabel(b.name, 'planet');
+    label.position.copy(pos).add(new THREE.Vector3(0, r + 4, 0));
+    root.add(label);
+    labels.push({ key: b.key, label });
+    // 星系全景下星球只有几个像素：标签也可点，单击选中/聚焦
+    label.element.style.pointerEvents = 'auto';
+    label.element.style.cursor = 'pointer';
+    label.element.title = '点击聚焦这颗星球';
+    label.element.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      focusBody(b.key);
+    });
+    bodymap.set(b.key, { pos, r });
+  }
+
+  // 行星公转轨道圈（按各自真实半径绕本星系主星；月球不画）
+  for (const b of view.planets) {
+    if (b.key === 'moon') continue;
+    const r = Math.hypot(b.helioPos_m[0] - o[0], b.helioPos_m[2] - o[2]) * SCALE;
+    if (r < 8) continue;
+    const pts = [];
+    for (let i = 0; i <= 220; i++) {
+      const a = i / 220 * Math.PI * 2;
+      pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r));
+    }
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    root.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
+      color: 0x3a6a9a, transparent: true, opacity: b.key === view.homeKey ? 0.38 : 0.18,
+    })));
+  }
+
+  return { root, meshes, bodymap, labels };
+}
+
+/** 日心坐标（米）→ 当前视图场景坐标 */
+function scenePosOfHelio(p) {
+  const o = activeSystem?.view.origin_m ?? [0, 0, 0];
+  return new THREE.Vector3(p[0] - o[0], p[1] - o[1], p[2] - o[2]).multiplyScalar(SCALE);
+}
+
+/** 切换活跃星系视图：根节点、拾取列表、标签、bodyVisual 一起换 */
+function setActiveSystem(id) {
+  const view = VIEW_BY_ID.get(id) ?? SOL_VIEW;
+  let built = systemScenes.get(view.id);
+  if (!built) {
+    built = buildSystemScene(view);
+    systemScenes.set(view.id, built);
+  }
+  for (const [sysId, s] of systemScenes) s.root.visible = sysId === view.id;
+  activeSystem = { view, ...built };
+  planetMeshes = built.meshes;
+  planetLabels.length = 0;
+  planetLabels.push(...built.labels);
+  bodyVisual.clear();
+  for (const [k, v] of built.bodymap) bodyVisual.set(k, v);
+  state.viewSystem = view.id;
+  const sel = $('view-system');
+  if (sel && sel.value !== view.id) sel.value = view.id;
+  const tag = $('view-tag');
+  if (tag) tag.textContent = `${view.name} · 1 AU = 100 单位`;
+}
+
+// 当前部署目标星球的指示：面向相机的细线圆圈（UI 选中态，不是实体环）
+const planetSelRing = makeScreenRing(1, 0x7fc4ff, 0.9);
 scene.add(planetSelRing);
 function updateSelectedPlanetUi() {
   const b = bodyVisual.get(state.planetKey);
@@ -212,33 +379,6 @@ function updateSelectedPlanetUi() {
   } else {
     planetSelRing.visible = false;
   }
-}
-
-// 默认聚焦地球附近（单位主要部署在这里）；「星系全景」可重新拉远
-{
-  const e = bodyVisual.get('earth');
-  if (e) {
-    cam.target.copy(e.pos);
-    cam.dist = 360;
-  }
-}
-updateSelectedPlanetUi();
-
-// 行星公转轨道圈
-for (const b of PLANETS) {
-  const p = b.helioPos_m;
-  if (!p || b.key === 'moon') continue;
-  const r = Math.hypot(p[0], p[2]) * SCALE;
-  if (r < 8) continue;
-  const pts = [];
-  for (let i = 0; i <= 220; i++) {
-    const a = i / 220 * Math.PI * 2;
-    pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r));
-  }
-  const g = new THREE.BufferGeometry().setFromPoints(pts);
-  scene.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
-    color: 0x3a6a9a, transparent: true, opacity: b.key === 'earth' ? 0.38 : 0.18,
-  })));
 }
 
 const unitsRoot = new THREE.Group();
@@ -268,7 +408,11 @@ function placementMode(inst) {
   if (inst.placement === 'fixed') return inst.fixed?.bodyKey ? 'fixed-near' : 'fixed-deep';
   return 'orbit';
 }
-function bodyName(key) { return SOLAR_BY_KEY[key]?.name?.split(' ')[0] ?? key ?? '—'; }
+function bodyName(key) {
+  return SOLAR_BY_KEY[key]?.name?.split(' ')[0]
+    ?? GALAXY_BODY_BY_KEY.get(key)?.name
+    ?? key ?? '—';
+}
 /** 单位当前所在位置（日心坐标）；停靠单位跟随母舰 */
 function unitHelioPosition(inst) {
   if (inst.dockedTo) {
@@ -277,12 +421,26 @@ function unitHelioPosition(inst) {
   }
   return instanceScenePos(inst);
 }
+/** 单位是否在当前视图覆盖的范围内（100 AU）；其它星系的单位不画，避免落到 1e8 场景单位外 */
+const VIEW_RANGE_m = 100 * AU_m;
+function unitOutsideView(inst) {
+  const p = unitHelioPosition(inst);
+  const o = activeSystem?.view.origin_m ?? [0, 0, 0];
+  return Math.hypot(p[0] - o[0], p[1] - o[1], p[2] - o[2]) > VIEW_RANGE_m;
+}
 /** 离哪颗星球近就算哪颗（飞船、空间站、巡逻/深空单位都适用） */
 function nearestPlanetKeyOf(inst) {
   const p = unitHelioPosition(inst);
   let best = 'earth';
   let bestD = Infinity;
   for (const b of PLANETS) {
+    const q = b.helioPos_m;
+    if (!q) continue;
+    const d = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+    if (d < bestD) { bestD = d; best = b.key; }
+  }
+  // 六星系行星也算（否则放在贝久星旁边的舰会被标成"地球"）
+  for (const b of GALAXY_BODY_LIST) {
     const q = b.helioPos_m;
     if (!q) continue;
     const d = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
@@ -450,17 +608,17 @@ function unitScenePos(inst) {
   }
   const mode = placementMode(inst);
   if (mode === 'fixed-deep') {
-    const p = inst.fixed?.position_helio_m ?? [0, 0, 0];
-    return new THREE.Vector3(p[0], p[1], p[2]).multiplyScalar(SCALE);
+    return scenePosOfHelio(inst.fixed?.position_helio_m ?? [0, 0, 0]);
   }
   if (mode === 'patrol') {
-    const p = inst.patrol?.waypoints_helio_m?.[0] ?? bodyHelioPos('earth');
-    return new THREE.Vector3(p[0], p[1], p[2]).multiplyScalar(SCALE);
+    return scenePosOfHelio(inst.patrol?.waypoints_helio_m?.[0] ?? bodyHelioPos('earth'));
   }
   const key = mode === 'orbit' ? (inst.orbit?.bodyKey ?? 'earth') : (inst.fixed?.bodyKey ?? 'earth');
-  const body = SOLAR_BY_KEY[key] ?? SOLAR_BY_KEY.earth;
-  // 与星球显示位置一致（月球做了视觉外推）
-  const center = (bodyVisual.get(key)?.pos ?? new THREE.Vector3(...body.helioPos_m).multiplyScalar(SCALE)).clone();
+  // 与星球显示位置一致（月球做了视觉外推；其它星系行星以该星系主星为原点换算）
+  const helio = SOLAR_BY_KEY[key]?.helioPos_m
+    ?? GALAXY_BODY_BY_KEY.get(key)?.helioPos_m
+    ?? SOLAR_BY_KEY.earth.helioPos_m;
+  const center = (bodyVisual.get(key)?.pos ?? scenePosOfHelio(helio)).clone();
   const alt = mode === 'orbit' ? inst.orbit?.alt_m : inst.fixed?.alt_m;
   const phase = mode === 'orbit' ? inst.orbit?.phase : inst.fixed?.phase;
   const inc = mode === 'orbit' ? inst.orbit?.inc_deg : inst.fixed?.inc_deg;
@@ -499,8 +657,9 @@ function orbitVisRadius(alt_m) {
 
 function addOrbitRing(inst) {
   const key = inst.orbit?.bodyKey ?? 'earth';
-  const body = SOLAR_BY_KEY[key] ?? SOLAR_BY_KEY.earth;
-  const center = (bodyVisual.get(key)?.pos ?? new THREE.Vector3(...body.helioPos_m).multiplyScalar(SCALE)).clone();
+  const helio = SOLAR_BY_KEY[key]?.helioPos_m ?? GALAXY_BODY_BY_KEY.get(key)?.helioPos_m;
+  const center = (bodyVisual.get(key)?.pos
+    ?? (helio ? scenePosOfHelio(helio) : new THREE.Vector3())).clone();
   const alt = inst.orbit?.alt_m ?? defaultOrbitKm(key) * 1000;
   const visR = orbitVisRadius(alt);
   const { e1, e2 } = orbitBasis(inst.orbit?.inc_deg ?? 28, inst.orbit?.node_deg ?? 20);
@@ -516,21 +675,52 @@ function addOrbitRing(inst) {
   }
   const g = new THREE.BufferGeometry().setFromPoints(pts);
   const col = roleColor(inst);
+  const selected = state.draft === inst || state.selectedId === inst.id;
   unitsRoot.add(new THREE.LineLoop(g, new THREE.LineBasicMaterial({
-    color: col, transparent: true, opacity: 0.28,
+    color: col, transparent: true, opacity: selected ? 0.55 : 0.25,
   })));
+}
+
+/** 飞船航向：轨道切向（逆向轨道反向）、巡逻指向第 2 航点、定点沿星球径向朝外 */
+function unitHeading(inst) {
+  const up = new THREE.Vector3(0, 1, 0);
+  if (inst.dockedTo) return up;
+  const mode = placementMode(inst);
+  if (mode === 'patrol') {
+    const w = inst.patrol?.waypoints_helio_m;
+    if (w && w.length >= 2) {
+      const d = new THREE.Vector3(w[1][0] - w[0][0], w[1][1] - w[0][1], w[1][2] - w[0][2]);
+      if (d.lengthSq() > 1e-12) return d.normalize();
+    }
+    return up;
+  }
+  if (mode === 'orbit' || mode === 'fixed-near') {
+    const o = mode === 'orbit' ? inst.orbit : inst.fixed;
+    const { e1, e2 } = orbitBasis(o?.inc_deg ?? 28, o?.node_deg ?? 20);
+    const th = Number(o?.phase) || 0;
+    const c = Math.cos(th), s = Math.sin(th);
+    if (mode === 'fixed-near') {
+      return new THREE.Vector3(e1[0] * c + e2[0] * s, e1[1] * c + e2[1] * s, e1[2] * c + e2[2] * s).normalize();
+    }
+    const dir = new THREE.Vector3(-e1[0] * s + e2[0] * c, -e1[1] * s + e2[1] * c, -e1[2] * s + e2[2] * c).normalize();
+    return o?.direction === 'retrograde' ? dir.negate() : dir;
+  }
+  return new THREE.Vector3(1, 0, 0);
 }
 
 function addUnitMarker(inst) {
   const selected = state.draft === inst || state.selectedId === inst.id;
   const pos = unitScenePos(inst);
-  // 小型实体圆球：友舰绿色、敌舰红色；选中用橙色环表示，不改阵营颜色
+  // 飞船 = 沿航向的锥形箭头；空间站 = 八面体。友舰绿 / 敌舰红，不挂常显环
   const color = new THREE.Color(roleColor(inst));
   const isStation = kindOf(inst) === 'station';
   const mesh = new THREE.Mesh(
-    new THREE.SphereGeometry(isStation ? 1.35 : 1, 16, 12),
-    new THREE.MeshBasicMaterial({ color }),
+    isStation ? new THREE.OctahedronGeometry(1.5) : new THREE.ConeGeometry(0.75, 2.4, 12),
+    new THREE.MeshPhongMaterial({
+      color, emissive: color.clone().multiplyScalar(0.45), shininess: 40,
+    }),
   );
+  if (!isStation) mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unitHeading(inst));
   mesh.position.copy(pos);
   mesh.userData.unitId = inst.id;
   mesh.userData.draft = state.draft === inst;
@@ -548,13 +738,12 @@ function addUnitMarker(inst) {
   unitsRoot.add(pick);
   pickables.push(pick);
 
-  const ring = new THREE.Mesh(
-    new THREE.TorusGeometry(selected ? 2.6 : 2.2, selected ? 0.22 : 0.13, 8, 40),
-    new THREE.MeshBasicMaterial({ color: selected ? 0xffb86b : color, transparent: true, opacity: selected ? 0.95 : 0.55 }),
-  );
-  ring.position.copy(pos);
-  ring.rotation.x = Math.PI / 2;
-  unitsRoot.add(ring);
+  // 只有选中/新建草稿才有面向相机的橙色选中环
+  const ring = selected ? makeScreenRing(2.8, 0xffb86b, 0.95) : null;
+  if (ring) {
+    ring.position.copy(pos);
+    unitsRoot.add(ring);
+  }
 
   const label = makeLabel(
     `${inst.shortName ?? inst.name} · ${planetTagOf(inst)}${inst.dockedTo ? ' · 停靠' : ''}`,
@@ -566,23 +755,23 @@ function addUnitMarker(inst) {
   label.userData.unitLabel = true;
   label.userData.selected = selected;
   unitsRoot.add(label);
-  unitMarkers.push({ pos, objs: [mesh, pick, ring], label, labelOffset });
+  unitMarkers.push({ pos, objs: ring ? [mesh, pick, ring] : [mesh, pick], ring, label, labelOffset });
   return pos;
 }
 
-/** 标记保持约 9px 屏幕直径：无论拉近拉远都清晰可见 */
+/** 标记保持约 9px 屏幕尺寸：无论拉近拉远都清晰可见；选中环始终面向相机 */
 function updateMarkerScales() {
   for (const m of unitMarkers) {
     const s = Math.max(1.6, Math.min(60, camera.position.distanceTo(m.pos) * 0.0045));
     for (const o of m.objs) o.scale.setScalar(s);
+    if (m.ring) m.ring.quaternion.copy(camera.quaternion);
     m.label.position.set(m.pos.x, m.pos.y + m.labelOffset * s, m.pos.z);
   }
+  planetSelRing.quaternion.copy(camera.quaternion);
 }
 
 function addPatrolRoute(inst) {
-  const pts = (inst.patrol?.waypoints_helio_m ?? []).map((p) => new THREE.Vector3(
-    p[0] * SCALE, p[1] * SCALE, p[2] * SCALE,
-  ));
+  const pts = (inst.patrol?.waypoints_helio_m ?? []).map((p) => scenePosOfHelio(p));
   if (pts.length < 2) return;
   const g = new THREE.BufferGeometry().setFromPoints(pts);
   unitsRoot.add(new THREE.Line(g, new THREE.LineDashedMaterial({
@@ -602,12 +791,13 @@ function rebuildUnits() {
   clearUnits();
   for (const inst of state.instances) {
     ensurePlacement(inst);
+    if (unitOutsideView(inst)) continue;
     const mode = placementMode(inst);
     if (!inst.dockedTo && mode === 'orbit') addOrbitRing(inst);
     if (!inst.dockedTo && mode === 'patrol') addPatrolRoute(inst);
     addUnitMarker(inst);
   }
-  if (state.draft) {
+  if (state.draft && !unitOutsideView(state.draft)) {
     ensurePlacement(state.draft);
     if (placementMode(state.draft) === 'orbit') addOrbitRing(state.draft);
     if (placementMode(state.draft) === 'patrol') addPatrolRoute(state.draft);
@@ -678,6 +868,19 @@ function createShip() {
   }
 }
 
+/** 选中单位时，如果它在别的星系就把视图切过去，并把部署星球同步成它所在的星球 */
+function syncViewToInstance(inst) {
+  const pm = placementMode(inst);
+  const bk = pm === 'orbit' ? inst.orbit?.bodyKey
+    : (pm === 'fixed-near' ? inst.fixed?.bodyKey : null);
+  if (!bk) return;
+  if (bodySystemOf(bk) !== state.viewSystem) switchView(bodySystemOf(bk), { quiet: true });
+  if (bodyVisual.has(bk)) {
+    state.planetKey = bk;
+    updateSelectedPlanetUi();
+  }
+}
+
 function renderInstanceList() {
   const wrap = $('instance-list');
   wrap.innerHTML = '';
@@ -704,13 +907,7 @@ function renderInstanceList() {
       state.draft = null;
       state.selectedId = inst.id;
       state.mode = 'select';
-      const pm = placementMode(inst);
-      const bk = pm === 'orbit' ? inst.orbit?.bodyKey
-        : (pm === 'fixed-near' ? inst.fixed?.bodyKey : null);
-      if (bk && bodyVisual.has(bk)) {
-        state.planetKey = bk;
-        updateSelectedPlanetUi();
-      }
+      syncViewToInstance(inst);
       renderAll();
       focusOn(unitScenePos(inst));
     });
@@ -923,6 +1120,11 @@ function renderInspector() {
       inst.fixed.bodyKey = key;
       inst.fixed.alt_m = defaultOrbitKm(key) * 1000;
     }
+    if (bodySystemOf(key) !== state.viewSystem) {
+      switchView(bodySystemOf(key), { quiet: true });
+      const p = bodyVisual.get(key);
+      if (p) { cam.target.copy(p.pos); cam.dist = 360; updateCamera(); }
+    }
     state.planetKey = key;
     updateSelectedPlanetUi();
     renderAll();
@@ -936,19 +1138,19 @@ function renderInspector() {
   });
   $('btn-pick-body')?.addEventListener('click', () => {
     state.mode = 'pick-body';
-    setHint('在视图中点击一颗星球，设置该单位的轨道/定点目标。');
+    setHint('在视图中点击一颗星球，设置该单位的轨道/定点目标。Esc 取消。');
   });
 
   // 深空取点
   $('btn-pick-deep')?.addEventListener('click', () => {
     state.mode = 'pick-deep';
-    setHint('在视图中点击黄道面，设置深空定点位置。');
+    setHint('在视图中点击黄道面，设置深空定点位置。Esc 取消。');
   });
 
   // 巡逻
   $('btn-add-wp')?.addEventListener('click', () => {
     state.mode = 'patrol-add';
-    setHint('在视图中点击黄道面，添加巡逻航点。');
+    setHint('在视图中点击黄道面，添加巡逻航点。Esc 取消。');
   });
   $('btn-clear-wp')?.addEventListener('click', () => {
     inst.patrol.waypoints_helio_m = [];
@@ -997,11 +1199,14 @@ function renderClassInspector() {
     <div class="note" style="margin-top:10px">同型号可创建多艘。创建后可设置<b>对接、轨道、放置位置</b>，点「保存场景」写入；不想要了点条目底部的「删除」。</div>
   `;
   $('f-new-body')?.addEventListener('change', (e) => {
-    state.planetKey = e.target.value;
+    const key = e.target.value;
+    if (bodySystemOf(key) !== state.viewSystem) switchView(bodySystemOf(key), { quiet: true });
+    state.planetKey = key;
     updateSelectedPlanetUi();
-    const p = bodyVisual.get(state.planetKey);
+    const p = bodyVisual.get(key);
     if (p) { cam.target.copy(p.pos); cam.dist = Math.min(cam.dist, 360); updateCamera(); }
-    setStatus(`部署星球：${bodyName(state.planetKey)}`);
+    renderAll();
+    setStatus(`部署星球：${bodyName(key)}`);
   });
   $('btn-create')?.addEventListener('click', () => createShip());
   $('f-new-name')?.addEventListener('keydown', (e) => {
@@ -1014,7 +1219,12 @@ function escapeAttr(s) {
 }
 function phaseDeg(rad) { return +(((Number(rad) || 0) * 180 / Math.PI) % 360).toFixed(1); }
 function planetOptions(selected) {
-  return PLANETS.map((b) => `<option value="${b.key}" ${b.key === selected ? 'selected' : ''}>${b.name.split(' ')[0]} · 推荐 ${defaultOrbitKm(b.key)} km</option>`).join('');
+  const opt = (key, name) => `<option value="${key}" ${key === selected ? 'selected' : ''}>`
+    + `${name} · 推荐 ${defaultOrbitKm(key)} km</option>`;
+  const solar = PLANETS.map((b) => opt(b.key, b.name.split(' ')[0])).join('');
+  const gx = GALAXY_GROUPS.map((g) => `<optgroup label="${g.name}">`
+    + g.planets.map((p) => opt(p.key, p.name)).join('') + '</optgroup>').join('');
+  return `<optgroup label="太阳系">${solar}</optgroup>${gx}`;
 }
 function patrolRows(inst) {
   const pts = inst.patrol?.waypoints_helio_m ?? [];
@@ -1177,6 +1387,9 @@ function setPointer(ev) {
 function pick(ev) {
   setPointer(ev);
   raycaster.setFromCamera(pointer, camera);
+  // 远景下星球只有几个像素：拾取球按相机距离放大，点选/双击不落空
+  const k = Math.min(16, Math.max(1, cam.dist / 420));
+  for (const m of planetMeshes) if (m.userData.isPick) m.scale.setScalar(k);
   const units = raycaster.intersectObjects(pickables, false);
   if (units.length) return { type: 'unit', obj: units[0].object };
   const planets = raycaster.intersectObjects(planetMeshes, false);
@@ -1187,36 +1400,55 @@ function pick(ev) {
 }
 
 function planeHelio(p) {
-  return [p.x / SCALE, p.y / SCALE, p.z / SCALE];
+  const o = activeSystem?.view.origin_m ?? [0, 0, 0];
+  return [p.x / SCALE + o[0], p.y / SCALE + o[1], p.z / SCALE + o[2]];
+}
+
+function updateHoverCursor(ev) {
+  if (state.mode !== 'select') { canvas.style.cursor = 'crosshair'; return; }
+  const hit = pick(ev);
+  canvas.style.cursor = hit?.type === 'unit' || hit?.type === 'planet' ? 'pointer' : 'grab';
 }
 
 canvas.addEventListener('pointerdown', (ev) => {
-  if (ev.button !== 0) return;
+  if (ev.button !== 0 && ev.button !== 1 && ev.button !== 2) return;
+  if (ev.button !== 0) ev.preventDefault();
   canvas.setPointerCapture(ev.pointerId);
-  drag = { x: ev.clientX, y: ev.clientY };
+  drag = { x: ev.clientX, y: ev.clientY, pan: ev.button !== 0 };
   downAt = { x: ev.clientX, y: ev.clientY };
   moved = 0;
+  canvas.style.cursor = drag.pan ? 'move' : 'grabbing';
 });
 canvas.addEventListener('pointermove', (ev) => {
-  if (!drag) return;
+  if (!drag) { updateHoverCursor(ev); return; }
   const dx = ev.clientX - drag.x;
   const dy = ev.clientY - drag.y;
   drag.x = ev.clientX;
   drag.y = ev.clientY;
   moved += Math.abs(dx) + Math.abs(dy);
-  // 与之前相反：向右拖动 → 视角向右转（用户反馈原来左右是反的）
-  cam.yaw += dx * 0.006;
-  cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.005));
+  if (drag.pan) {
+    // 右键/中键拖动平移：按当前视距换算每像素对应的世界尺寸
+    const k = 2 * cam.dist * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, canvas.clientHeight);
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1);
+    cam.target.addScaledVector(right, -dx * k).addScaledVector(up, dy * k);
+  } else {
+    // 与之前相反：向右拖动 → 视角向右转（用户反馈原来左右是反的）
+    cam.yaw += dx * 0.006;
+    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.005));
+  }
   updateCamera();
 });
 canvas.addEventListener('pointerup', (ev) => {
   if (!drag) return;
-  const wasDrag = moved > 6;
+  const wasDrag = moved > 6 || drag.pan;
   drag = null;
+  updateHoverCursor(ev);
   if (wasDrag) return;
   handleClick(ev);
 });
 canvas.addEventListener('pointercancel', () => { drag = null; });
+canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
 canvas.addEventListener('wheel', (ev) => {
   ev.preventDefault();
@@ -1227,6 +1459,10 @@ canvas.addEventListener('wheel', (ev) => {
 canvas.addEventListener('dblclick', (ev) => {
   const h = pick(ev);
   if (h?.type === 'planet') focusBody(h.key);
+  else if (h?.type === 'unit') {
+    const inst = instanceById(h.obj.userData.unitId);
+    if (inst) focusOn(unitScenePos(inst));
+  }
 });
 
 function handleClick(ev) {
@@ -1277,13 +1513,7 @@ function handleClick(ev) {
       state.draft = null;
       state.selectedId = id;
       const si = state.instances.find((s) => s.id === id);
-      const pm = si ? placementMode(si) : null;
-      const bk = pm === 'orbit' ? si?.orbit?.bodyKey
-        : (pm === 'fixed-near' ? si?.fixed?.bodyKey : null);
-      if (bk && bodyVisual.has(bk)) {
-        state.planetKey = bk;
-        updateSelectedPlanetUi();
-      }
+      if (si) syncViewToInstance(si);
     }
     state.mode = 'select';
     renderAll();
@@ -1297,6 +1527,7 @@ function handleClick(ev) {
 }
 
 function focusBody(key) {
+  if (bodySystemOf(key) !== state.viewSystem) switchView(bodySystemOf(key), { quiet: true });
   const b = bodyVisual.get(key);
   if (!b) return;
   state.planetKey = key;
@@ -1305,6 +1536,28 @@ function focusBody(key) {
   cam.dist = Math.min(cam.dist, 220);
   updateCamera();
   setStatus(`部署星球：${bodyName(key)} · 左侧选飞船 → 右侧「新建飞船」`);
+}
+
+/** 切换整个 3D 视图到指定星系（太阳系 / 六大星系）；focusKey 给了就同时对准那颗行星 */
+function switchView(id, { focusKey = null, quiet = false } = {}) {
+  const view = VIEW_BY_ID.get(id);
+  if (!view) return;
+  setActiveSystem(view.id);
+  if (!bodyVisual.has(state.planetKey)) state.planetKey = defaultBodyKeyOf(view);
+  cam.target.set(0, 0, 0);
+  cam.dist = overviewDist(view);
+  if (focusKey && bodyVisual.has(focusKey)) {
+    state.planetKey = focusKey;
+    cam.target.copy(bodyVisual.get(focusKey).pos);
+    cam.dist = 300;
+  }
+  updateSelectedPlanetUi();
+  updateCamera();
+  renderAll();
+  if (!quiet) {
+    setStatus(`当前视图：${view.name} · 双击行星聚焦、滚轮缩放`);
+    setHint('左键旋转 · 右键平移 · 滚轮缩放 · 双击行星聚焦 · 选中单位后按 F 跟随');
+  }
 }
 function focusOn(pos) {
   cam.target.copy(pos);
@@ -1317,18 +1570,39 @@ $('btn-focus')?.addEventListener('click', () => {
 });
 $('btn-delete-sel')?.addEventListener('click', () => deleteCurrent());
 window.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
+    e.preventDefault();
+    saveScene();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (state.mode !== 'select') {
+      state.mode = 'select';
+      renderAll();
+      setHint('已取消视图取点。');
+    } else if (state.selectedId) {
+      state.selectedId = null;
+      renderAll();
+    }
+    return;
+  }
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
   if (e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault();
     deleteCurrent();
   }
+  if (e.key === 'f' || e.key === 'F') {
+    const inst = selectedUnit();
+    if (inst) focusOn(unitScenePos(inst));
+  }
 });
 $('btn-overview')?.addEventListener('click', () => {
+  const view = activeSystem?.view ?? SOL_VIEW;
   cam.target.set(0, 0, 0);
-  cam.dist = 3300;
+  cam.dist = overviewDist(view);
   updateCamera();
-  setStatus('星系全景 · 滚轮缩放 / 双击星球聚焦');
+  setStatus(`${view.name}全景 · 滚轮缩放 / 双击星球聚焦`);
 });
 
 // ---------------------------------------------------------------- 载入 / 全局
@@ -1365,11 +1639,19 @@ async function load({ keepSelection = false } = {}) {
   if (!state.classMap.has(state.selectedClassId)) state.selectedClassId = null;
   state.mode = 'select';
   state.dirty = false;
-  if (!bodyVisual.has(state.planetKey)) state.planetKey = 'earth';
+  if (!SOLAR_BY_KEY[state.planetKey] && !GALAXY_BODY_BY_KEY.has(state.planetKey)) state.planetKey = 'earth';
+  // 打开编辑器时自动进入部署目标所在星系（存档里部署在贝久就显示贝久星系）
+  if (bodySystemOf(state.planetKey) !== state.viewSystem) {
+    const view = VIEW_BY_ID.get(bodySystemOf(state.planetKey)) ?? SOL_VIEW;
+    setActiveSystem(view.id);
+    cam.target.set(0, 0, 0);
+    cam.dist = overviewDist(view);
+    updateCamera();
+  }
   updateSelectedPlanetUi();
   renderAll();
   setStatus(`已读取 ${state.instances.length} 个场景单位 · ${state.dir}`, 'ok');
-  setHint('左键拖动旋转视角，滚轮缩放；双击星球聚焦。');
+  setHint('左键旋转 · 右键平移 · 滚轮缩放 · 双击聚焦 · F 聚焦选中 · Esc 取消取点');
 }
 
 function renderAll() {
@@ -1397,17 +1679,57 @@ $('btn-reload')?.addEventListener('click', async () => {
 });
 $('btn-close')?.addEventListener('click', () => window.shipAPI?.closeWindow?.());
 
+const labelProj = new THREE.Vector3();
+function labelPriority(key) {
+  if (key === 'earth') return 0;
+  if (key === state.planetKey) return 1;
+  if (key === 'sun' || key.endsWith(':star')) return 2;
+  if (key === 'moon') return 9;
+  return 5;
+}
 function updateLabelVisibility() {
-  const overview = cam.dist > 480;
-  for (const { key, label } of planetLabels) {
+  // 星球标签按屏幕空间去重叠：全景时也能看到各行星，只有互相压住才隐藏低优先级的
+  const w = viewport.clientWidth, h = viewport.clientHeight;
+  const kept = [];
+  const ordered = [...planetLabels].sort((a, b) => labelPriority(a.key) - labelPriority(b.key));
+  for (const { label } of ordered) {
+    labelProj.copy(label.position).project(camera);
+    let show = labelProj.z < 1;
+    if (show) {
+      const sx = (labelProj.x * 0.5 + 0.5) * w;
+      const sy = (-labelProj.y * 0.5 + 0.5) * h;
+      const lw = label.element.textContent.length * 12 + 12;
+      const rect = { x: sx - lw / 2, y: sy - 16, w: lw, h: 16 };
+      show = !kept.some((r) => rect.x < r.x + r.w && r.x < rect.x + rect.w
+        && rect.y < r.y + r.h && r.y < rect.y + rect.h);
+      if (show) kept.push(rect);
+    }
     // CSS2DRenderer 每帧按 object.visible 管理 display，必须改 visible 而不是 style
-    label.visible = !(overview && key !== 'earth');
+    label.visible = show;
   }
+  // 单位标签：选中时常显；其余在默认视距内显示，并做屏幕空间去重叠（停靠簇不再堆字）
+  const unitLabels = [];
   unitsRoot.traverse((o) => {
-    if (!o.isCSS2DObject || !o.userData.unitLabel) return;
-    // 单位标签（名称·所在星球）：选中时常显；默认视距内也显示，拉远到全景才隐藏
-    o.visible = o.userData.selected || cam.dist <= 420;
+    if (o.isCSS2DObject && o.userData.unitLabel) unitLabels.push(o);
   });
+  unitLabels.sort((a, b) => (b.userData.selected ? 1 : 0) - (a.userData.selected ? 1 : 0));
+  for (const o of unitLabels) {
+    let show = o.userData.selected || cam.dist <= 420;
+    if (show) {
+      labelProj.copy(o.position).project(camera);
+      show = labelProj.z < 1;
+      if (show) {
+        const sx = (labelProj.x * 0.5 + 0.5) * w;
+        const sy = (-labelProj.y * 0.5 + 0.5) * h;
+        const lw = o.element.textContent.length * 12 + 12;
+        const rect = { x: sx - lw / 2, y: sy - 16, w: lw, h: 16 };
+        show = !kept.some((r) => rect.x < r.x + r.w && r.x < rect.x + rect.w
+          && rect.y < r.y + r.h && r.y < rect.y + rect.h);
+        if (show) kept.push(rect);
+      }
+    }
+    o.visible = show;
+  }
 }
 
 function loop() {
@@ -1418,6 +1740,20 @@ function loop() {
   labelRenderer.render(scene, camera);
 }
 
+// 顶栏「视图」下拉：太阳系 + 六大星系，切换即换整套场景坐标
+{
+  const sel = $('view-system');
+  if (sel) {
+    sel.innerHTML = VIEW_SYSTEMS.map((v) => `<option value="${v.id}">${v.name}</option>`).join('');
+    sel.value = 'sol';
+    sel.addEventListener('change', () => switchView(sel.value));
+  }
+  setActiveSystem('sol');
+  const e = bodyVisual.get('earth');
+  if (e) { cam.target.copy(e.pos); cam.dist = 360; }
+  updateSelectedPlanetUi();
+}
+
 updateCamera();
 resize();
 loop();
@@ -1425,6 +1761,6 @@ load();
 
 // 测试/调试入口（不影响正常编辑）
 window.__sceneEditor = {
-  state, load, saveScene, renderAll, rebuildUnits,
-  unitScenePos, setPlacement, cam, camera,
+  state, load, saveScene, renderAll, rebuildUnits, switchView, focusBody, VIEW_SYSTEMS,
+  unitScenePos, setPlacement, cam, camera, bodyVisual, unitOutsideView,
 };

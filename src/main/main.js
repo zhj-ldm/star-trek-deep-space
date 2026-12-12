@@ -26,6 +26,7 @@ const NODRIFTTEST = process.argv.includes('--nodrifttest');
 const STARTCLICK = process.argv.includes('--startclick');
 const START_SHOT = process.argv.includes('--start-shot');
 const SMAPSHOT = process.argv.includes('--smapshot');
+const GALAXYFLIGHT = process.argv.includes('--galaxyflight');
 const EDITOR_TEST = process.argv.includes('--editor-test');
 const EDITOR_CLASS_ARG = (process.argv.find((a) => a.startsWith('--editor-class=')) || '').split('=')[1] || null;
 const EDITOR_MODE = EDITOR || EDITOR_TEST;
@@ -402,6 +403,18 @@ ipcMain.handle('ships:save-class', (_e, payload = {}) => {
         fs.copyFileSync(src, path.join(dir, 'audio', name));
         classDef.audio[key] = `audio/${name}`;
       }
+    }
+
+    // 舰桥内饰模型：与舰体模型一样复制进类文件夹，文件名记在 interior.model
+    if (payload.interiorSourcePath && fs.existsSync(payload.interiorSourcePath)) {
+      const name = safeName(payload.interiorSourcePath, 'interior.glb');
+      fs.copyFileSync(payload.interiorSourcePath, path.join(dir, name));
+      classDef.interior = { ...(classDef.interior ?? {}), model: name };
+    }
+    if (!payload.interiorSourcePath && payload.interiorBinary) {
+      const name = safeName(payload.interiorName, 'interior.glb');
+      fs.writeFileSync(path.join(dir, name), Buffer.from(new Uint8Array(payload.interiorBinary)));
+      classDef.interior = { ...(classDef.interior ?? {}), model: name };
     }
 
     const normalized = normalizeShipDef({ ...classDef, id: classId, classId });
@@ -2621,9 +2634,164 @@ async function runStarMapShot(win) {
     await win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(box.x) - 120, y: Math.round(box.y) + 40, button: 'left', clickCount: 1 });
     await sleep(500);
     await shot('smap_drag');
+    // 三级视图：银河系 / 恒星系 / 行星轨道
+    await js(`window.__starmap.showGalaxy()`);
+    await sleep(800);
+    await shot('smap_galaxy');
+    await js(`window.__starmap.openSystem('bajor')`);
+    await sleep(1200);
+    await shot('smap_bajor');
+    // 真实点击行星：验证恒星系视图的行星命中（选带环的 Bajor VII）
+    const ppt = await js(`(() => {
+      const c = document.getElementById('starmap-canvas');
+      const r = c.getBoundingClientRect();
+      const h = window.__starmap.hits().find((x) => x.kind === 'planet' && x.id === 'bajor-vii' && !x.label);
+      return h ? { x: r.left + h.x * r.width / c.width, y: r.top + h.y * r.height / c.height } : null;
+    })()`);
+    if (ppt) {
+      await win.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(ppt.x), y: Math.round(ppt.y), button: 'left', clickCount: 1 });
+      await win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(ppt.x), y: Math.round(ppt.y), button: 'left', clickCount: 1 });
+      await sleep(900);
+      console.log('SMAP_PLANET_CLICK ' + JSON.stringify(await js('window.__starmap.state()')));
+      await shot('smap_planet_click');
+    }
+    await js(`window.__starmap.openSystem('bajor')`);
+    await sleep(700);
+    // 悬停提示：鼠标移到行星上，应出现名称/等级/轨道/卫星提示
+    const hov = await js(`(() => {
+      const c = document.getElementById('starmap-canvas');
+      const r = c.getBoundingClientRect();
+      const h = window.__starmap.hits().find((x) => x.kind === 'planet' && x.id === 'bajor-v');
+      return h ? { x: r.left + h.x * r.width / c.width, y: r.top + h.y * r.height / c.height } : null;
+    })()`);
+    if (hov) {
+      await win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(hov.x), y: Math.round(hov.y) });
+      await sleep(500);
+      await shot('smap_hover_planet');
+    }
+    await js(`window.__starmap.openPlanet('bajor','bajor')`);
+    await sleep(1200);
+    await shot('smap_bajor_orbit');
+    await js(`window.__starmap.openSystem('vulcan')`);
+    await sleep(1000);
+    await shot('smap_vulcan');
+    // 银河系：七个星系点 → 真实点击进入星系
+    await js(`window.__starmap.showGalaxy()`);
+    await sleep(600);
+    const spt = await js(`(() => {
+      const c = document.getElementById('starmap-canvas');
+      const r = c.getBoundingClientRect();
+      const h = window.__starmap.hits().find((x) => x.kind === 'system' && x.id === 'bajor' && !x.label);
+      return h ? { x: r.left + h.x * r.width / c.width, y: r.top + h.y * r.height / c.height } : null;
+    })()`);
+    if (spt) {
+      await win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(spt.x), y: Math.round(spt.y) });
+      await sleep(500);
+      await shot('smap_hover_system');
+    }
+    const gpt = await js(`(() => {
+      const c = document.getElementById('starmap-canvas');
+      const r = c.getBoundingClientRect();
+      const h = window.__starmap.hits().find((x) => x.kind === 'system' && x.id === 'romulus' && !x.label);
+      return h ? { x: r.left + h.x * r.width / c.width, y: r.top + h.y * r.height / c.height } : null;
+    })()`);
+    if (gpt) {
+      await win.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(gpt.x), y: Math.round(gpt.y), button: 'left', clickCount: 1 });
+      await win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(gpt.x), y: Math.round(gpt.y), button: 'left', clickCount: 1 });
+      await sleep(800);
+      console.log('SMAP_CLICK ' + JSON.stringify(await js('window.__starmap.state()')));
+      await shot('smap_click_romulus');
+    }
+    // 放大模式：检查宽画布下的恒星系排版
+    await js(`document.getElementById('starmap-size').click()`);
+    await sleep(400);
+    await js(`window.__starmap.openSystem('bajor')`);
+    await sleep(900);
+    await shot('smap_big_bajor');
+    await js(`document.getElementById('starmap-size').click()`);
+    await sleep(300);
+    // 搜索六星系行星：输入 → 列表 → 点第一项直接打开行星轨道
+    await js(`(() => {
+      const i = document.getElementById('starmap-search');
+      i.value = 'Bajor';
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await sleep(400);
+    await shot('smap_search_bajor');
+    await js(`document.querySelector('#starmap-results div')?.click()`);
+    await sleep(1000);
+    await shot('smap_search_open');
+    console.log('SMAP_STATE ' + JSON.stringify(await js('window.__starmap.state()')));
+    // 三级视图单帧绘制耗时（只算 canvas 2D，不含合成；用于确认没有每帧重建贴图/渐变）
+    const perf = await js(`(() => {
+      const fm = (fn) => {
+        fn();
+        const t0 = performance.now();
+        for (let i = 0; i < 80; i++) window.__starmap.drawStarMap();
+        return +((performance.now() - t0) / 80).toFixed(2);
+      };
+      const out = {};
+      window.__starmap.resetSystemView();
+      out.sol = fm(() => {});
+      out.galaxy = fm(() => window.__starmap.showGalaxy());
+      out.bajor = fm(() => window.__starmap.openSystem('bajor'));
+      out.planet = fm(() => window.__starmap.openPlanet('bajor', 'bajor'));
+      return out;
+    })()`);
+    console.log('SMAP_PERF ' + JSON.stringify(perf));
     console.log('SMAPSHOT_OK');
   } catch (err) {
     console.error('SMAPSHOT_FAIL', err?.stack || err);
+  }
+  app.exit(0);
+}
+
+// 六星系远程曲速巡检：星图选 Bajor → 曲速导航 → 最大曲速 + 10 万倍时间加速 → 到达
+async function runGalaxyFlight(win) {
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const shot = async (name) => {
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir(), `${name}.png`), img.toPNG());
+    console.log('SHOT ' + name);
+  };
+  try {
+    await sleep(3200);
+    await js(`document.getElementById('starmap-btn').click()`);
+    await sleep(500);
+    await js(`window.__starmap.showGalaxy()`);
+    await sleep(600);
+    await shot('galaxy_disc');
+    await js(`window.__starmap.openPlanet('bajor','bajor')`);
+    await sleep(900);
+    const clicked = await js(`(() => {
+      const b = document.getElementById('sm-pc-warp');
+      if (!b) return 'missing';
+      b.click();
+      return b.textContent;
+    })()`);
+    console.log('GALAXY_NAV ' + clicked + ' ' + JSON.stringify(await js('window.__starmap.nav()')));
+    await shot('galaxy_nav_target');
+    await js(`document.getElementById('starmap-close').click()`);
+    await js(`window.__flight.env.warpFactor = 9.975; window.__flight.setTimeScale(100000);`);
+    await sleep(3500);   // 让自动转向先对准目标
+    await js(`window.__warpToggle()`);
+    for (let i = 0; i < 24; i++) {
+      await sleep(1000);
+      const nav = await js(`window.__starmap.nav()`);
+      const fs2 = await js(`({
+        warpActive: window.__flight.env.warpActive,
+        speed: window.__flight.env.speed,
+        time: document.getElementById('hud-time')?.textContent,
+        p: window.__flight.env.p.map((v) => Math.round(v)),
+      })`);
+      console.log('GALAXY_FLIGHT ' + JSON.stringify({ i, nav, ...fs2 }));
+      await shot('galaxy_warp_' + i);
+      if (nav.state === 'arrived' || nav.state === 'overshoot') break;
+    }
+    await shot('galaxy_arrived');
+    console.log('GALAXY_FLIGHT_DONE ' + JSON.stringify(await js('window.__starmap.nav()')));
+  } catch (err) {
+    console.error('GALAXY_FLIGHT_FAIL', err?.stack || err);
   }
   app.exit(0);
 }
@@ -3248,6 +3416,7 @@ async function createWindow() {
       else if (CAMTEST) runCamTest(win);
       else if (STARTCLICK) runStartClick(win);
       else if (SMAPSHOT) runStarMapShot(win);
+      else if (GALAXYFLIGHT) runGalaxyFlight(win);
       else if (MOVINGDOCKTEST) runMovingDockTest(win);
       else if (DOCKPORTTEST) runDockPortTest(win);
       else if (DOCKSTERNTEST) runDockSternTest(win);
@@ -3267,7 +3436,7 @@ async function createWindow() {
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
   const shipArg = (process.argv.find((a) => a.startsWith('--ship=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST || JITTERTEST || PLANETFLICKERTEST) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || GALAXYFLIGHT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST || JITTERTEST || PLANETFLICKERTEST) q.push('noinput=1');
   if (COMBATTEST) q.push('combattest=1');
   if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('ship=enterprise-d');
   if (DOCKPORTTEST) q.push('ship=akira');
@@ -3277,6 +3446,8 @@ async function createWindow() {
   if (PLANETFLICKERTEST) q.push('ship=ncc-1701e');
   if (CAMTEST) q.push('ship=enterprise-d');   // 跳过开始界面，但保留真实鼠标输入
   if (process.argv.includes('--nocloud')) q.push('nocloud=1');
+  // --interior：开局直接进舰桥室内视角（截图/巡检用；需要该船已配置内饰）
+  if (process.argv.includes('--interior')) q.push('interior=1');
   if (process.argv.includes('--starmap') || SMAPSHOT || INTERCEPTTEST) q.push('starmap=1');
   if (PERFTEST) q.push('perf=1');
   if (planetArg) q.push('planet=' + encodeURIComponent(planetArg));
@@ -3492,6 +3663,42 @@ app.whenReady().then(async () => {
         nav('audio'); await sleep(120);
         out.audio = { pagesOn: pagesOn(), sel: selVisible(), rows: document.querySelectorAll('#audio-fields .audio-row').length };
 
+        // 舰桥内饰页：入口 / 相机微调 / 隐藏舰体 / 实时预览开关
+        nav('interior'); await sleep(200);
+        out.interior = {
+          pagesOn: pagesOn(),
+          sel: selVisible(),
+          modelText: document.getElementById('it-model').textContent,
+          camRows: document.querySelectorAll('#it-cam-fields .prop-row').length,
+          enableText: document.getElementById('it-enable').textContent,
+        };
+        const cam0 = JSON.parse(JSON.stringify(window.__shipEditor.def.interior.camera.position));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true }));
+        await sleep(100);
+        const cam1 = window.__shipEditor.def.interior.camera.position.slice();
+        out.interior.nudge = { fwd: +(cam1[2] - cam0[2]).toFixed(3), down: +(cam1[1] - cam0[1]).toFixed(3) };
+        window.__shipEditor.def.interior.camera.position = cam0;
+        document.getElementById('it-hide-hull').click();
+        await sleep(80);
+        const hullHidden = !window.__shipEditor.modelGroup.visible;
+        document.getElementById('it-hide-hull').click();
+        await sleep(80);
+        // 挖空开启时舰体是“被挖空结果替换”，隐藏开关关掉也不该直接露出原舰体
+        out.interior.hideHull = {
+          hidden: hullHidden,
+          label: document.getElementById('it-hide-hull').textContent,
+        };
+        document.getElementById('it-preview').click();
+        await sleep(150);
+        out.interior.preview = {
+          open: !document.getElementById('ed-preview').classList.contains('hidden'),
+          rect: (() => { const b = document.getElementById('pv-body').getBoundingClientRect(); return [Math.round(b.width), Math.round(b.height)]; })(),
+        };
+        document.getElementById('it-preview').click();
+        await sleep(80);
+        out.interior.previewClosed = document.getElementById('ed-preview').classList.contains('hidden');
+
         nav('ship'); await sleep(120);
         out.backToShip = { pagesOn: pagesOn(), sel: selVisible() };
 
@@ -3545,21 +3752,20 @@ app.whenReady().then(async () => {
       const out = await win.webContents.executeJavaScript(`(async () => {
         const api = window.shipAPI;
         const before = await api.listShips();
+        // yamato 只在部分世界里存在：没有这个实例就跳过实例覆盖这一段（不影响其余检查）
         const y = before.ships.find((s) => s.id === 'yamato');
         const e0 = before.ships.find((s) => s.id === 'enterprise-d');
-        const origOv = y.overrides ? JSON.parse(JSON.stringify(y.overrides)) : null;
-        const inst = {
+        const origOv = y?.overrides ? JSON.parse(JSON.stringify(y.overrides)) : null;
+        const inst = y ? {
           id: y.id, classId: y.classId, name: y.name, shortName: y.shortName,
           aliases: y.aliases, role: y.role, playable: y.playable, orbit: y.orbit,
           overrides: { phaser: { reload_s: 4.25 }, torpedo: { magazine: 3 } },
-        };
-        const save = await api.saveInstance(inst);
+        } : null;
+        const save = inst ? await api.saveInstance(inst) : { ok: false, skipped: true };
         const after = await api.listShips();
         const e = after.ships.find((s) => s.id === 'enterprise-d');
         const y2 = after.ships.find((s) => s.id === 'yamato');
-        const revert = { ...inst };
-        revert.overrides = origOv;
-        await api.saveInstance(revert);
+        if (inst) await api.saveInstance({ ...inst, overrides: origOv });
         const cls = await api.readClass('galaxy');
         const clsSave = await api.saveClass({ classId: 'galaxy', classDef: cls.classDef });
         // 二进制模型导入（FBX/OBJ/STL 在编辑器里转成 GLB 后走这条通道）
@@ -3567,17 +3773,42 @@ app.whenReady().then(async () => {
         const binDef = { ...cls.classDef, classId: 'zz-import-test', id: 'zz-import-test', name: 'Import Test', model: 'model.glb' };
         const binSave = await api.saveClass({ classId: 'zz-import-test', classDef: binDef, modelBinary: binIn.data, modelName: 'model.glb' });
         const binOut = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'zz-import-test', 'model.glb'))});
+        // 舰桥内饰落盘：interiorBinary 写进类文件夹并记到 interior.model
+        const intSave = await api.saveClass({
+          classId: 'zz-interior-test',
+          classDef: {
+            ...cls.classDef, classId: 'zz-interior-test', id: 'zz-interior-test', name: 'Interior Test',
+            interior: {
+              configured: true, model: '', position: [0, 35, 160], rotation_deg: [0, 0, 0], scale: 1,
+              camera: { position: [0, 0.6, -4], yaw_deg: 0, pitch_deg: 0 },
+              carve: { enabled: true, forward_m: 400, padding_m: 0.6 },
+            },
+          },
+          modelBinary: binIn.data, modelName: 'model.glb',
+          interiorBinary: binIn.data, interiorName: 'interior.glb',
+        });
+        const intOut = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'zz-interior-test', 'interior.glb'))});
         return {
           saveOk: save.ok,
-          enterpriseBefore: e0.phaser.reload_s,
-          enterpriseAfter: e.phaser.reload_s,
-          yamatoReload: y2.phaser.reload_s,
-          yamatoMag: y2.torpedo.magazine,
-          enterpriseMag: e.torpedo.magazine,
+          saveSkipped: !!save.skipped,
+          enterpriseBefore: e0?.phaser?.reload_s,
+          enterpriseAfter: e?.phaser?.reload_s,
+          yamatoReload: y2?.phaser?.reload_s ?? null,
+          yamatoMag: y2?.torpedo?.magazine ?? null,
+          enterpriseMag: e?.torpedo?.magazine,
           classSaveOk: clsSave.ok,
           classRingRadius: clsSave.classDef?.phaser?.ring?.radius_m,
           classNacelles: clsSave.classDef?.warp?.nacelles?.length,
           classModel: clsSave.classDef?.model,
+          interiorSaved: clsSave.classDef?.interior?.model ?? null,
+          interiorSave: {
+            ok: intSave.ok,
+            model: intSave.classDef?.interior?.model ?? null,
+            configured: intSave.classDef?.interior?.configured ?? null,
+            forward: intSave.classDef?.interior?.carve?.forward_m ?? null,
+            camera: intSave.classDef?.interior?.camera?.position ?? null,
+            bytes: intOut.data?.byteLength ?? intOut.data?.length ?? 0,
+          },
           importBinary: {
             readBytes: binIn.data?.byteLength ?? binIn.data?.length ?? 0,
             save: binSave.ok,
@@ -3588,6 +3819,7 @@ app.whenReady().then(async () => {
       })()`);
       console.log('EDITOR_TEST ' + JSON.stringify(out));
       try { fs.rmSync(path.join(SHIPS_DIR, 'zz-import-test'), { recursive: true, force: true }); } catch { /* ignore */ }
+      try { fs.rmSync(path.join(SHIPS_DIR, 'zz-interior-test'), { recursive: true, force: true }); } catch { /* ignore */ }
       app.exit(0);
       return;
     }
@@ -3596,11 +3828,45 @@ app.whenReady().then(async () => {
       const out = path.join(ROOT, 'tests/output');
       fs.mkdirSync(out, { recursive: true });
       const grab = async (name) => {
+        // 窗口被切到后台时合成器会停更，截出来是旧帧：截图前先抬到前台并给一帧时间
+        win.setAlwaysOnTop(true);
+        win.show();
+        win.focus();
+        await sleep(600);
         const img = await win.webContents.capturePage();
         fs.writeFileSync(path.join(out, `${name}.png`), img.toPNG());
       };
       await grab('editor');
-      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio', 'dock']) {
+      // 舰桥内饰页：先等内饰模型加载完，再切页（切页会重算挖空），然后截“摆放 + 挖空”
+      for (let i = 0; i < 40; i++) {
+        const ok = await win.webContents.executeJavaScript('!!window.__shipEditor?.interiorGroup');
+        if (ok) break;
+        await sleep(500);
+      }
+      await win.webContents.executeJavaScript(
+        `document.querySelector('#ed-nav button[data-page="interior"]')?.click()`,
+      );
+      console.log('INTERIOR_SHOT_PROBE ' + JSON.stringify(await win.webContents.executeJavaScript(
+        `(() => ({
+          page: window.__shipEditor.openInteriorPage(),
+          def: !!window.__shipEditor.def,
+          model: window.__shipEditor.def?.interior?.model ?? null,
+          pagesOn: document.querySelectorAll('#ed-right .page.on').length,
+          hasBtn: !!document.querySelector('#ed-nav button[data-page="interior"]'),
+        }))()`,
+      )));
+      await sleep(3000);
+      await grab('editor_interior_page');
+      await win.webContents.executeJavaScript(
+        `document.getElementById('it-preview')?.click()`,
+      );
+      await sleep(1500);
+      await grab('editor_interior_preview');
+      await win.webContents.executeJavaScript(
+        `document.getElementById('it-preview')?.click()`,
+      );
+      await sleep(400);
+      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio', 'dock', 'interior']) {
         await win.webContents.executeJavaScript(
           `document.querySelector('#ed-nav button[data-page="${page}"]').click()`,
         );

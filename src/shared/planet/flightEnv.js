@@ -64,6 +64,10 @@ export class PlanetFlight {
     this.warpSpeedNow = 0;
     // 导航接近减速用：曲速实际速度不得高于此上限（Infinity = 不限制）
     this.warpSpeedLimit = Infinity;
+    // 导航到达保护：高时间倍率下一次子步可能走几光年，必须按目标距离逐子步判断
+    this.navTargetPos = null;
+    this.navArrive = Infinity;
+    this.navReached = false;
     // 高速脉冲（6 档，最高 = 半个地球直径/秒）
     this.impulseActive = false;
     this.impulseLevel = 0;
@@ -101,10 +105,31 @@ export class PlanetFlight {
       };
     });
     this.primary = this.bodies.find((b) => b.key === PLANET_KEY) ?? this.bodies[0];
+    // 位置用「基准天体中心 + 相对偏移 rel」表示：
+    //   银河系行星在 1e17~1e19 m，f64 在该量级的 ULP 是 64~2048 m，
+    //   直接对绝对坐标做亚米级积分会被量化成台阶 → 飞船贴地时卡住不动、
+    //   地表相对镜头来回跳（疯狂闪烁）。rel 是小量，始终是毫米级精度。
+    this.relBase = this.primary;
+    this.rel = [0, 0, 0];
+    this._p = [0, 0, 0];
+    this._relDirty = false;
     this.p = add(
       scale(PAD.dir, this.primary.R + START_ALTITUDE_m),
       this.primary.center,
     );
+    this.resyncRel();
+  }
+
+  /** 绝对坐标 p（供 HUD/导航/相机使用）。外部直接赋值时标记 rel 需要重建 */
+  get p() { return this._p; }
+  set p(v) { this._p = v; this._relDirty = true; }
+
+  /** 外部改写 p（出生/传送/停靠同步）后，以最近天体为基准重建高精度相对位置 */
+  resyncRel() {
+    const nb = this.nearestBody(this._p);
+    this.relBase = nb.body;
+    this.rel = sub(this._p, nb.body.center);
+    this._relDirty = false;
   }
 
   /** 最近天体（用于 up / 高度 / 地面） */
@@ -196,6 +221,17 @@ export class PlanetFlight {
    * 单步物理（固定步长）。返回本步观测值。
    */
   step(dt, input = {}) {
+    // 本步之内位置全部在「基准天体 + rel」空间里积分（rel 是小量，全精度），
+    // 每写一次就同步回绝对坐标 this._p 供外部读取。
+    if (this._relDirty) this.resyncRel();
+    const base = this.relBase.center;
+    let rel = this.rel;
+    const absOf = () => [base[0] + rel[0], base[1] + rel[1], base[2] + rel[2]];
+    const applyRel = () => { this._p = absOf(); };
+    const moveBy = (d) => { rel = add(rel, d); applyRel(); };
+    // 绝对坐标写回：仍然换算成相对 base 的偏移，避免绝对量化
+    const placeAbs = (abs) => { rel = sub(abs, base); applyRel(); };
+
     const upArr = this.up;
     const upVec = new Vector3(...upArr);
     const hStart = this.altitude;
@@ -240,13 +276,37 @@ export class PlanetFlight {
       const ws = Math.min(warpSpeed(this.warpFactor), this.warpSpeedLimit);
       this.warpSpeedNow = ws;
       const prevR = near.dist;
-      this.p = add(this.p, scale(fwd, ws * dt));
+      // 高时间倍率（10 万倍）下一子步可能位移上光年：逐子步检查到目标的真实距离，
+      // 一旦这一步会进入到达球面，就直接落到球面上并退出曲速；否则会飞过目标几十光年。
+      const stepLen = ws * dt;
+      const tgt = this.navTargetPos;
+      if (tgt) {
+        const dx = tgt[0] - this._p[0];
+        const dy = tgt[1] - this._p[1];
+        const dz = tgt[2] - this._p[2];
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist <= this.navArrive + stepLen) {
+          if (dist > this.navArrive && dist > 1e-9) {
+            const s = (dist - this.navArrive) / dist;
+            moveBy([dx * s, dy * s, dz * s]);
+          }
+          this.navReached = true;
+          this.warpActive = false;
+          this.warpSpeedNow = 0;
+          this.v = [0, 0, 0];
+          this.mode = 'space';
+        } else {
+          moveBy(scale(fwd, stepLen));
+        }
+      } else {
+        moveBy(scale(fwd, stepLen));
+      }
       const near2 = this.nearestBody();
-      const upW = n3(sub(this.p, near2.body.center));
+      const upW = n3(sub(this._p, near2.body.center));
       const surfR = this.surfaceRadiusOf(near2.body, upW);
       if (near2.dist <= surfR + this.restHeight && prevR > surfR) {
         // 撞地：放到地表、清空速度、退出曲速
-        this.p = add(scale(upW, surfR + this.restHeight), near2.body.center);
+        placeAbs(add(scale(upW, surfR + this.restHeight), near2.body.center));
         this.v = [0, 0, 0];
         this.warpActive = false;
         this.warpSpeedNow = 0;
@@ -264,8 +324,8 @@ export class PlanetFlight {
       const oh = this.orbitHold;
       oh.angle += oh.omega * dt;
       const c = Math.cos(oh.angle), sn = Math.sin(oh.angle);
-      const rel = add(scale(oh.e1, oh.R * c), scale(oh.e2, oh.R * sn));
-      this.p = add(oh.center, rel);
+      const relOrbit = add(scale(oh.e1, oh.R * c), scale(oh.e2, oh.R * sn));
+      placeAbs(add(oh.center, relOrbit));
       this.v = add(scale(oh.e1, -oh.R * oh.omega * sn), scale(oh.e2, oh.R * oh.omega * c));
       this.thrustAccel = 0;
       this.dragAccel = 0;
@@ -281,7 +341,7 @@ export class PlanetFlight {
       const dvLen = mag(dv);
       const aMag = Math.min(dvLen / Math.max(tau, 1e-4), maxA);
       if (dvLen > 1e-9) this.v = add(this.v, scale(dv, (aMag * dt) / dvLen));
-      this.p = add(this.p, scale(this.v, dt));
+      moveBy(scale(this.v, dt));
       this.thrustAccel = aMag;
       this.dragAccel = 0;
       this.vNose = dot(this.v, fwd);
@@ -320,7 +380,7 @@ export class PlanetFlight {
       // [ ] 前后微调时直接沿船头加减速，不跟档位目标；松开后回到档位速度
       const curNext = rcsFwd ? cur + rcsFwd * rcsA * dt : cur + stepN;
       this.v = add(frame, add(scale(fwd, curNext), vPerp));
-      this.p = add(this.p, scale(this.v, dt));
+      moveBy(scale(this.v, dt));
       this.thrustAccel = (curNext - cur) / Math.max(dt, 1e-6);
       this.dragAccel = 0;
       this.vNose = dot(this.v, fwd);
@@ -340,7 +400,7 @@ export class PlanetFlight {
         this.impulseBraking = false;
         this.thrustAccel = 0;
       }
-      this.p = add(this.p, scale(this.v, dt));
+      moveBy(scale(this.v, dt));
       this.dragAccel = 0;
       this.vNose = dot(this.v, fwd);
       this.mode = 'impulse';
@@ -368,7 +428,7 @@ export class PlanetFlight {
       const vPerp = sub(rel, scale(fwd, vNose));
       const latK = rcsOn ? 0 : 1 - Math.exp(-dt / Math.max(ip.lateralTau_s ?? 0.35, 1e-4));
       this.v = add(frame, add(add(rel, scale(fwd, aMag * dt)), scale(vPerp, -latK)));
-      this.p = add(this.p, scale(this.v, dt));
+      moveBy(scale(this.v, dt));
       this.thrustAccel = aMag;
       this.dragAccel = 0;
       this.vNose = dot(this.v, fwd);
@@ -378,7 +438,7 @@ export class PlanetFlight {
       // 熄火 + 高空：Kepler 解析推进（两体无摄动，保留惯性）
       const c = near.body.center;
       const kep = keplerPropagate(sub(this.p, c), this.v, dt);
-      this.p = add(kep.p, c);
+      placeAbs(add(kep.p, c));
       this.v = kep.v;
       this.thrustAccel = 0;
       this.dragAccel = 0;
@@ -426,7 +486,7 @@ export class PlanetFlight {
 
       const a = add(add(scale(fwd, aMag), gAcc), rcsAccel);
       this.v = add(this.v, scale(a, dt));
-      this.p = add(this.p, scale(this.v, dt));
+      moveBy(scale(this.v, dt));
       this.vNose = dot(this.v, fwd);
       this.mode = (thrustOn || this.thrustInput !== 0 || rcsOn) ? 'thrust' : 'coast';
       this.inKepler = false;
@@ -451,7 +511,13 @@ export class PlanetFlight {
     const minCenterR = surfaceR + this.restHeight;
     this.groundContact = false;
     if (!this.warpActive && centerR <= minCenterR + 1e-6) {
-      this.p = add(scale(upNow, minCenterR), groundBody.body.center);
+      // 贴地：以地面天体为基准直接写 rel，避免绝对坐标量化把船压在面片里来回弹
+      if (groundBody.body === this.relBase) {
+        rel = scale(upNow, minCenterR);
+        applyRel();
+      } else {
+        placeAbs(add(scale(upNow, minCenterR), groundBody.body.center));
+      }
       const vUp = dot(this.v, upNow);
       const vt = sub(this.v, scale(upNow, vUp));
       const vtLen = mag(vt);
@@ -487,6 +553,18 @@ export class PlanetFlight {
       this.groundClampCount++;
       this.groundContact = true;
       this.mode = 'ground';
+    }
+
+    // 本步结束：把高精度相对位置存回去
+    this.rel = rel;
+    // 基准天体切换（进入别的天体引力范围）：换成更近的天体，保持 rel 是小量
+    const nbEnd = this.nearestBody(this._p);
+    if (nbEnd.body !== this.relBase) {
+      const curD = mag(sub(this._p, this.relBase.center));
+      if (nbEnd.dist < curD * 0.5) {
+        this.relBase = nbEnd.body;
+        this.rel = sub(this._p, nbEnd.body.center);
+      }
     }
 
     this.controller.position.set(this.p[0], this.p[1], this.p[2]);
@@ -647,6 +725,8 @@ export class PlanetFlight {
       const obs = this.step(stepDt, input);
       remaining -= stepDt;
       n++;
+      // 曲速到达到达球面：本帧剩余子步不能再让重力把船拉走，否则下一帧会判成"冲过头"
+      if (this.navReached) break;
       if (onSubstep) onSubstep(obs, this.time);
     }
   }
