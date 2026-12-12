@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 1,
+  "id": "Defiant",
+  "classId": "Defiant",
+  "name": "Defiant",
+  "shortName": "Defiant",
+  "aliases": [],
+  "class": "Defiant",
+  "faction": "federation",
+  "role": "friendly",
+  "playable": true,
+  "sceneDefault": true,
+  "kind": "ship",
+  "interior_lights": true,
+  "model": "star_trek_defiant_class.glb",
+  "length_m": 170,
+  "orientation": {
+    "nose": "-Z",
+    "up": "+Y"
+  },
+  "model_rotation_deg": [
+    0,
+    0,
+    0
+  ],
+  "dockingPorts": [
+    {
+      "position": [
+        -1.4,
+        -3,
+        80.3
+      ],
+      "direction": [
+        0,
+        0,
+        1
+      ],
+      "radius_m": 2.5
+    }
+  ],
+  "defense": null,
+  "dockedTo": null,
+  "placement": "orbit",
+  "orbit": null,
+  "fixed": null,
+  "patrol": null,
+  "warp": {
+    "nacelles": [
+      {
+        "position": [
+          42.2,
+          -3.7,
+          -34
+        ],
+        "radius_m": 7.6499999999999995,
+        "color": "#6fb6ff"
+      },
+      {
+        "position": [
+          -42.5,
+          -2.5,
+          -34.7
+        ],
+        "radius_m": 7.6499999999999995,
+        "color": "#6fb6ff"
+      }
+    ]
+  },
+  "phaser": {
+    "emitter_mode": "points",
+    "emitters": [
+      [
+        0.6,
+        5.9,
+        -66.1
+      ]
+    ],
+    "color": "#ffd66b",
+    "ring": {
+      "center": [
+        0,
+        0,
+        0
+      ],
+      "rotation_deg": [
+        -90,
+        0,
+        0
+      ],
+      "radius_m": [
+        150,
+        150
+      ],
+      "tube_m": 2.4,
+      "color": "#ffd66b"
+    },
+    "reload_s": 2,
+    "shieldDamage": 25,
+    "hullDamage": 20,
+    "aimSlewDeg_s": 90
+  },
+  "torpedo": {
+    "launchers": [
+      {
+        "position": [
+          -1.2,
+          -8.2,
+          3.6
+        ],
+        "direction": [
+          -0.174,
+          -0.968,
+          0.181
+        ]
+      }
+    ],
+    "color": "#f5e000",
+    "reload_s": 8,
+    "magazine": 5,
+    "burstInterval_s": 1,
+    "reserve": 100,
+    "speed_mps": 6000,
+    "shieldDamage": 350,
+    "hullDamage": 300
+  },
+  "shield": {
+    "center": [
+      0,
+      0,
+      0
+    ],
+    "radius": [
+      64,
+      20.4,
+      93.5
+    ],
+    "color": "#4d8dff"
+  },
+  "health": {
+    "shield": 10000,
+    "hull": 10000
+  },
+  "pulse": {
+    "pairs": [
+      {
+        "position": [
+          0,
+          0,
+          8.18
+        ]
+      }
+    ],
+    "spacing_m": 100,
+    "color": "#ffd66b",
+    "size_m": 10,
+    "speed_mps": 1500,
+    "damage": 50,
+    "shieldDamage": 600,
+    "hullDamage": 100,
+    "interval_s": 0.4,
+    "cooldown_s": 4,
+    "energyPerShot": 1,
+    "energyMax": 100,
+    "energyRegen": 5,
+    "duration_s": 1.28
+  },
+  "audio": {
+    "phaser": "",
+    "torpedoLaunch": "",
+    "torpedoHit": "",
+    "pulse": ""
+  },
+  "interior": {
+    "configured": true,
+    "model": "star_trek_defiant_class_bridge.glb",
+    "position": [
+      0.061,
+      9.94,
+      16.351
+    ],
+    "rotation_deg": [
+      0,
+      0,
+      0
+    ],
+    "scale": 0.2,
+    "camera": {
+      "position": [
+        0,
+        6.6,
+        1.9
+      ],
+      "yaw_deg": 0,
+      "pitch_deg": 0
+    },
+    "carve": {
+      "enabled": true,
+      "forward_m": 3000,
+      "padding_m": 0.6
+    }
+  },
+  "colliders": []
+}

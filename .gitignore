@@ -11,3 +11,6 @@ ships/worlds/
 !/ships/index.json
 !/ships/Defiant/
 /assets/enterprise_ncc_1701_d.glb
+
+# 示例船目录里未被 ship.json 引用的旧模型也不入库（本地保留）
+/ships/Defiant/Defiant_class.glb

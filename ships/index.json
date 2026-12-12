@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "ships": [
+    {
+      "id": "Defiant",
+      "classId": "Defiant",
+      "name": "挑战级 · Defiant（示例船）",
+      "shortName": "Defiant",
+      "role": "friendly",
+      "kind": "ship",
+      "placement": "orbit",
+      "orbit": {
+        "bodyKey": "gx:bajor:bajor",
+        "alt_m": 418000,
+        "inc_deg": 28,
+        "node_deg": 20,
+        "phase": 4.950444078461242,
+        "direction": "prograde",
+        "aboveStart": false,
+        "lateral_m": 0
+      },
+      "playable": true
+    }
+  ]
+}
