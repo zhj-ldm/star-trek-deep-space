@@ -5,3 +5,9 @@ tests/output/
 ships/worlds/
 .DS_Store
 *.log
+
+# 第三方飞船模型一律不入库（版权风险）：仓库只保留一艘示例船用于演示与测试
+/ships/*
+!/ships/index.json
+!/ships/Defiant/
+/assets/enterprise_ncc_1701_d.glb

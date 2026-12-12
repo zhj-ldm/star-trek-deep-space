@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
 - **自动对接**：支持静态与移动目标（公转空间站/在轨舰），逐帧跟踪对接口并匹配目标速度。
 - **摄像机**：刚性追尾 / 柔性延迟跟随（设置在本地持久化），鼠标环绕与滚轮缩放。
 - **飞船编辑器**：模型导入、尺寸/船头/血量、发射环或发射点、鱼雷/脉冲炮发射口、护盾椭球、曲速灯、对接口、音频、武器伤害、同级舰实例与单舰覆盖。
-- **外部飞船包**：安装包不带飞船，飞船以独立的 `ships/` 文件夹分发，放入用户数据目录即可识别。
+- **飞船资产**：为规避版权风险，仓库与安装包只随附一艘示例船（挑战级 `Defiant`），其余飞船用内置编辑器自制或导入自有授权模型。
 
 ---
 
@@ -41,7 +41,6 @@ https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
 | `Enterprise-D-Flight-<版本>-mac-arm64.dmg` | macOS（Apple Silicon）安装镜像 |
 | `Enterprise-D-Flight-<版本>-mac-arm64.zip` | macOS 便携压缩包 |
 | `Enterprise-D-Flight-<版本>-win-x64-setup.exe` | Windows 安装包（由 GitHub Actions 构建） |
-| `Enterprise-D-Flight-ships-<版本>.zip` | 独立飞船包（必须另外放置） |
 
 ### 1. 安装程序
 
@@ -51,13 +50,11 @@ https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
   ```
 - **Windows**：运行 `...-setup.exe`，按向导安装。
 
-### 2. 放置飞船文件（重要）
+### 2. 飞船文件
 
-安装包**不包含**飞船文件。首次启动开始界面会提示“未找到飞船”，并显示当前飞船目录。
+安装包与仓库**只随附一艘示例船**（挑战级 `Defiant`），用于演示与测试；第三方飞船模型不再分发（见 [飞船资产与版权](#飞船资产与版权)）。
 
-1. 在开始界面点 **打开飞船文件夹**（或进入编辑器点「打开 ships/」）。
-2. 解压 `Enterprise-D-Flight-ships-<版本>.zip`，把里面的 **index.json 和各个飞船类文件夹** 直接放进这个目录。
-3. 回到开始界面点 **刷新列表**。
+想添加自己的飞船：开始界面点 **打开飞船文件夹** 放入飞船类文件夹，或用编辑器自制后点 **保存类文件夹**，再回开始界面 **刷新列表**。
 
 飞船目录位置：
 
@@ -73,20 +70,10 @@ https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
 
 ```
 ships/
-  index.json
-  galaxy/
+  index.json          # 场景里的飞船实例
+  Defiant/            # 唯一的示例船
     ship.json
-    enterprise.glb
-    audio/
-  Defiant/
-    ship.json
-    ...
-  akira/
-  danube/
-  dderidex/
-  ds9/
-  earth-space-dock/
-  excelsior-1/
+    Defiant_class.glb
 ```
 
 ---
@@ -200,8 +187,26 @@ tools/            构建与模型检查工具
 
 ---
 
+## 飞船资产与版权
+
+**为避免版权风险，本仓库与安装包都不分发任何第三方飞船 3D 模型。** 仓库里只保留一艘示例船（挑战级 `Defiant`）用于演示与测试；其余模型及历史提交中的模型均已移除。
+
+需要更多飞船时，用内置编辑器自制即可，非常简单，不需要改代码：
+
+1. 开始界面点 **＋ 制作新飞船**；
+2. 导入你自己的 GLB / GLTF / FBX / OBJ / STL 模型；
+3. 在编辑器里拖动标定尺寸与船头，点出相位炮发射环/发射点、鱼雷与脉冲炮口、护盾椭球、曲速灯、对接口；
+4. 填好血量、武器参数与音效，点 **保存类文件夹**；
+5. 回到开始界面点 **刷新列表**，这艘船就能直接驾驶（也可在场景编辑器里部署）。
+
+一艘普通飞船从导入到能飞通常几分钟即可完成。
+
+请只使用你拥有授权的模型与素材。Star Trek 及相关名称、设定归 Paramount / CBS 所有，仓库不附带相关美术资源。
+
+---
+
 ## 许可证
 
 本项目使用 **Apache License 2.0**，见 [LICENSE](LICENSE)。
 
-第三方模型、贴图、音效素材的版权归各自作者/权利方所有；Star Trek 相关名称与设定归 Paramount / CBS。
+本项目代码与自制内容按 Apache-2.0 授权；仓库**不包含**任何第三方飞船模型。若你自行引入第三方模型、贴图或音效，其版权归各自作者/权利方所有，请自行确认授权；Star Trek 相关名称与设定归 Paramount / CBS。
