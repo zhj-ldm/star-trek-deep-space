@@ -6,6 +6,7 @@
 // atmo.top_m = 0 表示无大气（天空纯黑、不做空气透视）。
 import { SOLAR_BODIES, SOLAR_BY_KEY } from '../solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../galaxy/galaxyProfiles.js';
+import { atmoPreset } from './atmoPresets.js';
 
 export const PROFILES = {
   earth: {
@@ -14,16 +15,7 @@ export const PROFILES = {
     gravity_surface: 9.81,
     mu: 3.986004418e14,
     startAltitude_m: 0,
-    atmo: {
-      top_m: 150e3,
-      hR_m: 8e3,
-      hM_m: 1.2e3,
-      betaR: [5.8e-6, 13.5e-6, 33.1e-6],
-      betaM: 14e-6,
-      mieG: 0.76,
-      sunIntensity: 22.0,
-      steps: 12,
-    },
+    atmo: atmoPreset('n2o2', 6371e3),
     sunDir: [0.62, 0.32, 0.72],
     orbitPos_m: [0, 0, 0],
     // 明确太阳方向 + 适中环境光 → 保留昼夜分界，同时让背光面/夜侧仍能看清细节
@@ -70,16 +62,7 @@ export const PROFILES = {
     mu: 4.9048695e12,
     startAltitude_m: 0,
     // 无大气：不生成天穹、不做空气透视、天空直接是星空
-    atmo: {
-      top_m: 0,
-      hR_m: 8e3,
-      hM_m: 1.2e3,
-      betaR: [0, 0, 0],
-      betaM: 0,
-      mieG: 0.76,
-      sunIntensity: 22.0,
-      steps: 12,
-    },
+    atmo: atmoPreset(null, 1737.4e3),
     // 没有大气就没有天空补光：太阳要给得足，环境光给一点点
     lighting: { sun: 4.0, hemi: 0.40, ambient: 0.40, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x2a2a2a },
     // 太阳更靠近着陆点天顶：无大气的月面没有天空补光，光斜了会一片死黑
@@ -133,29 +116,39 @@ function paletteFromColor(rgb) {
   ];
 }
 
+// 太阳系其余天体的大气类型（没有列出的都是无大气岩体）
+const SOLAR_ATMO_KIND = {
+  venus: 'venus',
+  mars: 'mars',
+  jupiter: 'h2he',
+  saturn: 'h2he',
+  uranus: 'h2he',
+  neptune: 'h2he',
+};
+
 function makeBodyProfile(b) {
   const isGas = GAS_KEYS.has(b.key);
-  const isIcy = b.type === 'dwarf' && b.radius_m < 1.5e6;
   const airlessRocky = b.key === 'mercury' || b.key === 'ceres'
     || b.key === 'haumea' || b.key === 'makemake' || b.key === 'eris';
   // 所有天体统一光滑球面：细节全靠贴图，几何只保留球面曲率
   const terrain = { continentAmp: 0, ridgeBias: 0.30, mountainAmp: 0, detailAmp: 0, seed: 7, craterAmp: 0 };
   return {
     name: b.name,
+    type: b.type,
     radius_m: b.radius_m,
     gravity_surface: b.gravity_surface,
     mu: b.gravity_surface * b.radius_m * b.radius_m,
     startAltitude_m: 0,
-    // 太空尺度球体：大气只做占位（top=0 → 无天穹），地形走 cube-sphere LOD
-    atmo: {
-      top_m: 0, hR_m: 8e3, hM_m: 1.2e3,
-      betaR: [0, 0, 0], betaM: 0, mieG: 0.76, sunIntensity: 22.0, steps: 12,
-    },
+    // 大气：金星/火星/气态巨行星按各自类型给厚度与颜色（无大气的天体 top_m=0）
+    atmo: atmoPreset(SOLAR_ATMO_KIND[b.key] ?? null, b.radius_m, b.mapColor),
     lighting: { sun: 3.6, hemi: 0.36, ambient: 0.26, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344 },
     sunDir: [0.62, 0.32, 0.72],
     orbitPos_m: b.orbitPos_m,
     terrain,
     palette: paletteFromColor(b.mapColor),
+    // 星环（土星）与自转轴倾角：由近景 PlanetSystem 直接按真实半径画
+    ring: b.ring,
+    tilt_deg: b.tilt_deg,
     // 贴图：全球图（与 SolarView 共享）+ 4K 细节/法线（与地球共享，全局只加载一次）
     textures: b.texture ? {
       global: b.texture,
@@ -171,7 +164,7 @@ function makeBodyProfile(b) {
     } : undefined,
     // 光滑球面下几何只需解析球面曲率：level 8 的网格弦高已 < 0.1 m，
     // 再细没有视觉收益；区块数因此很小，不会截断 → 无兜底补丁闪烁
-    lod: { baseLevel: 1, baseGrid: 64, maxLevel: 8, maxChunks: 1200, cacheMax: 2000 },
+    lod: { baseLevel: 0, baseGrid: 32, maxLevel: 8, maxChunks: 1200, cacheMax: 2000 },
     mapColor: b.mapColor,
     solar: b,
     detailed: false,
@@ -185,6 +178,7 @@ for (const key of ['earth', 'moon']) {
   PROFILES[key].orbitPos_m = b.orbitPos_m.slice();
   PROFILES[key].mapColor = b.mapColor;
   PROFILES[key].solar = b;
+  PROFILES[key].type = 'planet';
   PROFILES[key].detailed = true;
 }
 for (const b of SOLAR_BODIES) {

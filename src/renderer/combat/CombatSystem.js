@@ -465,6 +465,9 @@ export class CombatSystem {
    */
   _shieldRayT(ship, o, d, maxT) {
     if (!ship?.group) return -1;
+    // 不可见的舰（远在别的星系/已离场）不参与命中：它们的世界位置仍在很远处，
+    // 按可见性过滤可避免"打中看不见的东西"
+    if (!ship.group.visible) return -1;
     const sh = ship.def?.shield ?? this.def.shield;
     const r = sh.radius ?? [1, 1, 1];
     const q = ship.group.quaternion;
@@ -1218,6 +1221,9 @@ export class CombatSystem {
     const shields = [];
     for (const s of this.aiShips) {
       if (!s?.group || !s.def?.shield) continue;
+      // 只判定视野内的舰：远处被隐藏的舰组位置可能是上一站的真实坐标（极大值），
+      // 也可能是尚未更新的坐标，参与判定就会出现"打空气/打中看不见的东西"
+      if (!s.group.visible || s.dead) continue;
       s.group.updateWorldMatrix(true, false);
       shields.push({
         s,

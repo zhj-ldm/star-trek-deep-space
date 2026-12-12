@@ -169,6 +169,14 @@ export class OpsMenu {
           { k: '4', label: '系统', to: 'system' },
           { k: '5', label: '对接', to: 'dock', on: !!s.dock?.docked },
           ...(s.switchOptions?.length ? [{ k: '6', label: '切换飞船', to: 'switch' }] : []),
+          // 虫洞：进到 1200 km 内就出现，选中后自动驾驶对准盘面飞过去（不会提前开启）
+          ...(s.wormhole?.visible
+            ? [{
+              k: '7',
+              label: `虫洞 · ${fmtKm(s.wormhole.dist)} · ${s.wormhole.open ? '已开启' : '关闭'}`,
+              run: () => this.actions.wormholeGo?.(),
+            }]
+            : []),
         ],
       },
       engine: {
@@ -233,6 +241,14 @@ export class OpsMenu {
           { k: '4', label: '拦截锁定目标（高速脉冲）', run: () => this.actions.intercept() },
           { k: '5', label: '曲速拦截锁定目标', run: () => this.actions.warpIntercept?.() },
           { k: '6', label: s.velSync ? `取消速度同步（M）· ${s.velSync.name}` : '速度同步（M）', on: !!s.velSync, run: () => this.actions.matchVel() },
+          // 虫洞：1200 km 内出现，自动驾驶只负责对准盘面并飞入（开启由距离决定）
+          ...(s.wormhole?.visible
+            ? [{
+              k: '7',
+              label: `自动驾驶穿越虫洞（${fmtKm(s.wormhole.dist)}）`,
+              run: () => this.actions.wormholeGo?.(),
+            }]
+            : []),
         ],
       },
       system: {

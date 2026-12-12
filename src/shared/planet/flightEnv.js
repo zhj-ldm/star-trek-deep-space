@@ -132,14 +132,63 @@ export class PlanetFlight {
     this._relDirty = false;
   }
 
-  /** 最近天体（用于 up / 高度 / 地面） */
-  nearestBody(p = this.p) {
-    let best = this.bodies[0], bestD = Infinity;
-    for (const b of this.bodies) {
-      const d = mag(sub(p, b.center));
-      if (d < bestD) { bestD = d; best = b; }
+  /**
+   * 跨星系瞬移（虫洞）：直接落位到某天体附近的相对坐标。
+   * 远域星系的绝对坐标在 6e20 m 量级 ULP ≈ 131 km，走 p = ... + resyncRel() 会把落点
+   * 甩出上百公里（还可能被最近天体判到别的行星上），所以这里显式指定 relBase，
+   * 用 rel 精确定位，p 只做粗判据（HUD / LOD）。
+   */
+  teleportNear(body, relVec, velVec = [0, 0, 0]) {
+    this.setWarp(false);
+    this.autoVel = null;
+    this.orbitHold = null;
+    this.rcsGear = null;
+    this.impulseActive = false;
+    this.impulseBraking = false;
+    this.impulseLevel = 0;
+    this.syncFrameVel = false;
+    this.relBase = body;
+    this.rel = [relVec[0], relVec[1], relVec[2]];
+    this._p = add(body.center, this.rel);
+    this._relDirty = false;
+    this.v = [velVec[0], velVec[1], velVec[2]];
+    this.controller.position.set(this._p[0], this._p[1], this._p[2]);
+  }
+
+  /**
+   * 最近天体（用于 up / 高度 / 地面）。
+   * 默认按「基准天体中心 + 高精度相对偏移 rel」计算：远域星系绝对坐标在 6e20 m 量级的
+   * f64 ULP 约 131 km，拿绝对坐标算距离会被量化成上百公里的台阶（贴地判定错位、
+   * 飞船被按在半空、开推力也不动）。只有显式传入绝对坐标时才走绝对值分支。
+   */
+  nearestBody(p = null) {
+    if (p) {
+      let best = this.bodies[0], bestD = Infinity;
+      for (const b of this.bodies) {
+        const d = mag(sub(p, b.center));
+        if (d < bestD) { bestD = d; best = b; }
+      }
+      return { body: best, dist: bestD, offset: sub(p, best.center) };
     }
-    return { body: best, dist: bestD };
+    if (this._relDirty) this.resyncRel();
+    const base = this.relBase;
+    const rel = this.rel;
+    // 纯标量计算：高时间倍率下一帧有几百个物理子步、每步都会调这里，
+    // 原先每个天体都 new 一个数组（100+ 个星系天体 × 600 步）会把 GC 直接压满。
+    let best = base;
+    let bestD = Math.sqrt(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]);
+    let ox = rel[0], oy = rel[1], oz = rel[2];
+    const bc = base.center;
+    for (const b of this.bodies) {
+      if (b === base) continue;
+      // 天体中心差值本身是小量纲（行星间距离），误差远小于绝对坐标的台阶
+      const dx = b.center[0] - bc[0] - rel[0];
+      const dy = b.center[1] - bc[1] - rel[1];
+      const dz = b.center[2] - bc[2] - rel[2];
+      const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (len < bestD) { bestD = len; best = b; ox = dx; oy = dy; oz = dz; }
+    }
+    return { body: best, dist: bestD, offset: [ox, oy, oz] };
   }
 
   /** 表面半径（含地形） */
@@ -147,7 +196,7 @@ export class PlanetFlight {
     return body.R + terrainHeight(dir[0], dir[1], dir[2], body.profile, body.R);
   }
 
-  get up() { const { body } = this.nearestBody(); return n3(sub(this.p, body.center)); }
+  get up() { return n3(this.nearestBody().offset); }
 
   /** 高度 h：船体最低点相对当地地表（停放时 = 0） */
   get altitude() {
@@ -224,7 +273,7 @@ export class PlanetFlight {
     // 本步之内位置全部在「基准天体 + rel」空间里积分（rel 是小量，全精度），
     // 每写一次就同步回绝对坐标 this._p 供外部读取。
     if (this._relDirty) this.resyncRel();
-    const base = this.relBase.center;
+    let base = this.relBase.center;
     let rel = this.rel;
     const absOf = () => [base[0] + rel[0], base[1] + rel[1], base[2] + rel[2]];
     const applyRel = () => { this._p = absOf(); };
@@ -232,9 +281,12 @@ export class PlanetFlight {
     // 绝对坐标写回：仍然换算成相对 base 的偏移，避免绝对量化
     const placeAbs = (abs) => { rel = sub(abs, base); applyRel(); };
 
-    const upArr = this.up;
+    // 最近天体每子步只求一次：up / altitude / g 都用它，
+    // 高倍率下一帧几百子步，重复遍历 100+ 天体是主要的卡顿来源。
+    const nb0 = this.nearestBody();
+    const upArr = n3(nb0.offset);
     const upVec = new Vector3(...upArr);
-    const hStart = this.altitude;
+    const hStart = nb0.dist - nb0.body.R - this.restHeight;
 
     // 1. 姿态（按住生效、松开立即停止、无自动回正）；位置由本类积分
     this.controller.update(dt, {
@@ -252,20 +304,31 @@ export class PlanetFlight {
     const thrustOn = Math.abs(cmd) > 1e-9;
     // 多体引力：对所有星球求和 a_i = μ_i · (c_i − p) / |c_i − p|³
     // g（报告值）取主导天体，保证与 g(h)=9.81×(R/(R+h))² 一致（HUD/验收用）
-    const near = this.nearestBody();
+    const near = nb0;
     const hPhys = Math.max(0, near.dist - near.body.R);
     const g = (near.body.mu ?? 0) / (near.dist * near.dist);
     this.gLocal = g;
-    let gAcc = [0, 0, 0];
+    // 多体引力：纯标量累加（不做数组分配）。高倍率下这段每帧要跑几百次 × 上百天体。
+    let ax = 0, ay = 0, az = 0;
     for (const b of this.bodies) {
       // 太阳：本作物理是「行星相对参考系」（地球 = 原点），太阳引力在日常飞行尺度下
       // 会被行星公转的离心效应抵消，因此不计入；其余天体按真实 μ 求和。
       if (b.key === 'sun') continue;
-      const d = sub(b.center, this.p);
-      const r = Math.max(1, mag(d));
-      const a = (b.mu ?? 0) / (r * r);
-      gAcc = add(gAcc, scale(d, a / r));
+      // 方向用「基准天体 + rel」算：绝对坐标 p 在远域星系会被量化成上百公里的台阶，
+      // 贴地时引力方向会来回跳，把船往下按。
+      let dx, dy, dz;
+      if (b === this.relBase) {
+        dx = -rel[0]; dy = -rel[1]; dz = -rel[2];
+      } else {
+        dx = b.center[0] - base[0] - rel[0];
+        dy = b.center[1] - base[1] - rel[1];
+        dz = b.center[2] - base[2] - rel[2];
+      }
+      const r2 = Math.max(1, dx * dx + dy * dy + dz * dz);
+      const k = (b.mu ?? 0) / (r2 * Math.sqrt(r2));
+      ax += dx * k; ay += dy * k; az += dz * k;
     }
+    const gAcc = [ax, ay, az];
 
     const wasKepler = this.inKepler;
 
@@ -273,18 +336,28 @@ export class PlanetFlight {
       // 曲速：速度严格沿船头，直接位移（无惯性、不受重力/阻力影响）。
       // 但必须防"穿透"：一步位移可能跨过整个星球体，所以这里做线段-球体求交，
       // 命中地表就落回地面并自动退出曲速（否则会出现"飞到星球下面"）。
-      const ws = Math.min(warpSpeed(this.warpFactor), this.warpSpeedLimit);
-      this.warpSpeedNow = ws;
+      let ws = Math.min(warpSpeed(this.warpFactor), this.warpSpeedLimit);
       const prevR = near.dist;
+      const tgt = this.navTargetPos;
+      let dist = 0, dx = 0, dy = 0, dz = 0;
+      if (tgt) {
+        dx = tgt[0] - this._p[0];
+        dy = tgt[1] - this._p[1];
+        dz = tgt[2] - this._p[2];
+        dist = Math.hypot(dx, dy, dz);
+        // 子步硬限速：一步最多消耗剩余距离的一半。
+        // 上层（updateNav）的限速是每帧算一次的，高时间倍率下一帧有几百个子步，
+        // 它们共用同一个"很大"的限速 → 单步位移直接跨过目标（或瞬移贴上去）。
+        // 这里按**本子步**的 dt 与实时剩余距离收缩速度，任何倍率/任何转向误差下
+        // 都不会跨过到达球面，后续子步自然收敛到 arr。
+        const rem = dist - this.navArrive;
+        if (rem > 0) ws = Math.min(ws, rem / Math.max(dt * 2, 1e-6));
+      }
+      this.warpSpeedNow = ws;
       // 高时间倍率（10 万倍）下一子步可能位移上光年：逐子步检查到目标的真实距离，
       // 一旦这一步会进入到达球面，就直接落到球面上并退出曲速；否则会飞过目标几十光年。
       const stepLen = ws * dt;
-      const tgt = this.navTargetPos;
       if (tgt) {
-        const dx = tgt[0] - this._p[0];
-        const dy = tgt[1] - this._p[1];
-        const dz = tgt[2] - this._p[2];
-        const dist = Math.hypot(dx, dy, dz);
         if (dist <= this.navArrive + stepLen) {
           if (dist > this.navArrive && dist > 1e-9) {
             const s = (dist - this.navArrive) / dist;
@@ -296,17 +369,33 @@ export class PlanetFlight {
           this.v = [0, 0, 0];
           this.mode = 'space';
         } else {
-          moveBy(scale(fwd, stepLen));
+          // 导航曲速：位移方向直接朝目标，不再只沿船头。
+          // 高倍率下一帧要飞过目标周围几十度甚至掉头，靠姿态转向（有转速上限）永远追不上，
+          // 会以一条偏差极大的直线掠过目标 → 距离开始变大 → 被判"冲过头"停在半路。
+          // 船身姿态仍由 controller 继续转向，只是不再决定轨迹。
+          moveBy([(dx / dist) * stepLen, (dy / dist) * stepLen, (dz / dist) * stepLen]);
         }
       } else {
         moveBy(scale(fwd, stepLen));
       }
       const near2 = this.nearestBody();
-      const upW = n3(sub(this._p, near2.body.center));
-      const surfR = this.surfaceRadiusOf(near2.body, upW);
+      const upW = n3(near2.offset);
+      // 离地表还有 50 km 以上时不必逐子步求地形高度（噪声函数开销大），直接用球半径：
+      // 高倍率下一帧几百子步 × 地形噪声是曲速卡顿的另一半来源。
+      const surfR = near2.dist > near2.body.R + 5e4
+        ? near2.body.R
+        : this.surfaceRadiusOf(near2.body, upW);
       if (near2.dist <= surfR + this.restHeight && prevR > surfR) {
-        // 撞地：放到地表、清空速度、退出曲速
-        placeAbs(add(scale(upW, surfR + this.restHeight), near2.body.center));
+        // 撞地：放到地表、清空速度、退出曲速（同样用高精度相对量，避免绝对量化）
+        if (near2.body === this.relBase) {
+          rel = add(rel, scale(upW, surfR + this.restHeight - near2.dist));
+          applyRel();
+        } else {
+          this.relBase = near2.body;
+          base = near2.body.center;
+          rel = scale(upW, surfR + this.restHeight);
+          applyRel();
+        }
         this.v = [0, 0, 0];
         this.warpActive = false;
         this.warpSpeedNow = 0;
@@ -436,9 +525,10 @@ export class PlanetFlight {
       this.inKepler = false;
     } else if (!thrustOn && this.thrustInput === 0 && !rcsOn && hStart >= this.cfg.physics.keplerSwitchAltitude_m) {
       // 熄火 + 高空：Kepler 解析推进（两体无摄动，保留惯性）
+      // 相对位置直接用高精度 offset（绝对坐标在远域星系误差可达上百公里）
       const c = near.body.center;
-      const kep = keplerPropagate(sub(this.p, c), this.v, dt);
-      placeAbs(add(kep.p, c));
+      const kep = keplerPropagate(near.offset, this.v, dt);
+      if (near.body === this.relBase) { rel = kep.p; applyRel(); } else placeAbs(add(kep.p, c));
       this.v = kep.v;
       this.thrustAccel = 0;
       this.dragAccel = 0;
@@ -494,7 +584,7 @@ export class PlanetFlight {
 
     // 2. Kepler 交接检查：从数值段切入 Kepler 解析段时记录 |Δv|
     if (!wasKepler && this.inKepler) {
-      const hd = keplerHandoff(sub(this.p, near.body.center), this.v, dt);
+      const hd = keplerHandoff(this.nearestBody().offset, this.v, dt);
       this.keplerHandoffDv = hd.dv;
     }
 
@@ -505,18 +595,24 @@ export class PlanetFlight {
     //      - 无推力时按滚动阻力衰减
     //      - 垂直速度不得为负；离地必须靠抬头让推力产生向上分量
     const groundBody = this.nearestBody();
-    const upNow = n3(sub(this.p, groundBody.body.center));
+    const upNow = n3(groundBody.offset);
     const surfaceR = this.surfaceRadiusOf(groundBody.body, upNow);
     const centerR = groundBody.dist;
     const minCenterR = surfaceR + this.restHeight;
     this.groundContact = false;
     if (!this.warpActive && centerR <= minCenterR + 1e-6) {
-      // 贴地：以地面天体为基准直接写 rel，避免绝对坐标量化把船压在面片里来回弹
+      // 贴地：只修正径向，保留本步的切向位移。
+      // 旧实现把位置直接重置成「纯径向 × 地表半径」，贴地时每帧都把切向位移抹掉，
+      // 于是发动机再推也走不动（远域星系绝对坐标量化还会让它上下弹一个台阶后定住）。
       if (groundBody.body === this.relBase) {
-        rel = scale(upNow, minCenterR);
+        rel = add(rel, scale(upNow, minCenterR - centerR));
         applyRel();
       } else {
-        placeAbs(add(scale(upNow, minCenterR), groundBody.body.center));
+        // 贴到别的天体：把基准切到它，之后 rel 直接是高精度小量
+        this.relBase = groundBody.body;
+        base = groundBody.body.center;
+        rel = scale(upNow, minCenterR);
+        applyRel();
       }
       const vUp = dot(this.v, upNow);
       const vt = sub(this.v, scale(upNow, vUp));
@@ -557,14 +653,12 @@ export class PlanetFlight {
 
     // 本步结束：把高精度相对位置存回去
     this.rel = rel;
-    // 基准天体切换（进入别的天体引力范围）：换成更近的天体，保持 rel 是小量
-    const nbEnd = this.nearestBody(this._p);
-    if (nbEnd.body !== this.relBase) {
-      const curD = mag(sub(this._p, this.relBase.center));
-      if (nbEnd.dist < curD * 0.5) {
-        this.relBase = nbEnd.body;
-        this.rel = sub(this._p, nbEnd.body.center);
-      }
+    // 基准天体切换（进入别的天体引力范围）：换成更近的天体，保持 rel 是小量。
+    // 用 rel 高精度判断，避免绝对坐标量化让开关来回抖（远域星系 ULP 上百公里）。
+    const nbEnd = this.nearestBody();
+    if (nbEnd.body !== this.relBase && nbEnd.dist < mag(this.rel) * 0.5) {
+      this.relBase = nbEnd.body;
+      this.rel = nbEnd.offset;
     }
 
     this.controller.position.set(this.p[0], this.p[1], this.p[2]);

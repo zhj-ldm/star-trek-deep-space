@@ -4,7 +4,7 @@ import { faceDir } from '../../shared/planet/cubesphere.js';
 import { getProfile, paletteColor } from '../../shared/planet/profiles.js';
 
 self.onmessage = (e) => {
-  const { id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth' } = e.data;
+  const { sys, id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth' } = e.data;
   const prof = getProfile(planet);
   const R = prof.radius_m;
   const n = 2 ** level;
@@ -127,7 +127,8 @@ self.onmessage = (e) => {
   // face/level/ix/iy 必须回传：主线程靠它们做"新块显现时隐藏被覆盖旧块"，
   // 之前漏传导致该逻辑全是 undefined、永不生效 → 新旧块重叠 z-fighting 闪烁。
   self.postMessage({
-    id, key, face, level, ix, iy,
+    // sys 原样带回：主线程靠它把区块派发回所属天体（全局 worker 池共用）
+    sys, id, key, face, level, ix, iy,
     positions, normals, uvs, uvGs, colors, indices, morphPos, morphRange, origin, minH, maxH,
   }, [
     positions.buffer, normals.buffer, uvs.buffer, uvGs.buffer, colors.buffer, indices.buffer,

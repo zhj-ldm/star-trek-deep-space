@@ -500,15 +500,21 @@ export class WarpFx {
 
   /**
    * 启动镜头导演：蓄力 / 拉长 / 飞走段把相机钉在原地（不追尾）。
-   * 返回 true 表示已接管本帧相机，main 应继续用被冻结的 camWorld 摆放飞船。
+   * 传入的是「以飞船所在天体中心为原点」的高精度渲染坐标 camRender
+   * （x/y/z = 相机偏移，sx/sy/sz = 飞船偏移）。远域星系绝对坐标 (6e20 m) 的
+   * f64 台阶约 131 km，用绝对坐标冻结机位会让镜头一下跳上百公里，
+   * 飞船 / 拉丝 / 星芒全飞出画面（表现为"曲速特效没了"）。
+   * 返回 true 表示已接管本帧相机，main 需按 camRender 重新摆放飞船。
    */
-  holdCamera(camWorld, camera = this.camera) {
+  holdCamera(camRender, camera = this.camera) {
     const c = this.cfg.camera ?? {};
     if (!c.freeze) return false;
     if (this.state !== 'engaging' && this.state !== 'launching' && this.state !== 'flash') return false;
     if (!this.holdCam) {
-      this.holdCam = camWorld.clone();
+      this.holdCam = new Vector3(camRender.x, camRender.y, camRender.z);
       this.holdQuat = camera.quaternion.clone();
+      this.holdCamCur = null;
+      this.holdQuatCur = null;
     }
     if (this.state === 'engaging') {
       // 启动机位：从正后方平滑侧移一点（固定机位、不追飞船），
@@ -517,24 +523,25 @@ export class WarpFx {
       const k = easeOut(clamp01(this.t / Math.max(0.1, total)));
       const right = TMP_R.set(1, 0, 0).applyQuaternion(this.holdQuat);
       const upv = TMP_U.set(0, 1, 0).applyQuaternion(this.holdQuat);
-      camWorld.copy(this.holdCam)
+      this.holdCamCur = this.holdCam.clone()
         .addScaledVector(right, (c.side_m ?? 560) * k)
         .addScaledVector(upv, (c.sideUp_m ?? 90) * k);
       camera.position.set(0, 0, 0);
       camera.up.copy(upv);
       camera.lookAt(this.shipRoot.position);
       camera.updateMatrixWorld();
-      this.holdCamCur = camWorld.clone();
       this.holdQuatCur = camera.quaternion.clone();
     } else if (this.holdCamCur) {
-      camWorld.copy(this.holdCamCur);
       camera.quaternion.copy(this.holdQuatCur);
       camera.updateMatrixWorld();
     } else {
-      camWorld.copy(this.holdCam);
       camera.quaternion.copy(this.holdQuat);
       camera.updateMatrixWorld();
     }
+    const frozen = this.holdCamCur ?? this.holdCam;
+    camRender.x = frozen.x;
+    camRender.y = frozen.y;
+    camRender.z = frozen.z;
     return true;
   }
 
@@ -842,9 +849,10 @@ export class WarpFx {
       this.fovNow = this.camera.fov;
     }
 
-    // 远裁剪：巡航速度越高越大（保证行星不被裁掉），退出 3 s 内回落
+    // 远裁剪：巡航速度越高越大（保证行星不被裁掉），退出 3 s 内回落。
+    // 下限必须不低于常规 far —— 否则曲速（far 只到 5e9）会把按真实距离渲染的恒星/行星裁掉。
     const farTarget = warpVisual
-      ? Math.max(cfg.farMin_m, Math.min(cfg.farMax_m, warpSpeed_mps * cfg.farSpeedFactor))
+      ? Math.max(CONFIG.camera.far, Math.max(cfg.farMin_m, Math.min(cfg.farMax_m, warpSpeed_mps * cfg.farSpeedFactor)))
       : CONFIG.camera.far;
     const rate = warpVisual ? 0.15 : cfg.farOut_s;
     this.farNow += (farTarget - this.farNow) * Math.min(1, dt / rate);

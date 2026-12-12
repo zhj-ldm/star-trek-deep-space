@@ -1,11 +1,13 @@
-// 六星系的可飞行配置：把银河坐标（ly，太阳为原点）换算成游戏世界坐标（米，地球为原点）。
+// 星系的可飞行配置：把银河坐标（ly，太阳为原点）换算成游戏世界坐标（米，地球为原点）。
 //
 // 坐标事实（00_银河坐标与相对位置.md）：
 //   X 指向银心，Y 指向贝塔象限，Z 为北银极；太阳为原点。
 // 游戏世界：Y 轴向上，黄道面是 XZ 平面，所以映射为 game = [x, z, y]（光年 → 米）。
-// 每颗行星再按 orbit_au / 相位绕本星系主星摆放；六个星系之间的相对位置不做任何压缩或挪动。
+// 每颗行星再按 orbit_au / 相位绕本星系主星摆放；星系之间的相对位置不做任何压缩或挪动。
+// 星系清单来自 assets/galaxies 下的 JSON 注册表。
 import { GALAXY_SYSTEMS } from './galaxyData.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../solar/solarBodies.js';
+import { atmoPreset, atmoKindOf } from '../planet/atmoPresets.js';
 
 export const LY_m = 9.4607304725808e15;
 
@@ -32,15 +34,42 @@ function paletteFromColor(rgb) {
   ];
 }
 
-const ATMO_NONE = {
-  top_m: 0, hR_m: 8e3, hM_m: 1.2e3,
-  betaR: [0, 0, 0], betaM: 0, mieG: 0.76, sunIntensity: 22.0, steps: 12,
+const ATMO_NONE = atmoPreset(null);
+
+// —— 类地行星：完全套用地球的生成参数，只有半径和贴图不同 ——
+// 数值与 planet/profiles.js 的 earth 逐项一致（光照、顶点色分带、地形参数、云层、大气），
+// 不要再按分类/贴图主色派生，否则同一颗类地星球在光感上就和地球不是一套了。
+const EARTHLIKE_CLS = new Set(['M', 'O', 'T', 'L', 'K', 'G']);
+const EARTH_LIGHTING = {
+  sun: 3.6, hemi: 0.42, ambient: 0.28, sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344,
+};
+const EARTH_PALETTE = [
+  { h: -200, rgb: [0.42, 0.60, 0.92] },   // 深水
+  { h: 20, rgb: [0.88, 0.86, 0.70] },     // 浅滩 / 平台
+  { h: 900, rgb: [0.80, 0.90, 0.62] },    // 低地
+  { h: 2600, rgb: [0.92, 0.86, 0.74] },   // 岩石
+  { h: 1e9, rgb: [1.0, 1.0, 1.0] },       // 雪线以上
+];
+const EARTH_TERRAIN = {
+  continentAmp: 0, ridgeBias: 0.28, mountainAmp: 0, detailAmp: 0, seed: 0, craterAmp: 0,
+};
+const EARTH_CLOUDS = {
+  altitude_m: 11000, texture: 'app://bundle/assets/textures/earth_clouds_8k.jpg',
+  opacity: 1.0, alphaMin: 0.04, alphaMax: 0.46, speed_rad_s: 0.0008,
 };
 
-const LIGHTING = {
-  sun: 3.6, hemi: 0.36, ambient: 0.26,
-  sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344,
-};
+// 光照：有大气 → 天空散射给足环境光（不然贴地一片死黑，太空看也发干）
+function lightingFor(kind) {
+  const thick = kind === 'h2he' || kind === 'venus' || kind === 'toxic';
+  return {
+    sun: 3.6,
+    hemi: !kind ? 0.24 : (thick ? 0.56 : 0.48),
+    ambient: !kind ? 0.18 : (thick ? 0.38 : 0.32),
+    sky: 0x9fc4ff, ground: 0x1a2233, ambientColor: 0x223344,
+  };
+}
+
+const LIGHTING = lightingFor('n2o2');
 
 /** 云层：星系行星直接复用地球那张卫星云图与同一套云量参数 */
 const CLOUD_TEXTURE = 'app://bundle/assets/textures/earth_clouds_8k.jpg';
@@ -90,6 +119,7 @@ export const GALAXY_SYSTEM_RENDER = GALAXY_SYSTEMS.map((sys) => {
       color: hexRgb(p.color),
       tex: p.tex,
       cls: p.cls,          // 行星分类（M/K/J/D…）：决定大气边缘散射与薄霾的强弱
+      atmosphere: p.atmosphere,  // JSON 里的大气描述（氮氧/氢氦/稀薄…）→ 决定大气预设
       period_days: p.period_days,
       angle: a,
     };
@@ -137,22 +167,27 @@ export const GALAXY_PROFILES = (() => {
     for (const p of sys.planets) {
       const data = meta.planets.find((v) => v.id === p.id);
       const g = (data?.gravity_g ?? 1) * 9.81;
+      const earthLike = EARTHLIKE_CLS.has(p.cls);
+      // 大气：按 JSON 的 atmosphere 描述给厚度/散射/颜色（无大气 = top_m 0，不建天穹）
+      const atmoKind = atmoKindOf(p.cls, p.atmosphere);
       out[p.key] = {
         name: `${p.name}（${meta.name}）`,
         radius_m: p.radius,
         gravity_surface: g,
         mu: g * p.radius * p.radius,
         startAltitude_m: 0,
-        // 星系行星走轻量球体渲染，不启用大气/地形 LOD；top_m=0 表示无大气
-        atmo: ATMO_NONE,
-        lighting: LIGHTING,
+        // 类地：地球的氮氧大气（不掺行星主色，否则霾色发灰发白）
+        atmo: earthLike ? atmoPreset('n2o2', p.radius) : atmoPreset(atmoKind, p.radius, p.color),
+        // 卡门线只影响脉冲档位降速：这里显式关掉，让六星系飞行手感与原来一致
+        karman_m: 0,
+        lighting: earthLike ? { ...EARTH_LIGHTING } : lightingFor(atmoKind),
         sunDir: [0, 1, 0],
         orbitPos_m: p.pos.slice(),
-        clouds: cloudCfg(p.cls, p.radius),
-        terrain: {
+        clouds: earthLike ? { ...EARTH_CLOUDS } : cloudCfg(p.cls, p.radius),
+        terrain: earthLike ? { ...EARTH_TERRAIN } : {
           continentAmp: 0, ridgeBias: 0.3, mountainAmp: 0, detailAmp: 0, seed: 7, craterAmp: 0,
         },
-        palette: paletteFromColor(p.color),
+        palette: earthLike ? EARTH_PALETTE.map((v) => ({ ...v })) : paletteFromColor(p.color),
         mapColor: p.color,
         type: 'planet',
         textures: {
@@ -177,7 +212,7 @@ export const GALAXY_PROFILES = (() => {
         },
         // 近景用与太阳系同档的 cube-sphere LOD：maxLevel 太低时粗区块与细节块交叠，
         // 贴地会看到一条条接缝，移动时接缝闪烁。
-        lod: { baseLevel: 1, baseGrid: 64, maxLevel: 8, maxChunks: 900, cacheMax: 1400 },
+        lod: { baseLevel: 0, baseGrid: 32, maxLevel: 8, maxChunks: 900, cacheMax: 1400 },
       };
     }
   }

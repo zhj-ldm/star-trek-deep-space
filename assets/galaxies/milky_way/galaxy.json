@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "milky-way",
+  "name": "银河系",
+  "en": "Milky Way",
+  "type": "barred-spiral",
+  "discRadius_ly": 50000,
+  "center": {
+    "name": "银心"
+  },
+  "sol": {
+    "name": "太阳系",
+    "fromCore_ly": 26000,
+    "quadrant": "α"
+  },
+  "quadrants": [
+    {
+      "id": "α",
+      "name": "阿尔法象限",
+      "explored": true
+    },
+    {
+      "id": "β",
+      "name": "贝塔象限",
+      "explored": true
+    },
+    {
+      "id": "γ",
+      "name": "伽玛象限",
+      "explored": true
+    },
+    {
+      "id": "δ",
+      "name": "德尔塔象限",
+      "explored": false
+    }
+  ]
+}

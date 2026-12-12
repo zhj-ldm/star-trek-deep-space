@@ -25,3 +25,8 @@ contextBridge.exposeInMainWorld('shipAPI', {
   closeWindow: () => ipcRenderer.invoke('window:close'),
   focusWindow: () => ipcRenderer.invoke('window:focus'),
 });
+
+// 星系注册表：主进程启动时已扫好 assets/galaxies，渲染进程同步取一次即可
+contextBridge.exposeInMainWorld('galaxyAPI', {
+  registrySync: () => ipcRenderer.sendSync('galaxy:registry'),
+});

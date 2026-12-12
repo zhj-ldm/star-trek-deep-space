@@ -16,11 +16,10 @@ import { R_PLANET, SUN_DIR, AIRLESS, PROFILE, PLANET_KEY } from '../shared/plane
 import { PROFILES } from '../shared/planet/profiles.js';
 import { terrainHeight } from '../shared/planet/terrain.js';
 import { createStarfieldTexture } from './space/starfield.js';
-import { SolarView } from './space/solarView.js';
-import { GalaxySystemsView } from './space/galaxySystemsView.js';
-import { galaxyProfileKey, galaxySystemOfProfile } from '../shared/galaxy/galaxyProfiles.js';
+import { galaxyProfileKey } from '../shared/galaxy/galaxyProfiles.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../shared/solar/solarBodies.js';
 import { WarpFx } from './effects/warpFx.js';
+import { BajoranWormholeSystem } from './space/bajoranWormholeSystem.js';
 import { ShipAudio } from './audio/shipAudio.js';
 import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
@@ -724,14 +723,12 @@ function updateAiShips(cam) {
     const dx = (s.pos[0] - cam.ax) - cam.x;
     const dy = (s.pos[1] - cam.ay) - cam.y;
     const dz = (s.pos[2] - cam.az) - cam.z;
-    // 星系之间是 ly 级距离：别的星系的舰不参与渲染，避免 1e18 的 f32 网格坐标
-    if (Math.hypot(dx, dy, dz) > 1e13) {
-      s.group.visible = false;
-      continue;
-    }
-    s.group.visible = true;
+    // 星系之间是 ly 级距离：别的星系的舰隐藏，但位置必须写真实值。
+    // 若在这里提前 continue，远方的舰会保留"上一站"的小坐标残影，
+    // 武器命中判定就会打在看不见的残影上（穿虫洞后 Q 打空、凭空爆炸都是它）。
     s.group.position.set(dx, dy, dz);
     s.group.quaternion.copy(s.quat);
+    s.group.visible = Math.hypot(dx, dy, dz) <= 1e13;
   }
 }
 
@@ -754,6 +751,10 @@ const autopilot = new Autopilot({
   },
 });
 window.__autopilot = autopilot;
+
+// ---------------- 巴久兰虫洞（Bajor ↔ Idran，含穿越传送）
+let wormholeSystem = null;
+window.__wormhole = () => wormholeSystem;
 
 // ---------------- 对接（5000 m 探测 + 自动贴靠 + 停靠后切换飞船）
 const docking = new DockingSystem({
@@ -1231,74 +1232,106 @@ window.__dockTest = {
   },
 };
 
-// 每个天体一个 PlanetSystem（近看都有自己的 cube-sphere 地形 LOD）；
-// 远景天体按需初始化（靠近才启动 worker/区块），远离时挂起释放内存
+// 全近景：每个天体只有一套渲染 —— 行星/矮行星/恒星都是 cube-sphere 地形 LOD（PlanetSystem）。
+// 不再有"远景轻量球"这一层：飞远、缩放、曲速中用同一套几何、贴图与大气，
+// 观感在任意距离都是连续的（远景/近景两套会来回切、亮度对不上、飞远发白）。
 const planets = new Map();
-// 六星系行星（88 颗）不常驻：远景用 GalaxySystemsView 的轻量球，
-// 但它只有 48×32 分段，贴地时面片弦高可达十几公里，相机会钻进面片内部
-// → 地表时隐时现、疯狂闪烁、怎么也落不到地面。
-// 所以飞近某颗时按需建一个与太阳系完全相同的 cube-sphere LOD PlanetSystem 接管近景。
-const GALAXY_PLANET_KEYS = Object.keys(PROFILES)
-  .filter((k) => k.startsWith('gx:') && PROFILES[k].type === 'planet');
-const GALAXY_DETAIL_WARM_K = 8;    // 距中心 < 8R 开始建精细地表（留足流式时间）
-const GALAXY_DETAIL_SLEEP_K = 16;  // > 16R 挂起，释放区块与 worker
-const galaxyPlanetSystems = new Map();
-const galaxyDetailLatched = new Set();   // 已由精细地表接管的行星（避免两套渲染来回切）
-function galaxyPlanetSystem(key) {
-  let ps = galaxyPlanetSystems.get(key);
+const PLANET_KEYS = Object.keys(PROFILES);
+// 已由导航/曲速点名的天体：即使还很远也提前建好，到达时不会有空窗期
+const prewarmed = new Set();
+
+// ---------------- 星系内时间倍率上限
+// 1 万倍以上时一帧要推进上千游戏秒：物理子步、地形流式、曲速制导全堆在同一帧里，
+// 星系内天体密集（每颗都在建区块）会直接把主线程卡死。
+// 所以进入星系范围后把**生效**倍率瞬间压到 300×，离开星系立刻恢复玩家设定值
+// （只限制生效值，不改用户设定的档位）。
+const GALAXY_TIME_CAP = 300;
+const SYSTEM_BOUNDS = (() => {
+  const centers = new Map();
+  const maxR = new Map();
+  const rows = [];
+  for (const [key, p] of Object.entries(PROFILES)) {
+    if (!p?.orbitPos_m) continue;
+    const m = /^gx:([^:]+):(.+)$/.exec(key);
+    if (m) {
+      if (m[2] === 'star') centers.set(m[1], p.orbitPos_m);
+      else rows.push([m[1], p.orbitPos_m]);
+    } else if (key === 'sun') {
+      centers.set('sol', p.orbitPos_m);
+    } else {
+      rows.push(['sol', p.orbitPos_m]);
+    }
+  }
+  for (const [sysId, pos] of rows) {
+    const c = centers.get(sysId);
+    if (!c) continue;
+    const r = Math.hypot(pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]);
+    maxR.set(sysId, Math.max(maxR.get(sysId) ?? 0, r));
+  }
+  // 边界 = 最外行星轨道 × 2，再留 1 AU 余量（平方后比较，省一次开方）
+  return [...centers].map(([sysId, c]) => ({ c, r2: ((maxR.get(sysId) ?? 0) * 2 + AU_m) ** 2 }));
+})();
+
+/** 是否位于某个星系的行星系范围以内 */
+function insideGalaxySystem(p) {
+  for (const b of SYSTEM_BOUNDS) {
+    const dx = p[0] - b.c[0], dy = p[1] - b.c[1], dz = p[2] - b.c[2];
+    if (dx * dx + dy * dy + dz * dz < b.r2) return true;
+  }
+  return false;
+}
+
+function planetSystemOf(key) {
+  let ps = planets.get(key);
   if (!ps) {
     ps = new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key, lights: PLANET_LIGHTS });
-    galaxyPlanetSystems.set(key, ps);
-    planets.set(key, ps);   // 复用主循环里的 planets.update（相机相对定位/LOD）
+    planets.set(key, ps);
   }
   return ps;
 }
-for (const key of Object.keys(PROFILES)) {
-  if (key.startsWith('gx:')) continue;
-  planets.set(key, new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key, lights: PLANET_LIGHTS }));
+
+/** 一个天体"值得渲染"的距离：再远它在画面里已经不足一个像素 */
+function renderRangeOf(profile) {
+  const R = profile.radius_m ?? 1;
+  // 恒星的视直径更大，需要更早出现（1 AU 外的太阳仍有二十多像素）
+  return profile.type === 'star' ? Math.max(R * 900, 2e12) : Math.max(R * 900, 3e10);
 }
+
+/** 导航/曲速点名某个天体：提前把它的地形区块建好 */
+function prewarmPlanet(key) {
+  if (!PROFILES[key]) return;
+  if (prewarmed.has(key)) return;
+  prewarmed.add(key);
+  planetSystemOf(key).ensureInit();
+}
+
+for (const key of PLANET_KEYS) {
+  if (key === PLANET_KEY) continue;
+  // 太阳系天体常驻（数量少、开局就在对话半径内），六星系按需创建
+  if (!key.startsWith('gx:')) planetSystemOf(key);
+}
+planetSystemOf(PLANET_KEY);
 const planet = planets.get(PLANET_KEY);
 window.__planetSystems = planets;
-const solarView = new SolarView({ scene, camera });
-const galaxyView = new GalaxySystemsView({ scene, camera });
 
-// 远景天体：靠近时按需启动精细地形，远离时挂起（只保留贴图）
-const PLANET_WARM_D_m = 1.2e10;  // 1200 万公里内开始流式加载地形（接近段提前准备）
-const PLANET_SLEEP_D_m = 2.4e10; // 2400 万公里外释放区块几何 + 终止 worker
+// 流式：靠近才启动（建区块、解贴图），远离挂起释放显存；只有出生星球常驻。
 function updatePlanetStreaming(camWorld) {
-  for (const [k, ps] of planets) {
-    if (k.startsWith('gx:')) continue;
-    if (k === 'earth' || k === 'moon' || k === PLANET_KEY) continue;  // 常驻
-    const c = PROFILES[k].orbitPos_m;
+  const eager = new Set(['earth', 'moon', PLANET_KEY]);
+  for (const key of PLANET_KEYS) {
+    if (eager.has(key)) continue;
+    const profile = PROFILES[key];
+    const c = profile.orbitPos_m;
     if (!c) continue;
+    const R = profile.radius_m ?? 1;
     const d = Math.hypot(c[0] - camWorld.x, c[1] - camWorld.y, c[2] - camWorld.z);
-    if (!ps.started) {
-      if (d < PLANET_WARM_D_m) {
-        const tx = solarView.texOf(k);
-        if (tx && PROFILES[k].textures) PROFILES[k].textures.globalTexture = tx;
-        ps.ensureInit(2);
-      }
-    } else if (d > PLANET_SLEEP_D_m) {
+    const range = renderRangeOf(profile);
+    let ps = planets.get(key);
+    if (d < range || prewarmed.has(key)) {
+      if (!ps) ps = planetSystemOf(key);
+      if (!ps.started) ps.ensureInit();
+    } else if (ps?.started && d > range * 2.5) {
       ps.suspend();
     }
-  }
-  // 六星系行星：飞近才建精细地表，离开挂起；精细地表就绪后由它接管渲染
-  for (const key of GALAXY_PLANET_KEYS) {
-    const c = PROFILES[key].orbitPos_m;
-    if (!c) continue;
-    const R = PROFILES[key].radius_m;
-    const d = Math.hypot(c[0] - camWorld.x, c[1] - camWorld.y, c[2] - camWorld.z);
-    let ps = galaxyPlanetSystems.get(key);
-    if (d < R * GALAXY_DETAIL_WARM_K) {
-      if (!ps) ps = galaxyPlanetSystem(key);
-      if (!ps.started) ps.ensureInit(2);
-    } else if (ps?.started && d > R * GALAXY_DETAIL_SLEEP_K) {
-      ps.suspend();
-    }
-    // 有区块可画时才隐藏轻量球；一旦接管就锁住，避免区块数在 0/非0 之间跳时两套交替出现（闪）
-    if (!ps?.started) galaxyDetailLatched.delete(key);
-    else if (ps.chunkCount > 0) galaxyDetailLatched.add(key);
-    galaxyView.setDetailActive(key, galaxyDetailLatched.has(key));
   }
 }
 
@@ -1412,7 +1445,7 @@ function navEtaRealSeconds() {
   if (remain <= 0) return env.warpActive ? 0 : null;
   if (!env.warpActive) return null;
   const ws = Math.max(1, Math.min(warpSpeed(env.warpFactor), env.warpSpeedLimit));
-  return remain / ws / Math.max(1, timeAccel);
+  return remain / ws / Math.max(1, effectiveTimeScale());
 }
 
 function fmtDuration(sec) {
@@ -1442,7 +1475,7 @@ function drawStarMap() {
 
   ctx.clearRect(0, 0, W, H);
 
-  // ---- 一级：银河系（七个星系相对位置）
+  // ---- 一级：银河系（注册表里的星系相对位置）
   if (smLevel === 'galaxy') {
     smHits = galaxyMap.drawGalaxy(ctx, W, H);
     drawGalaxyHeader(ctx, W, H);
@@ -1494,8 +1527,8 @@ function drawGalaxyHeader(ctx, W, H) {
   ctx.textBaseline = 'alphabetic';
   ctx.font = '11px ui-monospace, Menlo, monospace';
   ctx.fillStyle = 'rgba(120,170,220,0.5)';
-  const title = '银河系 · 7 个星系 · 点击星系进入';
-  const hint = '圆圈为银河系示意 · 星系按真实相对位置标注 · α/β 象限划分';
+  const title = `银河系 · ${galaxyMap.systems().length + 1} 个星系 · 点击星系进入`;
+  const hint = '银心居中 · 太阳 26,000 ly · 本星区放大显示 · 点击星系查看行星';
   ctx.fillText(title, 14, 17);
   ctx.textAlign = 'right';
   ctx.fillStyle = 'rgba(120,170,220,0.34)';
@@ -2169,7 +2202,7 @@ function smGotoSystem(id) {
     const c = gameToHelio(PROFILES[`gx:${id}:star`].orbitPos_m);
     smView.cx = c[0];
     smView.cz = c[2];
-    galaxyView.preloadSystem(id);
+    prewarmPlanet(`gx:${id}:star`);
   }
   smView.zoom = 1;
   refreshSmLevelButtons();
@@ -2184,7 +2217,7 @@ function smGotoPlanet(sysId, planetId) {
   if (sysId === 'sol') { focusPlanet(planetId); return; }
   const p = galaxyMap.planet(sysId, planetId);
   if (!p) return;
-  galaxyView.preloadSystem(sysId);
+  prewarmPlanet(galaxyProfileKey(sysId, planetId));
   // 与太阳系行星完全相同的聚焦视图（星球主体 + 轨道 + 舰船轨道）
   focusPlanet(galaxyProfileKey(sysId, planetId));
 }
@@ -2215,9 +2248,8 @@ function selectTarget(key) {
   nav.target = key;
   nav.minDist = distanceTo(key);
   nav.state = 'aligning';   // 先自动把船头对准目标
-  // 六星系目标：先把该星系的行星贴图预载好，到了就能看见
-  const gsys = galaxySystemOfProfile(key);
-  if (gsys) galaxyView.preloadSystem(gsys);
+  // 目标天体提前建地形区块：曲速到达时不会有"还没建出来"的空窗
+  prewarmPlanet(key);
   buildStarMap();
   updateStarStatus();
   refreshSmPlanetCard();
@@ -2343,6 +2375,12 @@ function updateNav(dt) {
   }
 }
 
+/** 生效时间倍率：进入星系范围后，只要设定值高于 300 就立刻压到 300（硬切，不渐变）；
+ *  离开星系立刻恢复玩家设定值。只影响物理推进，不改用户设定的档位。 */
+function effectiveTimeScale() {
+  return insideGalaxySystem(env.p) ? Math.min(timeAccel, GALAXY_TIME_CAP) : timeAccel;
+}
+
 function onArrive() {
   // 停在太空：收油门（档位 0 = 熄火滑行），不做任何载入/传送
   controller.setThrottleLevel(2);
@@ -2381,7 +2419,7 @@ if (smPcWarp) {
     if (!smSystemId || !smPlanetId) return;
     const key = galaxyProfileKey(smSystemId, smPlanetId);
     if (!PROFILES[key]) return;
-    galaxyView.preloadSystem(smSystemId);
+    prewarmPlanet(key);
     selectTarget(key);
     flashBanner(`曲速导航 · ${PROFILES[key].name}`);
   });
@@ -2842,7 +2880,7 @@ function fmtTimeScale(v) {
 }
 function setTimeScale(v) {
   timeAccel = Math.max(0.1, Math.min(100000, Number(v) || 1));
-  el.time.textContent = fmtTimeScale(timeAccel);
+  updateTimeHud(effectiveTimeScale());
   opsMenu?.render();
 }
 function stepTimeScale(dir) {
@@ -2851,7 +2889,16 @@ function stepTimeScale(dir) {
     : [...TIME_SCALES].reverse().find((v) => v < timeAccel - 1e-9);
   if (next != null) setTimeScale(next);
 }
+// HUD 显示的是**生效**倍率：被星系内上限压住时标出来，否则玩家会以为设定没生效
+let timeHudShown = '';
+function updateTimeHud(eff) {
+  const label = eff === timeAccel ? fmtTimeScale(timeAccel) : `${fmtTimeScale(eff)} 限`;
+  if (label === timeHudShown) return;
+  timeHudShown = label;
+  el.time.textContent = label;
+}
 el.time.textContent = fmtTimeScale(timeAccel);
+timeHudShown = el.time.textContent;
 
 const rig = new OrbitCameraRig(CONFIG.camera);
 
@@ -2900,6 +2947,12 @@ opsMenu = new OpsMenu({
       opsMenu.render();
     },
     matchVel: () => { toggleVelSync(); },
+    wormholeGo: () => {
+      const site = wormholeSystem?.primarySite();
+      if (!site) { flashBanner('附近没有虫洞'); return; }
+      autopilot.startWormhole(site);
+      opsMenu.render();
+    },
     dockSelect: (id) => { docking.selectTarget(id); opsMenu.render(); },
     dockPickMyPort: (index) => { docking.pickMyPort(index); opsMenu.render(); },
     dockStart: (port) => {
@@ -2961,6 +3014,7 @@ opsMenu = new OpsMenu({
       autoText: velSync ? `速度同步 · ${velSync.name}` : autopilot.statusText,
       velSync: velSync ? { id: velSync.id, name: velSync.name } : null,
       cameraMode,
+      wormhole: wormholeSystem?.menuState() ?? null,
       dock: docking.menuState(),
       switchOptions: docking.switchOptions(playerDef?.id),
       soundOn: opsSoundOn,
@@ -3000,7 +3054,8 @@ window.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (manualKey && (autopilot.mode.startsWith('intercept') || autopilot.mode === 'warp-intercept')) {
+  if (manualKey && (autopilot.mode.startsWith('intercept')
+    || autopilot.mode === 'warp-intercept' || autopilot.mode === 'wormhole')) {
     autopilot.cancel();
     refreshSmFocusUi();
   }
@@ -3611,8 +3666,12 @@ function frame(now) {
   // 若严格按 acc >= DT 判定，60 Hz 下会频繁出现"这一帧 0 步、下一帧 2 步"的交替，
   // 飞船姿态就一顿一顿地抖。给 1 ms 容差并夹住残余时间，让 60 Hz 稳定一帧一步。
   let steps = 0;
+  // 生效倍率：星系内瞬间压到 300×（高倍率在星系内会把主线程卡死），离开星系立刻恢复
+  const ts = effectiveTimeScale();
+  updateTimeHud(ts);
   while (acc >= DT - 0.001 && steps < 8) {
-    env.advance(DT, timeAccel, { pitchDir, rollDir, yawDir, rcs: env.rcsInput });
+    // 一帧只推进一次：advance 内部按 600 个子步封顶，不要再在外面切段放大子步总数
+    env.advance(DT, ts, { pitchDir, rollDir, yawDir, rcs: env.rcsInput });
     acc = Math.max(0, acc - DT);
     steps++;
   }
@@ -3629,12 +3688,11 @@ function frame(now) {
   placeCamera(raw, groundLift);
   // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）。
   // 室内视角不接管：人坐在舰桥里，镜头必须跟着座舱，不能被拉出去看飞走的船。
-  if (!interiorOn && warpFx.holdCamera(camWorld, camera)) {
-    // 镜头导演接管：camWorld 被冻结/改写，渲染偏移随之同步（冻结期间为常量，不会抖）
-    camRender.x = camWorld.x - camRender.ax;
-    camRender.y = camWorld.y - camRender.ay;
-    camRender.z = camWorld.z - camRender.az;
-    // 冻结镜头时飞船要按"相对被冻结的机位"摆放（飞走段），这里才用大偏移相减
+  if (!interiorOn && warpFx.holdCamera(camRender, camera)) {
+    // 镜头导演接管：机位已在「天体中心 + 高精度小量」空间里冻结好，
+    // 这里只按冻结值重算渲染偏移（绝对不能拿绝对坐标相减：远域星系 ULP 上百公里）
+    camWorld.set(camRender.ax + camRender.x, camRender.ay + camRender.y, camRender.az + camRender.z);
+    // 冻结镜头时飞船要按"相对被冻结的机位"摆放（飞走段）
     camRender.px = camRender.sx - camRender.x;
     camRender.py = camRender.sy - camRender.y;
     camRender.pz = camRender.sz - camRender.z;
@@ -3671,8 +3729,8 @@ function frame(now) {
   }
   for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
   updatePlanetStreaming(camWorld);
-  solarView.update(camRender, env.time, env.up, env.altitude);
-  galaxyView.update(camRender, env.time);
+  // 巴久兰虫洞：摆位 / 开合 / 穿越（必须在 placeCamera 之后，用 camRender 的相对坐标）
+  wormholeSystem?.update(raw, camRender, camera);
   updateStarVisibility();
   updateSunDirection();
   perfAccum(pAcc, 'world');
@@ -3885,6 +3943,26 @@ async function boot() {
   // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
   shipInstancer.build(aiShips);
 
+  // 巴久兰虫洞：Bajor 侧洞口紧贴 DS9（正典 15 km），另一端在 7 万光年外 Idran 星系的 New Bajor
+  wormholeSystem = new BajoranWormholeSystem({
+    scene, camera, env, controller,
+    ships: aiShips,
+    onBanner: (msg) => flashBanner(msg),
+    // 进洞前清掉随动保持/速度同步：否则出洞后它们每帧改写 autoVel，会把船拉回旧目标
+    onEnter: () => {
+      autopilot.cancel();
+      releaseVelHold();
+      releaseVelSync();
+    },
+    onPass: (to) => {
+      opsMenu.render();
+      flashBanner(to.key === 'idran'
+        ? '已穿越虫洞 · Gamma 象限 · Idran 星系'
+        : '已穿越虫洞 · Alpha 象限 · Bajor 星系');
+    },
+  });
+  window.__wormholeSystem = wormholeSystem;
+
   // 停靠出生要等母舰/空间站构建完成：直接放到对接口并进入停靠状态
   if (selected.dockedTo) {
     if (spawnPlayerDocked(selected)) {
@@ -3947,12 +4025,11 @@ async function boot() {
   el.banner.style.display = 'block';
   el.banner.textContent = '构建行星地形…';
 
-  // 开局只初始化地球/月球/当前星球；其余天体在靠近时按需启动（省内存/省启动时间）
-  const eager = new Set(['earth', 'moon', PLANET_KEY]);
-  await Promise.all([...planets.entries()]
-    .filter(([k]) => eager.has(k))
-    .map(([k, p]) => p.init(k === PLANET_KEY ? 4 : 1)));
-  await solarView.init();
+  // 开局：出生星球（以及所在星系的主星）先建好，其余天体在靠近时按需启动
+  const bootKeys = new Set([PLANET_KEY]);
+  const bootSysId = PROFILES[PLANET_KEY]?.galaxy?.systemId;
+  if (bootSysId) bootKeys.add(`gx:${bootSysId}:star`);
+  await Promise.all([...bootKeys].map((k) => planetSystemOf(k).init()));
 
   // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
   renderer.setAnimationLoop(null);
@@ -3999,6 +4076,11 @@ async function boot() {
   };
   window.__warpToggle = toggleWarp;      // 调试/巡检入口（--warpdemo）
   window.__warpState = () => ({ state: warpFx.state, fov: camera.fov, far: camera.far, scaleZ: +shipRoot.scale.z.toFixed(3) });
+  window.__timeScale = () => ({
+    set: timeAccel,
+    effective: effectiveTimeScale(),
+    inGalaxy: insideGalaxySystem(env.p),
+  });
   // 舰桥内饰：自动化自检入口
   window.__interior = {
     toggle: (v) => toggleInteriorView(v),
@@ -4014,6 +4096,7 @@ async function boot() {
     },
   };
 }
+
 
 boot().catch((e) => {
   console.error('BOOT_FAIL', e?.stack || e?.message || e);

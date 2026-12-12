@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
+import { GALAXY_REGISTRY } from '../shared/galaxy/galaxyData.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -54,6 +55,12 @@ app.commandLine.appendSwitch('ignore-gpu-blocklist');
 function serveAppProtocol() {
   protocol.handle('app', (request) => {
     const url = new URL(request.url);
+    // 星系注册表：Web Worker 拿不到 preload 注入，改从这里取（与主进程扫盘结果同源）
+    if (url.host === 'bundle' && url.pathname === '/__galaxy_registry.json') {
+      return new Response(JSON.stringify(GALAXY_REGISTRY), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }
     const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
     // 打包版：ships/ 指向用户数据目录，安装包本身不带飞船文件
     const isShips = rel === 'ships' || rel.startsWith('ships/');
@@ -327,6 +334,11 @@ function safeName(name, fallback) {
   const base = path.basename(String(name || '')).replace(/[^\w.\-]+/g, '_');
   return base || fallback;
 }
+
+// 星系注册表同步下发（preload 里 sendSync，渲染进程模块初始化时就要用）
+ipcMain.on('galaxy:registry', (e) => {
+  e.returnValue = GALAXY_REGISTRY;
+});
 
 ipcMain.handle('ships:list', () => {
   try { return { ok: true, ships: listShips(), dir: SHIPS_DIR }; }
@@ -2675,7 +2687,7 @@ async function runStarMapShot(win) {
     await js(`window.__starmap.openSystem('vulcan')`);
     await sleep(1000);
     await shot('smap_vulcan');
-    // 银河系：七个星系点 → 真实点击进入星系
+    // 银河系：全部星系点 → 真实点击进入星系
     await js(`window.__starmap.showGalaxy()`);
     await sleep(600);
     const spt = await js(`(() => {

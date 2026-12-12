@@ -1,7 +1,7 @@
 // 行星渲染系统：cube-sphere 六叉树 LOD 流式（Worker 生成高度场）+ 相机相对渲染 + 大气单次散射
 import {
   Group, Mesh, BufferGeometry, BufferAttribute, MeshStandardMaterial, MeshBasicMaterial, DoubleSide, FrontSide,
-  SphereGeometry, MeshBasicNodeMaterial, BackSide, AdditiveBlending, Vector3,
+  SphereGeometry, RingGeometry, PlaneGeometry, CanvasTexture, MeshBasicNodeMaterial, BackSide, AdditiveBlending, Vector3,
   TextureLoader, RepeatWrapping, ClampToEdgeWrapping, SRGBColorSpace,
 } from 'three';
 import {
@@ -16,10 +16,13 @@ import { MeshStandardNodeMaterial, LightsNode } from 'three/webgpu';
 import { texture, uv, attribute } from 'three/tsl';
 import { makeCraterTexture } from './proceduralTexture.js';
 import { createClouds, loadCloudTexture } from './clouds.js';
+import { ATMO_RIM_K } from '../../shared/planet/atmoPresets.js';
+import { albedoGainOf } from '../../shared/planet/albedo.js';
 
 // 全局贴图缓存：同一张图（全球图 / 4K 细节 / 法线）只加载一次，多星球共享 → 省内存
 const SHARED_TEX = new Map();
 const sharedTexLoader = new TextureLoader();
+
 function loadSharedTexture(url) {
   if (!SHARED_TEX.has(url)) {
     SHARED_TEX.set(url, sharedTexLoader.loadAsync(url).catch((e) => {
@@ -28,6 +31,76 @@ function loadSharedTexture(url) {
     }));
   }
   return SHARED_TEX.get(url);
+}
+
+// ---------------- 全局共享地形 Worker 池 ----------------
+// 每个天体不再自带 worker：所有天体都走这一套近景渲染后，同屏可能有上百颗，
+// 每颗 2~4 个线程会直接把浏览器打爆。这里固定若干个线程全局复用，
+// 请求里带 sys（天体 key），响应再按 key 派发回所属的 PlanetSystem。
+const SYSTEMS = new Map();      // key -> PlanetSystem（worker 响应路由表）
+const WORKER_POOL = { list: [], next: 0 };
+
+function workerPool() {
+  if (WORKER_POOL.list.length) return WORKER_POOL.list;
+  const n = Math.max(1, CONFIG.planetLod.workers ?? 4);
+  for (let i = 0; i < n; i++) {
+    const w = new Worker(new URL('./terrainWorker.js', import.meta.url), { type: 'module' });
+    w.onmessage = (e) => {
+      const ps = SYSTEMS.get(e.data.sys);
+      if (ps) ps._onChunk(e.data);
+    };
+    w.onerror = (e) => console.error('terrainWorker error', e?.message || e);
+    WORKER_POOL.list.push(w);
+  }
+  return WORKER_POOL.list;
+}
+
+// 恒星光晕贴图（径向渐变）：全项目只生成一次
+let GLOW_TEX = null;
+function glowTexture() {
+  if (GLOW_TEX) return GLOW_TEX;
+  const size = 256;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = size;
+  const ctx = cv.getContext('2d');
+  const c = size / 2;
+  const g = ctx.createRadialGradient(c, c, 0, c, c, c);
+  g.addColorStop(0.00, 'rgba(255,255,255,1)');
+  g.addColorStop(0.10, 'rgba(255,248,225,0.95)');
+  g.addColorStop(0.24, 'rgba(255,228,175,0.40)');
+  g.addColorStop(0.55, 'rgba(255,205,135,0.12)');
+  g.addColorStop(1.00, 'rgba(255,190,120,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  GLOW_TEX = new CanvasTexture(cv);
+  GLOW_TEX.colorSpace = SRGBColorSpace;
+  GLOW_TEX.needsUpdate = true;
+  return GLOW_TEX;
+}
+
+// 相机到天体的最大渲染距离：超过之后 f32 顶点精度已经不够
+// （1e13 m 处相邻可表示数相差 60 万米，整颗球会抖成碎片），直接不画。
+const MAX_RENDER_D_m = 2e13;
+
+/** 星环：环形几何体的 uv.x 改成径向坐标（贴图是横向的环带图） */
+function makeRingMesh(inner, outer, tex, color) {
+  const geo = new RingGeometry(inner, outer, 160, 1);
+  const pos = geo.attributes.position;
+  const uvA = geo.attributes.uv;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const r = Math.hypot(x, y);
+    uvA.setXY(i, (r - inner) / (outer - inner), 0.5);
+  }
+  uvA.needsUpdate = true;
+  const mat = new MeshBasicMaterial({
+    map: tex ?? null, color, transparent: false, alphaTest: 0.02,
+    side: DoubleSide, toneMapped: false,
+  });
+  const mesh = new Mesh(geo, mat);
+  mesh.rotation.x = -Math.PI / 2;     // 铺在赤道面（XZ）
+  mesh.frustumCulled = false;
+  return mesh;
 }
 
 // CDLOD 几何渐变：顶点按"到相机距离"从自身高度渐变到父级插值高度。
@@ -41,26 +114,34 @@ function attachMorph(mat) {
   mat.positionNode = mix(pos, attribute('morphPos', 'vec3'), m);
 }
 
+// 反照率均值归一化（近景地表与远景轻量球共用同一个增益，见 shared/planet/albedo.js）
+
 function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
   const uCam = uniform(new Vector3(0, R, 0));
   const uSun = uniform(new Vector3(...sunDir));
   // 大常量走 uniform（避免 TSL 常量打包精度问题）
   const uRt2 = uniform(RT * RT);
   const uRp2 = uniform(R * R);
+  // 天穹淡出系数：星球在画面里只剩几个像素时，20 次采样的整屏积分纯属浪费，
+  // 而且距离一旦到 1e10 量级，f32 求交本身已经没有意义 → 按角尺寸平滑淡出到 0。
+  const uSkyK = uniform(1);
 
   const colorNode = Fn(() => {
     const rd = normalize(positionWorld);
     const ro = uCam;
 
-    // 与大气壳/地表求交
+    // 与大气壳/地表求交。
+    // 稳定写法：判别式是 b² - (a² - Rt²) = (b-a)(b+a) + Rt²。
+    // 直接按 b² - a² + Rt² 算的话，相机离星球几千公里以上时 a² 的 f32 ulp
+    // 已经大于 Rt²，两项相消成全 0 → 光程变成上千万公里 → 整颗被霾糊白
+    // （"飞远就发白"就是这个）。改成 (b-a)(b+a) 后任意距离都是精确的。
+    const a = length(ro);
     const b = dot(ro, rd);
-    const cA = dot(ro, ro).sub(uRt2);
-    const discA = b.mul(b).sub(cA);
+    const discA = b.sub(a).mul(b.add(a)).add(uRt2);
     const sqrtA = max(discA, 0.0).sqrt();
     const tExit = b.negate().add(sqrtA);        // 离开大气壳
     const tEnter = b.negate().sub(sqrtA);       // 进入大气壳
-    const cG = dot(ro, ro).sub(uRp2);
-    const discG = b.mul(b).sub(cG);
+    const discG = discA.sub(uRt2).add(uRp2);    // b² - (a² - Rp²)
     const tGround = b.negate().sub(max(discG, 0.0).sqrt());
     const hitGround = discG.greaterThan(0.0).and(tGround.greaterThan(0.0));
     // 只在大气壳内部积分：相机远离星球时，若从 0 开始采样，
@@ -112,8 +193,14 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     }
     // 命中地表的射线不在这里叠加（天穹是半径 200 km 的球，靠深度测试只覆盖远处，
     // 一旦对地表方向也加色，就会在地面上出现一个"200 km 圆"的硬边）。
-    // 地表方向的蓝色空气透视完全由地形材质负责（见下面的 hazeN）。
-    return hitGround.select(vec3(0, 0, 0), acc.mul(A.sunIntensity * 0.22));
+    // 地表方向的薄膜完全由地形材质负责（见下面的 veilN），两处共用同一套大气参数。
+    const skyCol = A.skyColor ?? [1, 1, 1];
+    return hitGround.select(
+      vec3(0, 0, 0),
+      acc.mul(A.sunIntensity * 0.22 * (A.skyGain ?? 1))
+        .mul(vec3(skyCol[0], skyCol[1], skyCol[2]))
+        .mul(uSkyK),
+    );
   })();
 
   // 天穹材质：几何体只负责铺满屏幕，颜色完全由 shader 的解析求交决定。
@@ -139,7 +226,7 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
   mesh.frustumCulled = false;
   mesh.renderOrder = 1;       // 在太阳之后：地平线处大气会遮住太阳
   mesh.name = 'atmosphere';
-  return { mesh, uCam, uSun };
+  return { mesh, uCam, uSun, uRt2, uSkyK };
 }
 
 export class PlanetSystem {
@@ -154,15 +241,21 @@ export class PlanetSystem {
     this.R = profile.radius_m;
     this.center = profile.orbitPos_m ?? [0, 0, 0];
     this.airless = (profile.atmo?.top_m ?? 0) <= 0;
+    // 恒星：不受场景灯光照射，本体自发光的亮球 + 一圈光晕（近景/远景同一套几何）
+    this.isStar = profile.type === 'star';
     this.RT = this.R + (profile.atmo?.top_m ?? 0);
     this.root = new Group();
     this.root.name = 'planetRoot_' + key;
     scene.add(this.root);
+    // worker 响应按天体 key 派发（见 workerPool）
+    SYSTEMS.set(key, this);
 
     this.material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0, side: DoubleSide });
     this.material.color.setScalar(1.25); // 贴图整体偏暗，提亮以保留细节
     this.cache = new Map();        // key -> Mesh
     this.pending = new Map();      // key -> true
+    // key -> 请求发出时刻：worker 消息偶发丢失时，靠它发现"永远等不到"的请求并重发
+    this.pendingAt = new Map();
     this.inQueue = [];             // worker 已完成、待主线程建几何的区块（分摊到多帧）
     this.selection = new Set();    // 当前帧需要的 key
     this.baseKeys = new Set();     // 常驻基础覆盖层（低级粗区块，内缩）
@@ -171,6 +264,8 @@ export class PlanetSystem {
     this.lastSelectAt = 0;
     this.frameCount = 0;
     this.chunkCount = 0;
+    // 基础覆盖层是否已全部建好（六星系行星用它决定何时接替轻量球，避免接管瞬间露出空洞）
+    this.baseReady = false;
     this.maxLevel = 0;
     this.stats = { requested: 0, built: 0, evicted: 0 };
     // 巡检用：LOD 选择 / 主线程建区块的单帧最大耗时（毫秒）
@@ -181,6 +276,30 @@ export class PlanetSystem {
     // 无大气天体（月球等）：不加天穹，天空直接是星空
     if (!this.airless) this.root.add(this.atmo.mesh);
 
+    // 恒星：两层光晕面片（近处耀眼、远处仍是一个亮星）。挂在 root 上，
+    // 每帧摆到"球心稍微靠相机一侧"，保证光晕不会被自己的球面挡住。
+    this.glows = null;
+    if (this.isStar) {
+      const tex = glowTexture();
+      this.glows = [];
+      for (const [k, op] of [[3.4, 0.85], [7.2, 0.28]]) {
+        const gm = new MeshBasicMaterial({
+          map: tex, transparent: true, opacity: op, blending: AdditiveBlending,
+          depthWrite: false, side: DoubleSide, toneMapped: false, fog: false,
+        });
+        const g = new Mesh(new PlaneGeometry(1, 1), gm);
+        g.frustumCulled = false;
+        g.renderOrder = 3;
+        g.userData.k = k;
+        g.userData.op = op;
+        this.root.add(g);
+        this.glows.push(g);
+      }
+    }
+    // 星环（土星）：真实半径的环面，挂在 root 上按相机相对坐标摆位
+    this.ring = null;
+    this.ringPivot = null;
+
     // 性能/内存：每颗天体可覆盖 LOD 参数（远景天体基础层更粗、区块上限更小）
     this.lodCfg = { ...CONFIG.planetLod, ...(profile.lod ?? {}) };
     this.started = false;      // 区块流式是否已启动（远离时挂起）
@@ -188,53 +307,73 @@ export class PlanetSystem {
     this.texLoaded = false;
     this.texPromise = null;
     this.cloudsDone = false;
+    this.ringDone = false;
   }
 
   async init(workerCount = 3) {
-    // 贴图只加载一次（与 SolarView 共享时直接用 profile.textures.globalTexture）
-    if (!this.texLoaded) {
-      if (!this.texPromise) this.texPromise = this.loadTextures();
-      await this.texPromise;
-      this.texLoaded = true;
-    }
-    // 云层只在 profile 声明了 clouds 的天体上创建一次（地球）
-    const cc = this.profile.clouds;
-    if (cc && !this.cloudsDone && !location.search.includes('nocloud')) {
-      this.cloudsDone = true;
-      try {
-        const tex = await loadCloudTexture(cc.texture);
-        this.clouds = createClouds({ R: this.R, cfg: cc, tex, sunU: this.atmo.uSun });
-        // 云层和地表吃同一组灯：舰载补光同样不照云
-        if (this.lights && this.clouds.mat) this.clouds.mat.lightsNode = new LightsNode().setLights(this.lights);
-        this.root.add(this.clouds.mesh);
-        console.log('PLANET_CLOUDS loaded ' + (tex.image?.width ?? '?') + 'x' + (tex.image?.height ?? '?'));
-      } catch (e) {
-        console.warn('PLANET_CLOUDS missing ' + (e?.message || e));
-      }
-    }
+    // 重入闸门必须放在所有 await 之前：贴图/云层加载期间每帧都会调 ensureInit，
+    // 之前闸门在 await 之后，多个 init 会同时穿过检查 → 重复发基础区块请求，
+    // 其中一份请求的响应永远没人接（pending 卡死 → baseReady 永假 → 近景整颗不显示）。
     if (this.started || this.starting) return;
     this.starting = true;
-    for (let i = 0; i < workerCount; i++) {
-      const w = new Worker(new URL('./terrainWorker.js', import.meta.url), { type: 'module' });
-      w.onmessage = (e) => this._onChunk(e.data);
-      w.onerror = (e) => console.error('terrainWorker error', e?.message || e);
-      this.workers.push(w);
-    }
-    // 常驻基础覆盖层：所有面的低级粗区块，内缩后长期可见，保证 LOD 缺口不会露出天空
-    const bl = this.lodCfg.baseLevel ?? 2;
-    const n = 2 ** bl;
-    for (let f = 0; f < 6; f++) {
-      for (let iy = 0; iy < n; iy++) {
-        for (let ix = 0; ix < n; ix++) {
-          const key = chunkKey(f, bl, ix, iy);
-          this.baseKeys.add(key);
-          this._request({ key, face: f, level: bl, ix, iy });
+    try {
+      // 贴图只加载一次
+      if (!this.texLoaded) {
+        if (!this.texPromise) this.texPromise = this.loadTextures();
+        await this.texPromise;
+        this.texLoaded = true;
+      }
+      // 云层只在 profile 声明了 clouds 的天体上创建一次（地球）
+      const cc = this.profile.clouds;
+      if (cc && !this.cloudsDone && !location.search.includes('nocloud')) {
+        this.cloudsDone = true;
+        try {
+          const tex = await loadCloudTexture(cc.texture);
+          this.clouds = createClouds({ R: this.R, cfg: cc, tex, sunU: this.atmo.uSun });
+          // 云层和地表吃同一组灯：舰载补光同样不照云
+          if (this.lights && this.clouds.mat) this.clouds.mat.lightsNode = new LightsNode().setLights(this.lights);
+          this.root.add(this.clouds.mesh);
+          console.log('PLANET_CLOUDS loaded ' + (tex.image?.width ?? '?') + 'x' + (tex.image?.height ?? '?'));
+        } catch (e) {
+          console.warn('PLANET_CLOUDS missing ' + (e?.message || e));
         }
       }
+      // 星环（土星）：贴图就绪后挂一次
+      const ring = this.profile.ring;
+      if (ring && !this.ringDone) {
+        this.ringDone = true;
+        const tex = ring.texture ? await loadSharedTexture(ring.texture) : null;
+        if (tex) tex.colorSpace = SRGBColorSpace;
+        const pivot = new Group();
+        pivot.rotation.z = ((this.profile.tilt_deg ?? 0) * Math.PI) / 180;
+        this.ringPivot = pivot;
+        this.ring = makeRingMesh(this.R * ring.innerR, this.R * ring.outerR, tex, ring.color ?? 0xcdbb9a);
+        pivot.add(this.ring);
+        this.root.add(pivot);
+      }
+      // 所有天体共用全局 worker 池（见 workerPool），这里只确保池已创建
+      workerPool();
+      this.nextWorker = 0;
+      // 常驻基础覆盖层：所有面的最粗区块，内缩后长期可见，保证 LOD 缺口不会露出天空。
+      // 用 level 0（六块）而不是 level 1/2：全近景后每颗天体都要常驻一层，
+      // 24/96 块的基础层乘上上百颗天体就是几 GB 显存。
+      const bl = this.lodCfg.baseLevel ?? 0;
+      const n = 2 ** bl;
+      for (let f = 0; f < 6; f++) {
+        for (let iy = 0; iy < n; iy++) {
+          for (let ix = 0; ix < n; ix++) {
+            const key = chunkKey(f, bl, ix, iy);
+            this.baseKeys.add(key);
+            this._request({ key, face: f, level: bl, ix, iy });
+          }
+        }
+      }
+      this.root.visible = true;
+      this.started = true;
+    } finally {
+      // 失败也要放开：否则一次异常会让这颗星球永远停在"启动中"，再也不重试
+      this.starting = false;
     }
-    this.root.visible = true;
-    this.started = true;
-    this.starting = false;
   }
 
   /** 靠近时按需启动（幂等） */
@@ -243,19 +382,19 @@ export class PlanetSystem {
     this.init(workerCount).catch((e) => console.warn('PLANET_INIT_FAIL ' + this.key + ' :: ' + (e?.message || e)));
   }
 
-  /** 远离时挂起：终止 worker、释放区块几何、隐藏根节点（贴图保留，便于再次靠近） */
+  /** 远离时挂起：释放区块几何、隐藏根节点（贴图保留，便于再次靠近；worker 是全局池，不动） */
   suspend() {
     if (!this.started) return;
-    for (const w of this.workers) w.terminate();
-    this.workers = [];
     for (const mesh of this.cache.values()) {
       mesh.geometry.dispose();
       this.root.remove(mesh);
     }
     this.cache.clear();
     this.pending.clear();
+    this.pendingAt.clear();
     this.inQueue.length = 0;
     this.baseKeys.clear();
+    this.baseReady = false;
     this.selection.clear();
     this._sel = null;
     this.root.visible = false;
@@ -264,6 +403,16 @@ export class PlanetSystem {
 
   /** 加载全球地图 + 无缝细节 + 法线（路径来自 profile；无贴图的天体直接用顶点色） */
   async loadTextures() {
+    // 恒星：不加载贴图，也不吃场景灯光 —— 顶点色（=主星色）直接当自发光输出。
+    // 与行星共用同一套区块几何/LOD，只是材质换成 unlit，走近走远观感一致。
+    if (this.isStar) {
+      const mat = new MeshBasicNodeMaterial({ side: FrontSide, toneMapped: false });
+      mat.colorNode = attribute('color', 'vec3').mul(1.55);
+      attachMorph(mat);
+      this.material = mat;
+      console.log('PLANET_STAR ' + this.key + ' (unlit)');
+      return;
+    }
     const cfg = this.profile.textures;
     if (!cfg) {
       // 无贴图的天体（月球等）：用节点材质 + 顶点色，保证与地球走同一条光照路径
@@ -288,6 +437,12 @@ export class PlanetSystem {
     }
     if (!diff && !global && !nor) { console.warn('PLANET_TEX 无可用贴图，使用顶点色'); return; }
 
+    // 反照率均值归一化：六星系贴图的平均亮度是 0.51、地球是 0.39（实测 104 张），
+    // 而轨道高度（uNight=1）受光面显示的就是反照率本身，不归一化就会整颗偏白发亮。
+    // 这里把每张 albedo 的平均亮度拉到地球水平，只改整体亮度，不动贴图内容。
+    this.uAlbedoGain = uniform(1);
+    if (global?.image) this.uAlbedoGain.value = albedoGainOf(global.image);
+
     // 各向异性拉满：掠射角（贴地平线看）下尽量保留纹理，减少闪烁
     const maxAniso = Math.min(16, this.renderer?.capabilities?.getMaxAnisotropy?.() ?? 8);
     if (diff) {
@@ -306,6 +461,12 @@ export class PlanetSystem {
       nor.anisotropy = maxAniso;
     }
     // 双图层材质：全球 8K 提供大陆/海洋色相，4K 细节提供近地高频亮度
+    // 六星系行星的全球图只有 2048×1024（约 20 km/像素），贴地时被放成纯色块，
+    // 只能靠细节层补回质感：低分辨率全球图时把细节层的对比拉高、底色压低
+    const globalPx = global?.image?.width ?? 0;
+    const lowResGlobal = globalPx > 0 && globalPx < 4096;
+    const dContrast = cfg.detailContrast ?? (lowResGlobal ? 1.15 : 0.85);
+    const dBase = cfg.detailBase ?? (lowResGlobal ? 0.16 : 0.45);
     const mat = new MeshStandardNodeMaterial({ roughness: 0.92, metalness: 0, side: DoubleSide });
     // 只让恒星/半球/环境光参与行星着色：舰载补光（cameraFill）不照星球
     if (this.lights) mat.lightsNode = new LightsNode().setLights(this.lights);
@@ -334,13 +495,15 @@ export class PlanetSystem {
       const dir = dirW;
       const uvG = equirectUV(vec3(dir.x, dir.y, dir.z.mul(-1))).add(vec2(cfg.globalUOffset ?? 0, 0));
       const macro = texture(global, uvG);
-      albedo = macro.rgb.mul(lum.mul(cfg.detailContrast ?? 0.85).add(cfg.detailBase ?? 0.45)).mul(tintSoft);
+      albedo = macro.rgb.mul(lum.mul(dContrast).add(dBase)).mul(tintSoft);
       // 海洋遮罩：蓝色明显强于红/绿 → 降低粗糙度，形成太阳镜面反光
       ocean = clamp(macro.b.sub(max(macro.r, macro.g)).mul(6.0), 0.0, 1.0);
     } else {
       // 无全球图的天体（月球等）：远处淡出到顶点色，避免细节贴图缩小时闪烁
       albedo = detail ? mix(detail.rgb, tint, detailFade).mul(tintSoft) : tint;
     }
+    // 反照率整体亮度归一化（见上面 albedoGainOf 的说明）
+    if (this.uAlbedoGain) albedo = albedo.mul(this.uAlbedoGain);
     mat.roughnessNode = mix(float(0.92), float(0.2), ocean);
     mat.metalnessNode = ocean.mul(0.05);
     // --- 空气透视：无大气天体（月球）跳过
@@ -349,18 +512,37 @@ export class PlanetSystem {
       surf = albedo;
     } else {
       const camU = this.atmo.uCam;
+      const A = this.profile.atmo;
       const distN = length(positionWorld);
       const rdN = normalize(positionWorld);
+      const aN = length(camU);
       const bN = dot(camU, rdN);
-      const discAN = bN.mul(bN).sub(dot(camU, camU).sub(this.RT * this.RT));
+      // 判别式稳定写法（同 buildAtmosphere）：b² - (a² - Rt²) = (b-a)(b+a) + Rt²。
+      // 按 b²-a²+Rt² 直接算，相机离星球远时两个巨大的数相消成全 0，
+      // 光程就等于整段视距 → 薄膜雾直接铺满，整颗行星发白（飞远/缩放变白的根源）。
+      const discAN = bN.sub(aN).mul(bN.add(aN)).add(this.atmo.uRt2);
       const tEnterN = max(bN.negate().sub(max(discAN, 0.0).sqrt()), 0.0);
       const airPathN = max(distN.sub(tEnterN), 0.0);          // 大气层内的光程
       const hgtN = max(length(positionWorld.add(camU)).sub(this.R), 0.0);
-      // 指数消光：掠射角光程极长 → 接近全雾；天顶方向几乎无雾。
-      // 用 1-exp(-tau) 保证早地平线处平滑过渡到大气辉光，不会出现硬边。
-      const tauN = airPathN.mul(exp(hgtN.div(-8000.0))).mul(3.6e-7);
-      const hazeN = min(oneMinus(exp(tauN.negate())), 0.85);
-      surf = mix(albedo, vec3(0.44, 0.60, 0.90), hazeN);
+      // 高度增益：贴地时只有薄薄一层（斜掠地表的长光程才看得出雾），
+      // 相机越高薄膜越厚，到大气层外达到满值 —— 全程 smoothstep，没有阈值、没有跳变。
+      // 系数与 atmoPresets.js 的 VEIL_GAIN_GROUND/VEIL_GAIN_SPACE 一致（0.28 → 1.75）。
+      const camAltN = max(length(camU).sub(this.R), 0.0);
+      const altK = smoothstep(A.top_m * 0.10, A.top_m * 1.60, camAltN);
+      const gainV = altK.mul(1.47).add(0.28);
+      // 1-exp(-τ)：薄光程淡、厚光程饱和，任何高度都不会出现"突然出现/硬切"
+      const tauN = airPathN.mul(exp(hgtN.div(-A.hR_m))).mul(A.veilBeta ?? 3e-6).mul(gainV);
+      const veilN = oneMinus(exp(tauN.negate()));
+      const hazeCol = A.hazeColor ?? [0.46, 0.64, 0.96];
+      // 淡蓝化：绕亮度放缩色度（1 = 行星预设本色，1.5 ≈ 明显偏蓝；不做白化，避免洗白地表）
+      const hazeLum = hazeCol[0] * 0.299 + hazeCol[1] * 0.587 + hazeCol[2] * 0.114;
+      const veilCol = vec3(hazeLum, hazeLum, hazeLum).add(
+        vec3(hazeCol[0] - hazeLum, hazeCol[1] - hazeLum, hazeCol[2] - hazeLum).mul(1.51),
+      );
+      // uVeilK：星球在画面里只剩几个像素时把薄膜雾淡出（由 update 按角尺寸写入），
+      // 保证"飞远"时看到的是干净的小圆盘，而不是一层糊住整颗的蓝白雾。
+      this.uVeilK = uniform(1);
+      surf = mix(albedo, veilCol, veilN.mul(this.uVeilK).mul(0.92));
     }
     // 夜面压暗：背对恒星的一侧只留一点点自发光级别的基础亮度，不是纯黑。
     // 把向阳系数乘进反照率，半球光/环境光/镜头补光的漫反射会一起衰减（云层单独算）。
@@ -371,7 +553,12 @@ export class PlanetSystem {
     this.uNight = uniform(0);
     const sunDot = dot(normalize(positionWorld.sub(this.uCenter)), this.atmo.uSun);
     const dayMask = smoothstep(-0.02, 0.24, sunDot).mul(1 - NIGHT_FLOOR).add(NIGHT_FLOOR);
-    mat.colorNode = surf.mul(mix(float(1), dayMask, this.uNight));
+    // 高光滚降：星球自转/公转把整面转到正对恒星时，漫反射 + 大气薄膜会超过 1，
+    // 直接截断就是"整颗均匀发白"（每次启动/每个时刻相位不同，白不白就不一样）。
+    // 只压 0.82 以上的部分，正常相位完全不受影响。
+    const lit = surf.mul(mix(float(1), dayMask, this.uNight));
+    mat.colorNode = lit.sub(max(lit.sub(0.82), 0).mul(0.55));
+
     if (nor) {
       // 法线扰动同样按足迹淡出：远距离/掠射角不参与高频光照，消除"亮暗条带闪"
       const ns = float(cfg.normalScale ?? 0.8).mul(oneMinus(detailFade));
@@ -390,12 +577,16 @@ export class PlanetSystem {
   _request(chunk) {
     if (this.pending.has(chunk.key)) return;
     this.pending.set(chunk.key, true);
-    const w = this.workers[this.nextWorker++ % this.workers.length];
+    this.pendingAt.set(chunk.key, performance.now());
+    const pool = workerPool();
+    const w = pool[this.nextWorker++ % pool.length];
     this.stats.requested++;
     w.postMessage({
+      // sys：响应回来时用它把区块派发回本天体（见 workerPool 的 onmessage）
+      sys: this.key,
       id: chunk.key, key: chunk.key, face: chunk.face, level: chunk.level,
       ix: chunk.ix, iy: chunk.iy,
-      grid: this.baseKeys.has(chunk.key) ? (this.lodCfg.baseGrid ?? 64) : this.lodCfg.grid,
+      grid: this.baseKeys.has(chunk.key) ? (this.lodCfg.baseGrid ?? 32) : this.lodCfg.grid,
       uvTiles: this.profile.textures?.tilesPerFace ?? 2048,
       uvOffsetU: this.profile.textures?.globalUOffset ?? 0,
       planet: this.planetName ?? 'earth',
@@ -412,6 +603,9 @@ export class PlanetSystem {
   /** 主线程建区块（受每帧时间预算限制，避免集中到一帧造成 50ms 级卡顿） */
   _buildChunk(data) {
     this.pending.delete(data.key);
+    this.pendingAt.delete(data.key);
+    // 重发请求后旧响应可能姗姗来迟：同一 key 只保留第一个网格，否则会重叠 z-fighting
+    if (this.cache.has(data.key)) return;
     const geo = new BufferGeometry();
     geo.setAttribute('position', new BufferAttribute(data.positions, 3));
     geo.setAttribute('normal', new BufferAttribute(data.normals, 3));
@@ -449,6 +643,28 @@ export class PlanetSystem {
     }
   }
 
+  /** 超时未返回的区块请求：丢弃占位并重发（只重发当前仍然需要的块）
+   *  六星系近景实测会整批丢基础区块的响应；这些 key 一直占着 pending，
+   *  基础层就永远不齐 → baseReady 永假 → 近景整颗不显示（贴地看到的是远景轻量球）。 */
+  _sweepStaleRequests(now) {
+    if (now - (this._sweepT ?? 0) < 400) return;
+    this._sweepT = now;
+    const timeout = this.lodCfg.pendingTimeout_ms ?? 6000;
+    const stale = [];
+    for (const [key, t] of this.pendingAt) if (now - t > timeout) stale.push(key);
+    if (!stale.length) return;
+    for (const key of stale) {
+      this.pendingAt.delete(key);
+      this.pending.delete(key);
+      if (this.cache.has(key)) continue;
+      if (!(this.baseKeys.has(key) || this.selection?.has(key))) continue;
+      const [f, l, ix, iy] = key.split('_').map(Number);
+      if (![f, l, ix, iy].every(Number.isFinite)) continue;
+      this._request({ key, face: f, level: l, ix, iy });
+    }
+    console.warn('PLANET_REQ_RETRY ' + this.key + ' x' + stale.length);
+  }
+
   _evict(selected) {
     for (const [key, mesh] of this.cache) {
       if (selected.has(key) || this.baseKeys.has(key)) continue;
@@ -461,12 +677,7 @@ export class PlanetSystem {
 
   /** 每帧：LOD 选择 + 流式请求 + 相机相对定位 */
   update(camWorldPos, camForward) {
-    if (!this.started || !this.workers.length) { this.root.visible = false; return; }
-    this.root.visible = true;
-    // 主线程建区块限时（接近段/传送后 worker 会集中返回，分摊到多帧）
-    const tDrain = performance.now();
-    this._drainQueue(this.lodCfg.chunkBuildMsPerFrame ?? 3.5, 10);
-    this.perfDrainMax = Math.max(this.perfDrainMax, performance.now() - tDrain);
+    if (!this.started) { this.root.visible = false; return; }
     // 相机相对渲染：本星球局部坐标 = 世界 - 星球中心 - 相机
     // cam=渲染相机帧（anchor+小偏移）：先减行星中心（精确），再加相机小偏移
     const cam = [
@@ -474,6 +685,17 @@ export class PlanetSystem {
       (camWorldPos.ay - this.center[1]) + camWorldPos.y,
       (camWorldPos.az - this.center[2]) + camWorldPos.z,
     ];
+    const dCam = Math.hypot(cam[0], cam[1], cam[2]);
+    // 超过可渲染距离：f32 顶点在这个量级已经不够分辨球面（1e13 处相邻数差 60 万米），
+    // 再画只会是一团抖动碎片 → 直接隐藏。
+    if (!(dCam < MAX_RENDER_D_m)) { this.root.visible = false; return; }
+    this.root.visible = true;
+    // 请求看门狗（见 _sweepStaleRequests）：让丢失的 worker 响应自愈
+    this._sweepStaleRequests(performance.now());
+    // 主线程建区块限时（接近段/传送后 worker 会集中返回，分摊到多帧）
+    const tDrain = performance.now();
+    this._drainQueue(this.lodCfg.chunkBuildMsPerFrame ?? 3.5, 10);
+    this.perfDrainMax = Math.max(this.perfDrainMax, performance.now() - tDrain);
     // LOD 选择限频（约 8 次/秒）：每帧重选会在缩放/移动时触发大量区块增删 → 卡顿
     const nowSel = performance.now();
     let sel = this._sel;
@@ -599,6 +821,12 @@ export class PlanetSystem {
       }
     }
 
+    // 基础覆盖层是否已全部建好：粗块覆盖整颗星球，一旦齐了就能安全接管，
+    // 否则"选中数 > 0 但区块还没建"时切走轻量球，行星会整颗消失一下（远近交替闪）
+    let builtBase = 0;
+    for (const key of this.baseKeys) if (this.cache.has(key)) builtBase++;
+    this.baseReady = this.baseKeys.size > 0 && builtBase === this.baseKeys.size;
+
     // 大气天穹固定在相机原点（相机相对渲染下即世界原点），
     // 不再随高度缩放或位移：地面 → 大气层 → 太空全程用同一段解析积分，
     // 因此不存在任何高度阈值上的"咔嚓"跳变。
@@ -606,7 +834,43 @@ export class PlanetSystem {
     // 对相机与星球球体解析求交算出来 —— 所以几何体必须固定在相机原点。
     if (!this.airless) this.atmo.mesh.position.set(0, 0, 0);
     this.atmo.uCam.value.set(cam[0], cam[1], cam[2]);
+    // 距离淡出系数：60R 之外开始淡、200R 收干净（那时星球在画面里只剩十几像素）。
+    // 天穹和地表薄膜共用它，保证"飞远"时既不会留一圈白环，也不会整颗糊成蓝白。
+    const fadeK = Math.max(0, Math.min(1, (dCam / this.R - 60) / 140));
+    const farK = 1 - fadeK * fadeK * (3 - 2 * fadeK);
+    this.atmo.uSkyK.value = farK;
+    if (this.uVeilK) this.uVeilK.value = farK;
+    // 大气壳半径：atmo.top_m × 描边厚度倍数（ATMO_RIM_K），逐帧同步到屏幕与地表雾
+    if (!this.airless) {
+      const altM = Math.max(0, dCam - this.R);
+      // 加宽的描边只在贴地/低轨有意义：高轨上这颗星球在画面里只剩几百像素，
+      // 3 倍厚的大气壳会变成一圈比星球本体还显眼的白环（越飞越高越白就是这么来的）。
+      // 这里按高度平滑回落到真实大气厚度，2 500 km 开始、12 000 km 落完，全程无跳变。
+      const tRim = Math.min(1, Math.max(0, (altM - 2.5e6) / (1.2e7 - 2.5e6)));
+      const rimFade = 1 - tRim * tRim * (3 - 2 * tRim);
+      const rt = this.R + (this.profile.atmo?.top_m ?? 0) * (1 + (ATMO_RIM_K - 1) * rimFade);
+      this.atmo.uRt2.value = rt * rt;
+      // 只有行星在画面里有明显视角尺寸时才画天穹：天穹是铺满全屏的 20 次采样光线步进，
+      // 星球远到只剩几个像素时整屏计算全是浪费（曲速穿越多颗行星时帧率就是被它拖垮的）。
+      this.atmo.mesh.visible = farK > 0.002;
+    }
     if (this.uCenter) this.uCenter.value.set(-cam[0], -cam[1], -cam[2]);
+
+    // 恒星：光晕面片永远朝向相机，位置放在球心稍微靠相机一侧（避免被自己的球面挡住）
+    if (this.glows) {
+      const off = Math.min(this.R * 1.6, dCam * 0.5);
+      const k = Math.max(0, (dCam - off) / Math.max(1, dCam));
+      const ux = -cam[0] * k, uy = -cam[1] * k, uz = -cam[2] * k;
+      for (const g of this.glows) {
+        g.position.set(ux, uy, uz);
+        g.quaternion.copy(this.camera.quaternion);
+        g.scale.setScalar(this.R * g.userData.k);
+        g.material.opacity = g.userData.op ?? 0.8;
+        g.visible = true;
+      }
+    }
+    // 星环：摆到星球中心（相机相对），盘面按 profile.tilt_deg 倾斜
+    if (this.ringPivot) this.ringPivot.position.set(-cam[0], -cam[1], -cam[2]);
 
     // 云层：与地形同坐标系（相机相对），缓慢自转
     if (this.clouds) {
@@ -620,7 +884,8 @@ export class PlanetSystem {
 
     if (this.cache.size > (this.lodCfg.cacheMax ?? 1400)) this._evict(this.selection);
 
-    if (!this._dbgT || performance.now() - this._dbgT > 1000) {
+    // 只有近处天体才打日志：全近景后同屏天体很多，每颗每秒一行会把控制台刷爆
+    if (dCam < this.R * 60 && (!this._dbgT || performance.now() - this._dbgT > 1000)) {
       this._dbgT = performance.now();
       let vis = 0;
       for (const m of this.cache.values()) if (m.visible) vis++;

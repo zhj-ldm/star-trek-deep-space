@@ -33,11 +33,12 @@ export class Autopilot {
     this.onStatus = onStatus;
     this.onFinish = onFinish;
     this.onMatchVel = onMatchVel;
-    this.mode = 'none';   // none | orbit-transfer | orbit-hold | intercept-* | warp-intercept | match-vel
+    this.mode = 'none';   // none | orbit-transfer | orbit-hold | intercept-* | warp-intercept | match-vel | wormhole
     this.orbit = null;
     this.ic = null;
     this.mv = null;
     this.wi = null;
+    this.wh = null;
   }
 
   get active() { return this.mode !== 'none'; }
@@ -46,6 +47,7 @@ export class Autopilot {
     if (this.mode === 'orbit-transfer') return '轨道转移中';
     if (this.mode === 'orbit-hold') return '圆轨道盘旋';
     if (this.mode === 'match-vel') return '速度同步';
+    if (this.mode === 'wormhole' && this.wh) return `虫洞进近 · ${fmtDist(this.wh.dist)}`;
     if (this.mode === 'warp-intercept' && this.wi?.target) {
       const d = mag(sub(this.wi.target.pos, this.env.p));
       return this.wi.phase === 'formation'
@@ -82,6 +84,7 @@ export class Autopilot {
     this.mode = 'none';
     this.ic = null;
     this.mv = null;
+    this.wh = null;
   }
 
   /** 立刻放弃自动驾驶，但不触发任何曲速开关（用于切换推进方式） */
@@ -95,6 +98,7 @@ export class Autopilot {
     this.mode = 'none';
     this.ic = null;
     this.mv = null;
+    this.wh = null;
     this.orbit = null;
   }
 
@@ -310,6 +314,7 @@ export class Autopilot {
     else if (this.mode === 'warp-intercept') this._updateWarpIntercept(dt);
     else if (this.mode.startsWith('intercept')) this._updateIntercept(dt);
     else if (this.mode === 'match-vel') this._updateVelocityMatch(dt);
+    else if (this.mode === 'wormhole') this._updateWormhole(dt);
   }
 
   _updateOrbitTransfer(dt) {
@@ -418,6 +423,96 @@ export class Autopilot {
     const align = dot(fwd, aim);
     const gate = clamp((align - align0) / 0.4, 0, 1);
     return scale(fwd, speed * gate);
+  }
+
+  // ---------------------------------------------------------------- 虫洞进近
+  /** site: { anchor, offset, normal, radius } —— 由 BajoranWormholeSystem 提供 */
+  startWormhole(site) {
+    if (!site) return false;
+    this.cancel();
+    if (this.env.orbitHold) this.env.stopOrbitHold();
+    if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
+    if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
+    this.env.setImpulseMode('normal');
+    this.wh = { site, t: 0, dist: Infinity };
+    this.mode = 'wormhole';
+    this.onStatus?.(`虫洞进近 · ${site.label ?? '虫洞'}`);
+    return true;
+  }
+
+  /**
+   * 虫洞进近（三段式，避免在洞口左右摆）：
+   *   goto  —— 飞到盘前对准点：洞口沿法线外侧 GATE 处，和洞口同一轴线；
+   *   align —— 停在原地，只做平滑转向，把机头对准圆心；
+   *   run   —— 机头已对准，沿机头方向匀速直线穿入，不再转向、不再修正。
+   * 位置全用「relBase 相对坐标」算：Idran 端绝对坐标 ULP 131 km，用 env.p 终端段会失准。
+   */
+  _updateWormhole(dt) {
+    const env = this.env;
+    const wh = this.wh;
+    const S = wh?.site;
+    if (!S) { this.cancel(); return; }
+    const cfg = CONFIG.intercept ?? {};
+    const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
+
+    const base = env.relBase.center;
+    const ac = S.anchor.center;
+    const holeRel = [
+      S.offset[0] + (ac[0] - base[0]),
+      S.offset[1] + (ac[1] - base[1]),
+      S.offset[2] + (ac[2] - base[2]),
+    ];
+    const R = S.radius;
+    const n = S.normal;
+    const toHole = sub(holeRel, env.rel);
+    const dist = mag(toHole) || 1;
+    wh.dist = dist;
+    if (!wh.phase) wh.phase = 'goto';
+
+    // 船在盘面的哪一侧：对准点放在同一侧的法线上，保证从正面进
+    const side = dot(sub(env.rel, holeRel), n) >= 0 ? 1 : -1;
+    const gateD = Math.max(R * 4, 32e3);
+    const gate = add(holeRel, scale(n, side * gateD));
+
+    if (wh.phase === 'goto') {
+      const toGate = sub(gate, env.rel);
+      const gateDist = mag(toGate);
+      const los = gateDist > 1 ? n3(toGate) : n3(toHole);
+      // 离对准点越近越慢，到 2 km 内收油停住
+      const closing = clamp((gateDist - 800) * 0.3, 0, 60e3);
+      this.controller.aimAt(los, turn * dt);
+      env.autoVel = this._noseVel(los, closing, 0.25);
+      if (gateDist < 1.8e3 && mag(env.v) < 300) {
+        wh.phase = 'align';
+        wh.tAlign = 0;
+        this.onStatus?.('虫洞对准 · 调整机头');
+      }
+    } else if (wh.phase === 'align') {
+      // 停住（0.6 s 时间常数把残速收掉），只平滑转向圆心
+      env.autoVel = mag(env.v) < 4 ? [0, 0, 0] : scale(env.v, Math.exp(-dt / 0.6));
+      const los = n3(toHole);
+      this.controller.aimAt(los, turn * dt);
+      const fw = this.controller.forward;
+      const err = Math.acos(clamp(fw.x * los[0] + fw.y * los[1] + fw.z * los[2], -1, 1));
+      wh.alignErr = err;
+      wh.tAlign = (wh.tAlign ?? 0) + dt;
+      // 机头与圆心夹角 < 1.7° 就算对准；超时也只在已经比较接近时才放行，
+      // 绝不会在机头没对上时直接"直线穿入"（那会从旁边飞走）
+      if (err < 0.03 || (wh.tAlign > 12 && err < 0.1)) {
+        wh.phase = 'run';
+        this.onStatus?.('虫洞对准完成 · 直线穿入');
+      }
+    } else {
+      // 机头已对准圆心：沿机头方向匀速直线前进，绝不再改航向
+      const fw = this.controller.forward;
+      env.autoVel = [fw.x * 3000, fw.y * 3000, fw.z * 3000];
+    }
+
+    wh.t += dt;
+    if (wh.t > 150) {
+      this.onFinish?.('虫洞未开启 · 已中止进近');
+      this.cancel();
+    }
   }
 
   /** 第一段：先垂直离开地面，高空再移向轨道插入点（不贴地飞行）；机头即飞行方向 */

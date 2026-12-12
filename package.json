@@ -22,7 +22,7 @@
     "test:phase1": "node tests/phase1_acceptance.mjs",
     "test:phase2": "node tests/phase2_acceptance.mjs",
     "test:ring": "node tests/phaser_ring.mjs",
-    "check": "node --check src/main/main.js && node --check src/main/preload.cjs && node --check src/renderer/main.js && node --check src/renderer/startScreen.js && node --check src/renderer/autopilot.js && node --check src/renderer/opsMenu.js && node --check src/renderer/combat/CombatSystem.js && node --check src/renderer/combat/npcCombat.js && node --check src/renderer/combat/shipExplosion.js && node --check src/renderer/editor/editor.js && node --check src/renderer/scene-editor/sceneEditor.js && node --check src/renderer/starmap/galaxyMap.js && node --check src/shared/galaxy/galaxyData.js && node --check src/shared/scenario/scenario.js",
+    "check": "node --check src/main/main.js && node --check src/main/preload.cjs && node --check src/renderer/main.js && node --check src/renderer/startScreen.js && node --check src/renderer/autopilot.js && node --check src/renderer/opsMenu.js && node --check src/renderer/combat/CombatSystem.js && node --check src/renderer/combat/npcCombat.js && node --check src/renderer/combat/shipExplosion.js && node --check src/renderer/editor/editor.js && node --check src/renderer/scene-editor/sceneEditor.js && node --check src/renderer/starmap/galaxyMap.js && node --check src/shared/galaxy/galaxyData.js && node --check src/shared/galaxy/galaxyLoader.js && node --check src/shared/scenario/scenario.js",
     "dist:mac": "electron-builder --mac --arm64 --publish never",
     "dist:win": "electron-builder --win nsis --publish never"
   },
