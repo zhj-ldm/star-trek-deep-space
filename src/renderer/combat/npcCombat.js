@@ -8,7 +8,7 @@
 import { Vector3, Quaternion, Matrix4 } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { PhaserBeam } from './phaserBeam.js';
-import { TorpedoPool } from './photonTorpedo.js';
+import { TorpedoPool, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
 
 const _f = new Vector3();
@@ -78,6 +78,12 @@ export class NpcCombat {
       aim: null,          // 本次光束锁定的目标（视觉跟随用）
       beamLocal: null,    // 本次使用的本地发射点；null = 船头近似
       beamLen: len,
+      // 战斗机模式状态（aiMode === 'fighter' 时才使用；其余舰仍走原来的定点接近逻辑）
+      mode: s.def?.aiMode === 'fighter' ? 'fighter' : 'fixed',
+      phase: 'approach',  // approach：冲向目标 → attack 触发一轮齐射 → egress：飞远脱离
+      phaseT: 0,
+      speed: 0,           // 当前沿船头速度（限制在低速脉冲 1–5 档以内）
+      prevTargetKey: null, // 上一轮打过的目标，用于"优先换目标"
     };
     this.states.set(s, st);
     return st;
@@ -105,6 +111,158 @@ export class NpcCombat {
   _targetPos(st, player) {
     if (st.target?.type === 'player') return player?.pos ?? null;
     return st.target?.ship?.pos ?? null;
+  }
+
+  /**
+   * 目标的护盾椭球（场景 = 相机相对坐标）：中心 + 姿态 + 三个半轴。
+   * 玩家与 AI 舰走同一套 ship.json 护盾标记，取不到时返回 null。
+   */
+  _targetShield(t, camWorld, player) {
+    const isPlayer = t?.type === 'player';
+    const pos = isPlayer ? player?.pos : t?.ship?.pos;
+    const q = isPlayer ? player?.quat : t?.ship?.quat;
+    const def = isPlayer ? player?.def : t?.ship?.def;
+    if (!pos || !q || !def) return null;
+    // 两段精确减法：先减锚点(f64)得小量，再减相机小偏移
+    const center = new Vector3(
+      (pos[0] - camWorld.ax) - camWorld.x,
+      (pos[1] - camWorld.ay) - camWorld.y,
+      (pos[2] - camWorld.az) - camWorld.z,
+    );
+    const sh = def.shield ?? {};
+    center.add(new Vector3(...(sh.center ?? [0, 0, 0])).applyQuaternion(q));
+    return { center, q, r: sh.radius ?? [1, 1, 1] };
+  }
+
+  // ---------------- 战斗机模式（aiMode = 'fighter'）
+  // 与"定点"模式的差别：自主在 50 km 内搜索目标，随机挑选（优先换掉刚打过的），
+  // 平滑转向冲向目标，进入射程且船头对准后打出一轮全部武器，然后飞远脱离，
+  // 再随机挑下一个目标；全程速度限制在低速脉冲 1–5 档、转向有角速度上限。
+
+  _targetKey(t) {
+    return t?.type === 'player' ? 'player' : (t?.ship?.id ?? '?');
+  }
+
+  /** 50 km 内随机挑选敌对目标；若有多个则优先换掉刚打过的那个 */
+  _pickFighterTarget(s, player) {
+    const F = CONFIG.aiCombat.fighter ?? {};
+    const range = F.detectRange_m ?? 50000;
+    const cands = [];
+    if (player?.pos && player.alive !== false) {
+      const d = dist3(s.pos, player.pos);
+      if (d <= range) cands.push({ type: 'player', d });
+    }
+    for (const o of this.aiShips) {
+      if (o === s || !this._validShipTarget(o)) continue;
+      const d = dist3(s.pos, o.pos);
+      if (d <= range) cands.push({ type: 'ship', ship: o, d });
+    }
+    if (!cands.length) return null;
+    const st = this.states.get(s);
+    const prev = st?.prevTargetKey;
+    const fresh = prev ? cands.filter((c) => this._targetKey(c) !== prev) : cands;
+    const pool = fresh.length ? fresh : cands;   // 只剩刚打过的那个就继续打它
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  /** 以受限制的角速度把船头平滑转向前方（dirArr 为场景系单位向量） */
+  _steerFighter(s, dirArr, dt, upHint) {
+    const F = CONFIG.aiCombat.fighter ?? {};
+    const far = [s.pos[0] + dirArr[0] * 1000, s.pos[1] + dirArr[1] * 1000, s.pos[2] + dirArr[2] * 1000];
+    const desired = faceQuat(s.pos, far, upHint);
+    s.quat.rotateTowards(desired, (F.turnRate_rad_s ?? 1.9) * dt);
+  }
+
+  /** 沿当前船头前进：速度在低速脉冲档位之间平滑收敛（大角度转向时自动降档） */
+  _flyFighter(s, st, dt, aimDot, hold = false) {
+    const F = CONFIG.aiCombat.fighter ?? {};
+    const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 300, 460];
+    const cruise = Math.min(speeds.length - 1, Math.max(0, F.gearIndex ?? 4));
+    const slow = Math.min(speeds.length - 1, Math.max(0, F.slowGearIndex ?? 2));
+    const target = hold ? 0 : (aimDot != null && aimDot < 0.9 ? speeds[slow] : speeds[cruise]);
+    const acc = (F.accel_mps2 ?? 150) * dt;
+    st.speed = st.speed ?? 0;
+    st.speed = st.speed < target ? Math.min(target, st.speed + acc) : Math.max(target, st.speed - acc);
+    const fwd = _f.set(0, 0, 1).applyQuaternion(s.quat);
+    s.pos = [
+      s.pos[0] + fwd.x * st.speed * dt,
+      s.pos[1] + fwd.y * st.speed * dt,
+      s.pos[2] + fwd.z * st.speed * dt,
+    ];
+    s.vel = [fwd.x * st.speed, fwd.y * st.speed, fwd.z * st.speed];
+    // 记录 AI 主动机动分量：玩家的速度同步只跟轨道/惯性速度，不跟随这部分
+    s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
+  }
+
+  _updateFighter(s, st, dt, camWorld, player) {
+    const F = CONFIG.aiCombat.fighter ?? {};
+    const range = F.detectRange_m ?? 50000;
+    st.phaseT = (st.phaseT ?? 0) + dt;
+    st.phaserCd -= dt;
+    st.torpCd -= dt;
+
+    if (!this._validTarget(st, player)) st.target = null;
+    if (st.target) {
+      const tp = this._targetPos(st, player);
+      if (!tp || dist3(s.pos, tp) > range) st.target = null;
+    }
+    if (!st.target) st.target = this._pickFighterTarget(s, player);
+    const targetPos = this._targetPos(st, player);
+
+    const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+    const upHint = near
+      ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
+      : [0, 1, 0];
+
+    // 没有目标：平滑减速到悬停（不瞬停、不原地打转，也不会一直飞离星系）
+    if (!targetPos) {
+      this._flyFighter(s, st, dt, 1, true);
+      s.engaged = true;     // 仍由 AI 接管移动，避免被轨道逻辑瞬间拉回
+      return;
+    }
+
+    const dist = dist3(s.pos, targetPos);
+
+    if (st.phase === 'egress') {
+      // 飞远：船头朝目标的反方向
+      const away = norm3([
+        s.pos[0] - targetPos[0], s.pos[1] - targetPos[1], s.pos[2] - targetPos[2],
+      ]);
+      this._steerFighter(s, away, dt, upHint);
+      const fwd = _u.set(0, 0, 1).applyQuaternion(s.quat);
+      const aimDot = fwd.x * away[0] + fwd.y * away[1] + fwd.z * away[2];
+      this._flyFighter(s, st, dt, aimDot);
+      s.engaged = true;
+      if (st.phaseT >= (F.egressTime_s ?? 6) || dist >= (F.egressDist_m ?? 15000)) {
+        st.prevTargetKey = this._targetKey(st.target);
+        st.phase = 'approach';
+        st.phaseT = 0;
+        st.target = null;   // 下一帧随机选新目标
+      }
+      return;
+    }
+
+    // approach：对准并冲向目标，期间一直开火；冲到 passDistance 以内才允许转弯脱离
+    const to = norm3([
+      targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
+    ]);
+    this._steerFighter(s, to, dt, upHint);
+    const fwd = _u.set(0, 0, 1).applyQuaternion(s.quat);
+    const aimDot = fwd.x * to[0] + fwd.y * to[1] + fwd.z * to[2];
+    this._flyFighter(s, st, dt, aimDot);
+    s.engaged = true;
+
+    // 进入射程且船头对准 → 持续开火（相位炮/鱼雷各自按冷却节奏，不再只打一轮）
+    if (dist <= (F.fireRange_m ?? 9000) && aimDot >= (F.aimDot ?? 0.96)) {
+      this._fire(s, st, targetPos, camWorld, player);
+    }
+
+    // 必须飞到极近距离（默认 200 m）才掉头脱离，避免远距离放一枪就跑
+    st.lastDist = dist;
+    if (dist <= (F.passDistance_m ?? 200)) {
+      st.phase = 'egress';
+      st.phaseT = 0;
+    }
   }
 
   _pickTarget(s, player) {
@@ -205,18 +363,13 @@ export class NpcCombat {
     const hasTorp = (s.def?.torpedo?.launchers?.length ?? 0) > 0;
     if (hasTorp && st.torpCd <= 0) {
       st.torpCd = cfg.torpedoCooldown_s;
-      const targetFn = () => {
-        const tp = fireTarget.type === 'player'
-          ? this.getPlayer()?.pos
-          : fireTarget.ship?.pos;
-        if (!tp) return null;
-        const cw = this.getCamRender();
-        return new Vector3(
-          (tp[0] - cw.ax) - cw.x, (tp[1] - cw.ay) - cw.y, (tp[2] - cw.az) - cw.z,
-        );
-      };
+      // 瞄点：目标护盾椭球表面上离本次发射口最近的那一点（不是目标中心）
+      const toTorp = (() => {
+        const e = this._targetShield(fireTarget, camWorld, player);
+        return e ? closestPointOnEllipsoid(fromTorp, e.center, e.q, e.r, new Vector3()) : to.clone();
+      })();
       this.torpedoes.fire(
-        fromTorp.clone(), to.clone(), cfg.torpedoSpeed_mps, targetFn,
+        fromTorp.clone(), toTorp, cfg.torpedoSpeed_mps, null,
         (hitPoint) => applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint),
       );
     }
@@ -237,6 +390,12 @@ export class NpcCombat {
       const st = this.states.get(s) ?? this._initState(s);
       const playerRef = player ? { ...player, alive: player.alive !== false } : null;
 
+      // 战斗机模式：独立状态机（搜索 → 冲锋齐射 → 脱离 → 再搜索）
+      if (st.mode === 'fighter' && !s.static && s.def?.kind !== 'station') {
+        this._updateFighter(s, st, dt, camWorld, playerRef);
+        continue;
+      }
+
       // 目标丢失/超距 → 重新选择
       if (!this._validTarget(st, playerRef)) st.target = null;
       if (st.target) {
@@ -250,6 +409,7 @@ export class NpcCombat {
       st.torpCd -= dt;
       if (!targetPos) {
         s.engaged = false;
+        s.aiVel = [0, 0, 0];
         if (s.patrol) s.patrol.lastT = null;   // 脱离交战后从当前位置恢复巡逻，不瞬移
         continue;
       }
@@ -271,6 +431,8 @@ export class NpcCombat {
       } else {
         s.vel = [0, 0, 0];
       }
+      // 定点模式的接近/停船同样是 AI 主动机动：同步只跟它的轨道速度，不跟这部分
+      s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
       // 机头始终指向目标（+Z 船头），机腹尽量朝最近天体
       const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
       const upHint = near

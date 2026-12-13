@@ -15,7 +15,7 @@ Fly a starship from the surface, reach orbit, go to warp, intercept targets and 
 - **Flight**: attitude inertia, low-speed RCS gears, high-speed impulse (6 gears, up to 400 km/s), warp (TNG formula), circular orbit hold, auto intercept, velocity sync.
 - **Planets**: true-scale Earth, terrain LOD, oceans/continents, clouds, atmospheric scattering, the Moon and the rest of the Solar System.
 - **Combat**: targeting, phasers (ring / point emitters with spread), photon torpedoes, forward manual-aim pulse cannon, shields/hull HP, shield-break effects and hull explosions.
-- **Enemy AI**: AI ships detect friendly ships or the player within ~6 km, close in slowly, fire phasers and occasional torpedoes.
+- **Enemy AI**: two modes per unit in the scene editor — **Fixed** (detect, close in slowly, hold and fire) and **Fighter** (search 50 km for a random hostile, align and charge head-on while firing continuously, breaking away only after closing inside 200 m, then pick the next target; speed limited to low-speed impulse gears 1–5 with smooth banking).
 - **Scene editor**: simplified 3D solar-system view to place friendly ships, hostiles and stations on orbits, fixed points, docking ports or warp patrol routes.
 - **Stellar map**: friendly ships in green, hostiles in red, region search, and moving patrol markers.
 - **Warp intercept**: chase a target at warp with automatic deceleration; low-speed targets switch to velocity sync.

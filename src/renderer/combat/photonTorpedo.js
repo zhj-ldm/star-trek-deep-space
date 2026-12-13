@@ -2,7 +2,7 @@
 // 着色器与时序常量原样保留；参考实现里按 size=1 写的绝对尺寸，这里统一乘 size。
 import {
   Group, Mesh, PlaneGeometry, SphereGeometry, MeshBasicMaterial, AdditiveBlending,
-  NormalBlending, Vector3, Color, Sprite, SpriteMaterial,
+  NormalBlending, Vector3, Quaternion, Color, Sprite, SpriteMaterial,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
@@ -19,6 +19,58 @@ const TORP_SPEED_END = 0.2;
 const TORP_ACCEL_T_S = 3.0;
 const TORP_MAX_LIFE_S = 12;
 const _dirDesired = new Vector3();
+const _eInvQ = new Quaternion();
+const _eLocal = new Vector3();
+
+/**
+ * 椭球表面上离 from 欧氏距离最近的那一点（不是"沿中心放射投影"）。
+ * 椭球 = 中心 center + 姿态 q + 三个半轴 radii，from 与返回值都在同一坐标系（场景相机相对坐标）。
+ *
+ * 发射口在椭球外时解拉格朗日乘子 λ：x_i = p_i·r_i²/(r_i²+λ)，且 Σ(x_i/r_i)² = 1；
+ * f(λ)=Σ(p_i·r_i)²/(r_i²+λ)²-1 在 λ≥0 上单调递减，根唯一，二分即可。
+ * 发射口落在椭球内（两船重叠）时 λ<0 分支数值不稳，退化为沿"心→发射口"放射投影。
+ */
+export function closestPointOnEllipsoid(from, center, q, radii, out = new Vector3()) {
+  const rx = Math.max(1e-6, radii?.[0] ?? 1);
+  const ry = Math.max(1e-6, radii?.[1] ?? 1);
+  const rz = Math.max(1e-6, radii?.[2] ?? 1);
+  _eInvQ.copy(q).invert();
+  _eLocal.subVectors(from, center).applyQuaternion(_eInvQ);
+  const px = _eLocal.x;
+  const py = _eLocal.y;
+  const pz = _eLocal.z;
+  const pl = Math.hypot(px, py, pz);
+  if (pl < 1e-6) {
+    // 发射口正好在椭球心：方向无定义，取本地 +Z 轴上的表面点
+    return out.set(0, 0, rz).applyQuaternion(q).add(center);
+  }
+  const f = (l) => (px * px * rx * rx) / ((rx * rx + l) ** 2)
+    + (py * py * ry * ry) / ((ry * ry + l) ** 2)
+    + (pz * pz * rz * rz) / ((rz * rz + l) ** 2) - 1;
+  let lx;
+  let ly;
+  let lz;
+  if (f(0) > 0) {
+    // 椭球外：Σ p_i²r_i²/λ² ≤ |p|²·rmax²/λ²，λ=|p|·rmax 时 f≤0，据此定二分上界
+    let lo = 0;
+    let hi = pl * Math.max(rx, ry, rz) * 1.001 + 1e-6;
+    for (let i = 0; i < 48; i++) {
+      const mid = (lo + hi) * 0.5;
+      if (f(mid) > 0) lo = mid; else hi = mid;
+    }
+    const l = (lo + hi) * 0.5;
+    lx = (px * rx * rx) / (rx * rx + l);
+    ly = (py * ry * ry) / (ry * ry + l);
+    lz = (pz * rz * rz) / (rz * rz + l);
+  } else {
+    // 椭球内：沿"心→发射口"方向放射投影到表面
+    const t = 1 / Math.hypot(px / rx, py / ry, pz / rz);
+    lx = px * t;
+    ly = py * t;
+    lz = pz * t;
+  }
+  return out.set(lx, ly, lz).applyQuaternion(q).add(center);
+}
 
 const hash1 = Fn(([n]) => fract(sin(n).mul(43758.5453)));
 

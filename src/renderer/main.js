@@ -750,6 +750,8 @@ const autopilot = new Autopilot({
     if (sync) engageVelSync(t, L('速度同步 · 长期锁定（再按 M 取消）', 'Velocity sync · locked (M to cancel)'));
     else engageVelHold(t, L('速度同步完成 · 随动保持', 'Velocity sync complete · holding'));
   },
+  // 自动驾驶启动前若处于对接状态，先解除对接（否则姿态/位置被 syncDocked 每帧钉死）
+  onUndock: () => { try { docking?.undock?.(); } catch { /* docking 尚未初始化时忽略 */ } },
 });
 window.__autopilot = autopilot;
 
@@ -810,6 +812,8 @@ let velSync = null;            // { id, name }
 function engageVelSync(ent, msg) {
   if (!ent?.id) return;
   velSync = { id: ent.id, name: ent.short ?? ent.name ?? ent.id };
+  // 同步参考系由 0 档低速脉冲承载：自动拦截完成等入口没经过 M 键，这里补上档位
+  setRcsGear(0, true);
   if (msg) flashBanner(msg);
 }
 function releaseVelSync(msg) {
@@ -830,9 +834,14 @@ function updateVelSync() {
     releaseVelSync();
     return;
   }
-  // 低速 RCS 档位与高速脉冲都叠加在目标速度之上；档位 0 保持同速
+  // 低速 RCS 档位与高速脉冲都叠加在目标速度之上；档位 0 保持同速。
+  // 只同步目标的「轨道/惯性速度」：扣掉它 AI 主动机动（开发动机）产生的速度，
+  // 敌舰抵近、脱离等 AI 行为不会把玩家一起带走。
   const f = env.syncFrameVel ?? (env.syncFrameVel = [0, 0, 0]);
-  f[0] = ent.vel[0]; f[1] = ent.vel[1]; f[2] = ent.vel[2];
+  const ai = ent.engaged ? (ent.aiVel ?? null) : null;
+  f[0] = ent.vel[0] - (ai ? ai[0] : 0);
+  f[1] = ent.vel[1] - (ai ? ai[1] : 0);
+  f[2] = ent.vel[2] - (ai ? ai[2] : 0);
 }
 /** E：锁定目标后开启持续速度同步；同步中再按一次取消 */
 function toggleVelSync() {
@@ -854,10 +863,10 @@ function toggleVelSync() {
   return true;
 }
 
-// ---------------- 低速度档位（O/L 脉冲）：前进 6 档 + 后退 6 档，锁存
+// ---------------- 低速度档位（O/L 脉冲）：前进 8 档 + 后退 8 档，锁存
 let rcsGear = 0;
 function setRcsGear(g, silent = false) {
-  const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 280, 380, 480];
+  const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 300, 460, 600, 800, 1000];
   const next = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
   if (next === rcsGear) return;
   releaseVelHold();
@@ -3208,6 +3217,7 @@ window.addEventListener('mousemove', (e) => {
   if (NO_INPUT) return;
   combat?.onPointerMove(e.clientX, e.clientY);
   if (!dragging) return;
+  // 视角拖动任何时候都允许（包括虫洞管道内）——不再因穿越而锁视角
   // 在窗口外松开左键时收不到 mouseup：靠 buttons 判断，避免"没按键也在转视角"
   if (e.buttons & 1) sawPressed = true;
   else if (sawPressed) { dragging = false; pressAt = null; return; }
@@ -3229,6 +3239,7 @@ window.addEventListener('wheel', (e) => {
   if (isUiEvent(e)) return;        // 星图/面板内滚动不缩放飞船镜头
   e.preventDefault();
   if (NO_INPUT) return;
+  // 缩放任何时候都允许（包括虫洞管道内）
   if (interiorOn && interiorAvailable()) {
     // 室内：滚轮就是正常的第一人称视野缩放（往里滚 = 拉近）
     interiorFov = Math.max(18, Math.min(90, interiorFov * Math.exp(e.deltaY * 0.0008)));
@@ -3665,35 +3676,53 @@ function frame(now) {
   const rollDir = (keys.rollLeft ? +1 : 0) + (keys.rollRight ? -1 : 0);
   const yawDir = (keys.yawLeft ? +1 : 0) + (keys.yawRight ? -1 : 0);
 
+  // 虫洞穿越中：飞船由虫洞系统沿通道轴线推进，屏蔽一切转头/平移/档位/自动驾驶，
+  // 让飞船自动穿过通道（视角拖动与缩放不受限，玩家随时可以看）。
+  const inWormhole = !!wormholeSystem?.inTransit;
+  if (inWormhole) {
+    env.thrustInput = 0;
+    env.rcsInput = [0, 0, 0];
+    env.rcsGear = null;
+    env.impulseActive = false;
+    env.impulseBraking = false;
+    env.orbitHold = false;
+    env.warpActive = false;
+  }
+  const ts = inWormhole ? 1 : effectiveTimeScale();   // 通道内固定 1× 实时，飞满 10 秒
+
   // 导航/自动驾驶在物理步进之前设定本帧的曲速限速与转向（避免首帧全速冲过头）
-  updateNav(raw);
-  docking.updateApproach(raw);
-  autopilot.update(raw);
+  if (!inWormhole) {
+    updateNav(raw);
+    docking.updateApproach(raw);
+    autopilot.update(raw);
+  }
 
   // 常规低速推进 = O/L 脉冲档位；RCS 平移 = ↑↓ / ←→ / [ ]
   env.thrustInput = 0;
-  env.rcsInput = [
+  env.rcsInput = inWormhole ? [0, 0, 0] : [
     keys.rcsRight ? 1 : (keys.rcsLeft ? -1 : 0),
     keys.rcsUp ? 1 : (keys.rcsDown ? -1 : 0),
     keys.rcsFwd ? 1 : (keys.rcsBack ? -1 : 0),
   ];
-  const gearAllowed = env.impulseMode !== 'high' && !env.warpActive && !warpPending
+  const gearAllowed = !inWormhole
+    && env.impulseMode !== 'high' && !env.warpActive && !warpPending
     && !env.impulseActive && !env.impulseBraking && !env.orbitHold
     && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked;
   env.rcsGear = gearAllowed ? rcsGear : null;
-  updateVelHold();
-  updateVelSync();
+  if (!inWormhole) {
+    updateVelHold();
+    updateVelSync();
+  }
 
   // 固定步长累加器。rAF 的帧间隔常常是 16.6 ms（略小于 DT=16.667 ms），
   // 若严格按 acc >= DT 判定，60 Hz 下会频繁出现"这一帧 0 步、下一帧 2 步"的交替，
   // 飞船姿态就一顿一顿地抖。给 1 ms 容差并夹住残余时间，让 60 Hz 稳定一帧一步。
   let steps = 0;
-  // 生效倍率：星系内瞬间压到 300×（高倍率在星系内会把主线程卡死），离开星系立刻恢复
-  const ts = effectiveTimeScale();
   updateTimeHud(ts);
   while (acc >= DT - 0.001 && steps < 8) {
     // 一帧只推进一次：advance 内部按 600 个子步封顶，不要再在外面切段放大子步总数
-    env.advance(DT, ts, { pitchDir, rollDir, yawDir, rcs: env.rcsInput });
+    // 穿越中时间倍率已固定为 1，姿态输入也固定为 0（机头由虫洞系统锁定）
+    env.advance(DT, ts, { pitchDir: inWormhole ? 0 : pitchDir, rollDir: inWormhole ? 0 : rollDir, yawDir: inWormhole ? 0 : yawDir, rcs: env.rcsInput });
     acc = Math.max(0, acc - DT);
     steps++;
   }
@@ -4027,6 +4056,7 @@ async function boot() {
     getPlayer: () => ({
       pos: env.p,
       vel: env.v,
+      quat: controller.quaternion,
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
@@ -4038,6 +4068,8 @@ async function boot() {
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
     onBanner: (msg) => flashBanner(msg),
   });
+  window.__aiShips = aiShips;
+  window.__npcCombat = npcCombat;
   await combat.prepareAudio();
 
   axisLine = ax;

@@ -26,7 +26,8 @@ function fmtDist(m) {
 }
 
 export class Autopilot {
-  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish, onMatchVel }) {
+  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish, onMatchVel, onUndock }) {
+    this.onUndock = onUndock;
     this.env = env;
     this.controller = controller;
     this.onWarpStart = onWarpStart;
@@ -440,6 +441,9 @@ export class Autopilot {
   startWormhole(site) {
     if (!site) return false;
     this.cancel();
+    // 若当前停靠在空间站/母船上，先解除对接：否则 docking.syncDocked 会每帧把
+    // 姿态钉死在停靠端口、位置钉在停靠点，自动驾驶的转向/推进全被抹掉，船原地不动。
+    this.onUndock?.();
     if (this.env.orbitHold) this.env.stopOrbitHold();
     if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
     if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
@@ -513,10 +517,11 @@ export class Autopilot {
       // 绝不会在机头没对上时直接"直线穿入"（那会从旁边飞走）
       if (err < 0.03 || (wh.tAlign > 12 && err < 0.1)) {
         wh.phase = 'run';
-        this.onStatus?.(L('虫洞对准完成 · 直线穿入', 'Wormhole aligned · flying through'));
+        this.onStatus?.(L('虫洞对准完成 · 保持直行冲入', 'Wormhole aligned · hold course and fly in'));
       }
     } else {
-      // 机头已对准圆心：沿机头方向匀速直线前进，绝不再改航向
+      // 机头已对准圆心：沿机头方向匀速直线前进，绝不再改航向。
+      // 真正的"穿洞"由虫洞系统接管：飞船用自己的速度真实飞进通道几何体。
       const fw = this.controller.forward;
       env.autoVel = [fw.x * 3000, fw.y * 3000, fw.z * 3000];
     }

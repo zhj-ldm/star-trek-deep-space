@@ -31,7 +31,7 @@ Ship folder locations:
 | `Q` / `E` | Roll left / right |
 | `↑` `↓` `←` `→` | RCS translate (up/down/left/right) |
 | `[` / `]` | RCS forward / backward |
-| `O` / `L` | Impulse gear up / down (6 gears) |
+| `O` / `L` | Impulse gear up / down (8 low-speed gears, 6 high-impulse gears) |
 | `Z` | Warp engage / disengage |
 | `M` | Velocity sync with locked target |
 | `=` / `-` | Time scale up / down |

@@ -559,6 +559,8 @@ function makeDraft(classId) {
     name: count ? `${baseName} ${count + 1}` : baseName,
     shortName: count ? `${baseShort} ${count + 1}` : baseShort,
     role,
+    // 新建的敌方单位默认用新的战斗机模式；旧存档没有该字段时按"定点"处理
+    aiMode: role === 'enemy' ? 'fighter' : 'fixed',
     kind: cls.kind === 'station' ? 'station' : 'ship',
     placement: 'orbit',
     orbit: defaultOrbit(state.planetKey, {
@@ -994,6 +996,18 @@ function renderInspector() {
       <div class="field"><label>${L('类型', 'Type')}</label><input value="${kindOf(inst) === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')}" disabled></div>
     </div>
 
+    ${(inst.role === 'enemy' && kindOf(inst) !== 'station') ? `
+    <div class="field"><label>${L('AI 模式', 'AI mode')}</label>
+      <select id="f-ai-mode">
+        <option value="fixed" ${(inst.aiMode ?? 'fixed') !== 'fighter' ? 'selected' : ''}>${L('定点（发现后接近并停下开火）', 'Fixed (close in, then hold and fire)')}</option>
+        <option value="fighter" ${inst.aiMode === 'fighter' ? 'selected' : ''}>${L('战斗机（50 km 自主搜索 · 对冲持续开火 · 脱离）', 'Fighter (50 km search · sustained head-on fire · egress)')}</option>
+      </select>
+    </div>
+    <div class="note">${L(
+      '战斗机模式：自动搜索 50 km 内的敌舰，随机挑目标，船头对准后冲过去并持续开火，直到距离小于 200 m 才转弯飞远，再换下一个目标；速度限制在低速脉冲 1–5 档。',
+      'Fighter mode: searches 50 km for hostiles, picks one at random, aligns and charges in while firing continuously; it only breaks away after closing inside 200 m, then picks the next target. Speed stays within low-speed impulse gears 1–5.',
+    )}</div>` : ''}
+
     <div class="sect-title">${L('对接', 'Docking')}</div>
     ${dockControlsHtml(inst)}
     ${docked ? `<div class="note">${L(
@@ -1091,7 +1105,13 @@ function renderInspector() {
   });
   $('f-role')?.addEventListener('change', (e) => {
     inst.role = e.target.value;
+    // 改成敌舰时默认给新的战斗机模式；已有 aiMode 的不覆盖
+    if (inst.role === 'enemy' && !inst.aiMode) inst.aiMode = 'fighter';
     renderAll();
+    markDirty();
+  });
+  $('f-ai-mode')?.addEventListener('change', (e) => {
+    inst.aiMode = e.target.value === 'fighter' ? 'fighter' : 'fixed';
     markDirty();
   });
 

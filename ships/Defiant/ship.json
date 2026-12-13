@@ -8,6 +8,7 @@
   "class": "Defiant",
   "faction": "federation",
   "role": "friendly",
+  "aiMode": "fixed",
   "playable": true,
   "sceneDefault": true,
   "kind": "ship",
@@ -26,8 +27,8 @@
   "dockingPorts": [
     {
       "position": [
-        -1.4,
-        -3,
+        0.14,
+        0.05,
         80.3
       ],
       "direction": [
@@ -157,7 +158,7 @@
     "damage": 50,
     "shieldDamage": 600,
     "hullDamage": 100,
-    "interval_s": 0.4,
+    "interval_s": 0.3,
     "cooldown_s": 4,
     "energyPerShot": 1,
     "energyMax": 100,

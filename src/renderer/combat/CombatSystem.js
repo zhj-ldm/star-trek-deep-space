@@ -4,7 +4,7 @@ import {
   CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
 } from 'three';
 import { PhaserBeam } from './phaserBeam.js';
-import { TorpedoPool, torpedoFlightTime } from './photonTorpedo.js';
+import { TorpedoPool, torpedoFlightTime, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
@@ -609,12 +609,23 @@ export class CombatSystem {
   }
 
   /**
+   * 鱼雷瞄点：目标护盾椭球表面上「离发射口欧氏距离最近」的那一点。
+   * 与相位炮用的 _shieldSurfacePoint（沿心放射投影）不同：椭球不是正球，
+   * 放射投影点并不等于最近点，鱼雷要打最近点才最短最准。
+   */
+  _torpedoAimPoint(ship, from) {
+    if (!ship?.group) return null;
+    const e = this._shieldEllipsoid(ship);
+    return closestPointOnEllipsoid(from, e.center, e.q, e.r, new Vector3());
+  }
+
+  /**
    * 锁定发射的提前量：鱼雷是直飞的，按"目标速度 × 鱼雷实际飞行时间"把瞄点前移，
    * 否则稍微在动的敌舰都会打空。
    * 场景是相机相对坐标（相机跟着玩家舰），所以要用目标相对玩家舰的速度。
    */
   _torpedoLeadPoint(ship, from, speed) {
-    const base = this._weaponAimPoint(ship, from);
+    const base = this._torpedoAimPoint(ship, from);
     if (!base) return null;
     const tv = ship?.vel;
     if (!tv) return base;

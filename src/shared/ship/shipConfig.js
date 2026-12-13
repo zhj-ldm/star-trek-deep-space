@@ -112,6 +112,8 @@ export function normalizeShipDef(raw = {}) {
     class: String(def.class ?? 'Unknown'),
     faction: String(def.faction ?? 'federation'),
     role: String(def.role ?? 'friendly'),        // player | friendly | enemy
+    // 敌方单位的 AI 行为：fixed = 旧的定点接近；fighter = 战斗机模式（50 km 搜索/冲锋/脱离）
+    aiMode: def.aiMode === 'fighter' ? 'fighter' : 'fixed',
     playable: def.playable !== false,
     // false = 只出现在开始界面的可驾驶列表，不自动刷进场景（未在 index.json 配置的类）
     sceneDefault: def.sceneDefault !== false,

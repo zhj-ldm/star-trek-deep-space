@@ -186,7 +186,10 @@ export class PlanetFlight {
       const dy = b.center[1] - bc[1] - rel[1];
       const dz = b.center[2] - bc[2] - rel[2];
       const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (len < bestD) { bestD = len; best = b; ox = dx; oy = dy; oz = dz; }
+      // offset 统一为「天体中心 → 飞船」（p − center），与基准天体分支一致；
+      // 这里 dx 是 center − p，必须取反。否则基准天体切换时 rel 会被镜像到天体另一侧，
+      // 高速穿越行星际时表现为位置突然跳到反方向（曲速 "飞不准/冲过头"）。
+      if (len < bestD) { bestD = len; best = b; ox = -dx; oy = -dy; oz = -dz; }
     }
     return { body: best, dist: bestD, offset: [ox, oy, oz] };
   }
@@ -440,7 +443,7 @@ export class PlanetFlight {
       // 低速档位推进（RCS 家族）：目标速度 = 参考系速度 + 船头 × 档位速度。
       // 参考系为 0 时是普通飞行；速度同步时 = 目标舰速度，0 档就自动保持与目标同速。
       const rg = this.cfg.rcsGear ?? {};
-      const speeds = rg.speeds_mps ?? [80, 120, 180, 280];
+      const speeds = rg.speeds_mps ?? [80, 120, 180, 300, 460, 600, 800, 1000];
       const frame = this.syncFrameVel ?? ZERO3;
       const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear)));
       const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
@@ -655,10 +658,13 @@ export class PlanetFlight {
     this.rel = rel;
     // 基准天体切换（进入别的天体引力范围）：换成更近的天体，保持 rel 是小量。
     // 用 rel 高精度判断，避免绝对坐标量化让开关来回抖（远域星系 ULP 上百公里）。
-    const nbEnd = this.nearestBody();
-    if (nbEnd.body !== this.relBase && nbEnd.dist < mag(this.rel) * 0.5) {
-      this.relBase = nbEnd.body;
-      this.rel = nbEnd.offset;
+    // 穿越虫洞期间锁定基准天体：中途切换会让通道内的相对坐标"镜像"，位置跳跃。
+    if (!this.lockRelBase) {
+      const nbEnd = this.nearestBody();
+      if (nbEnd.body !== this.relBase && nbEnd.dist < mag(this.rel) * 0.5) {
+        this.relBase = nbEnd.body;
+        this.rel = nbEnd.offset;
+      }
     }
 
     this.controller.position.set(this.p[0], this.p[1], this.p[2]);

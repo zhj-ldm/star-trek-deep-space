@@ -574,6 +574,8 @@ export class BajoranWormhole {
     }
 
     /* 4. 隧道 */
+    // 管道只在真正"从虫洞口飞进去"之后才显示（由虫洞系统在捕获进洞时把 p.tunnel 拉到 1）；
+    // 穿出那一刻 p.tunnel 归零，管道立刻隐藏——从外面永远看不到这根管子。
     this.uTunMix.value = tm;
     this.tunnel.visible = tm > 0.001;
     if (this.tunnel.visible) {

@@ -25,24 +25,27 @@ const mag = (a) => Math.hypot(a[0], a[1], a[2]);
 const n3 = (a) => { const l = mag(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-const MOUTH_R = 8000;                       // 洞口半径（m）：直径 16 km，肉眼在 Bajor 附近就能看见
-const TUNNEL_R = MOUTH_R * 15 / 7.4;        // 沿 demo 比例换算
-const TUNNEL_L = MOUTH_R * 300 / 7.4;
-const OPEN_RANGE = 42e3;                    // 进到这个距离内才开洞（留出时间看开启动画）
+const MOUTH_R = 8000;                       // 洞口半径（m）：直径 16 km
+const TUNNEL_R = MOUTH_R * 1.35;            // 通道半径：略大于洞口，从外面看是一根实实在在的管子
+const TUNNEL_L = 120e3;                     // 通道长度 120 km：从洞口往母星方向伸出去的一根管子
+const OPEN_RANGE = 50e3;                    // 飞到 50 km 内虫洞就打开
 const KEEP_RANGE = 90e3;                    // 离开这个距离后才开始计时关闭
 const CLOSE_DELAY = 8;                      // 飞出后多少秒关闭
 const MENU_RANGE = 1200e3;                  // 顶部栏出现虫洞条目的距离：很远就能识别并导航过去
 const ORBIT_M = 12e6;                       // 洞口距母星中心约 12000 km（Bajor 半径 5223 km）
 const DS9_GAP = 180e3;                      // DS9 与洞口的距离：留足转向与看开启动画的时间
-const REARM_DIST = 60e3;                    // 刚出洞后离洞口这么远之前不再判定进洞（防引力拽回去来回穿）
+const REARM_DIST = 20e3;                    // 刚出洞后离洞口这么远之前不再判定进洞（防引力拽回去来回穿）
 const AUTO_CLOSE_S = 12;                    // 穿出后多少秒开始关合（"飞一段再关"）
-const AUTO_CLOSE_DIST = OPEN_RANGE * 1.25;  // 关合时船必须已经离开这么远：关完不会马上又满足"靠近开启"
+const AUTO_CLOSE_DIST = 50e3;               // 关合时船必须已经离开这么远（50 km 外才关）
 const DEPART_S = 9;                         // 出洞后自动飞离的时长（之后把控制权交还玩家）
-const DEPART_SPEED = 6300;                  // 出洞飞离速度（m/s）：约 57 km，足够离开开启半径看关合动画
-// 穿越演出：进洞 0.9 s 收敛到轴线 → 隧道里飞 10 s → 白光 → 从对端洞口飞出
-const DIVE_S = 0.9;                         // 进洞段（横向偏移收敛到隧道轴线）
-const TUNNEL_FLY_S = 10;                    // 隧道内飞行时长
-const TUNNEL_END_GAP = 140;                 // 隧道末端留出的余量（m）
+const DEPART_SPEED = 6300;                  // 出洞飞离速度（m/s）：约 57 km，足够离开 50 km 看关合动画
+// 通道内飞行：真的把船当实体推进通道（位置由正常飞行物理积分，不是每帧瞬移）
+const TRANSIT_S = 10;                       // 管道内固定飞 10 秒，然后自动飞出
+const TUNNEL_END_GAP = 500;                 // 飞到管尾前多少米触发跨星系（m）
+const TUBE_SPEED = TUNNEL_L / TRANSIT_S;    // 通道内速度（m/s）：120 km / 10 s = 12 km/s
+const CAPTURE_RANGE = 16e3;                 // 盘面前后这么近以内开始"捕获"（进入扇形入口即自动拖入管道）
+const CAPTURE_ALIGN = 0.9;                  // 横向收敛速率（1/s）
+const FLASH_DUR = 0.9;                      // 跨星系白光过场时长（s）
 
 export class BajoranWormholeSystem {
   constructor({ scene, camera, env, controller, ships, onBanner, onEnter, onPass }) {
@@ -142,9 +145,10 @@ export class BajoranWormholeSystem {
 
   /** 与洞口法线垂直、尽量贴着世界上方的 up 向量 */
   _upFor(n) {
-    let up = sub([0, 1, 0], scale(n, dot([0, 1, 0], n)));
-    if (mag(up) < 0.2) up = sub([1, 0, 0], scale(n, n[0]));
-    return n3(up);
+    // 飞船头部朝向：直接用世界 +Y，让碟盘水平（前进轴几乎水平时最自然）。
+    // 若前进轴接近竖直，退化用 +Z，避免与 forward 共线导致姿态抖动。
+    if (Math.abs(n[1]) > 0.95) return n3([0, 0, 1]);
+    return n3([0, 1, 0]);
   }
 
   // ---------------------------------------------------------------- 查询（供顶部栏）
@@ -229,7 +233,7 @@ export class BajoranWormholeSystem {
       this.onBanner?.('巴久兰虫洞 · 已关闭');
     };
 
-    // ① 穿出之后：先飞一段（AUTO_CLOSE_S），并且已经飞出开启半径，就带塌缩动画关合。
+    // ① 穿出之后：飞到 50 km 之外且过了 AUTO_CLOSE_S 就带塌缩动画关合。
     //    关合点必须在 OPEN_RANGE 之外，否则关完的下一帧又会被"靠近即开启"重新点亮
     if (this.state === 'open' && this.autoCloseAt > 0
       && this.time > this.autoCloseAt && near > AUTO_CLOSE_DIST) {
@@ -254,108 +258,181 @@ export class BajoranWormholeSystem {
   }
 
   // ---------------------------------------------------------------- 穿越
+  /**
+   * 捕获判定：只要船进入任意一端洞口的"扇形入口区域"（盘面范围内、盘面前后一段距离内，
+   * 正面背面都算）就自动捕获，不再要求必须正对盘心冲。
+   * 捕获后由 _enterHole 负责：把机头摆正、横向拉到洞口中心轴上，再从洞口正中飞进去。
+   */
   _passageCheck() {
     if (this.openness < 0.6) return;
     for (const s of this.sites) {
-      if (this.time < (s.graceUntil ?? 0)) continue;   // 刚从这个洞口飞出来，别立刻又被吸回去
-      // 刚出洞的一段距离内不判定：出洞速度衰减 + 行星引力会让船在洞口附近漂，
-      // 以前会漂回盘面触发反向穿越，于是两端来回循环
+      if (this.time < (s.graceUntil ?? 0)) continue;   // 刚从这个洞口飞出来，短时间内不判定，避免来回穿
+      // 刚出洞、还在 rearm 距离内：不判定。等船真正飞离（>rearmDist）后才恢复接受捕获。
       if (s.rearmDist > 0) {
         if (s.dist <= s.rearmDist) continue;
         s.rearmDist = 0;
       }
-      const along = dot(s.rel, s.normal);   // 洞口相对船的法向坐标（s.rel = 洞口 - 船）
+      const along = dot(s.rel, s.normal);   // 洞口相对船的法向坐标
       const radial = mag(sub(s.rel, scale(s.normal, along)));
-      // 不是"擦过盘面就算"，而是真正进到洞口圆盘正前方的一小片空间才吸入：
-      // 这样进洞轨迹一定收敛到圆心，不会从盘边斜着切进去
-      const near = Math.abs(along) < s.radius * 1.6 && radial < s.radius * 1.2;
-      // 正在朝盘面靠近（允许从两侧任意方向进洞），且要有真正的迎面速度分量。
-      // 注意：along 是"洞口相对船"的坐标，洞口在 +n 侧时，靠近它 = 速度沿 +n
-      const vn = dot(this.env.v, s.normal);
-      const vNeed = Math.max(50, mag(this.env.v) * 0.2);
-      const toward = along >= 0 ? vn > vNeed : vn < -vNeed;
-      if (near && toward) {
-        this._enterHole(s);
+      // 扇形入口：横向落在盘面内（略放宽），纵向在盘面前后 CAPTURE_RANGE 内
+      const inDisc = radial < s.radius * 1.05;
+      const close = Math.abs(along) < CAPTURE_RANGE;
+      if (inDisc && close) {
+        // s.rel = 洞口 − 船；along = dot(s.rel, n)。
+        // 船在 +n 侧 ⇔ along < 0；船在 -n 侧 ⇔ along > 0。side 表示"船在哪一侧"。
+        this._enterHole(s, along > 0 ? -1 : 1);
         return;
       }
     }
   }
 
   _tunnelSpeed() {
-    return (TUNNEL_L - TUNNEL_END_GAP) / TUNNEL_FLY_S;   // ≈ 32.4 km/s（隧道 324 km / 10 s）
+    return TUBE_SPEED;   // 通道内恒速（m/s）
   }
 
-  _enterHole(from) {
+  /** 通道内飞行中（此时视角/操控被锁定，不能拖动缩放） */
+  get inTransit() { return !!this.transit; }
+
+  /** 是否已经真正进了管子（approach 阶段还不算，视角仍可自由转动） */
+  get inTube() { return this.transit?.phase === 'tube'; }
+
+  /**
+   * 捕获进洞：船已经对准洞口并正在朝它飞。这里只做两件事：
+   *   1) 把飞行方向锁成"沿洞口法线正对盘心"，并给一个朝洞口中心线的横向收敛，
+   *      保证船是从**打开的虫洞口正中**穿进去，而不是从侧面擦过管道；
+   *   2) 把推进交给物理（env.autoVel），位置由正常飞行积分，而不是每帧瞬移。
+   * 通道是一根实实在在的几何管子（120 km 长），船从洞口盘面中心穿进去，
+   * 沿轴线一路飞到管子另一端，才跨星系落到对端洞口。
+   * @param {number} side +1 = 船从正面（+normal 侧）进，-1 = 从背面进。
+   *        通道轴永远指向"船所在一面的反面"，即船顺着自己前进方向钻进管子。
+   */
+  _enterHole(from, side = 1) {
     const to = this.sites.find((s) => s !== from);
-    // 从当前位置平滑收到圆心：进洞段沿直线插值到 (0,0,0)，横向偏移同时归零
-    const startRel = sub(this.env.rel, from.offset);
+    // 通道轴：从入口盘面指向通道深处（船所在一面的反方向）
+    const axis = scale(from.normal, -side);
     this.transit = {
-      t: 0, from, to, done: false, startRel, v0: mag(this.env.v),
+      phase: 'approach',   // approach → tube
+      from, to, axis, side,
+      along: 0,            // 相对洞口盘面的轴坐标（负=还在盘面前，正=已越过盘面）
+      t: 0,
+      tubeT: null,         // 越过盘面的时刻（进入管道计时起点）
+      approachT: 0,        // 摆正/拉入阶段用时
+      speed: TUBE_SPEED,
     };
     this.env.autoVel = null;
+    this.env.warpActive = false;
+    this.env.lockRelBase = true;   // 通道内固定基准天体，避免中途切换导致相对坐标镜像/跳跃
     from.hole.p.exit = 0;
     from.hole.tgt.exit = 0;
-    const axis = scale(from.normal, -1);
-    const up = this._upFor(from.normal);
-    this.controller.setAttitude(new Vector3(axis[0], axis[1], axis[2]), new Vector3(up[0], up[1], up[2]), 0);
-    from.hole.enter(DIVE_S);
+    // 管道几何从洞口沿「本地 -Z = -法线」伸出；通道轴是 -side·normal。
+    // 正面进（side=+1）方向一致；背面进（side=-1）时必须把管道组绕本地 Y 翻转 180°，
+    // 否则船朝管子的反方向飞 —— 表现为"直接飞出洞、管道留在船身后"。
+    from.hole.tunnel.rotation.y = side > 0 ? 0 : Math.PI;
+    // 捕获阶段：管道先不显示，等船真的飞进洞口中心那一刻再点亮
+    from.hole.jump({ tunnel: 0, dive: 0 });
     this.onEnter?.(from);
   }
 
+  /**
+   * 通道飞行，两段式，全程自动：
+   *  phase=approach：船已进入洞口扇形区域。平滑把机头摆正到通道轴、把横向位置拉到洞口中心轴上，
+   *                  并以通道速度推进。此时视角仍可自由转动（还没进管子）。
+   *  phase=tube    ：船越过入口盘面、真正进了管子。点亮管道，锁定视角与机头，
+   *                  沿轴正着飞满 TRANSIT_S 秒，然后从对端洞口穿出。
+   */
   _transitTick(dt) {
     const tr = this.transit;
     tr.t += dt;
-    const flyEnd = DIVE_S + TUNNEL_FLY_S;
-    if (!tr.done) {
-      if (tr.t <= flyEnd) this._tunnelPose(tr);
-      else this._emerge(tr);
-    }
-    if (tr.t > flyEnd + 0.9) this.transit = null;
-  }
+    const env = this.env;
+    const from = tr.from;
 
-  /** 隧道内飞行：进洞段沿直线平滑收到圆心，之后沿 -normal 一路飞 10 s */
-  _tunnelPose(tr) {
-    const site = tr.from;
-    const n = site.normal;
-    let rel;
-    if (tr.t < DIVE_S) {
-      // smoothstep 缓入缓出：从当前点直线插值到圆心 (0,0,0)，横向偏移同时归零
-      const x = clamp(tr.t / DIVE_S, 0, 1);
-      const k = x * x * (3 - 2 * x);
-      rel = add(site.offset, scale(tr.startRel, 1 - k));
-    } else {
-      const u = clamp((tr.t - DIVE_S) / TUNNEL_FLY_S, 0, 1);
-      rel = add(site.offset, scale(n, -u * (TUNNEL_L - TUNNEL_END_GAP)));
+    // 洞口中心相对物理基准天体的偏移
+    const base = env.relBase.center;
+    const anchor = from.anchor.center;
+    const holeRel = [
+      from.offset[0] + (anchor[0] - base[0]),
+      from.offset[1] + (anchor[1] - base[1]),
+      from.offset[2] + (anchor[2] - base[2]),
+    ];
+    const relFromHole = sub(env.rel, holeRel);        // 船相对洞口中心
+    const along = dot(relFromHole, tr.axis);          // 沿通道轴坐标（<0 在盘面前）
+    const perp = sub(relFromHole, scale(tr.axis, along));
+    const up = this._upFor(from.normal);
+
+    if (tr.phase === 'approach') {
+      // 横向：平滑收敛到洞口中心轴（指数收敛，稳、不甩）
+      const k = Math.exp(-CAPTURE_ALIGN * dt);
+      const newPerp = scale(perp, k);
+      const delta = sub(newPerp, perp);
+      env.rel = add(env.rel, delta);
+      env._p = add(env.relBase.center, env.rel);
+      env.controller.position.set(env._p[0], env._p[1], env._p[2]);
+
+      // 机头摆正到通道轴，同时保持推进（自动把飞船拖向洞口正中）
+      env.autoVel = scale(tr.axis, tr.speed);
+      this.controller.setAttitude(
+        new Vector3(tr.axis[0], tr.axis[1], tr.axis[2]),
+        new Vector3(up[0], up[1], up[2]),
+        0,
+      );
+      tr.along = along;
+      // 越过盘面 → 进入管道：点亮管道，开始 10 秒计时
+      if (along > 0) {
+        tr.phase = 'tube';
+        tr.tubeT = tr.t;
+        from.hole.jump('tunnel', 1);
+      }
+      return;
     }
-    const k = clamp(tr.t / DIVE_S, 0, 1);
-    const speed = tr.v0 + (this._tunnelSpeed() - tr.v0) * k;
-    this.env.teleportNear(site.anchor, rel, scale(n, -speed));
-    const u = clamp((tr.t - DIVE_S) / TUNNEL_FLY_S, 0, 1);
-    // 越接近出口，远端的那团光越亮：飞向亮处而不是飞进黑洞
-    site.hole.tgt.exit = u * u * u * 1.1;
-    // 船头始终朝隧道深处；缓慢滚转，让 10 秒隧道段有"绕着通道飞"的感觉
-    const axis = scale(n, -1);
-    const up = this._upFor(n);
-    const roll = Math.sin(u * Math.PI * 1.1) * 0.42;
-    this.controller.setAttitude(new Vector3(axis[0], axis[1], axis[2]), new Vector3(up[0], up[1], up[2]), roll);
+
+    // phase === 'tube'：管子内
+    tr.along = along;
+    // 横向继续死锁在轴线（保证从管子正中穿过，不会蹭壁）
+    if (mag(perp) > 1e-6) {
+      env.rel = sub(env.rel, perp);
+      env._p = add(env.relBase.center, env.rel);
+      env.controller.position.set(env._p[0], env._p[1], env._p[2]);
+    }
+    env.autoVel = scale(tr.axis, tr.speed);
+    this.controller.setAttitude(
+      new Vector3(tr.axis[0], tr.axis[1], tr.axis[2]),
+      new Vector3(up[0], up[1], up[2]),
+      0,
+    );
+    // 越接近尽头，前方出口辉光越亮（"飞向亮处"）
+    const u = clamp(tr.along / Math.max(TUNNEL_L - TUNNEL_END_GAP, 1), 0, 1);
+    from.hole.tgt.exit = u * u * u * 1.2;
+
+    // 管子里飞满 10 秒 → 从对端洞口穿出
+    if (tr.t - tr.tubeT >= TRANSIT_S) this._emerge(tr);
   }
 
   _emerge(tr) {
-    tr.done = true;
     const { from, to } = tr;
-    from.hole.surface(0.9);        // 入口洞口恢复成盘面
+    // 穿出那一刻：入口管道立刻隐藏（不再来回闪那根管子），盘面立即恢复
+    from.hole.jump({ tunnel: 0, dive: 0 });
+    from.hole.tunnel.rotation.y = 0;   // 复位管道朝向，避免下一次从另一面进洞时方向相反
     from.hole.p.exit = 0;
     from.hole.tgt.exit = 0;
+    // 出口端同样保证管道是隐藏的：船是从"洞口盘面"里飞出来的，从外面看不到管子
+    to.hole.jump({ tunnel: 0, dive: 0 });
+    to.hole.p.exit = 0;
+    to.hole.tgt.exit = 0;
     const n = to.normal;
-    // 从出口圆盘圆心附近冒出来，然后顺着法线持续飞离（不让 0 档立刻刹停、也不给引力拉回去的机会）
-    const rel = add(to.offset, scale(n, to.radius * 0.35));
+    // 从对端洞口冒出：与入口同侧规则——从正面进就从对端正面出来，从背面进就从背面出来。
+    // 落点放在盘面**外侧**（远离天体那一侧），相机在外面看到的是虫洞口盘面本身，
+    // 而不是从管道内部看出去的隧道涡流。
+    const s = tr.side ?? 1;
+    const outDir = scale(n, s);                        // 出洞前进方向（朝外）
+    const rel = add(to.offset, scale(outDir, to.radius * 0.35));
     const speed = DEPART_SPEED;
-    const vel = scale(n, speed);
+    const vel = scale(outDir, speed);
     const up = this._upFor(n);
 
     this.env.teleportNear(to.anchor, rel, vel);
-    this.controller.setAttitude(new Vector3(n[0], n[1], n[2]), new Vector3(up[0], up[1], up[2]), 0);
-    this.depart = { t: 0, dir: n };
+    this.env.lockRelBase = false;   // 穿出后交还物理层，恢复正常的基准天体自适应
+    this.controller.setAttitude(new Vector3(outDir[0], outDir[1], outDir[2]), new Vector3(up[0], up[1], up[2]), 0);
+    this.depart = { t: 0, dir: outDir };
 
     to.hole.ignite(0.9);
     to.hole.flash(1.6);
@@ -365,9 +442,13 @@ export class BajoranWormholeSystem {
     to.rearmDist = REARM_DIST;
     from.rearmDist = REARM_DIST;
     this.lastNear = this.time;
+    // 穿出瞬间的白光过场
+    this.flash = { t: 0 };
     // 飞一段之后再关合：保持开启 AUTO_CLOSE_S 秒，让玩家看见关闭动画
     this.autoCloseAt = this.time + AUTO_CLOSE_S;
     this.onPass?.(to);
+    // 通道飞行结束：交还控制权（此后由正常飞行物理接管）
+    this.transit = null;
   }
 
   // ---------------------------------------------------------------- 白光过场
@@ -387,16 +468,15 @@ export class BajoranWormholeSystem {
   }
 
   _flashTick() {
-    if (!this.transit) {
+    const fl = this.flash;
+    if (!fl) {
       if (this.flashEl && this.flashEl.style.opacity !== '0') this.flashEl.style.opacity = '0';
       return;
     }
-    const t = this.transit.t;
-    const flyEnd = DIVE_S + TUNNEL_FLY_S;
-    // 隧道里保持干净（不压白），只在冲出洞口前后 0.5 s 压白再褪掉
-    let a = 0;
-    if (t > flyEnd - 0.5) a = clamp((t - (flyEnd - 0.5)) / 0.5, 0, 1);
-    if (t > flyEnd) a = Math.max(0, 1 - (t - flyEnd) / 0.75);
+    fl.t += 1 / 60;   // 只做视觉衰减，帧率差异对 0.9 s 的过场无感
+    // 前 0.25 s 迅速压白，之后平滑褪掉
+    const a = fl.t < 0.25 ? clamp(fl.t / 0.25, 0, 1) : clamp(1 - (fl.t - 0.25) / (FLASH_DUR - 0.25), 0, 1);
     this._ensureFlash().style.opacity = a.toFixed(3);
+    if (fl.t >= FLASH_DUR) this.flash = null;
   }
 }
