@@ -1058,7 +1058,7 @@ const PAGES = {
   },
   instance: {
     title: ['同级舰实例', 'Sister-Ship Instances'],
-    sub: ['同一类下的每一艘：名字、角色、轨道、单舰武器覆盖。', 'Each ship of this class: name, role, orbit and per-ship weapon overrides.'],
+    sub: ['同一类下的每一艘：名字、轨道、单舰武器覆盖。敌/友在场景编辑器里逐艘部署时指定。', 'Each ship of this class: name, orbit and per-ship weapon overrides. Friendly/enemy is chosen per deployment in the Scene Editor.'],
     mode: 'view',
   },
   interior: {
@@ -1633,6 +1633,12 @@ function syncEmitterFields() {
   for (const id of ['phaser-color', 'phaser-color2']) {
     if ($(id)) $(id).value = state.def.phaser.color || '#ffd66b';
   }
+  if ($('phaser-max-concurrent')) {
+    $('phaser-max-concurrent').value = String(state.def.phaser.maxConcurrent ?? 1);
+  }
+  if ($('phaser-concurrent-gap')) {
+    $('phaser-concurrent-gap').value = String(state.def.phaser.concurrentGap_s ?? 0.5);
+  }
   applyPageVisibility();
 }
 
@@ -1664,6 +1670,7 @@ function syncClassFields() {
   if ($('shield-hp')) $('shield-hp').value = String(round(state.def.health?.shield ?? 10000, 0));
   if ($('shield-hp2')) $('shield-hp2').value = String(round(state.def.health?.shield ?? 10000, 0));
   if ($('hull-hp')) $('hull-hp').value = String(round(state.def.health?.hull ?? 10000, 0));
+  if ($('ship-cloak')) $('ship-cloak').checked = state.def.cloak?.capable === true;
   $('torp-reload').value = String(state.def.torpedo.reload_s);
   $('torp-mag').value = String(state.def.torpedo.magazine);
   $('torp-interval').value = String(state.def.torpedo.burstInterval_s);
@@ -1716,6 +1723,18 @@ function bindClassFields() {
     syncClassFields();
     markDirty();
   });
+  $('phaser-max-concurrent')?.addEventListener('change', () => {
+    state.def.phaser.maxConcurrent = Math.max(1, Math.min(16,
+      Math.round(Number($('phaser-max-concurrent').value) || 1)));
+    syncClassFields();
+    markDirty();
+  });
+  $('phaser-concurrent-gap')?.addEventListener('change', () => {
+    state.def.phaser.concurrentGap_s = Math.max(0.05,
+      Number($('phaser-concurrent-gap').value) || 0.5);
+    syncClassFields();
+    markDirty();
+  });
   $('phaser-shield-dmg')?.addEventListener('change', () => {
     state.def.phaser.shieldDamage = Math.max(0, Math.round(Number($('phaser-shield-dmg').value) || 0));
     markDirty();
@@ -1741,6 +1760,14 @@ function bindClassFields() {
     state.def.health.hull = Math.max(1, Math.round(Number($('hull-hp').value) || 10000));
     syncClassFields();
     markDirty();
+  });
+  $('ship-cloak')?.addEventListener('change', () => {
+    const on = $('ship-cloak').checked;
+    state.def.cloak = { ...(state.def.cloak ?? {}), capable: on };
+    markDirty();
+    setStatus(on
+      ? L('已安装隐形装置：游戏里按 X 开关隐形', 'Cloaking device installed: press X in game to toggle')
+      : L('已移除隐形装置', 'Cloaking device removed'));
   });
   $('torp-reload').addEventListener('change', () => { state.def.torpedo.reload_s = Math.max(0.1, Number($('torp-reload').value) || 8); markDirty(); });
   $('torp-mag').addEventListener('change', () => { state.def.torpedo.magazine = Math.max(1, Math.round(Number($('torp-mag').value) || 5)); markDirty(); });
@@ -2219,7 +2246,7 @@ function beginNewShip() {
   $('class-select').value = '';
   $('ship-length').value = '';
   $('inst-select').innerHTML = `<option value="">${L('（暂无实例）', '(no instances yet)')}</option>`;
-  $('inst-edit').innerHTML = L('新飞船创建后，再在这里配置同级舰/角色。', 'Once the new ship exists, configure sister ships / roles here.');
+  $('inst-edit').innerHTML = L('新飞船创建后，再在这里配置同级舰。敌/友阵营在场景编辑器中部署时逐艘指定。', 'Once the new ship exists, configure sister ships here. Friendly/enemy is chosen per deployment in the Scene Editor.');
   $('new-class-form').classList.remove('hidden');
   $('nc-id').value = '';
   $('nc-name').value = '';

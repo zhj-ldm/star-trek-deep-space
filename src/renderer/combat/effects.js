@@ -99,6 +99,16 @@ export class SparkSwarm extends Group {
     for (const s of this.sprites) s.visible = false;
   }
 
+  /** 整体平移仍在飞行中的火花：场景坐标是「锚点相对 − 相机偏移」，
+   *  相机一动（飞行/拖动视角）或命中点移动时，火花也必须跟着补偿，否则会留在原地。*/
+  shiftLive(dx, dy, dz) {
+    for (let i = 0; i < this.sprites.length; i++) {
+      if (this.life[i] < 0) continue;
+      const p = this.sprites[i].position;
+      p.x += dx; p.y += dy; p.z += dz;
+    }
+  }
+
   update(dt, maxLife, damping) {
     for (let i = 0; i < this.sprites.length; i++) {
       if (this.life[i] < 0) continue;

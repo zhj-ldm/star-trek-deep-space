@@ -40,7 +40,8 @@ class Bolt extends Group {
       ]),
       color: tint.clone().multiplyScalar(1.6),
       blending: AdditiveBlending, transparent: true,
-      depthWrite: false, depthTest: false, opacity: 0.9,
+      // 光弹同样要参与深度测试，才能被舰体/站点/行星的深度代理挡住
+      depthWrite: false, depthTest: true, opacity: 0.9,
     }));
     this.glow.scale.setScalar(size * 2.6);
     this.add(this.glow);

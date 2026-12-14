@@ -686,6 +686,8 @@ export class PlanetSystem {
       (camWorldPos.az - this.center[2]) + camWorldPos.z,
     ];
     const dCam = Math.hypot(cam[0], cam[1], cam[2]);
+    // 星球中心在相机相对坐标（= -cam）：fx 特效用它摆球形深度代理
+    this.camRel = [-cam[0], -cam[1], -cam[2]];
     // 超过可渲染距离：f32 顶点在这个量级已经不够分辨球面（1e13 处相邻数差 60 万米），
     // 再画只会是一团抖动碎片 → 直接隐藏。
     if (!(dCam < MAX_RENDER_D_m)) { this.root.visible = false; return; }

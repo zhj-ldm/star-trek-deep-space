@@ -108,7 +108,7 @@ const state = {
   classMap: new Map(),
   instances: [],
   selectedId: null,
-  selectedClassId: null,           // 左侧飞船库选中的型号（右侧出现「新建飞船」按钮）
+  selectedClassId: null,           // 左侧飞船库选中的型号（右侧出现「新建单舰 / 新建编队」按钮）
   draft: null,
   planetKey: 'earth',              // 当前部署目标星球（先在视图点星球，再点左侧飞船）
   viewSystem: 'sol',               // 当前 3D 视图所在星系（sol | 六星系 id）
@@ -116,6 +116,8 @@ const state = {
   dirty: false,
   dir: '',
   world: null,                     // 当前编辑的世界 { id, name }
+  newRole: 'friendly',             // 下一次创建（单舰/编队）的阵营，每次创建前由右侧选择
+  fleetCount: 6,                   // 下一次「新建编队」的舰船数量
 };
 const form = {};                    // 当前编辑对象
 const pickables = [];
@@ -529,13 +531,6 @@ function dockControlsHtml(inst) {
   return `<div class="field"><label>${L('停靠到', 'Dock to')}</label><select id="f-dock-target">${opts.join('')}</select></div>${portSel}`;
 }
 
-/** 单位目录里的角色：类本身是 enemy，或场景里已有该类的敌舰实例 */
-function classRole(classId, def = {}) {
-  if (def.role === 'enemy') return 'enemy';
-  if (state.instances.some((s) => s.classId === classId && roleOf(s) === 'enemy')) return 'enemy';
-  return 'friendly';
-}
-
 function uniqueId(classId) {
   const used = new Set(state.instances.map((s) => s.id));
   if (state.draft) used.add(state.draft.id);
@@ -545,10 +540,15 @@ function uniqueId(classId) {
   return id;
 }
 
-function makeDraft(classId) {
+/**
+ * 生成一艘新单位的草稿。
+ * 阵营只由「本次创建」决定（右侧的阵营选择），不再参考飞船库或同类已有单位：
+ * 同型号既可以放友舰也可以放敌舰，互不影响。
+ */
+function makeDraft(classId, role = 'friendly') {
   const cls = state.classMap.get(classId)?.def ?? {};
   const id = uniqueId(classId);
-  const role = classRole(classId, cls);
+  const enemy = role === 'enemy';
   // 同型号多艘：默认名自动加序号区分；用户可在创建时自定义命名
   const count = state.instances.filter((s) => s.classId === classId).length;
   const baseName = cls.name ?? classId;
@@ -558,9 +558,9 @@ function makeDraft(classId) {
     classId,
     name: count ? `${baseName} ${count + 1}` : baseName,
     shortName: count ? `${baseShort} ${count + 1}` : baseShort,
-    role,
+    role: enemy ? 'enemy' : 'friendly',
     // 新建的敌方单位默认用新的战斗机模式；旧存档没有该字段时按"定点"处理
-    aiMode: role === 'enemy' ? 'fighter' : 'fixed',
+    aiMode: enemy ? 'fighter' : 'fixed',
     kind: cls.kind === 'station' ? 'station' : 'ship',
     placement: 'orbit',
     orbit: defaultOrbit(state.planetKey, {
@@ -568,6 +568,16 @@ function makeDraft(classId) {
     }),
   };
   return inst;
+}
+
+/** 编队字段兜底（保存时原样写入 index.json） */
+function ensureFleet(inst) {
+  if (!inst.fleet) {
+    inst.fleet = {
+      id: '', leader: false, driveMode: 'follow', attackMode: 'guard', range_km: 0, leaderPos: 0.5,
+    };
+  }
+  return inst.fleet;
 }
 
 function ensurePlacement(inst) {
@@ -826,40 +836,46 @@ function renderClassList() {
     return;
   }
   const sorted = [...state.classes].sort((a, b) => {
-    const ak = (a.def.kind === 'station' ? 1 : 0) * 2 + (a.def.role === 'enemy' ? 1 : 0);
-    const bk = (b.def.kind === 'station' ? 1 : 0) * 2 + (b.def.role === 'enemy' ? 1 : 0);
+    const ak = a.def.kind === 'station' ? 1 : 0;
+    const bk = b.def.kind === 'station' ? 1 : 0;
     return ak - bk || String(a.def.name ?? a.classId).localeCompare(String(b.def.name ?? b.classId));
   });
   for (const c of sorted) {
-    const role = classRole(c.classId, c.def);
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'class-item' + (state.selectedClassId === c.classId ? ' on' : '');
-    const deployed = state.instances.filter((s) => s.classId === c.classId).length;
+    // 飞船库只展示型号与部署数量，不标注敌/友——阵营由每一次安放时决定
+    const deployed = state.instances.filter((s) => s.classId === c.classId);
+    const nFriend = deployed.filter((s) => roleOf(s) === 'friendly').length;
+    const nEnemy = deployed.filter((s) => roleOf(s) === 'enemy').length;
+    const deployedText = deployed.length
+      ? L(` · 已部署 ${deployed.length}（友 ${nFriend} · 敌 ${nEnemy}）`, ` · ${deployed.length} deployed (${nFriend} friendly · ${nEnemy} enemy)`)
+      : L(' · 未部署', ' · not deployed');
     b.innerHTML = `
-      <b><span class="role-dot ${role}"></span>${c.def.name ?? c.classId}</b>
-      <span>${c.classId} · ${c.def.kind === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')} · ${role === 'enemy' ? L('敌舰', 'Enemy') : L('友舰', 'Friendly')}${deployed ? L(` · 已部署 ${deployed}`, ` · ${deployed} deployed`) : ''}</span>
+      <b><span class="role-dot any"></span>${c.def.name ?? c.classId}</b>
+      <span>${c.classId} · ${c.def.kind === 'station' ? L('空间站', 'Station') : L('飞船', 'Ship')}${deployedText}</span>
     `;
-    // 点击只选中型号；右侧出现「新建飞船」按钮，点击后才真正创建
+    // 点击只选中型号；右侧选好阵营后，点「新建单舰」或「新建编队」才真正创建
     b.addEventListener('click', () => {
       state.selectedClassId = c.classId;
       state.draft = null;
       state.selectedId = null;
       state.mode = 'select';
       renderAll();
-      setHint(L(`已选中「${c.def.name ?? c.classId}」。在右侧命名并点击「新建飞船」；同型号可创建多艘。`,
-        `Selected "${c.def.name ?? c.classId}". Name it on the right and click "New Ship"; you can create several of the same class.`));
+      setHint(L(`已选中「${c.def.name ?? c.classId}」。右侧选择阵营后，点「新建单舰」（1 艘）或「新建编队」（多艘）；同型号可反复创建，敌友互不影响。`,
+        `Selected "${c.def.name ?? c.classId}". Pick a faction on the right, then click "New single ship" or "New fleet"; the same class can be created repeatedly as friendly or enemy.`));
     });
     wrap.appendChild(b);
   }
 }
 
-/** 右侧「新建飞船」：按选中型号 + 自定义命名创建一艘新飞船（草稿） */
+/** 右侧「新建单舰」：按选中型号 + 本次选择的阵营 + 自定义命名创建一艘独立飞船（草稿） */
 function createShip() {
   const classId = state.selectedClassId;
   if (!classId || !state.classMap.has(classId)) return;
   const custom = ($('f-new-name')?.value ?? '').trim();
-  const inst = makeDraft(classId);
+  const role = state.newRole === 'enemy' ? 'enemy' : 'friendly';
+  const inst = makeDraft(classId, role);
   if (custom) {
     inst.name = custom;
     inst.shortName = custom;
@@ -872,14 +888,71 @@ function createShip() {
   state.mode = 'select';
   renderAll();
   markDirty();
-  setHint(L(`已新建「${inst.shortName}」→ ${bodyName(state.planetKey)}。设置对接/轨道/放置位置后点「保存场景」。`,
-    `Created "${inst.shortName}" → ${bodyName(state.planetKey)}. Set docking/orbit/placement, then click "Save Scene".`));
+  setHint(L(`已新建${role === 'enemy' ? '敌舰' : '友舰'}「${inst.shortName}」→ ${bodyName(state.planetKey)}（单舰，无编队编号）。设置对接/轨道/放置位置后点「保存场景」。`,
+    `Created ${role === 'enemy' ? 'enemy' : 'friendly'} ship "${inst.shortName}" → ${bodyName(state.planetKey)} (single ship, no fleet ID). Set docking/orbit/placement, then click "Save Scene".`));
   const p = bodyVisual.get(state.planetKey);
   if (p) {
     cam.target.copy(p.pos);
     cam.dist = 360;
     updateCamera();
   }
+}
+
+/**
+ * 新建舰队：一次生成与选中型号相同的 N 艘，共用同一个舰队 ID。
+ * 指挥舰带队，其余成员在运行时由舰队 AI 按「和玩家集结相同的长方体阵列」自动排布，
+ * 不需要一个个手填坐标。敌舰默认追击（接近→开火→脱离），友舰默认固守。
+ */
+function createFleet(count) {
+  const classId = state.selectedClassId;
+  if (!classId || !state.classMap.has(classId)) return;
+  const cls = state.classMap.get(classId)?.def ?? {};
+  if (cls.kind === 'station') {
+    setStatus(L('空间站不能编队，请选择飞船。', 'Stations cannot form fleets; pick a ship.'), 'err');
+    return;
+  }
+  const n = Math.max(2, Math.min(60, Math.round(Number(count) || 6)));
+  // 生成一个不重复的舰队 ID
+  let fleetId = `${classId}-fleet`;
+  let k = 1;
+  while (state.instances.some((s) => s.fleet?.id === fleetId)) { k++; fleetId = `${classId}-fleet-${k}`; }
+  // 阵营由本次创建决定，整支编队统一
+  const role = state.newRole === 'enemy' ? 'enemy' : 'friendly';
+  const base = defaultOrbit(state.planetKey, {});
+  const ids = [];
+  for (let i = 0; i < n; i++) {
+    const inst = makeDraft(classId, role);    // 生成唯一 id / 默认轨道 / 本次阵营
+    // 全队同一部署星球与轨道面；相位/高度略错开，避免完全重叠（真正的阵型由舰队 AI 排）
+    const kb = i - (n - 1) / 2;
+    inst.placement = 'orbit';
+    inst.orbit = {
+      ...base,
+      phase: (base.phase ?? 0) + kb * 0.00003,
+      alt_m: (base.alt_m ?? 400000) + ((i % 3) - 1) * 3000,
+    };
+    inst.aiMode = 'fixed';                     // 由舰队 AI 接管，而不是战斗机自主模式
+    inst.fleet = {
+      id: fleetId,
+      leader: i === 0,                         // 首舰为指挥舰
+      driveMode: 'follow',
+      // 敌舰默认「追击」（高速机动：分散接近→开火→脱离→再进攻）；友舰默认「固守」。
+      // 空闲时仍按玩家集结相同的长方体阵列自动排布。
+      attackMode: role === 'enemy' ? 'pursue' : 'guard',
+      range_km: 0,
+      leaderPos: 0.5,
+    };
+    inst.name = `${cls.name ?? classId} ${i + 1}`;
+    inst.shortName = `${cls.shortName ?? cls.name ?? classId} ${i + 1}`;
+    state.instances.push(inst);
+    ids.push(inst.id);
+  }
+  state.draft = null;
+  state.selectedId = ids[0];
+  state.mode = 'select';
+  renderAll();
+  markDirty();
+  setStatus(L(`已新建${role === 'enemy' ? '敌方' : '友方'}编队「${fleetId}」共 ${n} 艘 → 保存场景后自动按编队阵列排列`,
+    `Created ${role === 'enemy' ? 'enemy' : 'friendly'} fleet "${fleetId}" with ${n} ships → auto formation after saving`), 'ok');
 }
 
 /** 选中单位时，如果它在别的星系就把视图切过去，并把部署星球同步成它所在的星球 */
@@ -901,7 +974,7 @@ function renderInstanceList() {
   if (!state.instances.length) {
     wrap.innerHTML = '<div class="empty-tip">' +
       L('场景里还没有单位。', 'No units in the scene yet.') + '<br/>' +
-      L('在「飞船库」选择飞船，点右侧「新建飞船」开始部署。', 'Pick a ship in "Ship Library" and click "New Ship" on the right to start deploying.') + '</div>';
+      L('在「飞船库」选择飞船，点右侧「新建单舰」或「新建编队」开始部署。', 'Pick a ship in "Ship Library" and click "New single ship" or "New fleet" on the right to start deploying.') + '</div>';
     return;
   }
   const sorted = [...state.instances].sort((a, b) => {
@@ -912,10 +985,14 @@ function renderInstanceList() {
   for (const inst of sorted) {
     const item = document.createElement('div');
     item.className = 'inst-item' + (state.selectedId === inst.id ? ' on' : '');
+    // 明确标出「单舰」还是某支编队，避免把独立舰误认为编队成员
+    const fleetTag = kindOf(inst) === 'station'
+      ? ''
+      : (inst.fleet?.id ? ` · ${L('编队', 'Fleet')} ${escapeAttr(inst.fleet.id)}` : ` · ${L('单舰', 'Single ship')}`);
     item.innerHTML = `
       <button type="button" class="inst-main">
         <b><span class="role-dot ${roleOf(inst)}"></span>${escapeAttr(inst.shortName ?? inst.name)} · ${planetTagOf(inst)}</b>
-        <span>${placementLabel(inst)}${inst.dockedTo ? ` · ${escapeAttr(dockTargetName(inst.dockedTo.targetId))}` : ''} · ${kindOf(inst) === 'station' ? L('空间站', 'Station') : L('舰船', 'Ship')}</span>
+        <span>${placementLabel(inst)}${inst.dockedTo ? ` · ${escapeAttr(dockTargetName(inst.dockedTo.targetId))}` : ''}${fleetTag} · ${kindOf(inst) === 'station' ? L('空间站', 'Station') : L('舰船', 'Ship')}</span>
       </button>
       <div class="inst-actions"><button type="button" class="inst-del" title="${L('从场景中删除该单位', 'Delete this unit from the scene')}">${L('删除', 'Delete')}</button></div>
     `;
@@ -1007,6 +1084,59 @@ function renderInspector() {
       '战斗机模式：自动搜索 50 km 内的敌舰，随机挑目标，船头对准后冲过去并持续开火，直到距离小于 200 m 才转弯飞远，再换下一个目标；速度限制在低速脉冲 1–5 档。',
       'Fighter mode: searches 50 km for hostiles, picks one at random, aligns and charges in while firing continuously; it only breaks away after closing inside 200 m, then picks the next target. Speed stays within low-speed impulse gears 1–5.',
     )}</div>` : ''}
+
+    ${kindOf(inst) !== 'station' ? (() => {
+      const f = inst.fleet ?? {};
+      const drive = f.driveMode === 'free' ? 'free' : 'follow';
+      const atk = ['hold', 'guard', 'aim', 'pursue'].includes(f.attackMode) ? f.attackMode : 'guard';
+      return `
+    <div class="sect-title">${L('编队归属（可选）', 'Fleet (optional)')}</div>
+    <div class="row2">
+      <div class="field"><label>${L('编队编号', 'Fleet ID')}</label>
+        <input id="f-fleet-id" value="${escapeAttr(f.id ?? '')}" placeholder="${L('留空 = 独立单舰', 'empty = independent ship')}">
+      </div>
+      <div class="field"><label>${L('编队职务', 'Fleet role')}</label>
+        <select id="f-fleet-leader">
+          <option value="0" ${!f.leader ? 'selected' : ''}>${L('成员', 'Member')}</option>
+          <option value="1" ${f.leader ? 'selected' : ''}>${L('指挥舰', 'Leader')}</option>
+        </select>
+      </div>
+    </div>
+    <div class="row2">
+      <div class="field"><label>${L('驾驶模式', 'Drive mode')}</label>
+        <select id="f-fleet-drive">
+          <option value="follow" ${drive === 'follow' ? 'selected' : ''}>${L('编队跟随', 'Formation follow')}</option>
+          <option value="hold" ${drive === 'hold' ? 'selected' : ''}>${L('驻留原地', 'Hold position')}</option>
+          <option value="free" ${drive === 'free' ? 'selected' : ''}>${L('自由飞行', 'Free flight')}</option>
+        </select>
+      </div>
+      <div class="field"><label>${L('攻击模式', 'Attack mode')}</label>
+        <select id="f-fleet-attack">
+          <option value="hold" ${atk === 'hold' ? 'selected' : ''}>${L('禁止攻击', 'Hold fire')}</option>
+          <option value="guard" ${atk === 'guard' ? 'selected' : ''}>${L('固守开火', 'Guard fire')}</option>
+          <option value="aim" ${atk === 'aim' ? 'selected' : ''}>${L('随队瞄准', 'Aim in formation')}</option>
+          <option value="pursue" ${atk === 'pursue' ? 'selected' : ''}>${L('脱离追击', 'Break & pursue')}</option>
+          <option value="focus" ${atk === 'focus' ? 'selected' : ''}>${L('集火（玩家锁定目标）', 'Focus fire (player lock)')}</option>
+        </select>
+      </div>
+    </div>
+    <div class="row2">
+      ${numberRow(L('活动范围 km（0 = 无限制）', 'Range km (0 = unlimited)'),
+        Math.round(Number(f.range_km ?? 0)), (v) => { ensureFleet(inst).range_km = Math.max(0, v); },
+        { step: 10, min: 0 })}
+      <div class="field"><label>${L('指挥舰位置', 'Leader slot')}</label>
+        <select id="f-fleet-order">
+          <option value="0" ${(f.leaderPos ?? 0.5) < 0.25 ? 'selected' : ''}>${L('队首', 'Head')}</option>
+          <option value="0.5" ${(f.leaderPos ?? 0.5) >= 0.25 && (f.leaderPos ?? 0.5) <= 0.75 ? 'selected' : ''}>${L('居中', 'Center')}</option>
+          <option value="1" ${(f.leaderPos ?? 0.5) > 0.75 ? 'selected' : ''}>${L('队尾', 'Tail')}</option>
+        </select>
+      </div>
+    </div>
+    <div class="note">${L(
+      '编队编号留空 = 该舰是独立单舰，不参与任何编队。<br/>填入编号后，同编号的舰船组成一个编队：指挥舰带路，成员按长方体阵列跟随（横向三列、上下两层、纵深拉长），开局首帧即按阵列排好，不需要再集结。对局中玩家不可修改敌舰编队参数。',
+      'Empty Fleet ID = this is an independent single ship outside any fleet.<br/>Ships sharing a Fleet ID form one fleet: the leader leads, members hold a box formation (three lateral columns, two vertical layers, stretched in depth) and are pre-arranged on the first frame — no rally needed. Enemy fleet settings cannot be changed in-game.',
+    )}</div>`;
+    })() : ''}
 
     <div class="sect-title">${L('对接', 'Docking')}</div>
     ${dockControlsHtml(inst)}
@@ -1115,6 +1245,34 @@ function renderInspector() {
     markDirty();
   });
 
+  // 编队：编号 / 职务 / 驾驶模式 / 攻击模式 / 指挥舰位置
+  $('f-fleet-id')?.addEventListener('input', (e) => {
+    const v = e.target.value.trim();
+    if (!v) delete inst.fleet;
+    else ensureFleet(inst).id = v;
+    markDirty();
+  });
+  $('f-fleet-leader')?.addEventListener('change', (e) => {
+    if (!inst.fleet) return;
+    inst.fleet.leader = e.target.value === '1';
+    markDirty();
+  });
+  $('f-fleet-drive')?.addEventListener('change', (e) => {
+    if (!inst.fleet) return;
+    inst.fleet.driveMode = (e.target.value === 'free' || e.target.value === 'hold') ? e.target.value : 'follow';
+    markDirty();
+  });
+  $('f-fleet-attack')?.addEventListener('change', (e) => {
+    if (!inst.fleet) return;
+    inst.fleet.attackMode = e.target.value;
+    markDirty();
+  });
+  $('f-fleet-order')?.addEventListener('change', (e) => {
+    if (!inst.fleet) return;
+    inst.fleet.leaderPos = Number(e.target.value) || 0;
+    markDirty();
+  });
+
   // 对接：选择目标 / 对接口 / 解除
   $('f-dock-target')?.addEventListener('change', (e) => {
     const targetId = e.target.value;
@@ -1214,31 +1372,66 @@ function renderInspector() {
   });
 }
 
-/** 未选中单位时：显示左侧选中型号的「新建飞船」面板 */
+/** 未选中单位时：显示左侧选中型号的部署面板（单舰 / 编队 两种方式，阵营按次选择） */
 function renderClassInspector() {
   const c = state.classMap.get(state.selectedClassId);
   if (!c) {
     inspector.innerHTML = '<div class="empty-tip">' +
       L('尚未选择飞船。', 'No ship selected.') + '<br/>' +
-      L('在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮；或在「场景单位」里选择已有单位。',
-        'Click a finished ship in "Ship Library" on the left and a "New Ship" button appears here; or pick an existing unit in "Scene Units".') +
+      L('在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建单舰」和「新建编队」按钮；或在「场景单位」里选择已有单位。',
+        'Click a finished ship in "Ship Library" on the left and the "New single ship" / "New fleet" buttons appear here; or pick an existing unit in "Scene Units".') +
       '</div>';
     return;
   }
-  const role = classRole(c.classId, c.def);
-  const deployed = state.instances.filter((s) => s.classId === c.classId).length;
   const isStation = c.def.kind === 'station';
+  const deployed = state.instances.filter((s) => s.classId === c.classId);
+  const nFriend = deployed.filter((s) => roleOf(s) === 'friendly').length;
+  const nEnemy = deployed.filter((s) => roleOf(s) === 'enemy').length;
+  const newRole = state.newRole === 'enemy' ? 'enemy' : 'friendly';
+  const deployedText = deployed.length
+    ? L(`已部署 ${deployed.length} 艘（友 ${nFriend} · 敌 ${nEnemy}）`, `${deployed.length} deployed (${nFriend} friendly · ${nEnemy} enemy)`)
+    : L('尚未部署', 'Not deployed yet');
   inspector.innerHTML = `
-    <div class="insp-title"><span class="role-dot ${role}"></span>${escapeAttr(c.def.name ?? c.classId)}</div>
-    <div class="insp-sub">${c.classId} · ${isStation ? L('空间站', 'Station') : L('飞船', 'Ship')} · <span class="badge ${role}">${role === 'enemy' ? L('敌舰', 'Enemy') : L('友舰', 'Friendly')}</span>${L(` · 已部署 ${deployed} 艘`, ` · ${deployed} deployed`)}</div>
+    <div class="insp-title"><span class="role-dot any"></span>${escapeAttr(c.def.name ?? c.classId)}</div>
+    <div class="insp-sub">${c.classId} · ${isStation ? L('空间站', 'Station') : L('飞船', 'Ship')} · ${deployedText}</div>
+
+    <div class="sect-title">${L('本次创建的阵营', 'Faction for this deployment')}</div>
+    <div class="field"><label>${L('阵营（只作用于本次创建的单舰或整支编队）', 'Faction (applies to this new ship / whole new fleet)')}</label>
+      <select id="f-new-role">
+        <option value="friendly" ${newRole === 'friendly' ? 'selected' : ''}>${L('友舰（绿）', 'Friendly (green)')}</option>
+        <option value="enemy" ${newRole === 'enemy' ? 'selected' : ''}>${L('敌舰（红）', 'Enemy (red)')}</option>
+      </select></div>
+
+    <div class="sect-title">${L('单舰创建', 'Create a single ship')}</div>
     <div class="field"><label>${L('新飞船命名（可自定义，用于区分同型号）', 'New ship name (custom, to tell same-class ships apart)')}</label>
       <input id="f-new-name" placeholder="${L('例如 NCC-4774656', 'e.g. NCC-4774656')}" value=""></div>
     <div class="field"><label>${L('部署星球', 'Deploy planet')}</label><select id="f-new-body">${planetOptions(state.planetKey)}</select></div>
     <div class="btns" style="margin-top:4px">
-      <button id="btn-create" class="primary" type="button">${L('新建飞船', 'New Ship')}</button>
+      <button id="btn-create" class="primary" type="button">${L('新建单舰（1 艘）', 'New single ship (1)')}</button>
     </div>
-    <div class="note" style="margin-top:10px">${L('同型号可创建多艘。创建后可设置<b>对接、轨道、放置位置</b>，点「保存场景」写入；不想要了点条目底部的「删除」。', 'You can create several units of the same class. After creating, set <b>docking, orbit and placement</b>, then click "Save Scene" to write them; to remove one, click "Delete" at the bottom of its entry.')}</div>
+
+    ${isStation ? '' : `
+    <div class="sect-title">${L('编队创建', 'Create a fleet')}</div>
+    <div class="field"><label>${L('编队规模（一次生成多少艘，共用同一编队编号）', 'Fleet size (ships sharing one Fleet ID)')}</label>
+      <input id="f-fleet-count" type="number" min="2" max="60" step="1" value="${state.fleetCount}"></div>
+    <div class="btns" style="margin-top:4px">
+      <button id="btn-create-fleet" type="button">${L(`新建编队（${state.fleetCount} 艘）`, `New fleet (${state.fleetCount} ships)`)}</button>
+    </div>`}
+
+    <div class="note" style="margin-top:10px">${L(
+      '<b>单舰</b>＝只创建 1 艘、不带编队编号，独立部署。<br/><b>编队</b>＝一次创建多艘同型舰，共用同一个编队编号，保存后自动排阵（指挥舰带队）。<br/>飞船库里的型号本身不分敌友：每一次创建按上面的「阵营」决定，创建后也能在单位属性里单独改；同型号的敌舰、友舰互不影响。',
+      '<b>Single</b> = exactly 1 ship, no Fleet ID, deployed independently.<br/><b>Fleet</b> = several same-class ships sharing one Fleet ID, auto-arranged after saving (leader leads).<br/>A class itself is neither friendly nor enemy: each creation uses the faction above, and can be changed later per unit. Enemies and friendlies of the same class do not affect each other.',
+    )}</div>
   `;
+  // 阵营选择只影响「之后」的创建，不重绘面板，避免打断正在输入的舰名
+  $('f-new-role')?.addEventListener('change', (e) => {
+    state.newRole = e.target.value === 'enemy' ? 'enemy' : 'friendly';
+  });
+  $('f-fleet-count')?.addEventListener('input', (e) => {
+    state.fleetCount = Math.max(2, Math.min(60, Math.round(Number(e.target.value) || 6)));
+    const btn = $('btn-create-fleet');
+    if (btn) btn.textContent = L(`新建编队（${state.fleetCount} 艘）`, `New fleet (${state.fleetCount} ships)`);
+  });
   $('f-new-body')?.addEventListener('change', (e) => {
     const key = e.target.value;
     if (bodySystemOf(key) !== state.viewSystem) switchView(bodySystemOf(key), { quiet: true });
@@ -1250,6 +1443,7 @@ function renderClassInspector() {
     setStatus(L(`部署星球：${bodyName(key)}`, `Deploy planet: ${bodyName(key)}`));
   });
   $('btn-create')?.addEventListener('click', () => createShip());
+  $('btn-create-fleet')?.addEventListener('click', () => createFleet(state.fleetCount));
   $('f-new-name')?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') createShip();
   });
@@ -1578,7 +1772,7 @@ function focusBody(key) {
   cam.target.copy(b.pos);
   cam.dist = Math.min(cam.dist, 220);
   updateCamera();
-  setStatus(L(`部署星球：${bodyName(key)} · 左侧选飞船 → 右侧「新建飞船」`,
+  setStatus(L(`部署星球：${bodyName(key)} · 左侧选飞船 → 右侧「新建单舰 / 新建编队」`,
     `Deploy planet: ${bodyName(key)} · pick a ship on the left → "New Ship" on the right`));
 }
 

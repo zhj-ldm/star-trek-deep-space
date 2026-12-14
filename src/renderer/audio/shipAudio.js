@@ -113,6 +113,11 @@ export class ShipAudio {
     }
   }
 
+  /** 一次性音效的实际时长（秒）：隐形过渡时长就按它算；没加载到音频时用兜底值 */
+  clipDuration(name, fallback = 2.2) {
+    return this.buffers.get(name)?.duration ?? fallback;
+  }
+
   stopAll() {
     for (const [name, l] of this.loops) {
       try { l.src.stop(); } catch { /* 已停止 */ }
@@ -156,6 +161,37 @@ export class ShipAudio {
   /** 相位炮光束时长 = 音效长度；没有音效时 6 秒 */
   phaserDuration() {
     return this.combat.get('phaser')?.duration ?? 6;
+  }
+
+  /**
+   * 通用一次性播放（AI 舰武器音效）：每次新建音源，可任意叠加、互不抢占，
+   * 因此不会出现"某艘舰开火后别的舰就哑了"。
+   * @param {string} name combat 音效名（phaser / torpedoLaunch / torpedoHit / pulse）
+   * @param {number} vol 音量（已含距离衰减）
+   * @param {number} cutAt >0 时在该秒数处淡出（相位炮用它压到与光束同长）
+   */
+  playClip(name, vol = 0.3, cutAt = 0) {
+    const buf = this.combat.get(name);
+    if (!this.ctx || !buf || vol <= 0.002) return 0;
+    this.resume();
+    const t0 = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.015);
+    if (cutAt > 0 && cutAt < buf.duration) {
+      const fadeStart = Math.max(0.02, cutAt - 0.15);
+      g.gain.setValueAtTime(vol, t0 + fadeStart);
+      g.gain.linearRampToValueAtTime(0, t0 + cutAt);
+      src.start(t0);
+      src.stop(t0 + cutAt + 0.02);
+    } else {
+      src.start(t0);
+    }
+    src.connect(g).connect(this.master);
+    src.onended = () => { try { g.disconnect(); } catch { /* 已断开 */ } };
+    return buf.duration;
   }
 
   /**

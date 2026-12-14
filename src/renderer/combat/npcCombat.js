@@ -5,11 +5,17 @@
 //   - 接近速度刻意放慢（默认 420 m/s），保证玩家能看清完整船体外形。
 //   - 相位炮为主武器；鱼雷有较长独立冷却，不可持续连发。
 //   - 只接管 enemy 单位；友舰 AI 保持原有轨道/巡逻/停靠逻辑。
-import { Vector3, Quaternion, Matrix4 } from 'three';
+import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { PhaserBeam } from './phaserBeam.js';
 import { TorpedoPool, closestPointOnEllipsoid } from './photonTorpedo.js';
+import { ExplosionPool } from './explosionFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
+import { allowFire, playWeapon } from './fireAudio.js';
+import { PhaserBalls } from './effects.js';
+import {
+  targetAngleOnRing, ringRadiusAt, halfSpreadAngle, slideAngle,
+} from './phaserRing.js';
 
 const _f = new Vector3();
 const _u = new Vector3();
@@ -19,6 +25,22 @@ const _m = new Matrix4();
 const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
+
+const _q = new Quaternion();
+const _vv = new Vector3();
+
+// 「同一行星系统」判定：场景里同时存在太阳系 / 巴久等天体，AI 舰只应在相机当前锚点所在系统内交战。
+// 1e12 m（约 6.7 AU）远大于一个行星系统、又远小于星系间距（~1e17 m），足够区分。
+// 若不做这个剔除，远系舰会用当前锚点渲染，产生几亿公里长的「没有来源也没有命中点」的光束。
+const SYSTEM_RADIUS_M = 1e12;
+const SYSTEM_RADIUS_SQ = SYSTEM_RADIUS_M * SYSTEM_RADIUS_M;
+function sameAnchor(pos, cam) {
+  if (!cam) return true;
+  const dx = pos[0] - cam.ax;
+  const dy = pos[1] - cam.ay;
+  const dz = pos[2] - cam.az;
+  return dx * dx + dy * dy + dz * dz < SYSTEM_RADIUS_SQ;
+}
 
 function faceQuat(pos, target, upHint = [0, 1, 0]) {
   _f.set(target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]);
@@ -39,12 +61,13 @@ const norm3 = (v) => {
 
 export class NpcCombat {
   constructor({
-    scene, camera, fx, aiShips, getPlayer, getCamWorld, getCamRender,
+    scene, camera, fx, aiShips, audio, getPlayer, getCamWorld, getCamRender,
     damageShip, damagePlayer, hitShield, onBanner,
   }) {
     this.scene = scene;
     this.camera = camera;
     this.fx = fx;
+    this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
     this.getPlayer = getPlayer || (() => null);
     this.getCamWorld = getCamWorld || (() => ({ x: 0, y: 0, z: 0 }));
@@ -58,15 +81,22 @@ export class NpcCombat {
     this.hitShield = hitShield || (() => {});
     this.onBanner = onBanner || (() => {});
     this.states = new Map();          // enemy ship -> { beam, target, phaserCd, torpCd }
+    this.chargeFx = new Map();        // 敌舰 -> 相位炮汇聚球（逐舰独立，惰性创建）
     // 敌舰鱼雷共用一个池（场景坐标 = 相机相对坐标）
     this.torpedoes = new TorpedoPool(12, 20, '#ff5a3c');
     this.fx.scene.add(this.torpedoes);
+    // 与玩家同一套爆炸特效：任何一方鱼雷命中都有火花
+    this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 8 });
+    this.torpedoes.onBurst = (at) => {
+      const c = this.getCamRender();
+      this.boomFx.burst(at, 20, [c.x, c.y, c.z]);
+    };
     this.time = 0;
   }
 
   _initState(s) {
     const len = s.def?.length_m ?? 300;
-    const beam = new PhaserBeam({ width: Math.max(3, len * 0.012), duration: 1.0 });
+    const beam = new PhaserBeam({ width: 8, duration: 1.15 });
     beam.setColor(s.def?.phaser?.color ?? '#ff6b6b');
     this.fx.scene.add(beam);
     const st = {
@@ -90,6 +120,7 @@ export class NpcCombat {
   }
 
   _disposeState(s) {
+    this._disposeChargeFx(s);
     const st = this.states.get(s);
     if (!st) return;
     this.fx.scene.remove(st.beam);
@@ -103,7 +134,8 @@ export class NpcCombat {
   _validTarget(st, player) {
     if (!st.target) return false;
     if (st.target.type === 'player') {
-      return !!player && player.alive !== false && player.pos;
+      // stealth = 玩家隐形中：敌舰看不到，目标立即失效
+      return !!player && player.alive !== false && player.pos && !player.stealth;
     }
     return this._validShipTarget(st.target.ship);
   }
@@ -148,7 +180,7 @@ export class NpcCombat {
     const F = CONFIG.aiCombat.fighter ?? {};
     const range = F.detectRange_m ?? 50000;
     const cands = [];
-    if (player?.pos && player.alive !== false) {
+    if (player?.pos && player.alive !== false && !player.stealth) {
       const d = dist3(s.pos, player.pos);
       if (d <= range) cands.push({ type: 'player', d });
     }
@@ -253,8 +285,10 @@ export class NpcCombat {
     s.engaged = true;
 
     // 进入射程且船头对准 → 持续开火（相位炮/鱼雷各自按冷却节奏，不再只打一轮）
-    if (dist <= (F.fireRange_m ?? 9000) && aimDot >= (F.aimDot ?? 0.96)) {
-      this._fire(s, st, targetPos, camWorld, player);
+    if (dist <= (F.fireRange_m ?? 9000) && aimDot >= (F.aimDot ?? 0.96)
+      && (st.phaserCd <= 0 || st.torpCd <= 0)) {
+      // 真正开火交给 update 里的统一调度（错开 220 ms、轮转）
+      st.pendingFirePos = targetPos;
     }
 
     // 必须飞到极近距离（默认 200 m）才掉头脱离，避免远距离放一枪就跑
@@ -268,7 +302,7 @@ export class NpcCombat {
   _pickTarget(s, player) {
     const cfg = CONFIG.aiCombat;
     let best = null, bestD = Infinity;
-    if (player?.pos && player.alive !== false) {
+    if (player?.pos && player.alive !== false && !player.stealth) {
       const d = dist3(s.pos, player.pos);
       if (d <= cfg.detectRange_m) { best = { type: 'player' }; bestD = d; }
     }
@@ -283,8 +317,109 @@ export class NpcCombat {
     return best;
   }
 
+  // ---------------- 相位炮充能 / 汇聚（与玩家同款：环上两球汇聚 → 发射）
+  _ringOf(def) {
+    const r = def?.phaser?.ring;
+    if (!r) return null;
+    const radii = Array.isArray(r.radius_m) ? r.radius_m : [r.radius_m, r.radius_m];
+    const rot = (r.rotation_deg ?? [-90, 0, 0]).map((d) => d * Math.PI / 180);
+    return {
+      rx: Math.max(1, radii[0] ?? 1),
+      ry: Math.max(1, radii[1] ?? radii[0] ?? 1),
+      center: new Vector3().fromArray(r.center ?? [0, 0, 0]),
+      quat: new Quaternion().setFromEuler(new Euler(rot[0], rot[1], rot[2])),
+    };
+  }
+
+  _chargeFxOf(s) {
+    let fx = this.chargeFx.get(s);
+    if (fx) return fx;
+    const len = s.def?.length_m ?? 300;
+    const ph = s.def?.phaser ?? {};
+    const balls = new PhaserBalls({
+      diameter: Math.max(6, len * 0.03),
+      color: ph.color ?? ph.ring?.color ?? '#ff6b6b',
+    });
+    balls.visible = false;
+    this.fx.scene.add(balls);
+    fx = { balls };
+    this.chargeFx.set(s, fx);
+    return fx;
+  }
+
+  _disposeChargeFx(s) {
+    const fx = this.chargeFx.get(s);
+    if (!fx) return;
+    this.fx.scene.remove(fx.balls);
+    this.chargeFx.delete(s);
+  }
+
+  _ballPos(s, g, angle, out) {
+    return out.set(Math.cos(angle) * g.rx, Math.sin(angle) * g.ry, 0)
+      .applyQuaternion(g.quat)
+      .add(g.center)
+      .applyQuaternion(s.group.quaternion)
+      .add(s.group.position);
+  }
+
+  /** 开始充能（返回 true = 本次开火成立） */
+  _startCharge(s, st, targetPos, camRender) {
+    if (!targetPos || !s.group) return false;
+    const ph = s.def?.phaser ?? {};
+    const emitters = ph.emitter_mode === 'points' && Array.isArray(ph.emitters) ? ph.emitters : [];
+    const p = this.getPlayer();
+    const camDist = p?.pos ? dist3(s.pos, p.pos) : 0;
+    const ring = emitters.length ? null : this._ringOf(s.def);
+    const charge = { t: 0, dur: 1.0, ring: null, tp: targetPos };
+    if (ring && camDist < 25000) {
+      const gq = s.group.quaternion;
+      _vv.copy(ring.center).applyQuaternion(gq).add(s.group.position);
+      _q.copy(gq).multiply(ring.quat);
+      const theta = targetAngleOnRing(_q, _vv, new Vector3(
+        (targetPos[0] - camRender.ax) - camRender.x,
+        (targetPos[1] - camRender.ay) - camRender.y,
+        (targetPos[2] - camRender.az) - camRender.z,
+      ));
+      const spread = Math.max(0.12,
+        halfSpreadAngle((s.def?.length_m ?? 300) * 0.7, ringRadiusAt([ring.rx, ring.ry], theta)));
+      charge.ring = { from0: theta + spread, from1: theta - spread, to: theta };
+      charge.geom = ring;
+      const fx = this._chargeFxOf(s);
+      fx.balls.visible = true;
+      this._ballPos(s, ring, charge.ring.from0, fx.balls.a.position);
+      this._ballPos(s, ring, charge.ring.from1, fx.balls.b.position);
+    }
+    st.charge = charge;
+    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
+    return true;
+  }
+
+  _updateCharge(s, st, dt, camRender) {
+    const c = st.charge;
+    if (!c) return;
+    c.t += dt;
+    const p = Math.min(1, c.t / c.dur);
+    if (c.ring && c.geom) {
+      const fx = this.chargeFx.get(s);
+      if (fx) {
+        const e = 1 - Math.pow(1 - p, 2.2);
+        this._ballPos(s, c.geom, slideAngle(c.ring.from0, c.ring.to, e), fx.balls.a.position);
+        this._ballPos(s, c.geom, slideAngle(c.ring.from1, c.ring.to, e), fx.balls.b.position);
+      }
+    }
+    if (p < 1) return;
+    st.charge = null;
+    const fx = this.chargeFx.get(s);
+    if (fx) fx.balls.visible = false;
+    // 充能期间目标已被摧毁 / 玩家已阵亡：取消这次发射，避免继续对着残骸开火（也会崩在空目标上）
+    if (!this._validTarget(st, this.getPlayer())) return;
+    this._fire(s, st, c.tp, camRender, this.getPlayer(), true);
+  }
+
   /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却）；camWorld 实为 camRender */
-  _fire(s, st, targetPos, camWorld, player) {
+  _fire(s, st, targetPos, camWorld, player, skipSound = false) {
+    if (!st.target) return;                 // 目标已丢失/被摧毁：不再结算伤害
+    if (!sameAnchor(s.pos, camWorld)) return; // 远系舰：不发射（否则光束长度会成为天文数字）
     const cfg = CONFIG.aiCombat;
     const len = s.def?.length_m ?? 300;
     // AI 舰与玩家共用同一套 ship.json 标记点：本地坐标 → 场景（相机相对）坐标
@@ -338,12 +473,15 @@ export class NpcCombat {
     }
     // 锁定本次开火时的目标：鱼雷飞行期间即使 AI 切换目标，伤害仍结算给原目标
     const fireTarget = st.target;
+    let fired = false;
+    // 音效距离：舰到相机（玩家）的距离，越远越小声
+    const camDist = player?.pos ? dist3(s.pos, player.pos) : 0;
     const applyDamage = (shieldDmg, hullDmg, hitPoint) => {
       if (fireTarget.type === 'player') {
         this.damagePlayer(shieldDmg, hullDmg, fromPhaser);
       } else {
         this.hitShield(fireTarget.ship, hitPoint, 1);
-        this.damageShip(fireTarget.ship, shieldDmg, hullDmg);
+        this.damageShip(fireTarget.ship, shieldDmg, hullDmg, hitPoint);
       }
     };
 
@@ -355,8 +493,15 @@ export class NpcCombat {
       st.aim = fireTarget;
       st.beamLocal = phaserLocal;
       st.beamLen = len;
-      st.beam.fire(fromPhaser.clone(), to.clone(), 0.9);
-      applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, to.clone());
+      // 瞄点：目标护盾椭球面上离发射口最近的点（与鱼雷一致，不打中心）
+      const eShield = this._targetShield(fireTarget, camWorld, player);
+      const phAim = eShield
+        ? closestPointOnEllipsoid(fromPhaser, eShield.center, eShield.q, eShield.r, new Vector3())
+        : to.clone();
+      st.beam.fire(fromPhaser.clone(), phAim.clone(), 1.15, camWorld);
+      applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
+      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
+      fired = true;
     }
 
     // 鱼雷：有发射口才用；单发、长冷却、不连射
@@ -368,17 +513,32 @@ export class NpcCombat {
         const e = this._targetShield(fireTarget, camWorld, player);
         return e ? closestPointOnEllipsoid(fromTorp, e.center, e.q, e.r, new Vector3()) : to.clone();
       })();
+      // 追踪：飞行中每帧修正到目标护盾表面最近点（目标移动也打得到）
+      const track = (fromPos) => {
+        const e = this._targetShield(fireTarget, camWorld, player);
+        return e ? closestPointOnEllipsoid(fromPos, e.center, e.q, e.r, new Vector3()) : null;
+      };
+      // 鱼雷速度与玩家舰的鱼雷完全一致（玩家舰配置优先，缺省回落到 AI 配置）
+      const torpSpeed = player?.def?.torpedo?.speed_mps ?? cfg.torpedoSpeed_mps;
       this.torpedoes.fire(
-        fromTorp.clone(), toTorp, cfg.torpedoSpeed_mps, null,
-        (hitPoint) => applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint),
+        fromTorp.clone(), toTorp, torpSpeed, track,
+        (hitPoint) => {
+          applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint);
+          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.28 });
+        },
+        s.def?.torpedo?.color,
       );
+      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.7 });
+      fired = true;
     }
+    return fired;
   }
 
   update(dt, camWorld) {
     this.time += dt;
     const cfg = CONFIG.aiCombat;
     const player = this.getPlayer();
+    const pendingFires = [];     // 本帧想开火的舰，最后统一错开调度
 
     // 清理已被玩家摧毁的敌舰
     for (const s of [...this.states.keys()]) {
@@ -387,12 +547,20 @@ export class NpcCombat {
 
     for (const s of [...this.aiShips]) {
       if (s.dead || s.def?.role !== 'enemy') continue;
+      // 已被编队 AI 接管的敌舰（场景编辑器里配置了编队）：不再由定点/战斗机逻辑驱动
+      if (s.fleetCtl) continue;
+      // 不在相机当前天体系统内：不推进战斗（否则会用当前锚点算出亿公里级光束）
+      if (!sameAnchor(s.pos, camWorld)) continue;
       const st = this.states.get(s) ?? this._initState(s);
       const playerRef = player ? { ...player, alive: player.alive !== false } : null;
 
       // 战斗机模式：独立状态机（搜索 → 冲锋齐射 → 脱离 → 再搜索）
       if (st.mode === 'fighter' && !s.static && s.def?.kind !== 'station') {
         this._updateFighter(s, st, dt, camWorld, playerRef);
+        if (st.pendingFirePos) {
+          pendingFires.push({ s, st, pos: st.pendingFirePos });
+          st.pendingFirePos = null;
+        }
         continue;
       }
 
@@ -442,18 +610,50 @@ export class NpcCombat {
       // 只有会移动的舰船才接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
       s.engaged = canMove;
 
-      if (dist <= cfg.detectRange_m) this._fire(s, st, targetPos, camWorld, playerRef);
+      if (dist <= cfg.detectRange_m && (st.phaserCd <= 0 || st.torpCd <= 0)) {
+        pendingFires.push({ s, st, pos: targetPos });
+      }
+    }
+
+    // 全舰错开开火：最久未开火的先打，其余下一帧再来（不会被饿死）
+    // 全舰错开开火：先充能（与玩家同款汇聚），最久未开火的先来，其余下一帧再来
+    if (pendingFires.length) {
+      pendingFires.sort((a, b) => (a.st.lastShotAt ?? 0) - (b.st.lastShotAt ?? 0));
+      const pick = pendingFires[0];
+      if (allowFire() && this._startCharge(pick.s, pick.st, pick.pos, camWorld)) {
+        pick.st.lastShotAt = this.time;
+      }
+    }
+    // 充能推进：到点亮光束
+    for (const [s, st] of this.states) {
+      if (st.charge && sameAnchor(s.pos, camWorld)) this._updateCharge(s, st, dt, camWorld);
     }
 
     for (const st of this.states.values()) st.beam.update(dt);
     // 相位光束持续期间每帧重新锚定：起点跟随敌舰当前姿态/位置，终点跟随目标当前运动。
     // 否则光束会固定在开火瞬间的相机相对坐标里：玩家一走，光斑留在原地、光束跟着镜头漂。
     for (const [s, st] of this.states) {
-      if (st.beam.active <= 0.01 || !st.aim) continue;
-      const aimPos = st.aim.type === 'player'
-        ? this.getPlayer()?.pos
-        : st.aim.ship?.pos;
-      if (!aimPos) continue;
+      if (st.beam.active <= 0.01) continue;
+      // 舰已不在相机所在系统：立刻收光，别留一条横贯宇宙的残缺光束
+      if (!sameAnchor(s.pos, camWorld)) {
+        st.beam.stopNow();
+        st.aim = null;
+        continue;
+      }
+      const aimPos = st.aim
+        ? (st.aim.type === 'player' ? this.getPlayer()?.pos : st.aim.ship?.pos)
+        : null;
+      if (!aimPos) {
+        // 目标已丢失：直接收光（原版 PhaserBeam 不做相机重锚，不能停在旧坐标上）
+        st.beam.stopNow();
+        continue;
+      }
+      // 目标已爆：立刻收光，别让光束打到看不见的残骸上
+      if (st.aim?.ship && st.aim.ship.alive === false) {
+        st.beam.stopNow();
+        st.aim = null;
+        continue;
+      }
       _bp.set(
         (s.pos[0] - camWorld.ax) - camWorld.x,
         (s.pos[1] - camWorld.ay) - camWorld.y,
@@ -468,13 +668,22 @@ export class NpcCombat {
           .multiplyScalar((st.beamLen ?? 300) * 0.45)
           .add(_bp);
       }
-      _bt.set(
-        (aimPos[0] - camWorld.ax) - camWorld.x,
-        (aimPos[1] - camWorld.ay) - camWorld.y,
-        (aimPos[2] - camWorld.az) - camWorld.z,
-      );
-      st.beam.setEndpoints(_bf, _bt);
+      // 终点瞄「目标护盾椭球面上离光束起点最近的点」，与鱼雷一致
+      const eShield = this._targetShield(st.aim, camWorld, this.getPlayer());
+      if (eShield) {
+        closestPointOnEllipsoid(_bf, eShield.center, eShield.q, eShield.r, _bt);
+      } else {
+        _bt.set(
+          (aimPos[0] - camWorld.ax) - camWorld.x,
+          (aimPos[1] - camWorld.ay) - camWorld.y,
+          (aimPos[2] - camWorld.az) - camWorld.z,
+        );
+      }
+      st.beam.setEndpoints(_bf, _bt, camWorld);
     }
-    this.torpedoes.update(dt, this.camera);
+    // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（绝对坐标在远星系会量化成 64 m 台阶而抖）
+    const cw = [camWorld.x, camWorld.y, camWorld.z];
+    this.torpedoes.update(dt, this.camera, cw);
+    this.boomFx.update(dt, cw);
   }
 }

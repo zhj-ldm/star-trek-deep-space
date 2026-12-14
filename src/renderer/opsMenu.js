@@ -191,6 +191,24 @@ export class OpsMenu {
               run: () => this.actions.wormholeGo?.(),
             }]
             : []),
+          // 直接集结：在顶栏用数字键选数量（星图只保留手动选舰）
+          { k: '8', label: L('舰队', 'Fleet'), to: 'fleet' },
+        ],
+      },
+      fleet: {
+        title: L('舰队', 'Fleet'),
+        note: L('输入要集结的友舰数量后按回车（自动选最近的 N 艘）；要手动挑哪几艘请在星图点「选舰」',
+          'Type how many ships to rally, then Enter (nearest N); to hand-pick, use "Select" on the star map'),
+        items: [
+          {
+            k: '1',
+            label: L('集结数量（回车确认）', 'Rally count (Enter to confirm)'),
+            input: {
+              mode: 'int', label: L('集结数量', 'Rally count'), def: 3,
+              confirm: L('集结', 'Rally'), commit: (v) => this.actions.fleetRally?.(v),
+            },
+          },
+          { k: '2', label: L('解散编队', 'Disband fleet'), run: () => this.actions.fleetDisband?.() },
         ],
       },
       engine: {
@@ -248,6 +266,18 @@ export class OpsMenu {
           { k: '3', label: s.hasPulse ? L('脉冲炮（Q）· 前向点射', 'Pulse cannon (Q) · forward burst') : L('脉冲炮 · 未安装', 'Pulse cannon · not installed'), run: () => this.actions.pulse() },
           { k: '4', label: L('解除锁定（`）', 'Clear lock (`)'), run: () => this.actions.clearLock() },
           { k: '5', label: s.manualAim ? L('关闭手动瞄准（N）', 'Manual aim off (N)') : L('开启手动瞄准（N）', 'Manual aim on (N)'), on: s.manualAim, run: () => this.actions.manualAim() },
+          {
+            k: '6',
+            label: s.emitterMode
+              ? L(`并发光束（回车确认）· ${s.salvoLimit} · 本舰上限 ${s.salvoMaxPoints}（发射点）`,
+                `Concurrent beams (Enter) · ${s.salvoLimit} · ship cap ${s.salvoMaxPoints} (emitter points)`)
+              : L(`并发光束（回车确认）· ${s.salvoLimit} · 本舰上限 ${s.salvoMaxPoints}（环阵列）`,
+                `Concurrent beams (Enter) · ${s.salvoLimit} · ship cap ${s.salvoMaxPoints} (ring array)`),
+            input: {
+              mode: 'int', label: L('并发光束数', 'Concurrent beams'), def: s.salvoLimit,
+              confirm: L('保存', 'Save'), commit: (v) => this.actions.salvoLimit(v),
+            },
+          },
         ],
       },
       nav: {
@@ -284,8 +314,8 @@ export class OpsMenu {
       },
       system: {
         title: L('系统', 'Systems'),
-        note: L(`时间 ${s.timeAccel}× · 按键音效 ${s.soundOn ? '开' : '关'}`,
-          `Time ${s.timeAccel}× · Key sounds ${s.soundOn ? 'on' : 'off'}`),
+        note: L(`时间 ${s.timeAccel}× · 按键音效 ${s.soundOn ? '开' : '关'} · 锁定友舰 ${s.allowLockFriendly ? '开' : '关'}`,
+          `Time ${s.timeAccel}× · Key sounds ${s.soundOn ? 'on' : 'off'} · Lock friendly ${s.allowLockFriendly ? 'on' : 'off'}`),
         items: [
           { k: '1', label: L('时间倍率（= / -）', 'Time scale (= / -)'), input: { mode: 'int', commit: (v) => this.actions.time(v) } },
           { k: '2', label: L('相机复位（/）', 'Reset camera (/)'), run: () => this.actions.camReset() },
@@ -301,6 +331,7 @@ export class OpsMenu {
             on: !!s.interior?.on,
             run: () => this.actions.interiorView?.(),
           },
+          { k: '8', label: L(`锁定友舰 ${s.allowLockFriendly ? '开' : '关'}（永久保存）`, `Lock friendly ${s.allowLockFriendly ? 'on' : 'off'} (saved)`), on: !!s.allowLockFriendly, run: () => this.actions.allowLockFriendly?.() },
         ],
       },
       dock: {

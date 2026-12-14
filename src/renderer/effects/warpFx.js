@@ -214,12 +214,21 @@ function createNeedlesTexture(size = 512) {
 const easeOut = (x) => 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 2.2);
 const clamp01 = (x) => Math.max(0, Math.min(1, x));
 
+// 多舰共用同一套曲速纹理：每艘编队舰一个 WarpFx 实例时，不再重复生成 canvas 贴图
+const TEX_CACHE = new Map();
+const cachedTex = (key, make) => {
+  if (!TEX_CACHE.has(key)) TEX_CACHE.set(key, make());
+  return TEX_CACHE.get(key);
+};
+
 export class WarpFx {
-  constructor({ scene, camera, shipRoot, cfg = CONFIG.warpFx }) {
+  constructor({ scene, camera, shipRoot, cfg = CONFIG.warpFx, manageCamera = true }) {
     this.scene = scene;
     this.camera = camera;
     this.shipRoot = shipRoot;
     this.cfg = cfg;
+    // false = 只做视觉（编队舰复用同款特效），不改主相机的 FOV / 远裁剪 / 机位
+    this.manageCamera = manageCamera !== false;
 
     this.state = 'idle';     // idle | engaging | launching | flash | cruising | exiting
     this.t = 0;              // 当前阶段已过时间
@@ -333,8 +342,8 @@ export class WarpFx {
 
   // ---------------------------------------------------------------- 构建（只做一次）
   _buildBurst() {
-    const glowTex = createGlowTexture(256);
-    const spikeTex = createSpikeTexture();
+    const glowTex = cachedTex('warp-glow-256', () => createGlowTexture(256));
+    const spikeTex = cachedTex('warp-spike', () => createSpikeTexture());
 
     const group = new Group();
     group.name = 'warpBurst';
@@ -354,12 +363,12 @@ export class WarpFx {
     group.add(this.halo);
 
     // 2) 放射细针（大量极细光线，缓慢旋转）
-    this.needlesMat = new MeshBasicMaterial({ ...noDepth, map: createNeedlesTexture(), color: 0xdcdeff, opacity: 0 });
+    this.needlesMat = new MeshBasicMaterial({ ...noDepth, map: cachedTex('warp-needles', () => createNeedlesTexture()), color: 0xdcdeff, opacity: 0 });
     this.needles = new Mesh(quad, this.needlesMat);
     group.add(this.needles);
 
     // 3) 竖直光束（全长 = 横刺 ×2，中间宽、两端收尖）
-    this.beamMat = new MeshBasicMaterial({ ...noDepth, map: createBeamTexture(), color: 0xe8e6ff, opacity: 0 });
+    this.beamMat = new MeshBasicMaterial({ ...noDepth, map: cachedTex('warp-beam', () => createBeamTexture()), color: 0xe8e6ff, opacity: 0 });
     this.beam = new Mesh(quad, this.beamMat);
     group.add(this.beam);
 
@@ -507,6 +516,7 @@ export class WarpFx {
    * 返回 true 表示已接管本帧相机，main 需按 camRender 重新摆放飞船。
    */
   holdCamera(camRender, camera = this.camera) {
+    if (!this.manageCamera) return false;
     const c = this.cfg.camera ?? {};
     if (!c.freeze) return false;
     if (this.state !== 'engaging' && this.state !== 'launching' && this.state !== 'flash') return false;
@@ -579,9 +589,20 @@ export class WarpFx {
     this.burstGroup.quaternion.copy(this.camera.quaternion);
   }
 
+  /**
+   * 只播放"退出曲速"那一下星芒（集结抵达用）：
+   * 与曲速结束时的退出闪光参数、朝向完全一致，只是不加拉丝收尾。
+   */
+  exitFlashOnly() {
+    this.streakGroup.visible = false;
+    this.streakMat.opacity = 0;
+    this.burstT = -1;
+    this.burstGroup.visible = false;
+    this._spawnExitFlash();
+  }
+
   /** 退出曲速：在飞船后方生成同样的星芒，慢慢消散 */
-  _spawnExitFlash() {
-    const cfg = this.cfg.burst;
+  _spawnExitFlash() {    const cfg = this.cfg.burst;
     const dist = this.shipRoot.position.length();
     const behind = Math.min(cfg.behind_m ?? 420, dist * 0.55);
     const camDist = Math.max(dist - behind, 30);
@@ -745,19 +766,25 @@ export class WarpFx {
         this.holdQuat = null;
       }
     } else if (this.state === 'cruising') {
-      // 镜头切回追尾的第一帧：按新距离重排拉丝
-      if (this.streakPending) {
-        this.streakPending = false;
-        this.streakGroup.visible = true;
-        this._lastStreakScale = -1;
-        this._vol = this.interiorMode ? this._volForInterior() : this._volFor(this.shipRoot.position.length());
-        for (const m of this.streaks) this._respawnStreak(m, true);
-      }
-      // 飞走后镜头切回追尾：飞船以正常比例重新出现
       this._setShip(1, true);
-      this._updateCruiseStreaks(dt);
-      // 拉丝淡入
-      this.streakMat.opacity += (cfg.streaks.opacity - this.streakMat.opacity) * Math.min(1, dt / cfg.streaks.fadeIn_s);
+      if (this.manageCamera) {
+        // 玩家本舰：镜头切回追尾的第一帧按新距离重排拉丝，再走正常巡航拉丝
+        if (this.streakPending) {
+          this.streakPending = false;
+          this.streakGroup.visible = true;
+          this._lastStreakScale = -1;
+          this._vol = this.interiorMode ? this._volForInterior() : this._volFor(this.shipRoot.position.length());
+          for (const m of this.streaks) this._respawnStreak(m, true);
+        }
+        this._updateCruiseStreaks(dt);
+        // 拉丝淡入
+        this.streakMat.opacity += (cfg.streaks.opacity - this.streakMat.opacity) * Math.min(1, dt / cfg.streaks.fadeIn_s);
+      } else {
+        // 编队舰（只做进入/退出特效，不要"飞行中"的灰色拉丝）
+        this.streakPending = false;
+        this.streakGroup.visible = false;
+        this.streakMat.opacity = 0;
+      }
     } else if (this.state === 'exiting') {
       const e = cfg.exit;
       // 正常结束：不做任何船体形变；船尾后方闪一下十字星芒，拉丝淡出
@@ -826,6 +853,7 @@ export class WarpFx {
   }
 
   _updateCamera(dt, warpSpeed_mps) {
+    if (!this.manageCamera) return;
     const cfg = this.cfg;
     const warpVisual = this.warpVisual;
 

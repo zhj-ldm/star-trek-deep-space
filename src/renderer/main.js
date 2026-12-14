@@ -25,6 +25,7 @@ import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { CombatSystem } from './combat/CombatSystem.js';
 import { NpcCombat } from './combat/npcCombat.js';
+import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { ShipExplosion } from './combat/shipExplosion.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
@@ -357,6 +358,8 @@ let playerDef = null;
 let playerGroup = null;
 let combat = null;
 let npcCombat = null;
+let fleetAI = null;              // 编队 AI（敌我共用）：集结 / 驾驶模式 / 攻击模式
+// ---------------- 临时调试：隐形扭曲幅度（只在本局生效，不写进任何配置）
 // 舰桥内饰状态放在这里：opsMenu 的 state() 在模块初始化阶段就会读它，不能等到相机段才声明
 let interiorGroup = null;          // 玩家舰的内饰模型（null = 这艘船没配置内饰）
 let interiorCarved = null;         // 挖空后的舰体（替换原舰体显示）
@@ -466,6 +469,9 @@ async function buildAiShips(otherDefs, playerModelGroup) {
     });
     for (const o of drop) o.parent?.remove(o);
     scene.add(g);
+    // 深度代理：武器特效在独立 fx 场景里渲染，需要这艘舰/站点的一份只写深度副本，
+    // 否则光束会直接穿透舰体（特效层没有主场景的深度缓冲）
+    fxLayer?.addHullProxy(g, true);
 
     const placement = placementOf(def);
     const isStation = def.kind === 'station';
@@ -649,6 +655,7 @@ function updateAiPoses(t) {
       if (parent) {
         s.pos = [parent.pos[0] + h.offset[0], parent.pos[1] + h.offset[1], parent.pos[2] + h.offset[2]];
         s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
+        s.relBody = null;
         continue;
       }
       // 母舰已不存在：就地悬停在当前位置
@@ -659,12 +666,14 @@ function updateAiPoses(t) {
     }
     if (s.patrol) {
       updatePatrolPose(s, t);
+      s.relBody = null;
       continue;
     }
     if (s.static) {
       s.pos = s.staticPos.slice();
       s.quat.copy(s.staticQuat);
       s.vel = [0, 0, 0];
+      s.relBody = [s.staticPos[0] - s.center[0], s.staticPos[1] - s.center[1], s.staticPos[2] - s.center[2]];
       continue;
     }
     const th = s.phase + s.omega * t;
@@ -675,6 +684,7 @@ function updateAiPoses(t) {
       (s.e1[2] * c + s.e2[2] * sn) * s.R,
     ];
     s.pos = [s.center[0] + rel[0], s.center[1] + rel[1], s.center[2] + rel[2]];
+    s.relBody = [rel[0], rel[1], rel[2]];   // 高精度「相对天体中心」偏移（渲染用，避免远星系 64 m 台阶抖动）
     s.vel = [
       (-s.e1[0] * sn + s.e2[0] * c) * s.R * s.omega,
       (-s.e1[1] * sn + s.e2[1] * c) * s.R * s.omega,
@@ -714,16 +724,37 @@ function resolveDockedPoses() {
     s.pos = [pose.pos.x, pose.pos.y, pose.pos.z];
     s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
     s.quat.copy(pose.quat);
+    // 高精度渲染偏移：父舰相对其天体中心的高精度偏移 + 精确的本地停靠偏移 off。
+    // 直接用绝对坐标会在远星系被量化成 64 m 台阶 —— 转动时对接艇就会一闪一闪。
+    const parentRel = s.dockedTo.targetId === playerDef.id ? env.rel : parent.relBody;
+    if (parentRel && pose.off) {
+      s.relBody = [parentRel[0] + pose.off.x, parentRel[1] + pose.off.y, parentRel[2] + pose.off.z];
+    } else {
+      s.relBody = null;
+    }
   }
 }
 
 /** 相机相对渲染：AI 舰组位置从世界位姿换算 */
 function updateAiShips(cam) {
   for (const s of aiShips) {
-    // 两段精确减法：先减飞船锚点（同为 ~1e18，差值精确），再减相机小偏移
-    const dx = (s.pos[0] - cam.ax) - cam.x;
-    const dy = (s.pos[1] - cam.ay) - cam.y;
-    const dz = (s.pos[2] - cam.az) - cam.z;
+    // 两段精确减法：先减飞船锚点（同为 ~1e18，差值精确），再减相机小偏移。
+    // 编队舰优先用 fleetAI 给的高精度相对偏移（远处星系绝对坐标精度不足会抖）。
+    const rel = s.renderRel;
+    let dx, dy, dz;
+    if (rel) {
+      dx = rel[0] - cam.x; dy = rel[1] - cam.y; dz = rel[2] - cam.z;
+    } else if (s.relBody) {
+      // 非编队 AI 舰：用「相对所在天体中心的高精度偏移」+（天体中心 − 相机锚点，同系统内为小量）
+      // 直接 (s.pos − cam.ax) 在远星系会被量化成 64 m 台阶 → 舰体闪烁/抖动。
+      dx = (s.center[0] - cam.ax) + s.relBody[0] - cam.x;
+      dy = (s.center[1] - cam.ay) + s.relBody[1] - cam.y;
+      dz = (s.center[2] - cam.az) + s.relBody[2] - cam.z;
+    } else {
+      dx = (s.pos[0] - cam.ax) - cam.x;
+      dy = (s.pos[1] - cam.ay) - cam.y;
+      dz = (s.pos[2] - cam.az) - cam.z;
+    }
     // 星系之间是 ly 级距离：别的星系的舰隐藏，但位置必须写真实值。
     // 若在这里提前 continue，远方的舰会保留"上一站"的小坐标残影，
     // 武器命中判定就会打在看不见的残影上（穿虫洞后 Q 打空、凭空爆炸都是它）。
@@ -913,9 +944,13 @@ function updateVelHold() {
 }
 
 function parkedEntity(def, group, pos, quat) {
+  // center 必须给：updateAiPoses / updateAiShips 的「相对天体中心」精度路径会读 s.center，
+  // 缺了它换舰后每帧抛异常 → 整个渲染循环停摆（画面像卡死）
+  const base = env.relBase;
   return {
     id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
     group, metrics: null, bodyKey: 'earth', R: 0, e1: [1, 0, 0], e2: [0, 0, 1], omega: 0, phase: 0,
+    center: base?.center ? base.center.slice() : pos.slice(),
     pos: pos.slice(), vel: [0, 0, 0], quat: quat.clone(),
     static: true, staticPos: pos.slice(), staticQuat: quat.clone(),
     dockedTo: null,
@@ -1303,6 +1338,8 @@ function planetSystemOf(key) {
   if (!ps) {
     ps = new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key, lights: PLANET_LIGHTS });
     planets.set(key, ps);
+    // 天体深度代理：让武器特效被行星/恒星挡住（fx 场景独立渲染）
+    fxLayer?.addSphereProxy(ps.root, ps.R, () => ps.camRel);
   }
   return ps;
 }
@@ -1476,13 +1513,18 @@ function fmtDuration(sec) {
 
 function buildStarMap() { drawStarMap(); }
 
-/** 玩家飞船在日心坐标里的屏幕位置（连线必须锚在这里，不能用屏幕中心） */
-function smShipScreenPos() {
-  return smProj([
+/** 玩家飞船的日心坐标（env.p 以地球为原点） */
+function playerHelioPos() {
+  return [
     env.p[0] + EARTH_HELIO_POS_m[0],
     env.p[1] + EARTH_HELIO_POS_m[1],
     env.p[2] + EARTH_HELIO_POS_m[2],
-  ]);
+  ];
+}
+
+/** 玩家飞船在日心坐标里的屏幕位置（连线必须锚在这里，不能用屏幕中心） */
+function smShipScreenPos() {
+  return smProj(playerHelioPos());
 }
 
 /** 星图总入口：银河系 / 星系 / 星球轨道三级；太阳系仍用原来的黄道面视图 */
@@ -1710,6 +1752,14 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.5;
       ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
+    }
+    // 集结选中：橙色虚线圈
+    if (fleetAI?.isSelected(sh.id)) {
+      ctx.strokeStyle = '#ffb86b';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.arc(x, y, 13, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
     }
     ctx.beginPath();
     ctx.arc(x, y, on ? 5.5 : 4.2, 0, Math.PI * 2);
@@ -1944,6 +1994,11 @@ function onStarMapClick(ev) {
     if (h.kind === 'planet') { smGotoPlanet(smSystemId, h.id); return; }
     if (h.kind === 'ship') {
       const s = aiShips[h.idx];
+      // 星图「选舰」模式：点选友舰加入集结列表（不改变原有的聚焦/展开逻辑）
+      if (s && fleetAI?.isSelecting()) {
+        if (s.def?.role !== 'enemy') fleetAI.toggleShip(s.id);
+        return;
+      }
       const parent = s ? dockParentOf(s) : null;
       if (!smFocus) { focusShip(h.idx); return; }   // 星系视图点舰船 → 聚焦其所在区域
       if (s && !parent) {
@@ -2251,6 +2306,34 @@ function smSetLevel(level) {
   }
 }
 
+/** 玩家所在的恒星系：太阳与六星系主星里离玩家最近的那一个 */
+function currentSystemId() {
+  const p = playerHelioPos();
+  let best = 'sol';
+  let bestD = Math.hypot(p[0], p[1], p[2]);
+  for (const sys of GALAXY_SYSTEMS) {
+    const prof = PROFILES[`gx:${sys.id}:star`];
+    if (!prof?.orbitPos_m) continue;
+    const c = gameToHelio(prof.orbitPos_m);
+    const d = Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+    if (d < bestD) { bestD = d; best = sys.id; }
+  }
+  return best;
+}
+
+/** 一键定位到我：默认切到所在恒星系（小星系）视图，并以玩家位置居中 */
+function smLocateMe() {
+  const sysId = currentSystemId();
+  smGotoSystem(sysId);
+  const p = playerHelioPos();
+  smView.cx = p[0];
+  smView.cz = p[2];
+  smView.zoom = 1;
+  drawStarMap();
+  const sysName = sysId === 'sol' ? '太阳系' : (galaxyMap.system(sysId)?.name ?? sysId);
+  flashBanner(L(`已定位 · ${sysName}`, `Located · ${sysName}`));
+}
+
 /** 面板尺寸（普通 / 放大）+ 画布分辨率 */
 function smResize() {
   const big = smPanel.classList.contains('big');
@@ -2428,6 +2511,7 @@ document.getElementById('starmap-btn').addEventListener('click', () => {
   }
 });
 document.getElementById('starmap-close').addEventListener('click', () => smPanel.classList.add('hidden'));
+document.getElementById('starmap-locate').addEventListener('click', smLocateMe);
 document.getElementById('starmap-size').addEventListener('click', () => {
   smPanel.classList.toggle('big');
   smResize();
@@ -2794,6 +2878,7 @@ function refreshSmFocusUi() {
         const expanded = kids.length > 0 && smDockExpanded === s.id;
         const b = makeRow(s, i, { caret: kids.length ? (expanded ? '▾ ' : '▸ ') : '' });
         b.addEventListener('click', () => {
+          if (fleetAI?.isSelecting() && s.def?.role !== 'enemy') { fleetAI.toggleShip(s.id); return; }
           smDockExpanded = kids.length
             ? (smDockExpanded === s.id ? null : s.id)
             : null;
@@ -2810,6 +2895,7 @@ function refreshSmFocusUi() {
           for (const { s: ch, i: ci, depth } of kids) {
             const cb = makeRow(ch, ci, { child: true, depth });
             cb.addEventListener('click', () => {
+              if (fleetAI?.isSelecting() && ch.def?.role !== 'enemy') { fleetAI.toggleShip(ch.id); return; }
               smShipSel = ci;
               refreshSmFocusUi();
               drawStarMap();
@@ -2996,6 +3082,9 @@ opsMenu = new OpsMenu({
     },
     undockChild: (id) => { docking.undockChild(id); opsMenu.render(); },
     switchTo: (id) => { switchPlayerTo(id); },
+    // 顶栏数字菜单：按数量快速集结最近的 N 艘友舰 / 解散编队
+    fleetRally: (n) => { fleetAI?.autoRally(n); },
+    fleetDisband: () => { fleetAI?.disband(); },
     time: (v) => setTimeScale(v),
     camReset: () => rig.reset(),
     cameraMode: () => toggleCameraMode(),
@@ -3003,6 +3092,10 @@ opsMenu = new OpsMenu({
     colliders: () => { if (colliderGroup) colliderGroup.visible = !colliderGroup.visible; },
     noseAxis: () => { if (axisLine) axisLine.visible = !axisLine.visible; },
     sound: () => { opsSoundOn = !opsSoundOn; },
+    // 是否允许锁定友舰（永久保存）
+    allowLockFriendly: () => { combat?.setAllowLockFriendly(!combat.allowLockFriendly); opsMenu.render(); },
+    // 游戏内并发光束上限（永久保存）
+    salvoLimit: (v) => { combat?.setSalvoLimit(v); opsMenu.render(); },
   },
   state: () => {
     const t = combat?.lock;
@@ -3043,6 +3136,10 @@ opsMenu = new OpsMenu({
       dock: docking.menuState(),
       switchOptions: docking.switchOptions(playerDef?.id),
       soundOn: opsSoundOn,
+      allowLockFriendly: !!combat?.allowLockFriendly,
+      emitterMode: !!combat?.emitterMode,
+      salvoLimit: combat?.salvoLimit ?? 1,
+      salvoMaxPoints: combat?.maxSalvo() ?? 1,
       colliders: !!colliderGroup?.visible,
       noseAxis: !!axisLine?.visible,
       interior: { available: interiorAvailable(), on: interiorOn },
@@ -3119,6 +3216,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     combat?.firePhaser();
   }
+  else if (k === 'x') combat?.toggleCloak();
   else if (k === 'm') toggleVelSync();
   else if (k === 'n') {
     if (combat) {
@@ -3728,6 +3826,8 @@ function frame(now) {
   }
   perfAccum(pAcc, 'physics');
 
+  // 编队 AI（必须在 updateAiPoses 之前：它接管编队舰的位姿并置 engaged）
+  fleetAI?.update(raw, camRender);
   // AI 世界位姿 → 曲速伴飞跟随 → 停靠跟随（玩家）→ 停靠链（AI）→ 相机
   updateAiPoses(env.time);
   autopilot.postUpdate();
@@ -3764,6 +3864,8 @@ function frame(now) {
   npcCombat?.update(raw, camRender);
   // AI 舰（相机相对渲染）
   updateAiShips(camRender);
+  // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）
+  fleetAI?.updateWarpFx(raw);
   shipInstancer.update();
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
@@ -3973,6 +4075,8 @@ async function boot() {
 
   await createRenderer();
   fxLayer = new FxLayer({ renderer, camera });
+  // planets 里的天体都早于 fxLayer 建好，补注册球形深度代理
+  for (const ps of planets.values()) fxLayer.addSphereProxy(ps.root, ps.R, () => ps.camRel);
   placeCamera();
   renderer.setAnimationLoop(frame);
 
@@ -3992,8 +4096,20 @@ async function boot() {
   // 场景只放 index.json 里显式配置的舰；未配置的类只在开始列表里可选，不自动刷进场景
   const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
   await buildAiShips(others, group);
+  // 场景编辑器里把舰船编进了编队，玩家又选了其中一艘友舰：
+  // 整支编队直接归玩家指挥（跟随玩家、HUD 可下指令），不需要再在游戏里集结。
+  const pf = selected.fleet;
+  if (pf?.id && selected.role !== 'enemy') {
+    for (const s of aiShips) {
+      if (s.def?.fleet?.id === pf.id) s.playerFleet = true;
+    }
+  }
   // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
   shipInstancer.build(aiShips);
+  // 实例化后原始网格被隐藏，逐舰代理随之失效；按实例批次补深度代理
+  for (const b of shipInstancer.batches) {
+    for (const e of b.entries) fxLayer.addInstancedProxy(e.inst);
+  }
 
   // 巴久兰虫洞：Bajor 侧洞口紧贴 DS9（正典 15 km），另一端在 7 万光年外 Idran 星系的 New Bajor
   wormholeSystem = new BajoranWormholeSystem({
@@ -4007,6 +4123,8 @@ async function boot() {
       releaseVelSync();
     },
     onPass: (to) => {
+      // 玩家穿过虫洞：整支编队一起搬过去（否则友舰留在旧星系追不过来）
+      fleetAI?.snapFleetToPlayer();
       opsMenu.render();
       flashBanner(to.key === 'idran'
         ? L('已穿越虫洞 · Gamma 象限 · Idran 星系', 'Wormhole transit · Gamma Quadrant · Idran system')
@@ -4052,7 +4170,7 @@ async function boot() {
   window.__combat = combat;
   window.__fxLayer = fxLayer;
   npcCombat = new NpcCombat({
-    scene, camera, fx: fxLayer, aiShips,
+    scene, camera, fx: fxLayer, aiShips, audio: shipAudio,
     getPlayer: () => ({
       pos: env.p,
       vel: env.v,
@@ -4060,6 +4178,8 @@ async function boot() {
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
+      // 隐形生效：敌舰 AI 不再把它当目标（不会攻击）
+      stealth: !!combat?.playerHidden,
     }),
     getCamWorld: () => camWorld,
     getCamRender: () => camRender,
@@ -4070,6 +4190,34 @@ async function boot() {
   });
   window.__aiShips = aiShips;
   window.__npcCombat = npcCombat;
+  // 编队 AI：接管 def.fleet 配置的敌舰编队 + 玩家集结的友舰编队
+  fleetAI = new FleetAI({
+    scene, camera, fx: fxLayer, aiShips, audio: shipAudio,
+    getPlayer: () => ({
+      pos: env.p,
+      vel: env.v,
+      quat: controller.quaternion,
+      name: playerDef.shortName ?? playerDef.name,
+      def: playerDef,
+      alive: (combat?.playerHealth?.hull ?? 1) > 0,
+      stealth: !!combat?.playerHidden,
+    }),
+    // 玩家相对渲染锚点（天体中心）的高精度偏移：编队跟随/攻击用它在远星系消除抖动
+    getPlayerRel: () => env.rel,
+    // 玩家当前锁定目标（集火模式用）
+    getPlayerLock: () => combat?.lock ?? null,
+    getCamRender: () => camRender,
+    getSystemKey: () => env.nearestBody()?.body?.key ?? 'earth',
+    // 玩家曲速状态：编队舰跟着一起进出曲速（特效与玩家完全同款）
+    getWarpState: () => ({ pending: warpPending, active: env.warpActive, factor: env.warpFactor }),
+    damageShip: (t, sh, h) => combat?.damageShip(t, sh, h),
+    damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
+    hitShield: (t, p, k) => combat?.hitShield(t, p, k),
+    onBanner: (msg) => flashBanner(msg),
+  });
+  window.__fleetAI = fleetAI;
+  // 玩家从场景编队选的舰：开局首帧就把整支编队排到玩家周围（和场景里一样已经成型）
+  if (playerDef?.fleet?.id && playerDef.role !== 'enemy') fleetAI.snapFleetToPlayer();
   await combat.prepareAudio();
 
   axisLine = ax;

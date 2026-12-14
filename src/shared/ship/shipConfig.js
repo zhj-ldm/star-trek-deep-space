@@ -12,6 +12,7 @@
 //   游戏与编辑器都会把模型按 length_m 缩放到这个坐标系后再对齐标记点。
 
 import { defaultOrbitKm } from '../scenario/scenario.js';
+import { normalizeFleet } from '../fleet/formation.js';
 
 export const SHIP_SCHEMA_VERSION = 1;
 
@@ -119,6 +120,8 @@ export function normalizeShipDef(raw = {}) {
     sceneDefault: def.sceneDefault !== false,
     kind: def.kind === 'station' ? 'station' : 'ship',   // ship | station
     interior_lights: def.interior_lights === true,        // 编辑器里打开内部补光（随配置保存）
+    // 隐形装置：编辑器里勾选后，游戏里这艘船可按 X 开关隐形
+    cloak: { capable: def.cloak?.capable === true },
     model: String(def.model ?? ''),
     length_m: num(def.length_m, 641),
     orientation: {
@@ -138,6 +141,8 @@ export function normalizeShipDef(raw = {}) {
     dockedTo: def.dockedTo?.targetId
       ? { targetId: String(def.dockedTo.targetId), port: Math.max(0, Math.round(num(def.dockedTo.port, 0))) }
       : null,
+    // 编队配置（场景编辑器预设）：编队 id / 指挥舰 / 驾驶模式 / 攻击模式 / 活动范围
+    fleet: normalizeFleet(def.fleet),
     // 部署方式：orbit = 绕星球公转；fixed = 定点（星球旁或深空）；patrol = 巡逻航线
     placement: ['orbit', 'fixed', 'patrol'].includes(def.placement)
       ? def.placement
@@ -202,6 +207,10 @@ export function normalizeShipDef(raw = {}) {
       hullDamage: Math.max(0, num(phaser.hullDamage, 20)),
       // 相位炮瞄准点最大转速（度/秒）：敌舰角速度超过它就会跟不上；默认 90
       aimSlewDeg_s: Math.max(1, num(phaser.aimSlewDeg_s, 90)),
+      // 并发光束上限：一次齐射可同时/依次打出的光束数（上限受发射点/环面可用位置数限制）
+      maxConcurrent: Math.max(1, Math.round(num(phaser.maxConcurrent, 1))),
+      // 并发间隔（秒）：相邻两道光束的汇聚/点亮时间差，默认 0.5
+      concurrentGap_s: Math.max(0.05, num(phaser.concurrentGap_s, 0.5)),
     },
     torpedo: {
       launchers: (Array.isArray(torpedo.launchers) ? torpedo.launchers : []).map((l) => ({
@@ -305,6 +314,12 @@ export function mergeShipInstance(classDef = {}, instance = {}) {
       ...classDef.health,
       ...(instance.health ?? {}),
       ...(o.health ?? {}),
+    },
+    // 隐形装置：默认跟舰型走，实例/覆盖里也可以单独关掉
+    cloak: {
+      ...classDef.cloak,
+      ...(instance.cloak ?? {}),
+      ...(o.cloak ?? {}),
     },
     // 内饰是类级的（模型文件随类文件夹走）；实例只允许覆盖“是否配置”这个标记
     interior: {

@@ -483,6 +483,8 @@ export function presentStartScreen(defs, { auto = null } = {}) {
         return;
       }
       activeWorldId = r.activeWorldId;
+      // 换世界后原来选中的舰属于旧世界：清掉选择，强制按新世界的单位重选
+      selected = null;
       await refresh();
       await refreshWorlds();
       hint.textContent = L(

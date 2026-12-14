@@ -319,10 +319,13 @@ export const CONFIG = {
       opsButton: 'app://bundle/assets/audio/ds9_ops_button_1.mp3',
       shieldDown: 'app://bundle/assets/audio/TNGShieldHit.wav',
       shipExplode: 'app://bundle/assets/audio/Explo5aTNG.wav',
+      // 隐形开关音效：过渡时长直接取这两段音频的长度
+      cloakOn: 'app://bundle/assets/audio/cloak_on.wav',
+      cloakOff: 'app://bundle/assets/audio/cloak_off.wav',
     },
     volume: {
       warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42, opsButton: 0.55,
-      shieldDown: 0.9, shipExplode: 1.0,
+      shieldDown: 0.9, shipExplode: 1.0, cloakOn: 0.9, cloakOff: 0.9,
     },
     fade: { oneShotIn_s: 0.12, loopIn_s: 0.3, loopOut_s: 0.25 },
   },

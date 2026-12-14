@@ -13,6 +13,9 @@
   "sceneDefault": true,
   "kind": "ship",
   "interior_lights": true,
+  "cloak": {
+    "capable": true
+  },
   "model": "star_trek_defiant_class.glb",
   "length_m": 170,
   "orientation": {
@@ -41,6 +44,7 @@
   ],
   "defense": null,
   "dockedTo": null,
+  "fleet": null,
   "placement": "orbit",
   "orbit": null,
   "fixed": null,
@@ -98,7 +102,9 @@
     "reload_s": 2,
     "shieldDamage": 25,
     "hullDamage": 20,
-    "aimSlewDeg_s": 90
+    "aimSlewDeg_s": 90,
+    "maxConcurrent": 2,
+    "concurrentGap_s": 0.5
   },
   "torpedo": {
     "launchers": [

@@ -73,6 +73,41 @@
   #ops-info .hud-bar.shield i { background: #4aa8ff; }
   #ops-info .hud-bar.hull i { background: var(--warn); }
   #ops-info .hud-bar.hull i.low { background: #ff784f; }
+  /* 左侧两竖列精简面板：驾驶 / 攻击（文字尽量短，少遮挡主画面） */
+  #fleet-dock {
+    width: 224px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    pointer-events: auto;
+  }
+  .fh-col {
+    display: flex; flex-direction: column; gap: 4px; padding: 6px 6px 7px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  }
+  .fh-title { font: 9.5px ui-monospace, Menlo, monospace; letter-spacing: .18em; color: var(--dim); }
+  .fh-col button {
+    cursor: pointer; padding: 4px 6px; border-radius: 6px; text-align: left;
+    background: rgba(8, 18, 32, 0.85); border: 1px solid var(--line); color: var(--fg);
+    font: 10px ui-monospace, Menlo, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .fh-col button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .fh-col button.on {
+    border-color: rgba(255, 184, 107, .55); color: var(--warn); background: rgba(255, 184, 107, .1);
+  }
+  .fh-col button:disabled { opacity: .38; cursor: default; }
+  /* 编队位置滑块：0 = 队首，中间 = 居中，100 = 队尾 */
+  .fh-slider { display: flex; align-items: center; gap: 5px; padding: 1px 0 2px; }
+  .fh-slider input[type="range"] {
+    -webkit-appearance: none; appearance: none; flex: 1; height: 3px; border-radius: 2px;
+    background: rgba(120, 170, 220, 0.28); outline: none; cursor: pointer; margin: 0;
+  }
+  .fh-slider input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--accent); box-shadow: 0 0 6px rgba(127, 196, 255, .6); cursor: pointer;
+  }
+  .fh-slider span {
+    flex: none; min-width: 26px; text-align: right; color: var(--dim);
+    font: 9.5px ui-monospace, Menlo, monospace;
+  }
   /* 星图（形态与功能保持不变，仅入口按钮移到菜单栏右端） */
   #starmap-btn {
     position: static; padding: 2px 5px; cursor: pointer; display: flex; align-items: center;
@@ -205,6 +240,22 @@
   .sm-ship-row.sm-ship-child { font-size: 11px; padding-top: 3px; padding-bottom: 3px; border-style: dashed; }
   .sm-ship-row.sm-ship-child b { font-weight: 500; color: #9fc6e8; }
   .sm-empty { color: var(--dim); font: 10.5px ui-monospace, Menlo, monospace; padding: 6px 2px; }
+
+  /* 星图：舰队集结（选舰 / 按数量召集） */
+  .sm-fleet { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line); }
+  .sm-fleet-head { display: flex; align-items: center; gap: 6px; }
+  #sm-fleet-sel.on { border-color: rgba(255, 184, 107, .6); color: var(--warn); }
+  #sm-fleet-count {
+    width: 54px; padding: 5px 6px; border-radius: 8px; text-align: center;
+    background: rgba(8, 18, 32, .9); border: 1px solid var(--line); color: var(--fg);
+    font: 10.5px ui-monospace, Menlo, monospace; outline: none;
+  }
+  #sm-fleet-count:focus { border-color: var(--accent); }
+  #sm-fleet-info { margin-left: auto; color: var(--dim); font: 10px ui-monospace, Menlo, monospace; }
+  #sm-fleet-list {
+    margin-top: 5px; max-height: 76px; overflow: auto;
+    display: flex; flex-direction: column; gap: 4px;
+  }
 
   /* ---------------- 锁定 UI ---------------- */
   #lock-reticle {
@@ -422,6 +473,7 @@
   .ss-mgr-btns { display: flex; gap: 6px; flex: none; }
   .ss-mgr-empty { padding: 26px; text-align: center; color: var(--dim); line-height: 1.8; }
   .ss-mgr-hint { margin-top: 10px; min-height: 15px; color: var(--dim); font: 10px ui-monospace, Menlo, monospace; }
+
 </style>
 <script type="importmap">
 {
@@ -470,6 +522,7 @@
       <div class="k" data-en="Pulse">脉冲</div><div class="v" id="hud-pulse">就绪</div>
       <div class="k" data-en="Time">时间</div><div class="v" id="hud-time">1×</div>
     </div>
+    <div id="fleet-dock"></div>
   </div>
 
   <!-- 锁定动效：黄色四角圆角框，锁定时向内收缩约 1 秒后消失 -->
@@ -577,6 +630,7 @@
     <div class="sm-head">
       <span data-en="STELLAR MAP">STELLAR MAP · 星图</span>
       <span class="sm-tools">
+        <button id="starmap-locate" title="定位到我：切到所在恒星系并以我的位置居中" data-en-title="Locate me: your star system, centered on your position">◎</button>
         <button id="starmap-size" title="放大 / 还原" data-en-title="Expand / restore">⛶</button>
         <button id="starmap-close">×</button>
       </span>
@@ -607,6 +661,14 @@
         </span>
       </div>
       <div id="sm-ships" class="sm-ships hidden"></div>
+      <div class="sm-fleet" id="sm-fleet">
+        <div class="sm-fleet-head">
+          <button id="sm-fleet-sel" type="button" title="在星图上逐个点选友舰" data-en-title="Pick friendly ships on the map" data-en="Select">选舰</button>
+          <button id="sm-fleet-go" type="button" class="primary" title="集结已选中的友舰，最高曲速约 30 秒抵达" data-en-title="Rally selected ships at max warp, ~30 s" data-en="Rally">集结</button>
+          <span id="sm-fleet-info">未选舰船</span>
+        </div>
+        <div id="sm-fleet-list"></div>
+      </div>
     </div>
     <div id="sm-planet-card" class="sm-planet hidden">
       <div class="sm-pc-head">

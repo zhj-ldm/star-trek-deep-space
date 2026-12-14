@@ -94,7 +94,11 @@ export function dockingPose(target, portIndex, shipDef, myPortIndex = null) {
   }
   const up = new Vector3(0, 1, 0);
   let quat;
-  let pos;
+  // off = 子船相对「目标本舰」的精确偏移（小量，全精度）。远星系用绝对坐标 Pw 会把
+  // 这个偏移量化成 64 m 台阶；转动时表现为对接艇一闪一闪。调用方用 target.pos + off 得绝对位姿，
+  // 渲染时用「目标的高精度相对偏移 + off」即可完全消除抖动。
+  let off;
+  const portLocal = new Vector3(...pw.port.position).applyQuaternion(target.quat);
   if (myPort) {
     const dL = new Vector3(...myPort.direction).normalize();
     quat = quatFromVectors(dL, F);
@@ -105,8 +109,9 @@ export function dockingPose(target, portIndex, shipDef, myPortIndex = null) {
       const ang = Math.atan2(up0.clone().cross(ut).dot(F), up0.dot(ut));
       quat = new Quaternion().setFromAxisAngle(F, ang).multiply(quat);
     }
-    pos = pw.Pw.clone().sub(new Vector3(...myPort.position).applyQuaternion(quat));
-    pos.addScaledVector(pw.Dw, DOCK_GAP_m);
+    off = portLocal.clone()
+      .sub(new Vector3(...myPort.position).applyQuaternion(quat))
+      .addScaledVector(pw.Dw, DOCK_GAP_m);
   } else {
     const y = rollRefWorld(pw, F);
     if (y) {
@@ -116,14 +121,15 @@ export function dockingPose(target, portIndex, shipDef, myPortIndex = null) {
     } else {
       quat = new Quaternion();
     }
-    pos = pw.Pw.clone().addScaledVector(pw.Dw, (shipDef?.length_m ?? 100) * 0.5 + DOCK_GAP_m);
+    off = portLocal.clone().addScaledVector(pw.Dw, (shipDef?.length_m ?? 100) * 0.5 + DOCK_GAP_m);
   }
+  const pos = new Vector3(...target.pos).add(off);
   const upV = up.applyQuaternion(quat);
   // pose.forward 必须是"停靠后的船头方向"：局部 +Z 经 quat 转过去。
   // 只有船头对接口 (+Z) 才恰好等于停靠轴 F；船尾/侧面口时不能用 F，
   // 否则姿态与位置会各按一套方向摆放，船体会离对接口一段距离。
   const noseV = new Vector3(0, 0, 1).applyQuaternion(quat);
-  return { pos, quat, forward: noseV, up: upV, portPos: pw.Pw, portDir: pw.Dw, dockAxis: F };
+  return { pos, off, quat, forward: noseV, up: upV, portPos: pw.Pw, portDir: pw.Dw, dockAxis: F };
 }
 
 export class DockingSystem {

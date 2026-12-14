@@ -2,21 +2,22 @@
 // 着色器与时序常量原样保留；参考实现里按 size=1 写的绝对尺寸，这里统一乘 size。
 import {
   Group, Mesh, PlaneGeometry, SphereGeometry, MeshBasicMaterial, AdditiveBlending,
-  NormalBlending, Vector3, Quaternion, Color, Sprite, SpriteMaterial,
+  Vector3, Quaternion, Color, Sprite, SpriteMaterial,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
-  Fn, uniform, uv, positionView, normalView, Discard,
-  vec3, vec4, float, sin, dot, mix, clamp, pow, fract,
+  Fn, uniform, uv, Discard,
+  vec3, vec4, float, sin, mix, clamp, pow, fract,
   abs, exp, min, max, atan,
 } from 'three/tsl';
-import { SparkSwarm, radialTexture } from './effects.js';
+import { radialTexture } from './effects.js';
 
 const PI2 = 6.2831853;
-// 鱼雷出膛速度 = 1/10 基础速度，缓慢加速到 1/5；二次曲线保证起步更慢
-const TORP_SPEED_START = 0.1;
-const TORP_SPEED_END = 0.2;
-const TORP_ACCEL_T_S = 3.0;
+// 鱼雷出膛速度 = 基础速度的 25%，缓慢加速到 50%；二次曲线保证起步更慢（观感更"看得见飞行"）
+const TORP_SPEED_START = 0.25;     // 出膛速度 = 配置速度的 25%
+const TORP_SPEED_END = 0.5;        // 加速到配置速度的 50%
+const TORP_ACCEL_T_S = 0.5;        // 加速时间（秒）
+const TORP_TURN_TAU_S = 0.12;      // 追踪转向的时间常数（越小越灵）
 const TORP_MAX_LIFE_S = 12;
 const _dirDesired = new Vector3();
 const _eInvQ = new Quaternion();
@@ -120,90 +121,9 @@ function rayMaterial(tint) {
   material.transparent = true;
   material.blending = AdditiveBlending;
   material.depthWrite = false;
-  material.depthTest = false;
+  // 弹体要参与深度测试：特效层用只写深度的代理写入舰体/天体深度，否则鱼雷会穿过空间站
+  material.depthTest = true;
   return { material, u: { uTime, uSeed, uIntensity, uTint } };
-}
-
-function dustTexture() {
-  return radialTexture([
-    [0.0, 'rgba(190,184,176,0.55)'],
-    [0.45, 'rgba(135,128,120,0.30)'],
-    [1.0, 'rgba(85,80,76,0)'],
-  ]);
-}
-
-/** 鱼雷爆炸烟尘：一次膨胀扩散，随后整体淡出 */
-class SmokePuff extends Group {
-  constructor({ count = 42, size = 10, texture, color }) {
-    super();
-    this.material = new SpriteMaterial({
-      map: texture, color, transparent: true, depthWrite: false,
-      blending: NormalBlending, opacity: 0,
-    });
-    this.sprites = [];
-    this.vel = [];
-    this.grow = [];
-    this.base = [];
-    for (let i = 0; i < count; i++) {
-      const s = new Sprite(this.material);
-      s.visible = false;
-      this.add(s);
-      this.sprites.push(s);
-      this.vel.push(new Vector3());
-      this.grow.push(1);
-      this.base.push(size);
-    }
-    this.size = size;
-    this.t = 99;
-    this.life = 2.8;
-  }
-
-  spawn(origin, spread) {
-    this.t = 0;
-    for (let i = 0; i < this.sprites.length; i++) {
-      const s = this.sprites[i];
-      this.base[i] = this.size * (0.55 + Math.random() * 0.9);
-      s.scale.setScalar(this.base[i]);
-      s.position.copy(origin);
-      s.visible = true;
-      this.grow[i] = 0.5 + Math.random() * 0.7;
-      this.vel[i].set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5)
-        .normalize().multiplyScalar(spread * (0.25 + Math.random() * 0.75));
-    }
-  }
-
-  hideAll() {
-    this.t = 99;
-    this.material.opacity = 0;
-    for (const s of this.sprites) s.visible = false;
-  }
-
-  update(dt) {
-    if (this.t > this.life) { this.material.opacity = 0; return; }
-    this.t += dt;
-    const t = this.t;
-    this.material.opacity = t < 0.12
-      ? (t / 0.12) * 0.62
-      : Math.max(0, 0.62 * (1 - (t - 0.12) / (this.life - 0.12)));
-    for (let i = 0; i < this.sprites.length; i++) {
-      const s = this.sprites[i];
-      s.position.addScaledVector(this.vel[i], dt);
-      this.vel[i].multiplyScalar(0.985);
-      s.scale.setScalar(this.base[i] * (1 + t * this.grow[i]));
-    }
-  }
-}
-
-/** 爆炸冲击波壳：菲涅尔边缘发光 */
-function waveMaterial() {
-  const uOpacity = uniform(0);
-  const material = new NodeMaterial();
-  const f = pow(float(1).sub(abs(dot(normalView.normalize(), positionView.normalize().negate()))), 2.6);
-  material.colorNode = vec4(vec3(1.0, 0.42, 0.14).mul(f).mul(uOpacity).mul(1.7), 1);
-  material.transparent = true;
-  material.blending = AdditiveBlending;
-  material.depthWrite = false;
-  return { material, u: { uOpacity } };
 }
 
 export class PhotonTorpedo extends Group {
@@ -226,23 +146,17 @@ export class PhotonTorpedo extends Group {
     this.dir = new Vector3(0, 0, 1);   // 当前飞行方向（受转速限制转向）
     this.targetFn = null;
     this.onHit = null;
+    this.onBurst = null;      // 起爆回调：由外层特效池播放大爆炸
     this.v0 = 0;             // 出膛速度
     this.v1 = 0;             // 加速目标速度
     this.startTime = 0;
     this.burstAt = -1;
+    this.prevCam = null;     // 上一帧相机世界坐标（用于相机位移补偿）
 
-    // 颜色：默认红色；相对默认色做比值传给星芒着色器
-    const base = new Color('#ff5a3c');
-    const tintCol = new Color(color);
-    const tint = new Color(
-      tintCol.r / Math.max(1e-4, base.r),
-      tintCol.g / Math.max(1e-4, base.g),
-      tintCol.b / Math.max(1e-4, base.b),
-    );
+    // 颜色：默认红色；相对默认色做比值传给星芒着色器（实际颜色由 setColor 应用）
+    const tint = new Color(1, 1, 1);
     this.tint = tint;
-    const rgb = [
-      Math.round(tintCol.r * 255), Math.round(tintCol.g * 255), Math.round(tintCol.b * 255),
-    ].join(',');
+    this.glowRgb = '';
 
     // ---- 弹体（挂在 head 上，head 随位置移动）----
     this.head = new Group();
@@ -279,63 +193,51 @@ export class PhotonTorpedo extends Group {
     this.glow = new Sprite(new SpriteMaterial({
       map: radialTexture([
         [0.0, 'rgba(255,240,225,0.95)'],
-        [0.25, `rgba(${rgb},0.55)`],
-        [0.55, `rgba(${rgb},0.20)`],
-        [1.0, `rgba(${rgb},0)`],
+        [0.25, 'rgba(255,90,60,0.55)'],
+        [0.55, 'rgba(255,90,60,0.20)'],
+        [1.0, 'rgba(255,90,60,0)'],
       ]),
       color: new Color(1.7, 1.7, 1.7),
       blending: AdditiveBlending,
-      transparent: true, depthWrite: false, depthTest: false,
+      transparent: true, depthWrite: false, depthTest: true,
     }));
     this.glow.scale.setScalar(0.26 * size);
     this.head.add(this.glow);
 
-    // ---- 爆炸：闪光 ----
-    this.burstFlash = new Sprite(new SpriteMaterial({
-      map: radialTexture([
-        [0.0, 'rgba(255,255,240,1)'],
-        [0.22, 'rgba(255,214,158,0.95)'],
-        [0.5, 'rgba(255,116,44,0.4)'],
-        [1.0, 'rgba(255,30,0,0)'],
-      ]),
-      color: new Color(1.9, 0.9, 0.48),
-      blending: AdditiveBlending, transparent: true,
-      depthWrite: false, depthTest: false, opacity: 0,
-    }));
-    this.burstFlash.visible = false;
-    this.add(this.burstFlash);
-
-    // ---- 爆炸：冲击波壳 ----
-    const wave = waveMaterial();
-    this.waveMat = wave.material;
-    this.waveU = wave.u;
-    this.wave = new Mesh(new SphereGeometry(1, 36, 18), this.waveMat);
-    this.wave.visible = false;
-    this.add(this.wave);
-
-    // ---- 爆炸：飞散火星 ----
-    this.sparks = new SparkSwarm({
-      count: 130,
-      size: 0.16 * size,
-      texture: radialTexture([
-        [0.0, 'rgba(255,240,210,1)'],
-        [0.4, 'rgba(255,140,60,0.6)'],
-        [1.0, 'rgba(255,60,0,0)'],
-      ]),
-      color: new Color(1.9, 0.85, 0.38),
-    });
-    this.add(this.sparks);
-
-    // ---- 爆炸：烟尘（一次膨胀扩散后淡出） ----
-    this.smoke = new SmokePuff({
-      count: 56,
-      size: 0.75 * size,
-      texture: dustTexture(),
-      color: new Color(0.16, 0.15, 0.14),
-    });
-    this.add(this.smoke);
-
+    this.setColor(color);
     this.visible = false;
+  }
+
+  /** 按飞船配置切换鱼雷颜色（池内复用：每次发射前调用，各枚互不影响） */
+  setColor(color = '#ff5a3c') {
+    const base = new Color('#ff5a3c');
+    const c = new Color(color);
+    // 相对默认色的最大通道做归一化（保留配置色相，避免绿/紫被算成过曝白）
+    const denom = Math.max(base.r, base.g, base.b, 1e-4);
+    const gain = 1.3;
+    this.tint.set(
+      (c.r / denom) * gain,
+      (c.g / denom) * gain,
+      (c.b / denom) * gain,
+    );
+    this.core.material.color.setRGB(3.2, 1.55, 1.05).multiply(this.tint);
+    this.shell.material.color.setRGB(2.6, 0.28, 0.12).multiply(this.tint);
+    this.rayU.uTint.value.copy(this.tint);
+    const rgb = [
+      Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255),
+    ].join(',');
+    if (rgb !== this.glowRgb) {
+      this.glowRgb = rgb;
+      const prev = this.glow.material.map;
+      this.glow.material.map = radialTexture([
+        [0.0, 'rgba(255,240,225,0.95)'],
+        [0.25, `rgba(${rgb},0.55)`],
+        [0.55, `rgba(${rgb},0.20)`],
+        [1.0, `rgba(${rgb},0)`],
+      ]);
+      this.glow.material.needsUpdate = true;
+      if (prev) prev.dispose();
+    }
   }
 
   fire(from, to, speed = this.speed, targetFn = null, onHit = null) {
@@ -353,23 +255,44 @@ export class PhotonTorpedo extends Group {
     this.startTime = this.time;
     this.state = 'flying';
     this.burstAt = -1;
+    this.prevCam = null;
     this.seed = Math.random() * 100;
     this.seedTimer = 0;
 
-    this.burstFlash.visible = false;
-    this.wave.visible = false;
-    this.sparks.hideAll();
-    this.sparks.material.opacity = 0;
-    this.smoke.hideAll();
-
     this.head.position.copy(this.from);
+    this.head.visible = true;
     this.visible = true;
   }
 
-  update(dt, camera) {
+  update(dt, camera, camWorld = null) {
     this.time += dt;
 
     if (this.state === 'flying') {
+      // 1) 相机位移补偿：鱼雷在「世界」里惯性飞行，不能跟着相机一起平移
+      //    （否则玩家一动，鱼雷就会在画面里"瞬移/跑到很远的地方炸开"）
+      if (camWorld && this.prevCam) {
+        const dx = camWorld[0] - this.prevCam[0];
+        const dy = camWorld[1] - this.prevCam[1];
+        const dz = camWorld[2] - this.prevCam[2];
+        this.head.position.x -= dx;
+        this.head.position.y -= dy;
+        this.head.position.z -= dz;
+        if (!this.targetFn) {
+          this.to.x -= dx; this.to.y -= dy; this.to.z -= dz;
+        }
+      }
+      // 2) 追踪：目标在动就每帧把落点修正到护盾表面最近点（由调用方提供）
+      if (this.targetFn) {
+        const p = this.targetFn(this.head.position);
+        if (p) this.to.copy(p);
+      }
+      // 3) 平滑转向（不允许瞬间折线，也不会绕圈）
+      _dirDesired.subVectors(this.to, this.head.position);
+      if (_dirDesired.lengthSq() > 1e-6) {
+        _dirDesired.normalize();
+        this.dir.lerp(_dirDesired, 1 - Math.exp(-dt / TORP_TURN_TAU_S)).normalize();
+      }
+
       // 发射时锁定最近的护盾/舰体表面点，之后沿直线飞过去（不再逐帧改向，不会绕圈）
       const ramp = Math.min(1, (this.time - this.startTime) / TORP_ACCEL_T_S);
       const vNow = this.v0 + (this.v1 - this.v0) * ramp * ramp;
@@ -384,6 +307,9 @@ export class PhotonTorpedo extends Group {
       if (reached || timedOut) {
         this.state = 'burst';
         this.burstAt = this.time;
+        // 命中/引爆瞬间立刻隐藏飞行光迹（核心/外壳/星芒/光晕），否则会在背景星空上
+        // 留下一枚停滞的「光印」，要等整段爆炸播放完（约 3 s）才消失。
+        this.head.visible = false;
         this._explode(reached ? this.to : this.head.position);
       } else {
 
@@ -413,44 +339,19 @@ export class PhotonTorpedo extends Group {
 
     if (this.state === 'burst') {
       const t = this.time - this.burstAt;
-
-      // 一次大爆炸：亮核 + 大冲击波 + 火星 + 烟尘（烟尘结束后整枚鱼雷才回收）
-      const k = Math.min(1, t / 0.09);
-      this.burstFlash.visible = t < 0.9;
-      if (this.burstFlash.visible) {
-        this.burstFlash.material.opacity = (1 - t / 0.9) * 1.0;
-        this.burstFlash.scale.setScalar((2.4 + k * 3.2 + t * 2.6) * this.size);
-      }
-
-      if (t < 0.62) {
-        const ph = t / 0.62;
-        this.wave.visible = true;
-        this.wave.scale.setScalar((0.4 + ph * 3.2) * this.size);
-        this.waveU.uOpacity.value = (1 - ph) * 0.75;
-      } else {
-        this.wave.visible = false;
-      }
-
-      this.sparks.material.opacity = Math.max(0, 1 - t / 0.95);
-      this.sparks.update(dt, 0.95, 0.93);
-      this.smoke.update(dt);
-
+      // 爆炸观感由外层 ExplosionPool 播放；这里只等一段时间后回收弹体
       if (t > 3.0) {
         this.state = 'idle';
         this.visible = false;
       }
     }
+
+    this.prevCam = camWorld ? [camWorld[0], camWorld[1], camWorld[2]] : null;
   }
 
   _explode(at = this.to) {
-    this.burstFlash.position.copy(at);
-    this.wave.position.copy(at);
-
-    this.sparks.spawn(at, () => new Vector3(
-      Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5,
-    ).normalize().multiplyScalar((1.8 + Math.random() * 5.5) * this.size), 0.1);
-    this.sparks.material.opacity = 1;
-    this.smoke.spawn(at, 1.0 * this.size);
+    // 大爆炸交给外层 ExplosionPool（fx 场景，带 bloom）；鱼雷只把爆点与方向交出去
+    this.onBurst?.(at, this.dir);
     this.onHit?.(at, this.dir);
   }
 }
@@ -486,6 +387,7 @@ export function torpedoFlightTime(dist, speed) {
 export class TorpedoPool extends Group {
   constructor(count = 10, size = 1, color = '#ff5a3c') {
     super();
+    this.onBurst = null;      // 所有弹体共用的起爆特效回调
     this.units = [];
     for (let i = 0; i < count; i++) {
       const u = new PhotonTorpedo({ size, color });
@@ -494,13 +396,15 @@ export class TorpedoPool extends Group {
     }
   }
 
-  fire(from, to, speed, targetFn, onHit) {
+  fire(from, to, speed, targetFn, onHit, color = null) {
     const u = this.units.find((x) => x.state === 'idle') ?? this.units[0];
+    if (color) u.setColor(color);
+    u.onBurst = this.onBurst;
     u.fire(from, to, speed, targetFn, onHit);
     return u;
   }
 
-  update(dt, camera) {
-    for (const u of this.units) u.update(dt, camera);
+  update(dt, camera, camWorld = null) {
+    for (const u of this.units) u.update(dt, camera, camWorld);
   }
 }

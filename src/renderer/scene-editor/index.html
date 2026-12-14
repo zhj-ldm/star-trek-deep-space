@@ -57,6 +57,7 @@
   .role-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
   .role-dot.friend { background: var(--friend); }
   .role-dot.enemy { background: var(--enemy); }
+  .role-dot.any { background: #8aa4bd; }
   .sect-title { margin: 12px 2px 6px; color: var(--dim); font: 12px ui-monospace, Menlo, monospace; letter-spacing: .16em; }
   .empty-tip { color: var(--dim); padding: 8px 4px; font: 12px ui-monospace, Menlo, monospace; line-height: 1.7; }
 
@@ -187,7 +188,7 @@
     </div>
     <div class="scroll" id="class-panel">
       <div class="sect-title" data-en="Finished · Deployable Ships">已制作完成 · 可部署的飞船</div>
-      <div class="empty-tip" style="padding:0 2px 8px" data-en="Click a ship to select it → name it on the right and click “New Ship”. You can create several units of the same class; after creating you can set docking, orbit and placement.">点击选中一艘飞船 → 右侧命名并点「新建飞船」。同型号可创建多艘；创建后可设置对接、轨道、放置位置。</div>
+      <div class="empty-tip" style="padding:0 2px 8px" data-en="Click a ship class to select it → choose a faction on the right, then click “New single ship” (1) or “New fleet” (several) . A class has no fixed side; each creation sets friendly/enemy independently.">点击选中飞船型号 → 右侧选择阵营，再点「新建单舰」（1 艘）或「新建编队」（多艘）。型号本身不分敌友，每次创建单独指定。</div>
       <div id="class-list"></div>
     </div>
     <div class="scroll hidden" id="instance-panel">
@@ -214,13 +215,13 @@
       <button id="btn-lang" type="button">EN</button>
     </div>
     <div id="status">读取场景…</div>
-    <div id="hint">在左侧选择飞船，右侧点「新建飞船」。</div>
+    <div id="hint">在左侧选择飞船型号，右侧选阵营后点「新建单舰」或「新建编队」。</div>
   </main>
 
   <aside id="right">
     <div class="panel-head">INSPECTOR · <b data-en="Properties">属性</b></div>
     <div class="inspector" id="inspector">
-      <div class="empty-tip"><span data-en="No ship selected yet.">尚未选择飞船。</span><br/><span data-en="Click a finished ship in “Ship Library” on the left and a “New Ship” button appears here.">在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建飞船」按钮。</span></div>
+      <div class="empty-tip"><span data-en="No ship selected yet.">尚未选择飞船。</span><br/><span data-en="Click a finished ship in “Ship Library” on the left and the “New single ship” / “New fleet” buttons appear here.">在左侧「飞船库」点击一艘已完成的飞船，这里会出现「新建单舰」和「新建编队」按钮。</span></div>
     </div>
   </aside>
 </div>
