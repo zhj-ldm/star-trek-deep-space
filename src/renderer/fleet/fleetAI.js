@@ -14,7 +14,7 @@ import { ExplosionPool } from '../combat/explosionFx.js';
 import { WarpFx } from '../effects/warpFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
 import {
-  ATTACK_MODE, ATTACK_MODE_LIST, DRIVE_MODE, formationSlots,
+  ATTACK_MODE, ATTACK_MODE_LIST, DRIVE_MODE, formationSlots, FORM_LAYERS_MAX, FORM_COLS_MAX,
 } from '../../shared/fleet/formation.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
 import { PhaserBalls } from '../combat/effects.js';
@@ -36,6 +36,7 @@ const _up = new Vector3();
 const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
+const _base = new Vector3();   // 原地待命成员的基准位置（相机相对，小量全精度）
 
 // 「同一行星系统」判定（与 npcCombat 同一套逻辑）：远系舰不参与交战、不绘制光束。
 // 否则远系舰会用当前锚点渲染，产生几亿公里长、既无来源也无命中点的残留光束。
@@ -52,13 +53,31 @@ const TURN_RATE = 1.05;        // 编队机动转向上限（rad/s，约 60°/s�
 const PURSUE_TURN = 1.55;      // 追击转向上限
 const ACCEL = 220;             // 加减速上限（m/s²）
 const BANK_MAX = 0.85;         // 最大坡度（rad）
-const WARP_LAUNCH_GAP = 0.28;  // 编队依次进入曲速的间隔（秒）
 const WARP_EXIT_GAP = 0.1;     // 编队依次退出曲速的间隔（秒）
+// 进入曲速的编排：一开头先跟住「首批」几艘，其余舰留在原地、由各自的位置先后扑过来：
+// 先在原地跑启动动画（蓄力→拉长→飞走 的星芒留在原处），然后才出现在玩家编队里跟上。
+const WARP_FIRST_BATCH = 3;        // 一开始就跟上的舰数（不含玩家）
+const WARP_JOIN_MIN_S = 1.6;       // 第一批追上来之前的最短等待（秒）
+const WARP_JOIN_GAP_MIN_S = 0.8;   // 后面每艘之间最少间隔
+const WARP_JOIN_GAP_MAX_S = 2.0;   // 最多间隔
 const DETECT_RANGE = 50000;    // 自主搜索范围
 const LOSE_RANGE = 65000;      // 放弃目标距离
 const FIRE_RANGE = 9000;
 const AIM_DOT = 0.955;
 const PASS_DIST = 220;
+// 编队「攻击范围」（滑块量程）：进入范围自动攻击，出范围停火并放弃目标。
+// 默认值 = 量程的 1/4（= 18 km），还能再扩大 4 倍。
+const FLEET_ATTACK_RANGE_MAX = 72e3;
+const FLEET_ATTACK_RANGE_DEFAULT = FLEET_ATTACK_RANGE_MAX / 4;
+// 集结（rally）基准时长（秒）与随机漂移：按舰队数量叠加
+const RALLY_BASE_S = 30;
+const RALLY_PER_SHIP_S = 1.2;
+const RALLY_JITTER_S = 9;
+// 环绕攻击（ORBIT）参数
+const ORBIT_RADIUS_MIN = 700;    // 绕飞最小半径（米）
+const ORBIT_RADIUS_MAX = 5200;   // 绕飞最大半径（米）
+const ORBIT_SWEEP = 0.55;        // 基础环速（rad/s ≈ 1 rad/s 以内）
+const ORBIT_BAND = 1200;         // 俯仰/横滚起伏幅度
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -112,6 +131,7 @@ export class FleetAI {
     this.warpPrev = { pending: false, active: false };
     this._snapFleet = false;         // 玩家瞬移（穿虫洞）后，下一帧把编队成员整体搬到新位置
     this.warpQueue = [];             // 依次进入曲速的队列（每艘间隔几百毫秒）
+    this.warpParked = new Map();     // 本次曲速中「原地待命」的成员：ship -> { pos:[x,y,z], quat:Quaternion }（远星系的原地坐标，绝不拉回玩家身边）
     this.exitQueue = [];             // 依次退出曲速的队列（每艘约 100 ms）
     this.damageShip = damageShip || (() => {});
     this.damagePlayer = damagePlayer || (() => {});
@@ -132,8 +152,15 @@ export class FleetAI {
       attackMode: ATTACK_MODE.GUARD,
       // 指挥舰在编队纵深上的位置比例：0 = 队首，0.5 = 正中间，1 = 队尾
       leaderPos: 0.5,
+      // 阵型厚度（上下层数）/ 宽度（横向列数）
+      rows: 2,
+      cols: 3,
+      // 编队攻击范围（米，以指挥舰为圆心）：0 = 无限制
+      attackRange_m: FLEET_ATTACK_RANGE_DEFAULT,
+      // 活动范围（FREE 驱动）：0 = 无限制
       range_m: 0,
     };
+    this._slotRandSeed = 0;
     this.selecting = false;
     this.selected = new Set();
     this.torpEnemy = new TorpedoPool(16, 20, '#ff5a3c');
@@ -202,6 +229,27 @@ export class FleetAI {
     this._renderHud();
   }
 
+  /** 阵型厚度（1~FORM_LAYERS_MAX 层） */
+  setFormRows(v) {
+    this.playerFleet.rows = Math.min(FORM_LAYERS_MAX, Math.max(1, Math.round(Number(v) || 1)));
+    this._slotRandSeed = (this._slotRandSeed + 1) % 997;
+    this._renderHud();
+  }
+
+  /** 阵型宽度（1~FORM_COLS_MAX 列） */
+  setFormCols(v) {
+    this.playerFleet.cols = Math.min(FORM_COLS_MAX, Math.max(1, Math.round(Number(v) || 1)));
+    this._slotRandSeed = (this._slotRandSeed + 1) % 997;
+    this._renderHud();
+  }
+
+  /** 编队攻击范围（0 = 无限制；滑块 0~1 直接映射到 0~FLEET_ATTACK_RANGE_MAX） */
+  setAttackRangeFrac(v) {
+    const f = clamp(Number(v) || 0, 0, 1);
+    this.playerFleet.attackRange_m = f <= 0 ? 0 : f * FLEET_ATTACK_RANGE_MAX;
+    this._renderHud();
+  }
+
   /**
    * 玩家瞬移（穿虫洞/传送）后调用：下一帧把整支玩家编队按阵列一次性搬到玩家新位置，
    * 否则成员会留在旧星系、追不过来。
@@ -234,6 +282,7 @@ export class FleetAI {
       n++;
       s.playerFleet = false;
       s.renderRel = null;
+      s.renderCamRel = null;
       const st = this.states.get(s);
       if (st) { st.target = null; st.charge = null; st.off = null; st.wantFire = false; }
     }
@@ -340,6 +389,7 @@ export class FleetAI {
       s.fleetCtl = null;
       s.aiVel = [0, 0, 0];
       s.renderRel = null;
+      s.renderCamRel = null;
     }
     for (const s of now) {
       s.fleetCtl = true;
@@ -387,8 +437,11 @@ export class FleetAI {
       // 间距基准取全队最大舰长：否则小艇的间距塞不下银河级，阵型会互相穿插
       let baseLen = isPlayer ? (player?.def?.length_m ?? 300) : 0;
       for (const s of f.ships) baseLen = Math.max(baseLen, s.def?.length_m ?? 300);
-      f.slots = formationSlots(count, Math.max(60, baseLen),
-        isPlayer ? this.playerFleet.leaderPos : (f.cfg.leaderPos ?? 0.5));
+      // 玩家编队：厚度/宽度由面板滑块调；成员槽位带 ±50 m 左右随机偏移（固定种子，不抖动）
+      f.slots = isPlayer
+        ? formationSlots(count, Math.max(60, baseLen), this.playerFleet.leaderPos,
+          this.playerFleet.rows, this.playerFleet.cols, (i) => this._slotRand(f.id, i + 1))
+        : formationSlots(count, Math.max(60, baseLen), (f.cfg.leaderPos ?? 0.5));
       // 槽位固定分配：成员只占自己的号位，新舰加入拿空槽，
       // 不会因为 id 排序变化让全队换位（换位会让阵型看起来乱成一团）。
       let order = this.slotAssign.get(f.id);
@@ -454,6 +507,18 @@ export class FleetAI {
     return g[Math.min(g.length - 1, 7)];   // 低速脉冲不超过第 8 档
   }
 
+  /** 槽位随机偏移的确定性随机数（[-1, 1]）：同一编队同一号位恒定，不会帧间抖动 */
+  _slotRand(fleetId, idx) {
+    const h = Math.sin((Number(this._slotRandSeed) % 997) * 0.37 + idx * 12.9898 + String(fleetId).length * 7.233) * 43758.5453;
+    return (h - Math.floor(h)) * 2 - 1;
+  }
+
+  /** 重新洗牌编队槽位随机偏移（换阵型/改厚度宽度时调用） */
+  reshuffleSlots() {
+    this._slotRandSeed = (this._slotRandSeed + 1) % 997;
+    this._renderHud();
+  }
+
   /** 自主巡航档（自由飞行 / 脱离追击的基础速度）：低速脉冲第 6 档 */
   _cruiseSpeed() {
     const g = CONFIG.rcsGear?.speeds_mps ?? [1000];
@@ -462,6 +527,7 @@ export class FleetAI {
 
   // ---------------- 单舰更新
   _updateShip(s, st, dt, fleet, slotIdx, lead, camRender, player) {
+    s._fleetId = fleet.id;
     const isPlayerFleet = fleet.id === 'player';
     const drive = isPlayerFleet ? this.playerFleet.driveMode : (fleet.cfg.driveMode ?? DRIVE_MODE.FOLLOW);
     const attack = isPlayerFleet ? this.playerFleet.attackMode : (fleet.cfg.attackMode ?? ATTACK_MODE.GUARD);
@@ -471,11 +537,12 @@ export class FleetAI {
     st.phaserCd -= dt;
     st.torpCd -= dt;
     st.targetCd -= dt;
-    this._updateTarget(s, st, dt, attack);
+    this._updateTarget(s, st, dt, attack, fleet.id, lead);
 
     // 没有目标时清掉上一场战斗的残留状态（脱离阶段/瞄准/充能），避免原地反复扭头/收尾动作
     if (!st.target) {
       st.phase = 'approach';
+      st.orbit = null;
       // 光束还在播时保留 aim：淡出阶段仍要按它重锚定，否则光束会冻在半空
       if (st.beam.active <= 0.01) st.aim = null;
       if (st.charge) {
@@ -487,12 +554,26 @@ export class FleetAI {
 
     const isLeader = !isPlayerFleet && fleet.leaderShip === s;
 
-    // 曲速中（玩家进入/正在曲速）：编队舰刚性钉在各自槽位，一直跟着指挥舰飞。
-    // 曲速速度远超编队伺服的速度上限，若继续用速度伺服会全部掉队（看不见），
-    // 个别还在追的舰会因巨大相对位移疯狂抖。这里直接按槽位贴住，位置由
-    // 「指挥舰高精度相对偏移 + 槽位偏移」得到，平滑不抖。
+    // 曲速中（玩家蓄力/已进入曲速）：编队舰刚性钉在各自槽位，一直跟着指挥舰飞。
+    // 曲速速度远超编队伺服的速度上限，若继续用速度伺服会全部掉队（表现在大部队
+    // 落在指挥舰后面很长一段距离）；这里直接按槽位贴住：物理位置用槽位偏移，
+    // 渲染用「指挥舰高精度相对偏移（env.rel）+ 槽位偏移」（在 updateWarpFx 里算，
+    // 不依赖绝对坐标，远星系也不会被量化成几十公里台阶）。
     const ws = this.getWarpState?.();
     const playerWarp = isPlayerFleet && !!ws && (ws.active === true || ws.pending === true);
+    const parked = isPlayerFleet ? this.warpParked.get(s) : null;
+    if (parked) {
+      // 本次曲速「原地待命」的成员：位置/姿态冻结在自己原地（绝不跟到玩家身边），
+      // 只在原地播放一遍启动动画的星芒；什么时候加入由 updateWarpFx 的队列决定。
+      s.pos = [parked.pos[0], parked.pos[1], parked.pos[2]];
+      if (parked.quat) s.quat.copy(parked.quat);
+      s.vel = [0, 0, 0];
+      s.aiVel = [0, 0, 0];
+      st.vel.set(0, 0, 0);
+      st.off = null;
+      st.wantFire = false;
+      return;
+    }
     if (playerWarp && drive === DRIVE_MODE.FOLLOW && !isLeader) {
       const slot = fleet.slots[slotIdx] ?? fleet.slots[fleet.slots.length - 1];
       const formQuat = fleet.formQuat ?? lead.quat;
@@ -513,7 +594,9 @@ export class FleetAI {
     let fullAim = false;
     if (attack !== ATTACK_MODE.HOLD && st.target) {
       const tp = this._targetPos(st.target, player);
-      if (tp && dist3(s.pos, tp) <= DETECT_RANGE) {
+      const rangeR = this._attackRangeOf(fleet.id);
+      const inRange = tp && (rangeR == null || dist3(lead.pos, tp) <= rangeR);
+      if (tp && inRange && dist3(s.pos, tp) <= DETECT_RANGE) {
         st.lastTargetPos = tp;
         // 固守开火：位置不动，姿态全力指向目标（像炮塔）
         // 随队瞄准：只允许小幅调整姿态，保持编队姿态
@@ -534,6 +617,9 @@ export class FleetAI {
         appOff = [_v.x * ks, _v.y * ks, _v.z * ks];
       }
       this._pursue(s, st, dt, player, lead, appOff);
+    } else if (attack === ATTACK_MODE.ORBIT && st.target && this._targetPos(st.target, player)) {
+      // 环绕攻击：围绕目标平滑「俯仰 + 横滚 + 偏航」绕飞，边绕边打
+      this._orbit(s, st, dt, fleet, slotIdx, lead, player);
     } else if ((drive === DRIVE_MODE.FOLLOW || drive === DRIVE_MODE.HOLD) && !isLeader) {
       const slot = fleet.slots[slotIdx] ?? fleet.slots[fleet.slots.length - 1];
       // 槽位与姿态都用编队参考姿态 → 全队共面、朝向一致，成为规整长方体阵列
@@ -595,6 +681,13 @@ export class FleetAI {
       const tp = this._targetPos(st.target, player);
       if (!tp) continue;
       if (dist3(s.pos, tp) > FIRE_RANGE) continue;
+      // 攻击范围：目标必须仍在指挥舰的攻击范围内才允许开火
+      const rng = this._attackRangeOf(s._fleetId ?? 'player');
+      if (rng != null) {
+        const fl = this.fleets.find((f) => f.id === (s._fleetId ?? 'player'));
+        const lead = fl ? this._leaderPose(fl, player) : null;
+        if (lead && dist3(lead.pos, tp) > rng) continue;
+      }
       _f.set(0, 0, 1).applyQuaternion(s.quat);
       _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]).normalize();
       if (_v.dot(_f) < AIM_DOT) continue;                 // 还没对准
@@ -886,6 +979,107 @@ export class FleetAI {
     this._servo(s, st, dt, goal, lead, this._maxSpeed(), aim, true);
   }
 
+  /**
+   * 环绕攻击（ORBIT）：围绕目标做「俯仰 + 横滚 + 偏航」平滑绕飞并持续开火。
+   *
+   * 算法（小量空间，远星系也不抖）：
+   *   1. 轨道用「目标中心 + 轨道基向量」表示：
+   *        - 轨道面法向 n（由舰初始方位与目标-舰连线确定，绕目标缓慢进动 → 俯仰变化）
+   *        - 半径 R（各舰按槽位相位错开，形成多舰不同半径/相位交织的螺旋带）
+   *        - 相位角 θ（持续前进，ω 随半径增大而减小，保证线速度在 RCS 上限内）
+   *   2. 目标点 = C + R(cos θ·u + sin θ·v)，其中 u,v 是轨道面内正交基；
+   *      u,v 每个周期随 n 进动，于是轨道是「倾斜 + 进动 + 起伏」的三维螺旋，
+   *      视觉上就是俯仰、横滚、偏航综合的绕飞。
+   *   3. 高度起伏：沿 n 加 A·sin(2θ + φ) 的分量 → 轨道不是平面圆，而是波浪。
+   *   4. 姿态：船头指向目标（可带提前量），横滚（bank）随轨道角速度与径向误差
+   *      平滑给出 → 俯仰横滚连续变化。
+   *   5. 位置积分：目标点每帧重算后，仍由 _servo 做加速度/速度受限的平滑伺服，
+   *      不瞬移、不抖。半径按「槽位序」错开，避免全队挤在同一条轨道。
+   */
+  /** 环绕攻击半径上限 = 编队攻击范围（0 → null 表示不限） */
+  _orbitMaxR(fleetId) {
+    const r = this._attackRangeOf(fleetId);
+    return r == null ? ORBIT_RADIUS_MAX : Math.max(ORBIT_RADIUS_MIN + 200, Math.min(ORBIT_RADIUS_MAX, r * 0.6));
+  }
+
+  _orbit(s, st, dt, fleet, slotIdx, lead, player) {
+    const tp = this._targetPos(st.target, player);
+    if (!tp) return;
+    const maxR = this._orbitMaxR(fleet.id);
+    if (!st.orbit) {
+      // 轨道参数按「槽位号 + 随机」初始化：各舰半径/相位/周期都不同
+      const slot = fleet.slots[slotIdx] ?? { x: 0, y: 0, z: 0 };
+      const phase0 = Math.atan2(slot.z, slot.x) + Math.random() * 0.9;
+      const rad = clamp(ORBIT_RADIUS_MIN + Math.abs(slot.x) * 0.9
+        + Math.abs(slot.z) * 0.7 + Math.random() * 600, ORBIT_RADIUS_MIN, maxR);
+      st.orbit = {
+        R: rad,
+        phase: phase0,
+        dir: Math.random() < 0.75 ? 1 : -1,      // 大多数同向环绕（队形不来回对撞），少数逆向增层次
+        band: ORBIT_BAND * (0.5 + Math.random() * 0.8),
+        bandPh: Math.random() * Math.PI * 2,
+        prec: (Math.random() * 0.25 + 0.08),      // 轨道面进动角速度 (rad/s)
+        tilt: (Math.random() - 0.5) * 1.1,        // 轨道面初始倾角
+        t: 0,
+        n: new Vector3(0, 1, 0).cross(new Vector3(1, 0, 0)),
+        q: new Quaternion(),
+      };
+      // 轨道法向：三轴都有分量（既不与赤道面重合、也不与极轴重合）→ 绕飞带俯仰变化
+      const n0 = _v2.set(0.32 + Math.random() * 0.3, 0.8 + Math.random() * 0.3, 0.22 + Math.random() * 0.3);
+      st.orbit.n.copy(n0.normalize());
+    }
+    const o = st.orbit;
+    o.R = Math.min(o.R, maxR);
+    o.t += dt;
+    // 轨道角速度：线速度不超巡航上限（ω = v/R），再叠加一点加速
+    const vOrb = Math.min(this._cruiseSpeed(), this._maxSpeed()) * 0.75;
+    const omega = clamp(vOrb / o.R, 0.12, ORBIT_SWEEP) * o.dir;
+    o.phase += omega * dt;
+    // 轨道面随进动角缓慢旋转（俯仰 / 偏航变化，连续可导）
+    const pt = o.tilt + o.prec * o.t;
+    o.n.set(
+      Math.sin(pt) * 0.62 + Math.sin(o.prec * o.t * 0.37 + 1.1) * 0.16,
+      Math.cos(pt) * 0.86,
+      Math.cos(pt * 0.63) * 0.32 + Math.sin(o.prec * o.t * 0.5) * 0.14,
+    ).normalize();
+    const n = o.n;
+    // 轨道面内正交基：u 取「目标→本舰」在该平面上的投影（每帧微调，自然跟随）
+    let ux = s.pos[0] - tp[0], uy = s.pos[1] - tp[1], uz = s.pos[2] - tp[2];
+    const nd = ux * n.x + uy * n.y + uz * n.z;
+    ux -= nd * n.x; uy -= nd * n.y; uz -= nd * n.z;
+    const ul = Math.hypot(ux, uy, uz);
+    if (ul < 1e-3) { ux = 1; uy = 0; uz = 0; }
+    else { ux /= ul; uy /= ul; uz /= ul; }
+    // v = n × u
+    const vx = n.y * uz - n.z * uy;
+    const vy = n.z * ux - n.x * uz;
+    const vz = n.x * uy - n.y * ux;
+    // 高度起伏（沿轨道法向的波浪），半径核心 R
+    const bandY = Math.sin(o.phase * 2 + o.bandPh) * o.band;
+    const cx = Math.cos(o.phase) * o.R;
+    const sx = Math.sin(o.phase) * o.R;
+    const gx = tp[0] + cx * ux + sx * vx + n.x * bandY;
+    const gy = tp[1] + cx * uy + sx * vy + n.y * bandY;
+    const gz = tp[2] + cx * uz + sx * vz + n.z * bandY;
+
+    // 姿态：由 _servo 让船头指向目标（aimPos=tp），再叠加连续平滑的横滚
+    this._servo(s, st, dt, [gx, gy, gz], lead, this._maxSpeed(), tp, true);
+
+    // 横滚（bank）：半径/高度/速度的耦合连续值叠加在瞄准姿态上 → 绕飞时俯仰/横滚圆滑
+    const bank = clamp(
+      Math.sin(o.phase + o.bandPh) * 0.55 + Math.cos(o.phase * 0.7 + o.bandPh) * 0.25,
+      -BANK_MAX, BANK_MAX,
+    );
+    if (Math.abs(bank) > 1e-4) {
+      _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]);
+      if (_v.lengthSq() > 1e-6) {
+        _v.normalize();
+        o.q.setFromAxisAngle(_v, bank * dt * 2.6);
+        s.quat.premultiply(o.q);
+      }
+    }
+  }
+
   // ---------------- 目标选择 / 防卡死
   _validTarget(t) {
     if (!t) return false;
@@ -915,36 +1109,41 @@ export class FleetAI {
     const quat = isPlayer ? player?.quat : target.ship?.quat;
     if (!def || !quat) return null;
     let base;
+    let camRel = null;   // 已是「相对相机」的小量时直接用，不再 − cam.x
     if (isPlayer) {
       const r = this.getPlayerRel?.();
       base = r ? [r[0], r[1], r[2]] : null;
     } else {
       base = target.ship?.renderRel ?? null;
+      if (!base) camRel = target.ship?.renderCamRel ?? null;
     }
-    if (!base) {
+    if (!base && !camRel) {
       const pos = isPlayer ? player?.pos : target.ship?.pos;
       if (!pos) return null;
       base = [pos[0] - cam.ax, pos[1] - cam.ay, pos[2] - cam.az];
     }
     const sc = new Vector3(...(def.shield?.center ?? [0, 0, 0])).applyQuaternion(quat);
-    const center = new Vector3(
-      base[0] + sc.x - cam.x,
-      base[1] + sc.y - cam.y,
-      base[2] + sc.z - cam.z,
-    );
+    const center = camRel
+      ? new Vector3(camRel[0] + sc.x, camRel[1] + sc.y, camRel[2] + sc.z)
+      : new Vector3(
+        base[0] + sc.x - cam.x,
+        base[1] + sc.y - cam.y,
+        base[2] + sc.z - cam.z,
+      );
     const radii = def.shield?.radius ?? [1, 1, 1];
     return closestPointOnEllipsoid(fromCam, center, quat, radii, new Vector3());
   }
 
-  _pickTarget(s) {
+  _pickTarget(s, rangeR = null, lead = null) {
     const enemySide = s.def?.role === 'enemy';
+    const ref = lead?.pos ?? s.pos;
     let best = null;
     let bestD = DETECT_RANGE;
     if (enemySide) {
       const p = this.getPlayer();
       if (p?.pos && p.alive !== false && !p.stealth) {
         const d = dist3(s.pos, p.pos);
-        if (d < bestD) { best = { kind: 'player' }; bestD = d; }
+        if (d < bestD && (rangeR == null || dist3(ref, p.pos) <= rangeR)) { best = { kind: 'player' }; bestD = d; }
       }
     }
     for (const o of this.aiShips) {
@@ -952,13 +1151,34 @@ export class FleetAI {
       const isEnemy = o.def?.role === 'enemy';
       if (isEnemy === enemySide) continue;
       const d = dist3(s.pos, o.pos);
-      if (d < bestD) { best = { kind: 'ship', ship: o }; bestD = d; }
+      if (d < bestD && (rangeR == null || dist3(ref, o.pos) <= rangeR)) { best = { kind: 'ship', ship: o }; bestD = d; }
     }
     return best;
   }
 
-  _updateTarget(s, st, dt, attack) {
+  /**
+   * 编队攻击范围（以指挥舰为圆心）：0 = 无限制。
+   * 返回 null 表示不限；否则为半径（米）。
+   */
+  _attackRangeOf(fleetId) {
+    if (fleetId !== 'player') return null;
+    const r = this.playerFleet.attackRange_m ?? 0;
+    return r > 0 ? r : null;
+  }
+
+  /** 攻击范围内自动攻击、出范围不攻击：以指挥舰位置算距离（范围内的敌舰才会被选中/开火） */
+  _inAttackRange(s, st, fleetId, lead, tp) {
+    if (!tp) return false;
+    const r = this._attackRangeOf(fleetId);
+    if (r == null) return true;
+    const ref = lead?.pos ?? s.pos;
+    return dist3(ref, tp) <= r;
+  }
+
+  _updateTarget(s, st, dt, attack, fleetId = null, lead = null) {
     if (attack === ATTACK_MODE.HOLD) { st.target = null; st.stallT = 0; return; }
+    const p = this.getPlayer();
+    const rangeR = this._attackRangeOf(fleetId);
     // 集火：全队锁定「玩家当前锁定的那艘敌舰」
     if (attack === ATTACK_MODE.FOCUS) {
       const lock = this.getPlayerLock?.();
@@ -969,18 +1189,23 @@ export class FleetAI {
     }
     if (st.target && !this._validTarget(st.target)) st.target = null;
     if (st.target) {
-      const tp = this._targetPos(st.target, this.getPlayer());
+      const tp = this._targetPos(st.target, p);
       if (!tp || dist3(s.pos, tp) > LOSE_RANGE) { st.target = null; st.stallT = 0; }
+      else if (rangeR != null && dist3(lead?.pos ?? s.pos, tp) > rangeR) {
+        // 目标已离开攻击范围：放弃目标，不出范围就不攻击
+        st.target = null; st.stallT = 0;
+        st.targetCd = Math.min(st.targetCd, 0.6);
+      }
     }
     if (!st.target && st.targetCd <= 0) {
-      st.target = this._pickTarget(s);
+      st.target = this._pickTarget(s, rangeR, lead);
       st.targetCd = 1.5 + Math.random() * 2;
       st.stallT = 0;
       st.lastDist = Infinity;
     }
     // 停滞看门狗（只在「脱离追击」时生效：固守/随队本来就不缩短距离）
     if (!st.target) return;
-    const tp = this._targetPos(st.target, this.getPlayer());
+    const tp = this._targetPos(st.target, p);
     if (!tp) return;
     if (attack !== ATTACK_MODE.PURSUE) { st.stallT = 0; st.lastDist = Infinity; return; }
     const d = dist3(s.pos, tp);
@@ -1150,6 +1375,12 @@ export class FleetAI {
       ?? this.aiShips.find((x) => x.playerFleet)?.bodyKey ?? null);
     let idx = existing + 1;
     let eta = 0;
+    // 到达时间：以 RALLY_BASE_S（30 s）为基准，按「本次集结舰数」和随机漂移加减，
+    // 让舰队一艘一艘陆续抵达，而不是同一秒全部出现。
+    //   base = 30 + (n-1)*PER_SHIP ：舰越多整体越久
+    //   每艘再叠加 ±JITTER_S 的随机漂移
+    const n = list.length;
+    const baseDur = RALLY_BASE_S + Math.max(0, n - 1) * RALLY_PER_SHIP_S;
     for (const s of list) {
       const slot = slots[idx] ?? slots[slots.length - 1];
       idx++;
@@ -1171,9 +1402,14 @@ export class FleetAI {
       const dir = d > 1e-6
         ? [(to[0] - from[0]) / d, (to[1] - from[1]) / d, (to[2] - from[2]) / d]
         : [0, 0, 1];
-      // 最高曲速封顶；把航程分摊到 26 s（起降各留约 2 s 过渡）→ 整体 30 s 左右集结完成
+      // 本舰到达时长 = 基准 ± 随机漂移（下限 6 s，保证不出现瞬间到达）
+      // 用 (rand*2-1) 得到 [-1,1] 的随机漂移，再乘 RALLY_JITTER_S
+      const jit = (Math.random() * 2 - 1) * RALLY_JITTER_S;
+      const wantDur = Math.max(6, baseDur + jit);
+      // 速度：尽量按 wantDur 走完航程，但不超过曲速上限；航程太远时用封顶速度
       const vmax = warpSpeed(CONFIG.warp.maxFactor);
-      const v = Math.max(2500, Math.min(vmax, d / 26));
+      const v = Math.max(2500, Math.min(vmax, d / wantDur));
+      // 实际时长：封顶速度仍赶不上 wantDur（d 很远）时按 d/v；否则正好 wantDur
       const dur = Math.max(6, d / v);
       s.rallying = { from, to, dir, dist: d, traveled: 0, dur, t: 0, v };
       eta = Math.max(eta, dur);
@@ -1181,7 +1417,7 @@ export class FleetAI {
     this.selected.clear();
     this._refreshRallyList();
     this._renderHud();          // 集结开始即显示左侧舰队面板
-    this.onBanner(L(`集结 ${list.length} 艘 · 约 ${Math.round(eta)} s 抵达`, `Rally ${list.length} ships · arriving in ~${Math.round(eta)} s`));
+    this.onBanner(L(`集结 ${list.length} 艘 · 陆续抵达（约 ${Math.round(eta)} s）`, `Rally ${list.length} ships · arriving over ~${Math.round(eta)} s`));
     return list.length;
   }
 
@@ -1257,7 +1493,7 @@ export class FleetAI {
       camera: this.camera,        // 仅用于星芒朝向（billboard），不改主相机参数
       shipRoot: s.group,
       cfg: CONFIG.warpFx,
-      manageCamera: false,
+      manageCamera: false,        // 不改主相机（FOV/远裁剪/机位归玩家那一个实例管）
     });
     this.shipWarpFx.set(s, fx);
     return fx;
@@ -1271,15 +1507,48 @@ export class FleetAI {
     this.shipWarpFx.delete(s);
   }
 
+  _resetWarpOnExit() {
+    // 退出曲速：把仍在起点的「原地待命」成员对齐到玩家当前位置（已在跟随的成员不在此列，
+    // 它们由 exitQueue 正常退出特效）。否则玩家已经飞出几光年，它们下一次编队会从起点飞回来。
+    const pr = this.getPlayerRel?.();
+    const cf = this.getCamRender();
+    for (const s of [...this.warpParked.keys()]) {
+      const fx = this.shipWarpFx.get(s);
+      if (fx) fx.parkToIdle();
+      this.warpParked.delete(s);
+      const st = this.states.get(s);
+      if (st) { st.off = null; st.vel.set(0, 0, 0); st.prevLead = null; }
+      if (pr) {
+        s.pos = [cf.ax + pr[0], cf.ay + pr[1], cf.az + pr[2]];
+        s.vel = [0, 0, 0]; s.aiVel = [0, 0, 0];
+      } else {
+        const p = this.getPlayer?.();
+        if (p?.pos) s.pos = p.pos.slice();
+      }
+      s.renderRel = null;
+      s.renderCamRel = null;
+    }
+    this.warpQueue.length = 0;
+  }
+
   _warpAll(action) {
     if (action === 'engage') {
-      // 依次起飞：按距指挥舰由近到远排队，每艘间隔 WARP_LAUNCH_GAP 再开始蓄力，
-      // 这样不会"一口气全部同时出发"。
+      // 进入曲速的编排：
+      //  1) 一开头先跟上最近的「首批」几艘（立刻钉槽位、紧贴玩家，同步进曲速）；
+      //  2) 其余舰在玩家原地做一遍完整的启动动画（蓄力→拉长→飞走），飞走时在各自
+      //     位置上闪出星芒（和玩家那个星芒同款），然后按时间先后在编队槽位里现身——
+      //     一艘一艘跟上来。等待期间它们不在玩家身边，也不会重复做启动动画。
       const player = this.getPlayer();
       const p = player?.pos;
       const list = this.aiShips.filter((s) => s && !s.dead && s.playerFleet && s.group);
       list.sort((a, b) => (p ? dist3(a.pos, p) - dist3(b.pos, p) : 0));
       this.warpQueue.length = 0;
+      this.exitQueue.length = 0;
+      this.warpParked.clear();
+      const batch = Math.min(WARP_FIRST_BATCH, Math.max(1, list.length - 1));
+      // 玩家从按下曲速到「真正进入曲速巡航」要 ~（蓄力+拉伸+飞走+闪光）：
+      // 首批后到的舰要等玩家已经处于曲速之后才现身，观感才是"玩家已进曲速，其他舰一艘艘跟上"
+      let t = this.time + WARP_JOIN_MIN_S;
       list.forEach((s, i) => {
         // 集结途中被打断的成员：直接结束集结，重新对齐编队偏移后一起走
         s.rallying = null;
@@ -1287,33 +1556,58 @@ export class FleetAI {
         st.vel.set(0, 0, 0);
         st.off = null;
         st.prevLead = null;
-        this.warpQueue.push({ s, at: this.time + i * WARP_LAUNCH_GAP });
+        const fx = this._shipWarpFx(s);
+        if (!fx) return;
+        if (i < batch) {
+          // 首批发车：立刻进入蓄力（错开几十毫秒），并在本帧起就贴在玩家槽位上
+          this.warpQueue.push({ s, at: this.time + i * 0.06 });
+          return;
+        }
+        // 其余舰：留在原地，先把启动动画跑完（结束后只是星芒，不会真的进曲速）。
+        // 原地启动动画在 updateWarpFx 的 parked 分支里以「原地」为基准推进（同一套状态机）。
+        // 记下「相对相机锚点」的高精度偏移（renderRel，小量）；没有则回退绝对坐标相减。
+        this.warpParked.set(s, {
+          pos: s.pos.slice(),
+          rel: s.renderRel ? [s.renderRel[0], s.renderRel[1], s.renderRel[2]] : null,
+          quat: s.quat.clone ? s.quat.clone() : s.quat,
+        });
+        fx.engage();
+        fx.onEngaged = null;
+        if (i === batch) t = Math.max(t, this.time + 0.05);
+        else t += WARP_JOIN_GAP_MIN_S + Math.random() * (WARP_JOIN_GAP_MAX_S - WARP_JOIN_GAP_MIN_S);
+        this.warpQueue.push({ s, at: t });
       });
       return;
     }
     if (action === 'exit') {
-      // 依次退出：每艘间隔约 100 ms，不会整齐地同一帧收尾
+      // 依次退出：每艘间隔约 100 ms，不会整齐地同一帧收尾；
+      // 本次曲速里原样等待（没跟上/没进曲速）的舰不参与退出——它们还在起点的原处。
       const list = this.aiShips.filter((s) => s && !s.dead && s.playerFleet && s.group
+        && !this.warpParked.has(s)
         && this.shipWarpFx.has(s) && this.shipWarpFx.get(s).active);
       this.exitQueue.length = 0;
       list.forEach((s, i) => this.exitQueue.push({ s, at: this.time + i * WARP_EXIT_GAP }));
+      this._resetWarpOnExit();
       return;
     }
     if (action === 'abort') {
-      this.warpQueue.length = 0;
-      this.exitQueue.length = 0;
+      // 还在原地待命的成员：它们本来就没进本次曲速（停在起点星系），跟 exit 一样
+      // 直接对齐到玩家当前位置 + 恢复普通飞行。
+      this._resetWarpOnExit();
       for (const s of this.aiShips) {
         if (!s || s.dead || !s.playerFleet || !s.group) continue;
         this.shipWarpFx.get(s)?.abortEngage();
+        this.shipWarpFx.get(s)?.parkToIdle();
       }
     }
   }
 
   /**
-   * 编队舰曲速特效：必须在 updateAiShips 之后调用
-   * （特效会写舰组的位置 / 缩放 / 可见性，天然跟随玩家同一套状态机）。
+   * 编队舰高精度渲染偏移（相对相机锚点）。必须在 updateAiShips 之前、fleetAI.update 之后调用：
+   * updateAiShips 用它把舰组摆到正确位置；若在 updateWarpFx（updateAiShips 之后）才算，
+   * 位置就慢一帧——曲速时一帧就是天文数字级的路程，整支编队会"远远落在指挥舰后面"。
    */
-  updateWarpFx(dt) {
+  updateRenderRel() {
     // 高精度渲染偏移：远处星系（如 Bajor）绝对坐标在 1e17 m 量级，
     // 双精度只到几十米，直接用 s.pos 相减会让编队跟随一跳一跳。
     // 这里用「指挥舰位置 − 相机锚点 + 精确槽位偏移」的小量计算。
@@ -1340,7 +1634,33 @@ export class FleetAI {
       }
       for (const s of fleet.ships) {
         const st = this.states.get(s);
-        if (!st?.off) { s.renderRel = null; continue; }
+        // 曲速中「原地待命」的成员：位置留在原地（远星系绝不拉回玩家身边），
+        // 渲染用「原地绝对坐标 − 相机锚点」；舰体隐藏，只在原地点亮一颗星芒。
+        const parked = isPlayer ? this.warpParked.get(s) : null;
+        if (parked) {
+          const pp = parked.pos;
+          s.pos[0] = pp[0]; s.pos[1] = pp[1]; s.pos[2] = pp[2];
+          s.renderRel = parked.rel
+            ? [parked.rel[0], parked.rel[1], parked.rel[2]]
+            : [pp[0] - cam.ax, pp[1] - cam.ay, pp[2] - cam.az];
+          s.renderCamRel = null;
+          s.group.visible = false;
+          continue;
+        }
+        if (!st?.off) { s.renderRel = null; s.renderCamRel = null; continue; }
+        // 曲速中：编队舰相对玩家的槽位偏移（st.off）是小量、全精度；玩家相对相机
+        // （cam.px/py/pz = −ox，小量、全精度）也精确。直接 sum 得到「相对相机」的位置，
+        // 完全绕开 env.rel —— 曲速飞一段后 rel 会增长到 1e14~1e17（ULP 米~十米级台阶），
+        // 用 rel 算出来的编队位置拖动视角时会随台阶跳（玩家本舰用 px 所以不抖）。
+        const ws = this.getWarpState?.();
+        const playerWarp = isPlayer && !!ws && (ws.active === true || ws.pending === true)
+          && this.playerFleet.driveMode === DRIVE_MODE.FOLLOW;
+        if (playerWarp) {
+          s.renderCamRel = [cam.px + st.off.x, cam.py + st.off.y, cam.pz + st.off.z];
+          s.renderRel = null;
+          continue;
+        }
+        s.renderCamRel = null;
         let brx, bry, brz;
         // 非玩家编队的 homeRel/leadRel 是「相对自己所在天体中心」的偏移，
         // 渲染需要的是「相对当前相机锚点」，必须补上天体中心与锚点之差。
@@ -1366,7 +1686,16 @@ export class FleetAI {
         s.renderRel = [brx, bry, brz];
       }
     }
+  }
 
+  /**
+   * 编队舰曲速特效：必须在 updateAiShips 之后调用
+   * （特效会写舰组的位置 / 缩放 / 可见性，天然跟随玩家同一套状态机）。
+   */
+  updateWarpFx(dt) {
+    // renderRel 必须在 updateAiShips 之前算（见 updateRenderRel），这里不再重复计算。
+    const cam = this.getCamRender();
+    const pRel = this.getPlayerRel?.();
     const st = this.getWarpState?.() ?? {};
     // 光束必须每帧重锚定：端点存的是「相机相对坐标」，相机一动（拖动视角/飞行）
     // 旧坐标就会漂到屏幕上乱跑。这里用本帧的相机帧重算起点（跟舰）与终点（跟目标）。
@@ -1397,6 +1726,8 @@ export class FleetAI {
       // 否则远星系 (s.pos − cam.ax) 只有 64 m 精度，光束会跟着抖。
       if (s.renderRel) {
         _bp.set(s.renderRel[0] - cam.x, s.renderRel[1] - cam.y, s.renderRel[2] - cam.z);
+      } else if (s.renderCamRel) {
+        _bp.set(s.renderCamRel[0], s.renderCamRel[1], s.renderCamRel[2]);
       } else {
         _bp.set(
           (s.pos[0] - cam.ax) - cam.x,
@@ -1416,11 +1747,14 @@ export class FleetAI {
       if (shieldPt) {
         _bt.copy(shieldPt);
       } else {
+        const aimShip = sst.aim.ship;
         const aimRel = sst.aim.kind === 'player'
           ? pRel
-          : (sst.aim.ship?.renderRel ?? null);
+          : (aimShip?.renderRel ?? null);
         if (aimRel) {
           _bt.set(aimRel[0] - cam.x, aimRel[1] - cam.y, aimRel[2] - cam.z);
+        } else if (aimShip?.renderCamRel) {
+          _bt.set(aimShip.renderCamRel[0], aimShip.renderCamRel[1], aimShip.renderCamRel[2]);
         } else {
           _bt.set(
             (aimPos[0] - cam.ax) - cam.x,
@@ -1450,7 +1784,32 @@ export class FleetAI {
         const q = this.warpQueue[i];
         if (!q.s || q.s.dead) { this.warpQueue.splice(i, 1); continue; }
         if (this.time >= q.at) {
-          this._shipWarpFx(q.s)?.engage();
+          const fx = this._shipWarpFx(q.s);
+          const parked = this.warpParked.get(q.s);
+          if (parked) {
+            // 「一艘一艘跟上」的成员：到点了。先把它原地的启动动画收尾成星芒（留在原处），
+            // 再让舰体直接现身到编队槽位、进入曲速跟随——不会再在玩家身边做一遍启动动画。
+            // 注意：updateRenderRel 已经在本帧更早时把它当 parked 隐藏了，这里只改状态。
+            this.warpParked.delete(q.s);
+            const st2 = this.states.get(q.s);
+            if (st2) { st2.off = null; st2.vel.set(0, 0, 0); st2.prevLead = null; }
+            if (fx) {
+              // 收尾：原地星芒消失（它已经"到了"），舰体在编队槽位里直接现身、进入曲速巡航
+              fx.clearPinnedBase();
+              fx._setShip(1, true);
+              fx.state = 'cruising';
+              fx.t = 0;
+              fx.postT = 0;
+              fx.dropT = -1;
+              fx.burstT = -1;
+              fx.burstGroup.visible = false;
+              fx.streakGroup.visible = false;
+              fx.streakMat.opacity = 0;
+              q.s.group.visible = true;
+            }
+          } else {
+            fx?.engage();
+          }
           this.warpQueue.splice(i, 1);
         }
       }
@@ -1471,6 +1830,32 @@ export class FleetAI {
     const speed = warpSpeed(active ? (st.factor ?? 0) : 0);
     for (const [s, fx] of this.shipWarpFx) {
       if (!this.aiShips.includes(s) || s.dead) { this._disposeShipFx(s); continue; }
+      const parked = this.warpParked.get(s);
+      // 原地待命的成员：舰体不可见；把自己的启动动画（蓄力→拉长→飞走→星芒）在「原地」跑一遍。
+      if (parked) {
+        if (parked.rel) {
+          _base.set(parked.rel[0] - cam.x, parked.rel[1] - cam.y, parked.rel[2] - cam.z);
+        } else {
+          _base.set(parked.pos[0] - cam.ax - cam.x, parked.pos[1] - cam.ay - cam.y, parked.pos[2] - cam.az - cam.z);
+        }
+        fx.setPinnedBase(_base, parked.quat);
+        if (fx.state === 'engaging' || fx.state === 'launching') {
+          fx.update(dt, speed, null);
+        } else if (fx.state === 'flash') {
+          // 原地状态机里 flash → cruising 会立刻转成 cruising（舰体可见），
+          // 这里手动推进星芒后就停住（等队列到点再收尾）
+          fx.postT += dt;
+          const c = fx.cfg.camera ?? {};
+          const delay = c.flashDelay_s ?? 0.2;
+          if (!fx.flashSpawned && fx.postT >= delay) {
+            fx.flashSpawned = true;
+            fx._spawnFlyFlash(fx.flashPos);
+          }
+          fx._updateBurst(dt);
+        }
+        s.group.visible = false;
+        continue;
+      }
       // idle 时也要 update：集结抵达的"退出星芒"是在 idle 状态下播放的
       fx.update(dt, speed, null);
       // 与玩家一致：飞走后的闪光段舰体保持隐藏（updateAiShips 每帧会把它设回可见）
@@ -1513,6 +1898,7 @@ export class FleetAI {
       pursueT: 0,
       phase: 'approach',
       jitter: new Vector3(),
+      orbit: null,
     };
     this.states.set(s, st);
     return st;
@@ -1541,7 +1927,15 @@ export class FleetAI {
           <input type="range" id="fh-order" min="0" max="100" step="1" value="50" title="我在编队中的前后位置" />
           <span id="fh-order-label">居中</span>
         </div>
+        <div class="fh-slider">
+          <input type="range" id="fh-atkrange" min="0" max="100" step="1" value="25" title="编队攻击范围：范围内自动攻击，出范围不攻击" />
+          <span id="fh-atkrange-label">18 km</span>
+        </div>
         <button type="button" id="fh-range">无限制</button>
+        <div class="fh-pair">
+          <input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" />
+          <input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" />
+        </div>
       </div>
       <div class="fh-col">
         <div class="fh-title" data-en="Attack">攻击</div>
@@ -1550,6 +1944,7 @@ export class FleetAI {
         <button type="button" data-atk="aim">随队</button>
         <button type="button" data-atk="pursue">追击</button>
         <button type="button" data-atk="focus">集火</button>
+        <button type="button" data-atk="orbit">环绕</button>
       </div>`;
   }
 
@@ -1559,6 +1954,12 @@ export class FleetAI {
     }
     const order = document.getElementById('fh-order');
     order?.addEventListener('input', () => this.setLeaderPos(Number(order.value) / 100));
+    const atkRange = document.getElementById('fh-atkrange');
+    atkRange?.addEventListener('input', () => this.setAttackRangeFrac(Number(atkRange.value) / 100));
+    const rows = document.getElementById('fh-rows');
+    rows?.addEventListener('input', () => this.setFormRows(Number(rows.value)));
+    const cols = document.getElementById('fh-cols');
+    cols?.addEventListener('input', () => this.setFormCols(Number(cols.value)));
     document.getElementById('fh-range')?.addEventListener('click', () => this.cycleRange());
     for (const b of document.querySelectorAll('#fleet-dock [data-atk]')) {
       b.addEventListener('click', () => this.setAttackMode(b.dataset.atk));
@@ -1582,6 +1983,19 @@ export class FleetAI {
       const v = this.playerFleet.leaderPos;
       if (orderLabel) orderLabel.textContent = v < 0.15 ? '队首' : (v > 0.85 ? '队尾' : (Math.abs(v - 0.5) < 0.12 ? '居中' : `${Math.round(v * 100)}%`));
     }
+    const atkRange = document.getElementById('fh-atkrange');
+    const atkRangeLabel = document.getElementById('fh-atkrange-label');
+    if (atkRange) {
+      atkRange.value = String(Math.round(clamp((this.playerFleet.attackRange_m ?? 0) / FLEET_ATTACK_RANGE_MAX, 0, 1) * 100));
+      if (atkRangeLabel) {
+        const r = this.playerFleet.attackRange_m ?? 0;
+        atkRangeLabel.textContent = r <= 0 ? '不限' : `${(r / 1000).toFixed(r >= 10e3 ? 0 : 1)} km`;
+      }
+    }
+    const rows = document.getElementById('fh-rows');
+    if (rows) rows.value = String(this.playerFleet.rows);
+    const cols = document.getElementById('fh-cols');
+    if (cols) cols.value = String(this.playerFleet.cols);
     const rangeBtn = document.getElementById('fh-range');
     if (rangeBtn) {
       const r = this.playerFleet.range_m;

@@ -742,7 +742,12 @@ function updateAiShips(cam) {
     // 编队舰优先用 fleetAI 给的高精度相对偏移（远处星系绝对坐标精度不足会抖）。
     const rel = s.renderRel;
     let dx, dy, dz;
-    if (rel) {
+    if (s.renderCamRel) {
+      // 曲速中编队舰：已经是「相对相机」的小量（cam.px + 槽位偏移），全程全精度。
+      // 不能走 renderRel − cam.x：曲速飞一段后 env.rel 涨到 1e14~1e17，ULP 米~十米级台阶，
+      // 拖动视角时（cam.x 连续滑动）会随台阶跳 —— 表现为"拖视角所有编队舰都在抖"。
+      dx = s.renderCamRel[0]; dy = s.renderCamRel[1]; dz = s.renderCamRel[2];
+    } else if (rel) {
       dx = rel[0] - cam.x; dy = rel[1] - cam.y; dz = rel[2] - cam.z;
     } else if (s.relBody) {
       // 非编队 AI 舰：用「相对所在天体中心的高精度偏移」+（天体中心 − 相机锚点，同系统内为小量）
@@ -761,6 +766,8 @@ function updateAiShips(cam) {
     s.group.position.set(dx, dy, dz);
     s.group.quaternion.copy(s.quat);
     s.group.visible = Math.hypot(dx, dy, dz) <= 1e13;
+    // 编队舰的曲速拉伸/飞走是"视觉位移"，不改物理；每帧重置后由 updateWarpFx 重新计算
+    s.group.scale.set(1, 1, 1);
   }
 }
 
@@ -3862,6 +3869,9 @@ function frame(now) {
   }
   // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）
   npcCombat?.update(raw, camRender);
+  // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
+  // 天文数字级的路程，整支编队会远远落在指挥舰后面。
+  fleetAI?.updateRenderRel?.();
   // AI 舰（相机相对渲染）
   updateAiShips(camRender);
   // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）

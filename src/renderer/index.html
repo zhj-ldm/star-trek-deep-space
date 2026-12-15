@@ -108,6 +108,20 @@
     flex: none; min-width: 26px; text-align: right; color: var(--dim);
     font: 9.5px ui-monospace, Menlo, monospace;
   }
+  /* 阵型厚度/宽度：两个短滑块并排拼成一条，中间分隔 */
+  .fh-pair { display: flex; align-items: center; gap: 0; padding: 1px 0 2px; }
+  .fh-pair input[type="range"] {
+    -webkit-appearance: none; appearance: none; flex: 1 1 0; width: 0; min-width: 0;
+    height: 3px; margin: 0; padding: 0; border: 0;
+    background: rgba(120, 170, 220, 0.28); outline: none; cursor: pointer;
+  }
+  .fh-pair input[type="range"] + input[type="range"] {
+    border-left: 1px solid rgba(120, 170, 220, 0.45); margin-left: 2px;
+  }
+  .fh-pair input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 8px; height: 8px; border-radius: 50%;
+    background: var(--accent); box-shadow: 0 0 6px rgba(127, 196, 255, .6); cursor: pointer;
+  }
   /* 星图（形态与功能保持不变，仅入口按钮移到菜单栏右端） */
   #starmap-btn {
     position: static; padding: 2px 5px; cursor: pointer; display: flex; align-items: center;

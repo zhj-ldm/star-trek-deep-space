@@ -2,25 +2,31 @@
 //
 // 阵型标准：
 //   - 整体为长方体阵列，以舰船船头方向（本地 +Z）作为编队前方；
-//   - 横向三列、上下两层（3 × 2 = 每层排 6 艘）；
+//   - 横向 cols 列、上下 layers 层（默认 3 列 × 2 层，由玩家面板「厚度/宽度」滑块调）；
 //   - 沿前进方向（-Z，即船尾方向）纵深拉长排布。
 
 export const DRIVE_MODE = { FOLLOW: 'follow', HOLD: 'hold', FREE: 'free' };
 export const ATTACK_MODE = {
-  HOLD: 'hold', GUARD: 'guard', AIM: 'aim', PURSUE: 'pursue', FOCUS: 'focus',
+  HOLD: 'hold', GUARD: 'guard', AIM: 'aim', PURSUE: 'pursue', FOCUS: 'focus', ORBIT: 'orbit',
 };
 export const ATTACK_MODE_LIST = [
-  ATTACK_MODE.HOLD, ATTACK_MODE.GUARD, ATTACK_MODE.AIM, ATTACK_MODE.PURSUE, ATTACK_MODE.FOCUS,
+  ATTACK_MODE.HOLD, ATTACK_MODE.GUARD, ATTACK_MODE.AIM, ATTACK_MODE.PURSUE,
+  ATTACK_MODE.FOCUS, ATTACK_MODE.ORBIT,
 ];
 
 // 阵型排布系数（相对舰长）
 export const FORMATION_SPEC = {
-  rows: 2,             // 上下两层
-  cols: 3,             // 横向左 / 中 / 右三列
+  rows: 2,             // 上下两层（默认厚度）
+  cols: 3,             // 横向左 / 中 / 右三列（默认宽度）
   lateralK: 1.3,       // 横向间距 = 舰长 × 该系数
   verticalK: 0.8,      // 层间距
   longitudinalK: 1.7,  // 纵深层间距（拉长排布）
 };
+// 面板滑块范围：厚度 1~4 层；宽度 1~6 列
+export const FORM_LAYERS_MAX = 4;
+export const FORM_COLS_MAX = 6;
+// 编队槽位相对中心的随机偏移幅度（米）：仅横向（左右 ±50 m）
+export const FORM_JITTER_M = 50;
 
 /**
  * 规范化编队配置（写在 ship.json / index.json 的 instance.fleet 上）。
@@ -48,21 +54,24 @@ export function normalizeFleet(raw) {
 
 /**
  * 长方体阵型槽位（本地坐标，+Z = 编队前方）。索引 0 永远是指挥舰槽位。
- * 成员按「层 → 横向三列 → 纵深」顺序填充，纵深越大越靠后（-Z）。
+ * 成员按「层 → 横向 cols 列 → 纵深」顺序填充，纵深越大越靠后（-Z）。
  *
  * @param {number} count 编队舰数（含指挥舰）
  * @param {number} length_m 基准舰长（米）
  * @param {number} leaderPos 指挥舰在编队纵深上的位置比例：0 = 队首，0.5 = 正中间，1 = 队尾
+ * @param {number} layers 厚度（上下层数，1 = 单层）
+ * @param {number} cols 宽度（横向列数，1 = 单列）
+ * @param {function} rand 需要「每槽位随机横向偏移」时传入 (i) => [-1, 1] 的随机函数
  */
-export function formationSlots(count, length_m = 300, leaderPos = 0.5) {
+export function formationSlots(count, length_m = 300, leaderPos = 0.5, layers = FORMATION_SPEC.rows, cols = FORMATION_SPEC.cols, rand = null) {
   const n = Math.max(1, Math.round(count) || 1);
   const len = Math.max(20, Number(length_m) || 300);
   const sx = len * FORMATION_SPEC.lateralK;
   const sy = len * FORMATION_SPEC.verticalK;
   const sz = len * FORMATION_SPEC.longitudinalK;
-  const cols = FORMATION_SPEC.cols;
-  const layers = FORMATION_SPEC.rows;
-  const perSlice = cols * layers;         // 每个纵深切片三列 × 两层 = 6 艘
+  const c = Math.min(FORM_COLS_MAX, Math.max(1, Math.round(cols) || 1));
+  const l = Math.min(FORM_LAYERS_MAX, Math.max(1, Math.round(layers) || 1));
+  const perSlice = c * l;
   // 至少 3 排：这样「队首 / 居中 / 队尾」的滑动条在任何编队规模下都有意义；
   // 舰多了就沿前进方向继续纵深拉长。
   const slices = Math.max(3, Math.ceil(Math.max(0, n - 1) / perSlice));
@@ -74,11 +83,11 @@ export function formationSlots(count, length_m = 300, leaderPos = 0.5) {
   const out = [{ x: 0, y: 0, z: (leaderSlice - mid) * sz }];
 
   for (let slice = 0; slice < slices && out.length < n; slice++) {
-    for (let layer = 0; layer < layers && out.length < n; layer++) {
-      for (let i = 0; i < cols && out.length < n; i++) {
+    for (let layer = 0; layer < l && out.length < n; layer++) {
+      for (let i = 0; i < c && out.length < n; i++) {
         out.push({
-          x: (i - (cols - 1) / 2) * sx,
-          y: (layer - (layers - 1) / 2) * sy,
+          x: (i - (c - 1) / 2) * sx,
+          y: (layer - (l - 1) / 2) * sy,
           z: (slice - mid) * sz,
         });
       }
@@ -87,10 +96,14 @@ export function formationSlots(count, length_m = 300, leaderPos = 0.5) {
   // 槽位以指挥舰为原点（指挥舰本身固定在槽位 0）：
   // 玩家在队首 → 成员全在 -Z（身后）；在队尾 → 成员全在 +Z（身前）；居中 → 前后都有。
   const ox = out[0].x, oy = out[0].y, oz = out[0].z;
-  for (const s of out) {
+  for (let i = 0; i < out.length; i++) {
+    const s = out[i];
     s.x -= ox;
     s.y -= oy;
     s.z -= oz;
+    // 左右随机偏移 ±FORM_JITTER_M：只动横向，不动层高/纵深，
+    // 仍保持「整齐编队 + 轻微打散」的观感。指挥舰槽位 0 不偏移。
+    if (rand && i > 0) s.x += rand(i) * FORM_JITTER_M;
   }
   return out;
 }
