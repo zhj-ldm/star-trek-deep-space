@@ -45,7 +45,7 @@ function normalizeInterior(raw) {
   const cam = it.camera && typeof it.camera === 'object' ? it.camera : {};
   const carve = it.carve && typeof it.carve === 'object' ? it.carve : {};
   return {
-    // 标记：只有勾了“启用内饰”且确实有模型，游戏里 C 键才能切室内
+    // 标记：只有勾了“启用内饰”且确实有模型，游戏里 I 键才能切室内
     configured: it.configured === true && !!model,
     model,
     // 内饰模型相对舰体局部坐标（米）的位置 / 朝向 / 缩放
@@ -344,7 +344,7 @@ export function resolveShipModelUrl(def) {
   return shipFileUrl(def, m);
 }
 
-/** 舰桥内饰模型 URL：没配置 / 没模型文件时返回空串（游戏里 C 键不切室内） */
+/** 舰桥内饰模型 URL：没配置 / 没模型文件时返回空串（游戏里 I 键不切室内） */
 export function resolveShipInteriorUrl(def) {
   const m = def?.interior?.model || '';
   if (!m || def?.interior?.configured !== true) return '';

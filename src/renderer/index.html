@@ -387,12 +387,12 @@
   /* ---------------- 世界（场景）选择 ---------------- */
   .ss-world { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
   .ss-world-label { font: 10px ui-monospace, Menlo, monospace; letter-spacing: .22em; color: var(--dim); }
-  #ss-world-select {
+  #ss-world-select, #ss-fps-cap {
     min-width: 210px; max-width: 380px; padding: 7px 10px; border-radius: 9px;
     color: var(--fg); background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line);
     font: 11px ui-monospace, Menlo, monospace; outline: none;
   }
-  #ss-world-select:focus { border-color: var(--accent); }
+  #ss-world-select:focus, #ss-fps-cap:focus { border-color: var(--accent); }
   .ss-world button {
     cursor: pointer; padding: 7px 12px; border-radius: 9px; white-space: nowrap;
     color: var(--fg); background: rgba(120, 170, 220, 0.08); border: 1px solid var(--line);
@@ -535,6 +535,7 @@
       <div class="k" data-en="Torpedoes">鱼雷</div><div class="v" id="wp-torp-text">5/5</div>
       <div class="k" data-en="Pulse">脉冲</div><div class="v" id="hud-pulse">就绪</div>
       <div class="k" data-en="Time">时间</div><div class="v" id="hud-time">1×</div>
+      <div class="k" data-en="FPS">帧率</div><div class="v" id="hud-fps">—</div>
     </div>
     <div id="fleet-dock"></div>
   </div>
@@ -596,6 +597,13 @@
         <select id="ss-world-select" title="世界 = 一整套完整场景；切换前会自动保存当前世界" data-en-title="A world is a full scene; the current world is saved before switching"></select>
         <button id="ss-world-new" type="button" title="新建一个世界：可复制当前世界，也可从零创建" data-en-title="Create a world: copy the current one or start blank" data-en="+ New World">＋ 新建世界</button>
         <button id="ss-world-rename" type="button" title="给当前世界改名" data-en-title="Rename the current world" data-en="Rename">重命名</button>
+      </div>
+      <div class="ss-world">
+        <span class="ss-world-label" data-en="FPS CAP">帧率上限</span>
+        <select id="ss-fps-cap" title="限制渲染帧率：30 帧帧间隔固定更稳，减少帧率大跳变带来的顿挫" data-en-title="Cap rendering FPS: 30 FPS gives a steadier frame interval and avoids stutter from frame-rate swings">
+          <option value="60">60 FPS</option>
+          <option value="30">30 FPS</option>
+        </select>
       </div>
       <div class="ss-world-create hidden" id="ss-world-create">
         <input id="ss-world-name" type="text" maxlength="24" placeholder="世界名称，例如：世界二 · 联邦边境" data-en-placeholder="World name, e.g. World 2 · Federation Border" />

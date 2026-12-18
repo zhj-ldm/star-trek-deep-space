@@ -23,6 +23,8 @@ const DOCKTEST = process.argv.includes('--docktest');
 const INTERCEPTTEST = process.argv.includes('--intercepttest');
 const CAMTEST = process.argv.includes('--camtest');
 const PERFTEST = process.argv.includes('--perftest');
+const HUGTEST = process.argv.includes('--hugtest');
+const PHASERTEST = process.argv.includes('--phasertest');
 const FLICKERTEST = process.argv.includes('--dockflicker');
 const NODRIFTTEST = process.argv.includes('--nodrifttest');
 const STARTCLICK = process.argv.includes('--startclick');
@@ -3450,6 +3452,13 @@ async function createWindow() {
       else if (NPCTEST) runNpcTest(win);
       else if (SMOKE) captureAndExit(win, logs, message.slice('SHIP_READY '.length));
     }
+    if (PHASERTEST && (message.startsWith('PHASER_REPORT') || message.startsWith('PHASER_FAIL'))) {
+      app.exit(message.startsWith('PHASER_FAIL') ? 1 : 0);
+    }
+    // 贴地飞行巡检结束：报告已打印，直接退出
+    if (HUGTEST && (message.startsWith('HUG_REPORT') || message.startsWith('HUG_FAIL'))) {
+      app.exit(message.startsWith('HUG_FAIL') ? 1 : 0);
+    }
   });
 
   win.webContents.on('render-process-gone', (_e, d) => {
@@ -3461,9 +3470,9 @@ async function createWindow() {
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
   const shipArg = (process.argv.find((a) => a.startsWith('--ship=')) || '').split('=')[1];
   const q = [];
-  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || GALAXYFLIGHT || DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST || JITTERTEST || PLANETFLICKERTEST) q.push('noinput=1');
+  if (SMOKE || SHOTS || FLY || WARPDEMO || VIEW || SOLARSHOTS || COMBATTEST || SMAPSHOT || GALAXYFLIGHT || DOCKTEST || INTERCEPTTEST || PERFTEST || HUGTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || DOCKPORTTEST || DOCKSTERNTEST || JITTERTEST || PLANETFLICKERTEST || PHASERTEST) q.push('noinput=1');
   if (COMBATTEST) q.push('combattest=1');
-  if (DOCKTEST || INTERCEPTTEST || PERFTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST) q.push('ship=enterprise-d');
+  if (DOCKTEST || INTERCEPTTEST || PERFTEST || HUGTEST || FLICKERTEST || NODRIFTTEST || NPCTEST || MOVINGDOCKTEST || PHASERTEST) q.push('ship=enterprise-d');
   if (DOCKPORTTEST) q.push('ship=akira');
   if (DOCKSTERNTEST) q.push('ship=excelsior-orbit');
   if (JITTERTEST) q.push('ship=ncc-1701e');
@@ -3475,6 +3484,8 @@ async function createWindow() {
   if (process.argv.includes('--interior')) q.push('interior=1');
   if (process.argv.includes('--starmap') || SMAPSHOT || INTERCEPTTEST) q.push('starmap=1');
   if (PERFTEST) q.push('perf=1');
+  if (HUGTEST) q.push('perf=1', 'hugtest=1');
+  if (PHASERTEST) q.push('phasertest=1');
   if (planetArg) q.push('planet=' + encodeURIComponent(planetArg));
   if (shipArg) q.push('ship=' + encodeURIComponent(shipArg));
   await win.loadURL('app://bundle/src/renderer/index.html' + (q.length ? '?' + q.join('&') : ''));

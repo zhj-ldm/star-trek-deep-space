@@ -326,7 +326,7 @@ export class OpsMenu {
           {
             k: '7',
             label: s.interior?.available
-              ? (s.interior.on ? L('室内视角 · 室内（C）', 'Interior view · inside (C)') : L('室内视角 · 室外（C）', 'Interior view · outside (C)'))
+              ? (s.interior.on ? L('室内视角 · 室内（I）', 'Interior view · inside (I)') : L('室内视角 · 室外（I）', 'Interior view · outside (I)'))
               : L('室内视角 · 本舰未配置内饰', 'Interior view · not configured'),
             on: !!s.interior?.on,
             run: () => this.actions.interiorView?.(),

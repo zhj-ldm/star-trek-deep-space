@@ -1108,11 +1108,11 @@ export class CombatSystem {
           this.beamOrigin.copy(shot.origin);
           this._pulseShield();
         }
-        allDone = false;
-      } else if (beam.active > 0) {
-        // 淡出尾巴：已经不再造成伤害，但仍跟住发射点
-        allDone = false;
       }
+      // 本束仍在寿命内就算没结束。注意不能只看 beam.active：点亮这一帧 PhaserBeam
+      // 还没 update（active 仍是 0），若因此判定「全部结束」就会当场进 cooldown，
+      // 导致这一束的端点此后再不更新（拖视角时光束留在原地）、音效也被立刻切断。
+      if (bt < beamDur || beam.active > 0) allDone = false;
       // 本束淡出结束后不 stopNow，由 PhaserBeam 自己收尾
     }
     this._updateSalvoBalls(chargeT);

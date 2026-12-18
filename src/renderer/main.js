@@ -39,6 +39,8 @@ import { DockingSystem, dockingPose } from './docking.js';
 import { GalaxyMap, galaxyFmt } from './starmap/galaxyMap.js';
 import { GALAXY_SYSTEMS } from '../shared/galaxy/galaxyData.js';
 import { L } from '../shared/i18n.js';
+import { runHugFlight } from './perf/hugFlight.js';
+import { runPhaserTest } from './perf/phaserTest.js';
 
 const canvas = document.getElementById('view');
 const el = {
@@ -49,6 +51,7 @@ const el = {
   warp: document.getElementById('hud-warp'),
   eta: document.getElementById('hud-eta'),
   time: document.getElementById('hud-time'),
+  fps: document.getElementById('hud-fps'),
   banner: document.getElementById('hud-msg'),
 };
 // ---------------- 本舰被摧毁：爆炸 → 10 秒后接管其他飞船（保留当前世界）或退出
@@ -192,10 +195,14 @@ async function createRenderer() {
     if (dprT < 2) return;
     const avg = dprT / dprN;
     dprT = 0; dprN = 0;
-    if (avg > 0.0235 && dprCur > 1.25) {
+    // 有帧率上限（如 30）时按上限折算阈值：否则每帧 33 ms 会被误判为“高负载”而一直降分辨率
+    const capMs = fpsCap > 0 ? 1000 / fpsCap : 0;
+    const slowT = capMs > 17 ? (capMs * 1.4) / 1000 : 0.0235;
+    const fastT = capMs > 17 ? (capMs * 1.08) / 1000 : 0.0125;
+    if (avg > slowT && dprCur > 1.25) {
       dprCur = Math.max(1.25, +(dprCur - 0.25).toFixed(2));
       applyDpr();
-    } else if (avg < 0.0125 && dprCur < BASE_DPR - 1e-3) {
+    } else if (avg < fastT && dprCur < BASE_DPR - 1e-3) {
       dprCur = Math.min(BASE_DPR, +(dprCur + 0.25).toFixed(2));
       applyDpr();
     }
@@ -267,8 +274,12 @@ const hemi = new HemisphereLight(LIGHT.sky ?? 0x9fc4ff, LIGHT.ground ?? 0x1a2233
 scene.add(hemi);
 const ambient = new AmbientLight(LIGHT.ambientColor ?? (AIRLESS ? 0x2a2a2a : 0x223344), LIGHT.ambient ?? (AIRLESS ? 0.28 : 0.30));
 scene.add(ambient);
-// 行星只吃这三盏灯（舰载补光见下方 cameraFill，不参与行星着色）
-const PLANET_LIGHTS = [sun, hemi, ambient];
+// 夜侧贴地补光：只进行星灯光列表（不加入场景，不照亮舰船），
+// 背光面贴地时地表吃不到太阳光、环境光又极暗，会黑成一片；
+// 这里给一点冷色环境光作为"月光"，强度由 syncPlanetSun 按太阳高度角 + 高度控制。
+const planetNightFill = new AmbientLight(0x9fb8e8, 0);
+// 行星只吃这几盏灯（舰载补光见下方 cameraFill，不参与行星着色）
+const PLANET_LIGHTS = [sun, hemi, ambient, planetNightFill];
 
 // ---------------- 星空背景（equirect 贴图，WebGPU 下 Points 点精灵不可用）
 scene.background = createStarfieldTexture(2048, 1024);
@@ -284,7 +295,14 @@ function updateStarVisibility() {
   }
   const h = Math.max(0, env.altitude);
   const t = Math.max(0, Math.min(1, (h - starFade.lo_m) / (starFade.hi_m - starFade.lo_m)));
-  scene.backgroundIntensity = 0.02 + 0.98 * Math.pow(t, 1.8);
+  const altK = Math.pow(t, 1.8);
+  // 夜间（太阳落到地平线以下）即使贴地也应看到星空：按太阳高度角淡入，
+  // 否则夜侧着陆时天空和地面一起全黑。
+  const up = env.up;
+  const sl = Math.hypot(sun.position.x, sun.position.y, sun.position.z) || 1;
+  const sunElev = (up[0] * sun.position.x + up[1] * sun.position.y + up[2] * sun.position.z) / sl;
+  const nightSky = 1 - Math.max(0, Math.min(1, (sunElev + 0.10) / 0.20));
+  scene.backgroundIntensity = 0.02 + 0.98 * Math.max(altK, nightSky);
 }
 
 // ---------------- 太阳本体：由太阳系渲染层统一提供（真实位置/真实视直径）
@@ -320,6 +338,12 @@ function syncPlanetSun(dir) {
     if (ps.atmo?.uSun) ps.atmo.uSun.value.copy(dir);
     if (ps.uNight) ps.uNight.value = nightK;
   }
+  // 夜侧贴地补光：太阳在本地地平线以下（或接近落下）且接近地面时渐变打开，
+  // 让夜侧着陆能看到地表轮廓；轨道高度（nightK=1）保持原来的夜面全黑。
+  const up = env.up;
+  const sunElev = up[0] * dir.x + up[1] * dir.y + up[2] * dir.z;
+  const nightSide = Math.max(0, Math.min(1, (0.03 - sunElev) / 0.25));
+  planetNightFill.intensity = (1 - nightK) * nightSide * 0.9;
 }
 // ---------------- 飞船 / 行星物理
 const shipRoot = new Group();
@@ -3162,6 +3186,9 @@ window.addEventListener('keydown', (e) => {
   // 输入框内不拦截按键（星图搜索）
   const tag = e.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  // 带 ⌘/⌃/⌥ 的组合键是系统或输入法快捷键（如 ⌘C 复制、⌘V 粘贴），不能当游戏按键，
+  // 否则 ⌘C 会被当成“按了 C 键”切到室内视角
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   shipAudio.resume();                 // 浏览器自动播放策略：首次按键后才允许出声
   const k = e.key.toLowerCase();
   // 按键音效只在数字键上播放（其余快捷键不出声）
@@ -3259,8 +3286,8 @@ window.addEventListener('keydown', (e) => {
   else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
   else if (k === '/' || e.code === 'Slash') rig.reset();
   else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
-  else if (k === 'c') {
-    // 曲速中按 C 先停曲速；否则有舰桥内饰的船在室内/室外之间切换
+  else if (k === 'i') {
+    // 曲速中按 I 先停曲速；否则有舰桥内饰的船在室内/室外之间切换
     if (env.warpActive || warpPending) toggleWarp();
     else toggleInteriorView();
   }
@@ -3400,7 +3427,7 @@ let camGroundT = 1;                     // 相机贴地夹取比例（1 = 不夹
 let camFovDeg = CONFIG.camera.fovDeg;
 const _camTmp = new Vector3();
 
-// ---------------- 舰桥内饰 / 室内视角（C 键切换）
+// ---------------- 舰桥内饰 / 室内视角（I 键切换）
 const _interiorQ = new Quaternion();
 const _lookQ = new Quaternion();
 
@@ -3438,7 +3465,7 @@ function ensureInteriorCarve() {
   return true;
 }
 
-/** C 键：室内 / 室外。没有内饰配置的飞船不允许切室内 */
+/** I 键：室内 / 室外。没有内饰配置的飞船不允许切室内 */
 function toggleInteriorView(force) {
   const want = force === undefined ? !interiorOn : !!force;
   if (want && !interiorAvailable()) {
@@ -3457,7 +3484,7 @@ function toggleInteriorView(force) {
     interiorCabLight.intensity = INTERIOR_CAB_LIGHT_INTENSITY;   // 舱内补光（不改模型材质）
     camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
-    flashBanner(L('室内视角 · 拖动鼠标环视 · 滚轮缩放 · C 切回室外', 'Interior view · drag to look around · scroll to zoom · C for exterior'));
+    flashBanner(L('室内视角 · 拖动鼠标环视 · 滚轮缩放 · I 切回室外', 'Interior view · drag to look around · scroll to zoom · I for exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);
@@ -3473,7 +3500,7 @@ function toggleInteriorView(force) {
 
 /**
  * 给玩家舰装载内饰（开机与切船时都走这里）。
- * 内饰模型只在室内视角显示；没有配置内饰的飞船 interiorGroup 保持 null，C 键不切室内。
+ * 内饰模型只在室内视角显示；没有配置内饰的飞船 interiorGroup 保持 null，I 键不切室内。
  */
 async function refreshPlayerInterior(group, def) {
   if (interiorOn) toggleInteriorView(false);
@@ -3734,6 +3761,7 @@ function updateHud() {
   setText(el.speed, fmtSpeed(env.speed));
   setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
   setText(el.alt, fmtAlt(env.altitude));
+  if (el.fps) setText(el.fps, fps > 0 ? `${Math.round(fps)} FPS` : '—');
   if (el.warp) {
     const decel = env.warpActive && env.warpSpeedLimit < warpSpeed(env.warpFactor);
     setText(el.warp, env.warpActive
@@ -3767,8 +3795,24 @@ let acc = 0;
 let fps = 0;
 let frames = 0;
 let fpsT = 0;
+// 帧率上限（开始界面可切 60 / 30）：到点才渲染一帧，其余 rAF 回调直接跳过。
+// 60Hz 屏幕上 30 帧 = 每 2 次 vsync 画一帧，帧间隔固定，不会因帧率在 40~60 间跳变产生顿挫。
+let fpsCap = 60;
+try {
+  const savedCap = Number(localStorage.getItem('fpsCap'));
+  if (savedCap === 30 || savedCap === 60) fpsCap = savedCap;
+} catch { /* localStorage 不可用时用默认 60 */ }
+let lastDrawAt = 0;
+window.addEventListener('fpscap', (e) => {
+  const v = Number(e.detail);
+  if (v === 30 || v === 60) { fpsCap = v; lastDrawAt = 0; }
+});
 
 function frame(now) {
+  if (fpsCap > 0) {
+    if (now - lastDrawAt < 1000 / fpsCap - 2) return;
+    lastDrawAt = now;
+  }
   const pAcc = perfMark();
   const raw = Math.min((now - last) / 1000, 0.1);
   last = now;
@@ -4097,7 +4141,7 @@ async function boot() {
   );
   shipRoot.add(group);
   playerGroup = group;
-  // 舰桥内饰：配置了就加载 + 自动挖空（没配置的船 C 键不切室内）
+  // 舰桥内饰：配置了就加载 + 自动挖空（没配置的船 I 键不切室内）
   const wantInterior = new URLSearchParams(location.search).get('interior') === '1';
   void refreshPlayerInterior(group, selected).then(() => {
     if (wantInterior) toggleInteriorView(true);   // ?interior=1：截图/巡检直接进室内
@@ -4256,6 +4300,20 @@ async function boot() {
   buildStarMap();
   if (location.search.includes('starmap')) { smPanel.classList.remove('hidden'); smResize(); }
   window.shipAPI?.focusWindow?.();
+
+  // 贴地飞行巡检（--hugtest）：定高贴地巡航 + 持续拖动视角，采完帧时打 HUG_REPORT
+  if (new URLSearchParams(location.search).has('hugtest')) {
+    runHugFlight({ env, controller, rig, planets, planet, camera, renderer, shipRoot })
+      .then((r) => console.log('HUG_REPORT ' + JSON.stringify(r)))
+      .catch((e) => console.error('HUG_FAIL ' + (e?.stack || e?.message || e)));
+  }
+
+  // 相位炮全链路巡检（--phasertest）：自动开火 + 持续拖动视角，核对光束起点与音效时长
+  if (new URLSearchParams(location.search).has('phasertest')) {
+    runPhaserTest({ combat, rig, camera, aiShips })
+      .then((r) => console.log('PHASER_REPORT ' + JSON.stringify(r)))
+      .catch((e) => console.error('PHASER_FAIL ' + (e?.stack || e?.message || e)));
+  }
 
   console.log('SHIP_READY ' + JSON.stringify({
     backend: backendName,

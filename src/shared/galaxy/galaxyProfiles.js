@@ -194,9 +194,8 @@ export const GALAXY_PROFILES = (() => {
           global: `app://bundle/${p.tex}/albedo.webp`,
           normal: `app://bundle/${p.tex}/normal.webp`,
           detail: GALAXY_DETAIL_TEX,
-          // 与地球同档：细节平铺密度翻倍（1024 → 2048），近距离颗粒尺度与地球一致，
-          // 否则同一张 detail 贴图铺得稀一半，看着比地球"糊"、像塑料。
-          tilesPerFace: 2048,
+          // 与地球同档（1024）：detail 贴图覆盖面积 ×4、采样密度 ÷4，贴地更省。
+          tilesPerFace: 1024,
           globalUOffset: 0,
           detailContrast: 0.45,
           detailBase: 0.78,

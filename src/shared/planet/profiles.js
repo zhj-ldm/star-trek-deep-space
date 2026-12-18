@@ -46,7 +46,11 @@ export const PROFILES = {
       global: 'app://bundle/assets/textures/earth_day_8k.jpg',
       detail: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
       normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-      tilesPerFace: 2048, // 2 的幂：区块局部 UV 的块偏移为整数瓦片（无缝前提）
+      // 每面平铺次数（必须 2 的幂：区块 UV 块偏移需为整数瓦片才无缝）。
+      // 原为 2048：detail 贴图在 4K 屏幕上每像素要跨 4 个重复单元，纹理采样带宽大。
+      // 减半后同一张贴图覆盖面积 ×4、采样密度 ÷4（视觉上就是"四块合成一块放大"），
+      // 贴地飞行时明显更省，画质损失几乎看不出来。
+      tilesPerFace: 1024,
       globalUOffset: 0,            // 全球贴图不做经度偏移（保证大陆落在真实经纬度上）
       detailContrast: 0.45,
       detailBase: 0.78,

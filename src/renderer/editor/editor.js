@@ -1063,7 +1063,7 @@ const PAGES = {
   },
   interior: {
     title: ['舰桥内饰 / 室内视角', 'Bridge Interior / Interior View'],
-    sub: ['导入第一人称内饰，摆到舰体上并对准相机；游戏里按 C 键切室内。', 'Import a first-person interior, place it on the hull and aim the camera; press C in game for interior view.'],
+    sub: ['导入第一人称内饰，摆到舰体上并对准相机；游戏里按 I 键切室内。', 'Import a first-person interior, place it on the hull and aim the camera; press I in game for interior view.'],
     mode: 'view',
     kind: 'interior',
   },
@@ -2489,8 +2489,8 @@ function syncInteriorFields() {
   }
   if ($('it-enable')) {
     $('it-enable').textContent = it?.configured
-      ? L('标记：已配置内饰（游戏 C 键可切室内）', 'Flag: interior configured (press C in game for interior view)')
-      : L('标记：未配置内饰（C 键不切室内）', 'Flag: no interior configured (C does nothing)');
+      ? L('标记：已配置内饰（游戏 I 键可切室内）', 'Flag: interior configured (press I in game for interior view)')
+      : L('标记：未配置内饰（I 键不切室内）', 'Flag: no interior configured (I does nothing)');
     $('it-enable').classList.toggle('on', !!it?.configured);
   }
   if ($('it-hide-hull')) {

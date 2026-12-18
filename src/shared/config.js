@@ -386,7 +386,7 @@ export const CONFIG = {
     globalPath: 'app://bundle/assets/textures/earth_day_8k.jpg',
     diffusePath: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
     normalPath: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-    tilesPerFace: 2048,         // 每个立方体面平铺次数；必须 2 的幂（区块局部 UV 无缝前提）
+    tilesPerFace: 1024,         // 每个立方体面平铺次数；必须 2 的幂（区块局部 UV 无缝前提）
     globalUOffset: 0.1,         // 全球地图经度偏移：让着陆点（+X）落在陆地上而不是大洋
     normalScale: 0.8,
     detailContrast: 0.85,       // 细节亮度对宏观色的调制幅度

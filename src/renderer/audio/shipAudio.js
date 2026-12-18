@@ -197,6 +197,8 @@ export class ShipAudio {
   /**
    * 开始相位炮音效（播放/停止方式，和光束严格同长）。
    * 单点发射 / 相位阵列环现在共用同一个相位炮音效。
+   * 音效只播一遍、不循环：循环时 3.9 秒的音频接不上整轮齐射的尾巴，
+   * 第二遍刚起头就被收尾淡出，听起来就是「又播一遍却没播完」。
    */
   startPhaser() {
     const buf = this.combat.get('phaser');
@@ -211,20 +213,25 @@ export class ShipAudio {
     g.gain.linearRampToValueAtTime(0.4, t0 + 0.02);
     src.connect(g).connect(this.master);
     src.start(t0);
-    this.phaserSrc = { src, gain: g };
+    // endAt：自然播完的时刻，收尾时用它决定还要不要淡出
+    this.phaserSrc = { src, gain: g, endAt: t0 + buf.duration };
     return buf.duration;
   }
 
   stopPhaser() {
     if (!this.ctx || !this.phaserSrc) return;
-    const { src, gain } = this.phaserSrc;
+    const { src, gain, endAt } = this.phaserSrc;
     this.phaserSrc = null;
     const t0 = this.ctx.currentTime;
+    // 已经自然播完（本轮光束比音效长）：什么都不做。
+    // 否则并发多时会在静音处再补一刀淡出，并发 1 时则会砍掉余音。
+    if (endAt != null && t0 >= endAt - 0.02) return;
     try {
       gain.gain.cancelScheduledValues(t0);
       gain.gain.setValueAtTime(gain.gain.value, t0);
-      gain.gain.linearRampToValueAtTime(0, t0 + 0.02);
-      src.stop(t0 + 0.03);
+      // 0.35 秒淡出：20 ms 硬切听起来就是「声音被掐断」，这是原作最刺耳的一处
+      gain.gain.linearRampToValueAtTime(0, t0 + 0.35);
+      src.stop(t0 + 0.38);
     } catch { /* 已停止 */ }
   }
 
