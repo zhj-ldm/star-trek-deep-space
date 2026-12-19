@@ -885,6 +885,23 @@ export class PlanetSystem {
     }
 
     if (this.cache.size > (this.lodCfg.cacheMax ?? 1400)) this._evict(this.selection);
+    // 低空/俯冲过程中旧高度留下的大量隐藏区块不再需要：定期淘汰，
+    // 否则每帧都要遍历/更新上千个看不见的区块（matrix、包围球、可见性判断），浪费 CPU 与显存
+    const softMax = Math.max(360, this.selection.size * 2 + 120);
+    if (this.cache.size > softMax && now - (this._evictT ?? 0) > 1200) {
+      this._evictT = now;
+      let remove = this.cache.size - Math.max(320, this.selection.size * 2 + 80);
+      for (const [key, mesh] of this.cache) {
+        if (remove <= 0) break;
+        if (this.selection.has(key) || this.baseKeys.has(key)) continue;
+        if (mesh.visible && (mesh.userData.keepUntil ?? 0) > now) continue;
+        mesh.geometry.dispose();
+        this.root.remove(mesh);
+        this.cache.delete(key);
+        this.stats.evicted++;
+        remove--;
+      }
+    }
 
     // 只有近处天体才打日志：全近景后同屏天体很多，每颗每秒一行会把控制台刷爆
     if (dCam < this.R * 60 && (!this._dbgT || performance.now() - this._dbgT > 1000)) {

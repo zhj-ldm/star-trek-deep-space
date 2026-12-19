@@ -41,6 +41,7 @@ export class Autopilot {
     this.mv = null;
     this.wi = null;
     this.wh = null;
+    this.land = null;
   }
 
   get active() { return this.mode !== 'none'; }
@@ -57,6 +58,11 @@ export class Autopilot {
       return this.wi.phase === 'formation'
         ? L(`曲速伴飞 · ${fmtDist(d)}`, `Warp formation · ${fmtDist(d)}`)
         : L(`曲速拦截 · ${fmtDist(d)}`, `Warp intercept · ${fmtDist(d)}`);
+    }
+    if (this.mode === 'landing' && this.land) {
+      return this.land.phase === 'flare'
+        ? L(`降落 · 缓慢接地 ${fmtDist(Math.max(0, this.land.alt))}`, `Landing · gentle descent ${fmtDist(Math.max(0, this.land.alt))}`)
+        : L(`降落 · 快速下降 ${fmtDist(Math.max(0, this.land.alt))}`, `Landing · fast descent ${fmtDist(Math.max(0, this.land.alt))}`);
     }
     if (this.mode === 'intercept-direct' && this.ic?.target) {
       const d = mag(sub(this.ic.target.pos, this.env.p));
@@ -90,6 +96,7 @@ export class Autopilot {
     this.ic = null;
     this.mv = null;
     this.wh = null;
+    this.land = null;
   }
 
   /** 立刻放弃自动驾驶，但不触发任何曲速开关（用于切换推进方式） */
@@ -105,6 +112,7 @@ export class Autopilot {
     this.mv = null;
     this.wh = null;
     this.orbit = null;
+    this.land = null;
   }
 
   // ---------------------------------------------------------------- 圆轨道（自动选最近星球）
@@ -326,6 +334,85 @@ export class Autopilot {
     else if (this.mode.startsWith('intercept')) this._updateIntercept(dt);
     else if (this.mode === 'match-vel') this._updateVelocityMatch(dt);
     else if (this.mode === 'wormhole') this._updateWormhole(dt);
+    else if (this.mode === 'landing') this._updateLanding(dt);
+  }
+
+  // ---------------------------------------------------------------- 自动降落（最近星球 · 当前径向点）
+  startLanding() {
+    const env = this.env;
+    const nb = env.nearestBody();
+    const body = nb?.body;
+    if (!body || !(body.R > 0)) return false;
+    const up = n3(nb.offset);
+    const surfR = env.surfaceRadiusOf(body, up);
+    const alt = nb.dist - surfR - env.restHeight;
+    if (!(alt > 1)) {
+      this.onStatus?.(L('已在地面上', 'Already on the ground'));
+      return false;
+    }
+    if (alt > 3e7) {
+      this.onStatus?.(L('离星球太远，无法自动降落', 'Too far from the planet to auto-land'));
+      return false;
+    }
+    this.cancel();
+    this.onUndock?.();
+    if (env.orbitHold) env.stopOrbitHold();
+    if (env.warpActive || env.warpSpeedNow > 0) this.onWarpStop?.();
+    if (env.impulseActive || env.impulseBraking) env.setImpulse(false, 0);
+    env.setImpulseMode('normal');
+    this.land = { body, up, alt, phase: 'descend', t: 0 };
+    this.mode = 'landing';
+    const bname = String(body.profile?.name ?? body.key ?? 'planet').split(' ')[0];
+    this.onStatus?.(L(`自动降落 · ${bname} · 高度 ${Math.round(alt)} m`, `Auto-land · ${bname} · alt ${Math.round(alt)} m`));
+    return true;
+  }
+
+  /**
+   * 降落两段：
+   *   descend —— 机腹朝下沿当地径向快速降到很低高度（约 1.5 s 时间常数收敛，限速 30 km/s）；
+   *   flare   —— 最后 120 m 由很慢的垂直速度（≈1.2 m/s）平缓接地。
+   * 全程把机头平滑摆平到当地切向（aimAttitude 转角受限），不改水平位置，镜头不会因为俯仰贴地突变。
+   */
+  _updateLanding(dt) {
+    const env = this.env;
+    const ld = this.land;
+    if (!ld) { this.cancel(); return; }
+    const nb = env.nearestBody();
+    const up = n3(nb.offset);
+    const surfR = env.surfaceRadiusOf(nb.body, up);
+    const alt = nb.dist - surfR - env.restHeight;
+    ld.alt = alt;
+
+    // 姿态：up = 当地径向（机腹朝下），机头投到水平切向，按转角上限慢慢摆平
+    const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
+    let horiz = sub(f, scale(up, dot(f, up)));
+    if (mag(horiz) < 0.15) {
+      const u0 = [this.controller.up.x, this.controller.up.y, this.controller.up.z];
+      horiz = sub(u0, scale(up, dot(u0, up)));
+      if (mag(horiz) < 0.05) horiz = sub([1, 0, 0], scale(up, up[0]));
+    }
+    const fwdH = n3(horiz);
+    const turn = (CONFIG.intercept?.turnRateDeg_s ?? 22) * DEG * dt;
+    this.controller.aimAttitude(fwdH, up, turn, fwdH);
+
+    const FLARE_ALT = 120;
+    let vDown;
+    if (alt > FLARE_ALT) {
+      ld.phase = 'descend';
+      vDown = clamp(alt / 1.6, 60, 30000);
+    } else {
+      ld.phase = 'flare';
+      vDown = clamp(alt / 3.5, 1.2, 40);
+    }
+    env.autoVel = scale(up, -vDown);
+    if (env.groundContact || alt <= 0.05) {
+      env.autoVel = null;
+      env.v = [0, 0, 0];
+      env.setImpulse(false, 0);
+      this.mode = 'none';
+      this.land = null;
+      this.onFinish?.(L('已平稳着陆 · 按 F 出舱', 'Smooth touchdown · press F to disembark'));
+    }
   }
 
   _updateOrbitTransfer(dt) {

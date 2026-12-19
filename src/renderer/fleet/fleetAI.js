@@ -13,6 +13,8 @@ import { TorpedoPool, closestPointOnEllipsoid } from '../combat/photonTorpedo.js
 import { ExplosionPool } from '../combat/explosionFx.js';
 import { WarpFx } from '../effects/warpFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
+import { SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
+import { GALAXY_PROFILES } from '../../shared/galaxy/galaxyProfiles.js';
 import {
   ATTACK_MODE, ATTACK_MODE_LIST, DRIVE_MODE, formationSlots, FORM_LAYERS_MAX, FORM_COLS_MAX,
 } from '../../shared/fleet/formation.js';
@@ -107,7 +109,7 @@ function attitude(forward, upHint, bank = 0) {
 export class FleetAI {
   constructor({
     scene, camera, fx, audio, aiShips, getPlayer, getPlayerRel, getPlayerLock, getCamRender, getSystemKey, getWarpState,
-    damageShip, damagePlayer, hitShield, onBanner,
+    damageShip, damagePlayer, hitShield, onBanner, getEnvTime,
   }) {
     this.scene = scene;
     this.camera = camera;
@@ -124,6 +126,8 @@ export class FleetAI {
     this.holdRel = null;             // 冻结锚点相对天体中心的高精度偏移（渲染用）
     this.getCamRender = getCamRender || (() => ({ ax: 0, ay: 0, az: 0, x: 0, y: 0, z: 0 }));
     this.getSystemKey = getSystemKey || (() => 'sol');
+    // 世界时间（env.time）：解散编队释放成员时用来对齐轨道相位，避免瞬移
+    this.getEnvTime = getEnvTime || (() => 0);
     // 玩家曲速状态（蓄力中 / 已进入）：编队舰跟随进出曲速，特效与玩家完全同款
     this.getWarpState = getWarpState || (() => ({ pending: false, active: false, factor: 0 }));
     this.shipWarpFx = new Map();     // 编队舰 -> WarpFx（逐舰一个，视觉与玩家一致）
@@ -277,21 +281,76 @@ export class FleetAI {
   /** 解散玩家编队：撤回控制，友舰恢复自主（面板随之隐藏） */
   disband() {
     let n = 0;
+    const t = this.getEnvTime();
     for (const s of this.aiShips) {
       if (!s.playerFleet) continue;
       n++;
       s.playerFleet = false;
+      s.rallying = null;            // 还在集结途中的也立即解除集结，否则会永远处于集结状态
+      s.rallyJustArrived = false;
       s.renderRel = null;
       s.renderCamRel = null;
       const st = this.states.get(s);
-      if (st) { st.target = null; st.charge = null; st.off = null; st.wantFire = false; }
+      if (st) {
+        st.target = null; st.charge = null; st.off = null; st.wantFire = false;
+        st.pendingFirePos = null; st.wander = null; st.vel.set(0, 0, 0);
+      }
+      this._disposeShipFx(s);
+      this._releaseShip(s, t);      // 留在当前位置附近自主飞行，并可被再次集结
+    }
+    this.warpQueue = this.warpQueue.filter((it) => it?.s && it.s.playerFleet);
+    for (const s of [...this.warpParked.keys()]) {
+      if (s.playerFleet) continue;
+      const fx = this.shipWarpFx.get(s);
+      if (fx) fx.parkToIdle();
+      this.warpParked.delete(s);
     }
     this.selected.clear();
     this.selecting = false;
     this._refreshRallyList();
     this._renderHud();
-    this.onBanner(L(`已解散编队（${n} 艘）`, `Fleet disbanded (${n})`));
+    this.onBanner(L(`已解散编队（${n} 艘，舰船保留并可再次集结）`, `Fleet disbanded (${n}, ships remain and can be rallied again)`));
     return n;
+  }
+
+  /**
+   * 解散时释放单舰：按当前所在位置锚定到最近天体（轨道参数在当前时刻与当前位置严格对齐），
+   * 让它留在原地附近继续自主飞行，并且所在星系判定正确、可以被再次集结。
+   */
+  _releaseShip(s, t = 0) {
+    if (!s?.pos) return;
+    const bk = this._nearestBodyKeyForPos(s.pos);
+    s.bodyKey = bk;
+    const c = bodyGamePos(bk);
+    const cx = c[0], cy = c[1], cz = c[2];
+    s.center = [cx, cy, cz];
+    const rx = s.pos[0] - cx, ry = s.pos[1] - cy, rz = s.pos[2] - cz;
+    const R = Math.max(Math.hypot(rx, ry, rz), 1);
+    s.R = R;
+    const e1 = [rx / R, ry / R, rz / R];
+    // e2：垂直于 e1 与世界上方向（e1 接近极轴时改用 x 轴做参考）
+    const up = Math.abs(e1[1]) > 0.98 ? [1, 0, 0] : [0, 1, 0];
+    let e2 = [
+      up[1] * e1[2] - up[2] * e1[1],
+      up[2] * e1[0] - up[0] * e1[2],
+      up[0] * e1[1] - up[1] * e1[0],
+    ];
+    const l = Math.hypot(e2[0], e2[1], e2[2]) || 1;
+    e2 = [e2[0] / l, e2[1] / l, e2[2] / l];
+    s.e1 = e1;
+    s.e2 = e2;
+    const omega = s.omega ?? 0;
+    // updateAiPoses 里角度 = phase + omega * env.time；取这个相位让当前角度为 0 → 位置不跳
+    s.phase = -omega * t;
+    s.static = false;
+    s.patrol = null;
+    s.holdTo = null;
+    s.dockedTo = null;
+    s.engaged = false;
+    s.fleetCtl = null;
+    s.aiVel = [0, 0, 0];
+    s.vel = [0, 0, 0];
+    s.relBody = [rx, ry, rz];
   }
 
   toggleShip(id) {
@@ -1355,48 +1414,57 @@ export class FleetAI {
   startRally(ships) {
     const player = this.getPlayer();
     if (!player?.pos) return 0;
-    const list = (ships ?? []).filter((s) => s && !s.dead && s.def?.kind !== 'station');
+    // 追加集结：已有编队成员 / 已在集结途中的舰不重复计入，只处理新增的友舰
+    const list = [];
+    const seen = new Set();
+    for (const s of ships ?? []) {
+      if (!s || s.dead || seen.has(s)) continue;
+      if (s.def?.kind === 'station' || s.def?.role === 'enemy') continue;
+      if (s.playerFleet || s.rallying) continue;
+      seen.add(s);
+      list.push(s);
+    }
     if (!list.length) {
-      this.onBanner(L('未选择可集结的友舰', 'No friendly ships selected'));
+      this.onBanner(L('没有可新增的友舰（已在编队或正在集结途中的不重复计入）', 'No new friendly ships to add (existing / en route are skipped)'));
       return 0;
     }
-    const existing = this.aiShips.filter((s) => s.playerFleet && !s.dead && !s.rallying).length;
-    const total = existing + list.length + 1;
-    // 间距基准 = 编队内最大舰长（与 _rebuildFleets 同一规则，落点才和最终槽位一致）
-    let baseLen = player.def?.length_m ?? 300;
-    for (const s of this.aiShips) {
-      if (s.dead || s.def?.kind === 'station') continue;
-      if (s.playerFleet || list.includes(s)) baseLen = Math.max(baseLen, s.def?.length_m ?? 300);
-    }
-    for (const s of list) baseLen = Math.max(baseLen, s.def?.length_m ?? 300);
-    const slots = formationSlots(total, Math.max(60, baseLen), this.playerFleet.leaderPos);
-    const lead = { pos: player.pos, vel: player.vel ?? [0, 0, 0], quat: player.quat };
-    const formQuat = this._fleetQuat(lead, this.fleets.find((f) => f.id === 'player')?.leaderShip?.bodyKey
-      ?? this.aiShips.find((x) => x.playerFleet)?.bodyKey ?? null);
-    let idx = existing + 1;
-    let eta = 0;
-    // 到达时间：以 RALLY_BASE_S（30 s）为基准，按「本次集结舰数」和随机漂移加减，
-    // 让舰队一艘一艘陆续抵达，而不是同一秒全部出现。
-    //   base = 30 + (n-1)*PER_SHIP ：舰越多整体越久
-    //   每艘再叠加 ±JITTER_S 的随机漂移
-    const n = list.length;
-    const baseDur = RALLY_BASE_S + Math.max(0, n - 1) * RALLY_PER_SHIP_S;
     for (const s of list) {
-      const slot = slots[idx] ?? slots[slots.length - 1];
-      idx++;
-      const to = this._slotWorld(lead, slot, formQuat);
-      // 对接状态的舰可直接加入集结列表：省略解除对接起飞流程，只算航行路径与航向
+      // 对接/停靠/静态/巡逻状态的舰都可直接加入集结：省去解除流程，只算航行路径与航向
       s.dockedTo = null;
+      s.patrol = null;
       s.holdTo = null;
       s.static = false;
       s.engaged = true;
       s.playerFleet = true;
+      s.rallying = null;
+      s.rallyJustArrived = false;
+      s.renderRel = null;
+      s.renderCamRel = null;
       s.aiVel = [0, 0, 0];
       const st = this._state(s);
       st.vel.set(0, 0, 0);
       st.target = null;
       st.off = null;
       st.wander = null;
+      st.pendingFirePos = null;
+    }
+    // 新成员已入队：按最新总编成重排槽位（与 _rebuildFleets 完全一致，新舰各自落到最终槽位）
+    this._rebuildFleets(player);
+    const pf = this.fleets.find((f) => f.id === 'player');
+    const lead = { pos: player.pos, vel: player.vel ?? [0, 0, 0], quat: player.quat };
+    const formQuat = this._fleetQuat(lead, pf?.leaderShip?.bodyKey ?? list[0].bodyKey ?? null);
+    const slots = pf?.slots ?? [];
+    let eta = 0;
+    // 到达时间：以 RALLY_BASE_S（30 s）为基准，按「本次新增舰数」和随机漂移加减，
+    // 让舰队一艘一艘陆续抵达，而不是同一秒全部出现。
+    //   base = 30 + (n-1)*PER_SHIP ：舰越多整体越久
+    //   每艘再叠加 ±JITTER_S 的随机漂移
+    const n = list.length;
+    const baseDur = RALLY_BASE_S + Math.max(0, n - 1) * RALLY_PER_SHIP_S;
+    for (const s of list) {
+      const slotIdx = (pf?.slotOf?.get(s.id) ?? 0) + 1;
+      const slot = slots[slotIdx] ?? slots[slots.length - 1] ?? { x: 0, y: 0, z: 0 };
+      const to = this._slotWorld(lead, slot, formQuat);
       const from = s.pos.slice();
       const d = dist3(from, to);
       const dir = d > 1e-6
@@ -1421,20 +1489,52 @@ export class FleetAI {
     return list.length;
   }
 
-  /** 按数量：自动选取「同一星系」内距离最近的 N 艘友舰 */
+  /**
+   * 按数量：自动选取「同一星系」内距离最近的 N 艘未入队友舰。
+   * 已有编队成员不占名额（输入的数量是在当前舰队基础上再追加）；
+   * 本星系可集结的友舰不足 N 艘时，全部集结。
+   * 星系归属按舰船当前实际位置判定（不依赖可能过期的 bodyKey），解散后的舰也能再次被选中。
+   */
   autoRally(count) {
     const player = this.getPlayer();
     if (!player?.pos) return 0;
     const n = Math.max(1, Math.round(Number(count) || 1));
     const sys = this._systemOf(this.getSystemKey());
     const cands = this.aiShips
-      .filter((s) => s && !s.dead && s.def?.kind !== 'station' && s.def?.role !== 'enemy'
-        && this._systemOf(s.bodyKey) === sys)
+      .filter((s) => {
+        if (!s || s.dead || s.playerFleet || s.rallying) return false;
+        if (s.def?.kind === 'station' || s.def?.role === 'enemy') return false;
+        const key = s.pos ? this._nearestBodyKeyForPos(s.pos) : s.bodyKey;
+        return this._systemOf(key) === sys;
+      })
       .map((s) => ({ s, d: dist3(s.pos, player.pos) }))
       .sort((a, b) => a.d - b.d)
       .slice(0, n)
       .map((x) => x.s);
+    if (!cands.length) {
+      this.onBanner(L('本星系没有可新增的友舰（都已在编队中）', 'No new friendly ships available in this system (all already in fleet)'));
+      return 0;
+    }
     return this.startRally(cands);
+  }
+
+  /** 按游戏坐标找到最近的锚点天体（太阳系行星 + 银河系各星系天体），返回其 bodyKey */
+  _nearestBodyKeyForPos(pos) {
+    let best = 'earth';
+    let bestD = Infinity;
+    for (const b of Object.values(SOLAR_BY_KEY)) {
+      const q = b.orbitPos_m;
+      if (b.key === 'sun' || !q) continue;
+      const d = Math.hypot(pos[0] - q[0], pos[1] - q[1], pos[2] - q[2]);
+      if (d < bestD) { bestD = d; best = b.key; }
+    }
+    for (const [k, p] of Object.entries(GALAXY_PROFILES)) {
+      const q = p?.orbitPos_m;
+      if (!q) continue;
+      const d = Math.hypot(pos[0] - q[0], pos[1] - q[1], pos[2] - q[2]);
+      if (d < bestD) { bestD = d; best = k; }
+    }
+    return best;
   }
 
   /** 星系归属：'earth' / 'mars' → 'sol'；'gx:bajor:xxx' → 'gx:bajor' */

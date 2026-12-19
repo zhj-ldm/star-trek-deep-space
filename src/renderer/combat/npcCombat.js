@@ -285,7 +285,8 @@ export class NpcCombat {
     s.engaged = true;
 
     // 进入射程且船头对准 → 持续开火（相位炮/鱼雷各自按冷却节奏，不再只打一轮）
-    if (dist <= (F.fireRange_m ?? 9000) && aimDot >= (F.aimDot ?? 0.96)
+    // 正在充能时不再重复排队：否则充能会被反复重置（永远打不出光束，音效却一直响）
+    if (!st.charge && dist <= (F.fireRange_m ?? 9000) && aimDot >= (F.aimDot ?? 0.96)
       && (st.phaserCd <= 0 || st.torpCd <= 0)) {
       // 真正开火交给 update 里的统一调度（错开 220 ms、轮转）
       st.pendingFirePos = targetPos;
@@ -365,6 +366,7 @@ export class NpcCombat {
   /** 开始充能（返回 true = 本次开火成立） */
   _startCharge(s, st, targetPos, camRender) {
     if (!targetPos || !s.group) return false;
+    if (st.charge) return false;     // 上一次充能还没结束：不能重置它（否则永远到不了发射点）
     const ph = s.def?.phaser ?? {};
     const emitters = ph.emitter_mode === 'points' && Array.isArray(ph.emitters) ? ph.emitters : [];
     const p = this.getPlayer();
@@ -412,7 +414,10 @@ export class NpcCombat {
     const fx = this.chargeFx.get(s);
     if (fx) fx.balls.visible = false;
     // 充能期间目标已被摧毁 / 玩家已阵亡：取消这次发射，避免继续对着残骸开火（也会崩在空目标上）
-    if (!this._validTarget(st, this.getPlayer())) return;
+    if (!this._validTarget(st, this.getPlayer())) {
+      st.phaserCd = Math.max(st.phaserCd, 0.5);   // 给个短冷却，避免下一帧立刻又从头充能出声
+      return;
+    }
     this._fire(s, st, c.tp, camRender, this.getPlayer(), true);
   }
 
@@ -610,7 +615,8 @@ export class NpcCombat {
       // 只有会移动的舰船才接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
       s.engaged = canMove;
 
-      if (dist <= cfg.detectRange_m && (st.phaserCd <= 0 || st.torpCd <= 0)) {
+      // 正在充能（尚未点亮光束）的舰不重复排队，避免充能被反复重置
+      if (!st.charge && dist <= cfg.detectRange_m && (st.phaserCd <= 0 || st.torpCd <= 0)) {
         pendingFires.push({ s, st, pos: targetPos });
       }
     }

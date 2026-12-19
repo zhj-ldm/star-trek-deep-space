@@ -50,8 +50,12 @@ export function selectChunks(camPos, camForward = null, opts = {}) {
       const dot = (dx * camForward[0] + dy * camForward[1] + dz * camForward[2]) / Math.max(centerDist, 1);
       if (dot < -0.85 && dist > size * 1.5) continue;
     }
-    // 地平线剔除：仅对"尺寸小于地平距离"的细区块生效（大区块会在下方继续细分）
-    if (horizon > 0 && size < horizon && dist > horizon) continue;
+    // 地平线剔除：可见地表只在「相机到地平线的球面帽」内。
+    // 用区块中心距离减去区块半径（半对角线 ≈ size*0.75）估算最近点：
+    // 最近点都超过地平线距离 → 整块都在可见帽之外，无论区块大小都可剔除。
+    // （旧写法只在 size < horizon 时生效，低空时细区块比地平线还大、整颗星球
+    //   背面的粗区块又比地平线大得多 → 几乎不剔除，低空平白多画几百个区块。）
+    if (horizon > 0 && centerDist - size * 0.75 > horizon) continue;
 
     const ratio = size / dist;
     if (node.level < cfg.maxLevel && ratio > cfg.threshold) {

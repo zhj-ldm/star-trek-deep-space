@@ -28,15 +28,15 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const MOUTH_R = 8000;                       // 洞口半径（m）：直径 16 km
 const TUNNEL_R = MOUTH_R * 1.35;            // 通道半径：略大于洞口，从外面看是一根实实在在的管子
 const TUNNEL_L = 120e3;                     // 通道长度 120 km：从洞口往母星方向伸出去的一根管子
-const OPEN_RANGE = 50e3;                    // 飞到 50 km 内虫洞就打开
-const KEEP_RANGE = 90e3;                    // 离开这个距离后才开始计时关闭
+const OPEN_RANGE = 25e3;                    // 飞到 25 km 内虫洞就打开
+const KEEP_RANGE = 25e3;                    // 离开 25 km 后才开始计时关闭
 const CLOSE_DELAY = 8;                      // 飞出后多少秒关闭
 const MENU_RANGE = 1200e3;                  // 顶部栏出现虫洞条目的距离：很远就能识别并导航过去
 const ORBIT_M = 12e6;                       // 洞口距母星中心约 12000 km（Bajor 半径 5223 km）
 const DS9_GAP = 180e3;                      // DS9 与洞口的距离：留足转向与看开启动画的时间
 const REARM_DIST = 20e3;                    // 刚出洞后离洞口这么远之前不再判定进洞（防引力拽回去来回穿）
 const AUTO_CLOSE_S = 12;                    // 穿出后多少秒开始关合（"飞一段再关"）
-const AUTO_CLOSE_DIST = 50e3;               // 关合时船必须已经离开这么远（50 km 外才关）
+const AUTO_CLOSE_DIST = 25e3;               // 关合时船必须已经离开这么远（25 km 外才关）
 const DEPART_S = 9;                         // 出洞后自动飞离的时长（之后把控制权交还玩家）
 const DEPART_SPEED = 6300;                  // 出洞飞离速度（m/s）：约 57 km，足够离开 50 km 看关合动画
 // 通道内飞行：真的把船当实体推进通道（位置由正常飞行物理积分，不是每帧瞬移）

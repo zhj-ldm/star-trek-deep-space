@@ -219,6 +219,7 @@ export class OpsMenu {
           { k: '2', label: L('脉冲驱动（O/L 档位）', 'Impulse drive (O/L gears)'), run: () => this.actions.mode('normal'), on: s.impulseMode !== 'high' },
           { k: '3', label: L('高速脉冲', 'High impulse'), to: 'impulse', on: s.impulseMode === 'high' },
           { k: '4', label: L('曲速', 'Warp'), to: 'warp', on: s.warpActive || s.warpPending },
+          { k: '5', label: L('自动降落（最近星球）', 'Auto-land (nearest body)'), run: () => this.actions.land?.() },
         ],
       },
       impulse: {

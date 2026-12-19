@@ -265,13 +265,26 @@ export class WarpFx {
    * 2) 拉丝体积按固定的较远距离算 → 不会生成在座舱里面
    */
   setInteriorMode(on) {
+    const was = this.interiorMode;
     this.interiorMode = !!on;
     if (this.streakMat) {
       // 室内：参与深度测试（被舱壁挡住，只从窗户看到）；室外：保持原来的“永远最前”观感
       this.streakMat.depthTest = this.interiorMode;
       this.streakMat.needsUpdate = true;
     }
-    if (this.interiorMode) {
+    // 曲速途中切室内/室外：按新视角的等效体积重排拉丝（否则会穿进座舱 / 全落在镜头外）
+    const warping = this.state === 'engaging' || this.state === 'launching'
+      || this.state === 'flash' || this.state === 'cruising';
+    if (warping && was !== this.interiorMode) {
+      this._lastStreakScale = -1;
+      this.streakGroup.position.copy(this.shipRoot.position);
+      this.streakGroup.quaternion.copy(this.shipRoot.quaternion);
+      this._vol = this.interiorMode
+        ? this._volForInterior()
+        : this._volFor(Math.max(300, this.shipRoot.position.length()));
+      for (const m of this.streaks) this._respawnStreak(m, true);
+      if (this.state === 'cruising') this.streakGroup.visible = true;
+    } else if (this.interiorMode) {
       this.streakGroup.position.copy(this.shipRoot.position);
       this.streakGroup.quaternion.copy(this.shipRoot.quaternion);
       this._vol = this._volFor(this._interiorDist());
@@ -794,7 +807,7 @@ export class WarpFx {
       // 2) 拉长：整体沿船头方向拉长（宽度/高度不变，船尾锚定）
       if (t > charge) {
         const s = clamp01((t - charge) / stretch);
-        this._setShip(1 + ((cfg.stretchScale ?? 8) - 1) * easeOut(s), true);
+        this._setShip(1 + ((cfg.stretchScale ?? 4) - 1) * easeOut(s), true);
       }
       // 3) 拉伸完成 → 进入"飞走"段：飞船加速远离，相机仍钉住
       if (t >= charge + stretch) {
@@ -806,7 +819,7 @@ export class WarpFx {
       const dur = Math.max(0.05, c.launch_s ?? 0.45);
       this.launchT += dt;
       const p = clamp01(this.launchT / dur);
-      const S = cfg.stretchScale ?? 8;
+      const S = cfg.stretchScale ?? 4;
       // 前半段：船头固定不动，船尾向前追上来（前端锚定，回到原长）
       const catchUp = 0.5;
       const scaleZ = S + (1 - S) * clamp01(p / catchUp);
@@ -975,14 +988,16 @@ export class WarpFx {
       const p = clamp01((this.dropT ?? 0) / cfg.fovOut_s);
       fovTarget = cfg.cruiseFovDeg + (CONFIG.camera.fovDeg - cfg.cruiseFovDeg) * p;
     }
-    if (fovTarget !== null) {
+    // 室内视角：FOV 归座舱视角自己管（滚轮缩放），曲速不再强推巡航广角，
+    // 否则室内滚轮缩放会被每一帧覆盖成 95° 而失效
+    if (fovTarget !== null && !this.interiorMode) {
       this.fovNow += (fovTarget - this.fovNow) * Math.min(1, dt / (warpVisual ? 0.18 : 0.35));
       if (Math.abs(this.camera.fov - this.fovNow) > 0.01) {
         this.camera.fov = this.fovNow;
         this.camera.updateProjectionMatrix();
       }
     } else {
-      this.fovNow = this.camera.fov;
+      this.fovNow = this.camera.fov;      // 同步当前 FOV：切回室外时从当前值平滑过渡
     }
 
     // 远裁剪：巡航速度越高越大（保证行星不被裁掉），退出 3 s 内回落。

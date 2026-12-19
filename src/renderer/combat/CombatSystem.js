@@ -161,6 +161,7 @@ export class CombatSystem {
     this.audio = opts.audio;
     this.onBanner = opts.onBanner || (() => {});
     this.canFire = opts.canFire || (() => true);
+    this.isInteriorView = opts.isInteriorView || (() => false);
     this.onTargetDestroyed = opts.onTargetDestroyed || (() => {});
     this.onBeforeExplode = opts.onBeforeExplode || (() => {});
     this.onPlayerDestroyed = opts.onPlayerDestroyed || (() => {});
@@ -555,20 +556,22 @@ export class CombatSystem {
     // 驱动舰体材质上的隐形节点：扭曲强度在过渡中间最强，透明度平滑归零
     const u = this._cloakU;
     if (u) {
+      // 室内（驾驶舱）视角不做任何隐形视觉特效：座舱保持正常，只在室外才显示舰体扭曲/渐隐
+      const interior = this.isInteriorView() === true;
       // 波形时间按速度倍数推进，两道波一起变快/变慢
       u.time.value += dt * Math.max(0, this.cloakWaveSpeed);
       // 扭曲强度只跟随过渡曲线，不再叠高频抖动（抖动会看成亮度在闪）
-      u.warp.value = c.transition;
+      u.warp.value = interior ? 0 : c.transition;
       // 位移幅度（米，舰体坐标系）
       const g = this._cloakGeom;
       if (g) u.amp.value = Math.max(0, this.cloakDispScale) * g.length_m;
       // 舰体 ↔ 场景的矩阵：所有网格共用同一个"舰长方向"取相位，位移方向也统一
       u.shipMat.value.copy(this.shipRoot.matrixWorld);
       u.shipInv.value.copy(this.shipRoot.matrixWorld).invert();
-      // 完全隐形保留 5% 残影，玩家自己还能看到舰体位置
-      u.opacity.value = 1 - 0.95 * c.level;
-      // 火斑/焦痕等贴片：开始隐形就整体藏掉，避免只剩一团火浮在空中
-      const hide = c.level > 0.02;
+      // 完全隐形保留 5% 残影，玩家自己还能看到舰体位置；室内视角恒为 1
+      u.opacity.value = interior ? 1 : 1 - 0.95 * c.level;
+      // 火斑/焦痕等贴片：开始隐形就整体藏掉，避免只剩一团火浮在空中（室内视角不藏）
+      const hide = !interior && c.level > 0.02;
       if (hide !== this._cloakHidesOn) {
         this._cloakHidesOn = hide;
         this.shipRoot.traverse((o) => {
