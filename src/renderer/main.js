@@ -680,7 +680,7 @@ async function applyCampaignRuntime(id) {
       if (def.campaignShip?.replace) {
         const old = aiShips.find((s) => s.id === def.id && s.def?.role !== 'player');
         if (old) {
-          try { scene.remove(old.group); fxLayer?.removeHullProxy?.(old.group); } catch { /* 忽略 */ }
+          try { combat?.unregisterAiShip?.(old); scene.remove(old.group); fxLayer?.removeHullProxy?.(old.group); } catch { /* 忽略 */ }
           old.dead = true;
           const oi = aiShips.indexOf(old);
           if (oi >= 0) aiShips.splice(oi, 1);
@@ -697,6 +697,7 @@ async function applyCampaignRuntime(id) {
       ent.campaignSpawned = true;
       ent.group.visible = false;
       ent.group.quaternion.copy(ent.quat);
+      combat?.registerAiShip?.(ent);
       added.push(ent);
     }
     campaignRuntime.attach({
@@ -4796,6 +4797,10 @@ function frame(now) {
     acc = Math.max(0, acc - DT);
     steps++;
   }
+  // 本帧实际推进的物理模拟时间：战役脚本按它推进，与玩家物理步进严格对齐。
+  // 若脚本用 raw rAF 时间，267 km/s 的方块会因 raw 的毫秒级抖动相对固定步进的玩家/相机
+  // 每帧前后跳几百米（就是近看方块一直来回抖的原因）。
+  const simDt = steps * DT * ts;
   perfAccum(pAcc, 'physics');
 
   // T6: 本帧要跑的 AI 固定步数（30Hz）；帧间残余计入 aiAcc，积压过多时丢弃避免追帧
@@ -4811,8 +4816,11 @@ function frame(now) {
   for (let i = 0; i < aiSteps; i++) fleetAI?.update(AI_DT, camRender);
   // 开火调度/充能/光束表现跟渲染帧跑（不能跟 AI 步长，否则视觉会跳）
   fleetAI?.updateWeapons(raw, camRender);
-  // AI 世界位姿 → 曲速伴飞跟随 → 停靠跟随（玩家）→ 停靠链（AI）→ 相机
+  // AI 世界位姿 → 战役脚本 → 曲速伴飞跟随 → 停靠跟随（玩家）→ 停靠链（AI）→ 碰撞 → 相机
   updateAiPoses(env.time);
+  // 战役脚本必须在碰撞之前更新：否则脚本舰（博格方块）的 s.pos 比玩家慢一帧，
+  // 267 km/s 下一帧就是 4.4 km（大于方块护盾尺寸），碰撞检测会永远对不上/直接穿过。
+  campaignRuntime?.update(simDt, camRender);
   autopilot.postUpdate();
   docking.syncDocked();
   resolveDockedPoses();
@@ -4850,10 +4858,7 @@ function frame(now) {
   rebuildShipGrid();
   for (let i = 0; i < aiSteps; i++) npcCombat?.update(AI_DT, camRender);
   npcCombat?.updateWeapons(raw, camRender);
-  // 战役脚本 AI（代码级自定义行为；被脚本接管的舰 npcCombat/fleetAI 会跳过）。
-  // 必须逐渲染帧用 raw dt 推进：脚本舰（如博格方块）常以 267 km/s 高速直行，
-  // 若按 30 Hz 固定步长走，隔帧才移动 8.9 km，近距离会来回闪、距离抖动。
-  campaignRuntime?.update(raw, camRender);
+  // 战役脚本逻辑已在碰撞阶段之前以 simDt 推进；这里只更新光束表现（逐渲染帧 raw dt 淡出）
   campaignRuntime?.updateVisuals?.(raw, camRender);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。

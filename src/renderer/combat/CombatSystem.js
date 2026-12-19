@@ -339,19 +339,7 @@ export class CombatSystem {
     this.aiShields = new Map();
     this.aiHealth = new Map();
     this.aiMaxHealth = new Map();
-    for (const s of this.aiShips) {
-      const sh = new ShieldEffect({
-        radius: s.def?.shield?.radius ?? [200, 100, 300],
-        color: s.def?.shield?.color ?? '#4d8dff',
-        base: 0,
-      });
-      sh.position.fromArray(s.def?.shield?.center ?? [0, 0, 0]);
-      s.group.add(sh);
-      this.aiShields.set(s, sh);
-      const hp = s.def?.health ?? { shield: 10000, hull: 10000 };
-      this.aiHealth.set(s, { shield: hp.shield, hull: hp.hull });
-      this.aiMaxHealth.set(s, { shield: hp.shield, hull: hp.hull });
-    }
+    for (const s of this.aiShips) this.registerAiShip(s);
 
     // HUD / reticle
     this.el = {
@@ -1501,6 +1489,34 @@ export class CombatSystem {
       this._playerBurn += 1;
       addHullBurn(this.shipRoot, opts);
     }
+  }
+
+  /**
+   * 给后加入 aiShips 的舰（战役脚本在开局后才生成的博格方块等）补建护盾特效与血量。
+   * 否则这些舰不在 aiShields/aiHealth 里：受击不结算伤害、护盾无受击特效、碰撞也无亮斑，
+   * 锁定面板血量也读不到。
+   */
+  registerAiShip(s) {
+    if (!s || !s.group || !s.def || this.aiHealth.has(s)) return;
+    const sh = new ShieldEffect({
+      radius: s.def?.shield?.radius ?? [200, 100, 300],
+      color: s.def?.shield?.color ?? '#4d8dff',
+      base: 0,
+    });
+    sh.position.fromArray(s.def?.shield?.center ?? [0, 0, 0]);
+    s.group.add(sh);
+    this.aiShields.set(s, sh);
+    const hp = s.def?.health ?? { shield: 10000, hull: 10000 };
+    this.aiHealth.set(s, { shield: hp.shield, hull: hp.hull });
+    this.aiMaxHealth.set(s, { shield: hp.shield, hull: hp.hull });
+  }
+  unregisterAiShip(s) {
+    if (!s) return;
+    const sh = this.aiShields.get(s);
+    if (sh) s.group?.remove(sh);
+    this.aiShields.delete(s);
+    this.aiHealth.delete(s);
+    this.aiMaxHealth.delete(s);
   }
 
   /** 先扣护盾，护盾破后扣舰体（绝对值 HP）；护盾归零播盾破音，舰体归零触发爆炸 */
