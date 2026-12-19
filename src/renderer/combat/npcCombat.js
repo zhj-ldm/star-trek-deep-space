@@ -729,6 +729,7 @@ export class NpcCombat {
       if (!targetPos) {
         s.engaged = false;
         s.aiVel = [0, 0, 0];
+        st.fixedFace = false;
         if (s.patrol) s.patrol.lastT = null;   // 脱离交战后从当前位置恢复巡逻，不瞬移
         continue;
       }
@@ -736,6 +737,7 @@ export class NpcCombat {
       // 缓慢接近并停下开火；空间站/停靠舰保持原位
       const dist = dist3(s.pos, targetPos);
       const canMove = !s.static && !s.dockedTo && s.def?.kind !== 'station';
+      st.fixedFace = !canMove;
       if (canMove) {
         // T1: 速度标量平滑加减速（不再 0 ↔ approachSpeed 瞬变、到位急停）
         const want = dist > P.holdDistance_m ? P.approachSpeed_mps : 0;
@@ -780,6 +782,9 @@ export class NpcCombat {
           }
         }
       } else {
+        // 不可移动的定点目标（静态敌舰/空间站/停靠舰）：朝向目标。这里每 AI 步也设一次；
+        // 同时 st.fixedFace=true，由逐渲染帧的 updateWeapons 每帧重算，
+        // 避免 updateAiPoses 在非 AI 帧把 s.quat 重置回轨道姿态 → 模型 30Hz 来回翻转“抖/散架”。
         s.quat.copy(faceQuat(s.pos, targetPos, upHint));
       }
       // 只有会移动的舰船才接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
@@ -806,6 +811,23 @@ export class NpcCombat {
         pick.st.lastShotAt = this.time;
       }
       pendingFires.length = 0;
+    }
+    // 定点模式（静态敌舰/空间站/停靠舰）：逐渲染帧朝向目标。
+    // 这些舰不在 npcCombat 里移动（s.engaged=false），updateAiPoses 每帧会把 s.quat 重置为
+    // 静态/轨道姿态；若朝向只在 30Hz 固定步里写，画面就会在“面向目标/原姿态”间交替翻转。
+    {
+      const pl = this.getPlayer();
+      for (const [s, st] of this.states) {
+        if (!st.fixedFace || s.dead) continue;
+        if (!sameAnchor(s.pos, camWorld)) continue;
+        const tp = this._targetPos(st, pl);
+        if (!tp) continue;
+        const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+        const upHint = near
+          ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
+          : [0, 1, 0];
+        s.quat.copy(faceQuat(s.pos, tp, upHint));
+      }
     }
     // 充能推进：到点亮光束
     for (const [s, st] of this.states) {
