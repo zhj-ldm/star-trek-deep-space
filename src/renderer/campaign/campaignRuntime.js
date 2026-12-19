@@ -305,7 +305,7 @@ export class CampaignRuntime {
       if (t.type === 'player') return player?.pos ?? null;
       return t.pos ?? null;
     };
-    const damageTarget = (target, shieldDmg, hullDmg, hitPoint) => {
+    const damageTarget = (target, shieldDmg, hullDmg, hitPoint, attacker = null, force = false) => {
       const h2 = self.hooks ?? {};
       if (!target || Array.isArray(target)) return;
       if ((shieldDmg ?? 0) === 0 && (hullDmg ?? 0) === 0) return;
@@ -316,7 +316,7 @@ export class CampaignRuntime {
         if (!t || t.dead) return;
         const hp = hitPoint ?? t.pos;
         h2.combat?.hitShield(t, hp ? new THREE.Vector3(...hp) : new THREE.Vector3(), 1);
-        h2.combat?.damageShip(t, shieldDmg, hullDmg, hp ? new THREE.Vector3(...hp) : undefined);
+        h2.combat?.damageShip(t, shieldDmg, hullDmg, hp ? new THREE.Vector3(...hp) : undefined, attacker, force);
       }
     };
     const ctx = {
@@ -392,13 +392,15 @@ export class CampaignRuntime {
         s.relBody = null;
         s.renderRel = null;
       },
-      damage: damageTarget,
+      // 脚本显式 damage 由脚本自己决定目标与数值，视为权威（force 放行，保持旧接口行为不变）
+      damage: (target, shieldDmg, hullDmg, hitPoint) => damageTarget(target, shieldDmg, hullDmg, hitPoint, null, true),
       hitscanBeam: (s, target, opts = {}) => {
         // 代码级开火：在舰与目标之间画一条相位光束并立刻结算伤害
         const h2 = self.hooks ?? {};
         const tp = targetPosOf(target);
         if (!s || !tp || s.dead) return false;
-        if (!allowFire(0)) return false;       // 战役舰可连续/多炮位同时开火，间隔由脚本控制
+        // 战役舰可连续/多炮位同时开火，间隔由脚本控制；按舰分组，避免和舰队/npc 抢同一个闸门
+        if (!allowFire('campaign:' + (s.id ?? ''), 0)) return false;
         const cam = h2.camRenderRef?.() ?? null;
         if (!cam) return false;
         const from = [
@@ -426,7 +428,7 @@ export class CampaignRuntime {
         // 拖动视角/移动镜头时光束两端仍钉在发射舰与目标上，不会穿帮。
         self.beamInfo.set(beamKey, { ship: s, target });
         const dmg = opts.damage ?? {};
-        damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp);
+        damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp, s);
         if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.22 });
         return true;
       },

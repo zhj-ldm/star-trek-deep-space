@@ -80,6 +80,7 @@ export class NpcCombat {
     this.damagePlayer = damagePlayer || (() => {});
     this.hitShield = hitShield || (() => {});
     this.onBanner = onBanner || (() => {});
+    this.allowFriendlyFire = false;   // 仅调试面板可开：敌舰 AI 也不准误伤同阵营
     this.states = new Map();          // enemy ship -> { beam, target, phaserCd, torpCd }
     this.chargeFx = new Map();        // 敌舰 -> 相位炮汇聚球（逐舰独立，惰性创建）
     // 敌舰鱼雷共用一个池（场景坐标 = 相机相对坐标）
@@ -127,8 +128,9 @@ export class NpcCombat {
       mode: this._aiParams(s).mode,
       phase: 'approach',  // approach：冲向目标 → attack 触发一轮齐射 → egress：飞远脱离
       phaseT: 0,
-      speed: 0,           // 当前沿船头速度（限制在低速脉冲 1–5 档以内）
+      speed: 0,           // 当前沿船头速度（限制在低速脉冲 1–5 档以内）/ 定点模式接近速度标量
       prevTargetKey: null, // 上一轮打过的目标，用于"优先换目标"
+      retargetCd: 0,      // 战斗机重选目标冷却（0.8~1.5s）：避免丢目标后每帧随机重选抖动
     };
     this.states.set(s, st);
     return st;
@@ -247,13 +249,18 @@ export class NpcCombat {
     st.phaseT = (st.phaseT ?? 0) + dt;
     st.phaserCd -= dt;
     st.torpCd -= dt;
+    st.retargetCd = Math.max(0, (st.retargetCd ?? 0) - dt);
 
     if (!this._validTarget(st, player)) st.target = null;
     if (st.target) {
       const tp = this._targetPos(st, player);
       if (!tp || dist3(s.pos, tp) > range) st.target = null;
     }
-    if (!st.target) st.target = this._pickFighterTarget(s, player);
+    // 丢目标后加冷却再重选，避免在两个等距目标之间每帧随机摆头
+    if (!st.target && st.retargetCd <= 0) {
+      st.target = this._pickFighterTarget(s, player);
+      st.retargetCd = 0.8 + Math.random() * 0.7;
+    }
     const targetPos = this._targetPos(st, player);
 
     const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
@@ -285,6 +292,7 @@ export class NpcCombat {
         st.phase = 'approach';
         st.phaseT = 0;
         st.target = null;   // 下一帧随机选新目标
+        st.retargetCd = 0;  // 脱离结束立刻允许挑选新目标
       }
       return;
     }
@@ -439,6 +447,8 @@ export class NpcCombat {
   /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却）；camWorld 实为 camRender */
   _fire(s, st, targetPos, camWorld, player, skipSound = false) {
     if (!st.target) return;                 // 目标已丢失/被摧毁：不再结算伤害
+    // T2 层3 兜底：敌舰 AI 只对敌对阵营开火（本类只接管 enemy 舰）
+    if (st.target.type === 'ship' && st.target.ship?.def?.role === 'enemy' && !this.allowFriendlyFire) return;
     if (!sameAnchor(s.pos, camWorld)) return; // 远系舰：不发射（否则光束长度会成为天文数字）
     const cfg = this._aiParams(s);
     const len = s.def?.length_m ?? 300;
@@ -501,7 +511,7 @@ export class NpcCombat {
         this.damagePlayer(shieldDmg, hullDmg, fromPhaser);
       } else {
         this.hitShield(fireTarget.ship, hitPoint, 1);
-        this.damageShip(fireTarget.ship, shieldDmg, hullDmg, hitPoint);
+        this.damageShip(fireTarget.ship, shieldDmg, hullDmg, hitPoint, s);
       }
     };
 
@@ -608,28 +618,52 @@ export class NpcCombat {
       // 缓慢接近并停下开火；空间站/停靠舰保持原位
       const dist = dist3(s.pos, targetPos);
       const canMove = !s.static && !s.dockedTo && s.def?.kind !== 'station';
-      if (canMove && dist > P.holdDistance_m) {
-        const dir = norm3([
-          targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
-        ]);
-        const step = Math.min(P.approachSpeed_mps * dt, dist - P.holdDistance_m);
-        s.pos = [
-          s.pos[0] + dir[0] * step,
-          s.pos[1] + dir[1] * step,
-          s.pos[2] + dir[2] * step,
-        ];
-        s.vel = [dir[0] * P.approachSpeed_mps, dir[1] * P.approachSpeed_mps, dir[2] * P.approachSpeed_mps];
+      if (canMove) {
+        // T1: 速度标量平滑加减速（不再 0 ↔ approachSpeed 瞬变、到位急停）
+        const want = dist > P.holdDistance_m ? P.approachSpeed_mps : 0;
+        const acc = (P.accel_mps2 ?? 150) * dt;
+        const cur = st.speed ?? 0;
+        st.speed = cur < want ? Math.min(want, cur + acc) : Math.max(want, cur - acc);
+        const step = Math.min(st.speed * dt, Math.max(0, dist - P.holdDistance_m));
+        if (step > 0) {
+          const dir = norm3([
+            targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
+          ]);
+          s.pos = [
+            s.pos[0] + dir[0] * step,
+            s.pos[1] + dir[1] * step,
+            s.pos[2] + dir[2] * step,
+          ];
+          s.vel = [dir[0] * st.speed, dir[1] * st.speed, dir[2] * st.speed];
+        } else {
+          s.vel = [0, 0, 0];
+        }
       } else {
         s.vel = [0, 0, 0];
+        st.speed = 0;
       }
       // 定点模式的接近/停船同样是 AI 主动机动：同步只跟它的轨道速度，不跟这部分
       s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
-      // 机头始终指向目标（+Z 船头），机腹尽量朝最近天体
+      // 机头指向目标（+Z 船头），机腹尽量朝最近天体
       const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
       const upHint = near
         ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
         : [0, 1, 0];
-      s.quat.copy(faceQuat(s.pos, targetPos, upHint));
+      if (canMove) {
+        // T1: 朝向走角速度上限（不再每帧瞬间扭头）+ 瞄准死区（到位后不来回微调）
+        _f.set(targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2]);
+        if (_f.lengthSq() > 1e-12) {
+          _f.normalize();
+          _u.set(0, 0, 1).applyQuaternion(s.quat);
+          const aimDot = _f.dot(_u);
+          if (aimDot < 0.999) {
+            _q.copy(faceQuat(s.pos, targetPos, upHint));
+            s.quat.rotateTowards(_q, (P.turnRate_rad_s ?? 0.8) * dt);
+          }
+        }
+      } else {
+        s.quat.copy(faceQuat(s.pos, targetPos, upHint));
+      }
       // 只有会移动的舰船才接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
       s.engaged = canMove;
 
@@ -644,7 +678,7 @@ export class NpcCombat {
     if (pendingFires.length) {
       pendingFires.sort((a, b) => (a.st.lastShotAt ?? 0) - (b.st.lastShotAt ?? 0));
       const pick = pendingFires[0];
-      if (allowFire() && this._startCharge(pick.s, pick.st, pick.pos, camWorld)) {
+      if (allowFire('npc') && this._startCharge(pick.s, pick.st, pick.pos, camWorld)) {
         pick.st.lastShotAt = this.time;
       }
     }

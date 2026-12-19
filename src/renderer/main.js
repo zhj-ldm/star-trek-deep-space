@@ -3522,6 +3522,15 @@ opsMenu = new OpsMenu({
     sound: () => { opsSoundOn = !opsSoundOn; },
     // 是否允许锁定友舰（永久保存）
     allowLockFriendly: () => { combat?.setAllowLockFriendly(!combat.allowLockFriendly); opsMenu.render(); },
+    // 强制友军交火（测试模式，默认关）：开火前（fleetAI/npcCombat）+ 伤害结算（combat）同时放行
+    allowFriendlyFire: () => {
+      const on = !combat?.allowFriendlyFire;
+      combat?.setAllowFriendlyFire(on);
+      if (fleetAI) fleetAI.allowFriendlyFire = on;
+      if (npcCombat) npcCombat.allowFriendlyFire = on;
+      if (on) flashBanner(L('⚠ 强制友军交火已开启（测试模式）', '⚠ Forced friendly fire ON (test mode)'));
+      opsMenu.render();
+    },
     // 游戏内并发光束上限（永久保存）
     salvoLimit: (v) => { combat?.setSalvoLimit(v); opsMenu.render(); },
   },
@@ -3565,6 +3574,7 @@ opsMenu = new OpsMenu({
       switchOptions: docking.switchOptions(playerDef?.id),
       soundOn: opsSoundOn,
       allowLockFriendly: !!combat?.allowLockFriendly,
+      allowFriendlyFire: !!combat?.allowFriendlyFire,
       emitterMode: !!combat?.emitterMode,
       salvoLimit: combat?.salvoLimit ?? 1,
       salvoMaxPoints: combat?.maxSalvo() ?? 1,
@@ -5078,7 +5088,7 @@ async function boot() {
     }),
     getCamWorld: () => camWorld,
     getCamRender: () => camRender,
-    damageShip: (t, sh, h) => combat?.damageShip(t, sh, h),
+    damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
     onBanner: (msg) => flashBanner(msg),
@@ -5099,14 +5109,17 @@ async function boot() {
     }),
     // 玩家相对渲染锚点（天体中心）的高精度偏移：编队跟随/攻击用它在远星系消除抖动
     getPlayerRel: () => env.rel,
-    // 玩家当前锁定目标（集火模式用）
-    getPlayerLock: () => combat?.lock ?? null,
+    // 玩家当前锁定目标（集火模式用）：T2 层2，只把敌舰喂给武器链（锁友舰时视为无目标）
+    getPlayerLock: () => {
+      const l = combat?.lock;
+      return (l && l.def?.role === 'enemy') ? l : null;
+    },
     getCamRender: () => camRender,
     getSystemKey: () => env.nearestBody()?.body?.key ?? 'earth',
     getEnvTime: () => env.time,
     // 玩家曲速状态：编队舰跟着一起进出曲速（特效与玩家完全同款）
     getWarpState: () => ({ pending: warpPending, active: env.warpActive, factor: env.warpFactor }),
-    damageShip: (t, sh, h) => combat?.damageShip(t, sh, h),
+    damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
     onBanner: (msg) => flashBanner(msg),

@@ -80,6 +80,7 @@ const ORBIT_RADIUS_MIN = 700;    // 绕飞最小半径（米）
 const ORBIT_RADIUS_MAX = 5200;   // 绕飞最大半径（米）
 const ORBIT_SWEEP = 0.55;        // 基础环速（rad/s ≈ 1 rad/s 以内）
 const ORBIT_BAND = 1200;         // 俯仰/横滚起伏幅度
+const TARGET_FIRE_MAX_PER_S = 6; // 同一目标每秒最多被放行开火次数（防秒杀）
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -144,6 +145,9 @@ export class FleetAI {
     this.states = new Map();
     this.controlled = new Set();
     this.fleets = [];
+    // 强制友军交火（仅调试面板可开，默认关）：开火/结算两层都看它
+    this.allowFriendlyFire = false;
+    this._targetFireLog = new Map();   // 每目标受击节流：targetKey -> { count, windowStart }
     this.slotAssign = new Map();   // fleetId -> 有序 shipId 列表（固定号位）
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
@@ -773,7 +777,7 @@ export class FleetAI {
       const st = this.states.get(s);
       if (!st?.wantFire || !st.target) continue;
       if (!sameAnchor(s.pos, camRender)) continue;         // 远系舰：不参与交火调度
-      if (!this._validTarget(st.target)) continue;        // 目标已被摧毁/玩家已阵亡：不再开火
+      if (!this._validTarget(st.target, s)) continue;     // 目标已被摧毁/玩家已阵亡/友军：不再开火
       if (st.charge) continue;                            // 正在充能
       if (st.phaserCd > 0 && st.torpCd > 0) continue;     // 全部在冷却
       const tp = this._targetPos(st.target, player);
@@ -792,11 +796,48 @@ export class FleetAI {
       ready.push({ s, st });
     }
     if (!ready.length) return;
-    ready.sort((a, b) => (a.st.lastShotAt ?? 0) - (b.st.lastShotAt ?? 0));
-    const pick = ready[0];
-    if (!allowFire()) return;
-    // 与玩家一致：先充能（环上汇聚 1 s），充能结束才真正亮光束
-    if (this._startCharge(pick.s, pick.st, camRender, player)) pick.st.lastShotAt = this.time;
+    // T0: 按舰队分组，各舰队独立排序、独立闸门放行（每个编队 4.5 发/秒，混战叠加）
+    const groups = new Map();
+    for (const r of ready) {
+      const fid = r.s._fleetId ?? 'player';
+      let g = groups.get(fid);
+      if (!g) { g = []; groups.set(fid, g); }
+      g.push(r);
+    }
+    const now = this.time;
+    for (const [fid, list] of groups) {
+      list.sort((a, b) => (a.st.lastShotAt ?? 0) - (b.st.lastShotAt ?? 0));
+      // 每目标受击节流：同目标已满额的舰让位给打其他目标的舰
+      let pick = null;
+      for (const r of list) {
+        if (this._targetFireAllowed(r.st.target, now)) { pick = r; break; }
+      }
+      if (!pick) continue;
+      if (!allowFire(fid)) continue;
+      // 与玩家一致：先充能（环上汇聚 1 s），充能结束才真正亮光束
+      if (this._startCharge(pick.s, pick.st, camRender, player)) {
+        pick.st.lastShotAt = this.time;
+        this._noteTargetFire(pick.st.target, now);
+      }
+    }
+  }
+
+  _targetFireKey(t) {
+    if (!t) return '';
+    return t.kind === 'player' ? 'player' : (t.ship?.id ?? '?');
+  }
+
+  _targetFireAllowed(t, now) {
+    const e = this._targetFireLog.get(this._targetFireKey(t));
+    if (!e || now - e.windowStart >= 1) return true;
+    return e.count < TARGET_FIRE_MAX_PER_S;
+  }
+
+  _noteTargetFire(t, now) {
+    const k = this._targetFireKey(t);
+    let e = this._targetFireLog.get(k);
+    if (!e || now - e.windowStart >= 1) { e = { count: 0, windowStart: now }; this._targetFireLog.set(k, e); }
+    e.count++;
   }
 
   // ---------------- 相位炮充能 / 汇聚（与玩家同一套：环上两球汇聚 → 发射）
@@ -1179,7 +1220,7 @@ export class FleetAI {
   }
 
   // ---------------- 目标选择 / 防卡死
-  _validTarget(t) {
+  _validTarget(t, attacker = null) {
     if (!t) return false;
     if (t.kind === 'player') {
       // 玩家被摧毁后 alive=false：必须立刻放弃，否则会一直对着残骸开火
@@ -1187,7 +1228,15 @@ export class FleetAI {
       // stealth = 玩家隐形中：敌舰 AI 看不到，目标立即失效
       return !!p?.pos && p.alive !== false && !p.stealth;
     }
-    return !!t.ship && !t.ship.dead && this.aiShips.includes(t.ship);
+    const sh = t.ship;
+    if (!sh || sh.dead || !this.aiShips.includes(sh)) return false;
+    // T2 层3（开火前拦截）：目标必须与开火者在敌对阵营，除非显式开启测试开关
+    if (attacker && !this.allowFriendlyFire) {
+      const aEnemy = attacker.def?.role === 'enemy';
+      const tEnemy = sh.def?.role === 'enemy';
+      if (aEnemy === tEnemy) return false;
+    }
+    return true;
   }
 
   _targetPos(t, player) {
@@ -1277,15 +1326,16 @@ export class FleetAI {
     if (attack === ATTACK_MODE.HOLD) { st.target = null; st.stallT = 0; return; }
     const p = this.getPlayer();
     const rangeR = this._attackRangeOf(fleetId);
-    // 集火：全队锁定「玩家当前锁定的那艘敌舰」
+    // 集火：全队锁定「玩家当前锁定的那艘敌舰」（T2 层2：只认敌舰，锁友舰视为无目标）
     if (attack === ATTACK_MODE.FOCUS) {
       const lock = this.getPlayerLock?.();
-      if (lock && !lock.dead && this.aiShips.includes(lock)) st.target = { kind: 'ship', ship: lock };
-      else st.target = null;
+      if (lock && !lock.dead && this.aiShips.includes(lock) && lock.def?.role === 'enemy') {
+        st.target = { kind: 'ship', ship: lock };
+      } else st.target = null;
       st.stallT = 0;
       return;
     }
-    if (st.target && !this._validTarget(st.target)) st.target = null;
+    if (st.target && !this._validTarget(st.target, s)) st.target = null;
     if (st.target) {
       const tp = this._targetPos(st.target, p);
       if (!tp || dist3(s.pos, tp) > LOSE_RANGE) { st.target = null; st.stallT = 0; }
@@ -1328,7 +1378,7 @@ export class FleetAI {
 
   // ---------------- 开火（相位炮 + 鱼雷，鱼雷瞄点为护盾球面最近点）
   _tryFire(s, st, camRender, player, skipSound = false) {
-    if (!this._validTarget(st.target)) return false;   // 充能期间目标已被摧毁：放弃发射
+    if (!this._validTarget(st.target, s)) return false;   // 充能期间目标已被摧毁/变为友军：放弃发射
     if (!sameAnchor(s.pos, camRender)) return false;   // 远系舰：不发射
     const tp = this._targetPos(st.target, player);
     if (!tp) return false;
@@ -1380,7 +1430,7 @@ export class FleetAI {
       if (fireTarget.kind === 'player') this.damagePlayer(shieldDmg, hullDmg, fromPhaser);
       else {
         this.hitShield(fireTarget.ship, hitPoint, 1);
-        this.damageShip(fireTarget.ship, shieldDmg, hullDmg, hitPoint);
+        this.damageShip(fireTarget.ship, shieldDmg, hullDmg, hitPoint, s);
       }
     };
 

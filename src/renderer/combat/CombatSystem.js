@@ -173,6 +173,8 @@ export class CombatSystem {
     this.allowLockFriendly = (() => {
       try { return localStorage.getItem('allowLockFriendly') !== '0'; } catch { return true; }
     })();
+    // 强制友军交火（仅调试面板可开，默认关、不持久化）：开火前与伤害结算两层都看它
+    this.allowFriendlyFire = false;
     this.time = 0;
     // 游戏内并发光束上限（永久设置，存 localStorage）：实际发射数 = min(本值, 编辑器上限, 可用发射位)
     this.salvoLimit = (() => {
@@ -774,6 +776,12 @@ export class CombatSystem {
     this._refreshHud();
   }
 
+  /** 设置「强制友军交火（测试）」：默认关，不持久化 */
+  setAllowFriendlyFire(v) {
+    this.allowFriendlyFire = !!v;
+    this._refreshHud();
+  }
+
   /** 设置游戏内并发光束上限并永久保存 */
   setSalvoLimit(v) {
     this.salvoLimit = Math.max(1, Math.min(16, Math.round(Number(v) || 1)));
@@ -1264,9 +1272,9 @@ export class CombatSystem {
     this._damage(ship, this.def.phaser.shieldDamage, this.def.phaser.hullDamage, hitPoint);
   }
 
-  /** 供敌舰 AI 调用：对友舰/空间站结算伤害（hitPoint 为命中点，用于把燃烧斑烧在被打的位置） */
-  damageShip(target, shieldDmg, hullDmg, hitPoint = null) {
-    this._damage(target, shieldDmg, hullDmg, hitPoint);
+  /** 供敌舰/友舰 AI 与战役脚本调用：结算伤害（attacker 用于阵营判定；force = 脚本显式放行） */
+  damageShip(target, shieldDmg, hullDmg, hitPoint = null, attacker = null, force = false) {
+    this._damage(target, shieldDmg, hullDmg, hitPoint, attacker, force);
   }
 
   /** 供敌舰 AI 调用：目标护盾命中闪光（point 为场景坐标） */
@@ -1477,7 +1485,14 @@ export class CombatSystem {
     return base / (1 + (d / REF) * (d / REF));
   }
 
-  _damage(target, shieldDmg, hullDmg, hitPoint = null) {
+  _damage(target, shieldDmg, hullDmg, hitPoint = null, attacker = null, force = false) {
+    // T2 层4 · 伤害结算：同阵营互伤默认不结算（玩家手滑锁友舰/友军 AI 误射都拦在这里）；
+    // 调试开关 allowFriendlyFire 或战役脚本显式 force 时才放行。
+    if (!force && target?.def) {
+      const tEnemy = target.def.role === 'enemy';
+      const aEnemy = attacker ? attacker.def?.role === 'enemy' : false;
+      if (tEnemy === aEnemy && !this.allowFriendlyFire) return;
+    }
     const h = this.aiHealth.get(target);
     if (!h || h.hull <= 0) return;
     const beforeShield = h.shield;

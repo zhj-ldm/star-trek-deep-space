@@ -365,6 +365,7 @@ export class OpsMenu {
             run: () => this.actions.interiorView?.(),
           },
           { k: '8', label: L(`锁定友舰 ${s.allowLockFriendly ? '开' : '关'}（永久保存）`, `Lock friendly ${s.allowLockFriendly ? 'on' : 'off'} (saved)`), on: !!s.allowLockFriendly, run: () => this.actions.allowLockFriendly?.() },
+          { k: '9', label: L(`强制友军交火（测试）${s.allowFriendlyFire ? ' · 开' : ' · 关'}`, `Forced friendly fire (test) ${s.allowFriendlyFire ? '· on' : '· off'}`), on: !!s.allowFriendlyFire, run: () => this.actions.allowFriendlyFire?.() },
         ],
       },
       dock: {
