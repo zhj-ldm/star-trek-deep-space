@@ -94,6 +94,21 @@ export class NpcCombat {
     this.time = 0;
   }
 
+  /** 战役数据化 AI 参数：在默认 CONFIG.aiCombat 基础上覆盖（无战役配置时原样返回） */
+  _aiParams(s) {
+    const base = CONFIG.aiCombat;
+    const F = base.fighter ?? {};
+    const P = s?.campaignAi?.params;
+    const defMode = s?.def?.aiMode === 'fighter' ? 'fighter' : 'fixed';
+    if (!P || !Object.keys(P).length) return { ...base, fighter: { ...F }, mode: defMode };
+    const f = { ...F };
+    for (const k of ['detectRange_m', 'fireRange_m', 'aimDot', 'passDistance_m', 'egressTime_s', 'egressDist_m',
+      'turnRate_rad_s', 'accel_mps2', 'gearIndex', 'slowGearIndex']) {
+      if (P[k] != null) f[k] = P[k];
+    }
+    return { ...base, ...P, fighter: f, mode: (P.mode === 'fighter' || P.mode === 'fixed') ? P.mode : defMode };
+  }
+
   _initState(s) {
     const len = s.def?.length_m ?? 300;
     const beam = new PhaserBeam({ width: 8, duration: 1.15 });
@@ -109,7 +124,7 @@ export class NpcCombat {
       beamLocal: null,    // 本次使用的本地发射点；null = 船头近似
       beamLen: len,
       // 战斗机模式状态（aiMode === 'fighter' 时才使用；其余舰仍走原来的定点接近逻辑）
-      mode: s.def?.aiMode === 'fighter' ? 'fighter' : 'fixed',
+      mode: this._aiParams(s).mode,
       phase: 'approach',  // approach：冲向目标 → attack 触发一轮齐射 → egress：飞远脱离
       phaseT: 0,
       speed: 0,           // 当前沿船头速度（限制在低速脉冲 1–5 档以内）
@@ -177,7 +192,7 @@ export class NpcCombat {
 
   /** 50 km 内随机挑选敌对目标；若有多个则优先换掉刚打过的那个 */
   _pickFighterTarget(s, player) {
-    const F = CONFIG.aiCombat.fighter ?? {};
+    const F = this._aiParams(s).fighter ?? {};
     const range = F.detectRange_m ?? 50000;
     const cands = [];
     if (player?.pos && player.alive !== false && !player.stealth) {
@@ -199,7 +214,7 @@ export class NpcCombat {
 
   /** 以受限制的角速度把船头平滑转向前方（dirArr 为场景系单位向量） */
   _steerFighter(s, dirArr, dt, upHint) {
-    const F = CONFIG.aiCombat.fighter ?? {};
+    const F = this._aiParams(s).fighter ?? {};
     const far = [s.pos[0] + dirArr[0] * 1000, s.pos[1] + dirArr[1] * 1000, s.pos[2] + dirArr[2] * 1000];
     const desired = faceQuat(s.pos, far, upHint);
     s.quat.rotateTowards(desired, (F.turnRate_rad_s ?? 1.9) * dt);
@@ -207,7 +222,7 @@ export class NpcCombat {
 
   /** 沿当前船头前进：速度在低速脉冲档位之间平滑收敛（大角度转向时自动降档） */
   _flyFighter(s, st, dt, aimDot, hold = false) {
-    const F = CONFIG.aiCombat.fighter ?? {};
+    const F = this._aiParams(s).fighter ?? {};
     const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 300, 460];
     const cruise = Math.min(speeds.length - 1, Math.max(0, F.gearIndex ?? 4));
     const slow = Math.min(speeds.length - 1, Math.max(0, F.slowGearIndex ?? 2));
@@ -227,7 +242,7 @@ export class NpcCombat {
   }
 
   _updateFighter(s, st, dt, camWorld, player) {
-    const F = CONFIG.aiCombat.fighter ?? {};
+    const F = this._aiParams(s).fighter ?? {};
     const range = F.detectRange_m ?? 50000;
     st.phaseT = (st.phaseT ?? 0) + dt;
     st.phaserCd -= dt;
@@ -301,7 +316,7 @@ export class NpcCombat {
   }
 
   _pickTarget(s, player) {
-    const cfg = CONFIG.aiCombat;
+    const cfg = this._aiParams(s);
     let best = null, bestD = Infinity;
     if (player?.pos && player.alive !== false && !player.stealth) {
       const d = dist3(s.pos, player.pos);
@@ -425,7 +440,7 @@ export class NpcCombat {
   _fire(s, st, targetPos, camWorld, player, skipSound = false) {
     if (!st.target) return;                 // 目标已丢失/被摧毁：不再结算伤害
     if (!sameAnchor(s.pos, camWorld)) return; // 远系舰：不发射（否则光束长度会成为天文数字）
-    const cfg = CONFIG.aiCombat;
+    const cfg = this._aiParams(s);
     const len = s.def?.length_m ?? 300;
     // AI 舰与玩家共用同一套 ship.json 标记点：本地坐标 → 场景（相机相对）坐标
     // 两段精确减法：先减锚点(f64)得小量，再减相机小偏移，避免 1e18 m 处量化抖动
@@ -510,7 +525,7 @@ export class NpcCombat {
     }
 
     // 鱼雷：有发射口才用；单发、长冷却、不连射
-    const hasTorp = (s.def?.torpedo?.launchers?.length ?? 0) > 0;
+    const hasTorp = !cfg.noTorpedo && (s.def?.torpedo?.launchers?.length ?? 0) > 0;
     if (hasTorp && st.torpCd <= 0) {
       st.torpCd = cfg.torpedoCooldown_s;
       // 瞄点：目标护盾椭球表面上离本次发射口最近的那一点（不是目标中心）
@@ -554,6 +569,8 @@ export class NpcCombat {
       if (s.dead || s.def?.role !== 'enemy') continue;
       // 已被编队 AI 接管的敌舰（场景编辑器里配置了编队）：不再由定点/战斗机逻辑驱动
       if (s.fleetCtl) continue;
+      // 战役脚本接管的舰：行为完全由战役脚本决定
+      if (s.campaignScripted) continue;
       // 不在相机当前天体系统内：不推进战斗（否则会用当前锚点算出亿公里级光束）
       if (!sameAnchor(s.pos, camWorld)) continue;
       const st = this.states.get(s) ?? this._initState(s);
@@ -569,11 +586,12 @@ export class NpcCombat {
         continue;
       }
 
-      // 目标丢失/超距 → 重新选择
+      // 目标丢失/超距 → 重新选择（支持战役单舰 AI 参数覆盖）
+      const P = this._aiParams(s);
       if (!this._validTarget(st, playerRef)) st.target = null;
       if (st.target) {
         const tp = this._targetPos(st, playerRef);
-        if (!tp || dist3(s.pos, tp) > cfg.loseRange_m) st.target = null;
+        if (!tp || dist3(s.pos, tp) > P.loseRange_m) st.target = null;
       }
       if (!st.target) st.target = this._pickTarget(s, playerRef);
 
@@ -590,17 +608,17 @@ export class NpcCombat {
       // 缓慢接近并停下开火；空间站/停靠舰保持原位
       const dist = dist3(s.pos, targetPos);
       const canMove = !s.static && !s.dockedTo && s.def?.kind !== 'station';
-      if (canMove && dist > cfg.holdDistance_m) {
+      if (canMove && dist > P.holdDistance_m) {
         const dir = norm3([
           targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
         ]);
-        const step = Math.min(cfg.approachSpeed_mps * dt, dist - cfg.holdDistance_m);
+        const step = Math.min(P.approachSpeed_mps * dt, dist - P.holdDistance_m);
         s.pos = [
           s.pos[0] + dir[0] * step,
           s.pos[1] + dir[1] * step,
           s.pos[2] + dir[2] * step,
         ];
-        s.vel = [dir[0] * cfg.approachSpeed_mps, dir[1] * cfg.approachSpeed_mps, dir[2] * cfg.approachSpeed_mps];
+        s.vel = [dir[0] * P.approachSpeed_mps, dir[1] * P.approachSpeed_mps, dir[2] * P.approachSpeed_mps];
       } else {
         s.vel = [0, 0, 0];
       }
@@ -616,7 +634,7 @@ export class NpcCombat {
       s.engaged = canMove;
 
       // 正在充能（尚未点亮光束）的舰不重复排队，避免充能被反复重置
-      if (!st.charge && dist <= cfg.detectRange_m && (st.phaserCd <= 0 || st.torpCd <= 0)) {
+      if (!st.charge && dist <= P.detectRange_m && (st.phaserCd <= 0 || st.torpCd <= 0)) {
         pendingFires.push({ s, st, pos: targetPos });
       }
     }

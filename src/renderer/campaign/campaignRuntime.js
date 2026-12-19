@@ -1,0 +1,510 @@
+// 战役运行时：读取 ships/campaigns/*.json，把战役飞船叠加到当前世界，
+// 并提供：
+//   · 数据化 AI 参数（aiProfiles / ai.role / ai.ships）
+//   · 代码级 AI 脚本（ai.script / ai.ships.<id>.script），每帧对目标舰调用
+//   · 舰队 HUD 面板覆盖（fleetHud）与舰队默认档（fleetDefaults）
+// 战役只是“叠加层”：世界场景保持原样；引用的舰船类不存在则不加载该艘（战役照常运行）。
+import * as THREE from 'three/webgpu';
+import { mergeShipInstance } from '../../shared/ship/shipConfig.js';
+import { PhaserBeam } from '../combat/phaserBeam.js';
+import { allowFire, playWeapon } from '../combat/fireAudio.js';
+import { L } from '../../shared/i18n.js';
+import { bodyGamePos } from '../../shared/scenario/scenario.js';
+
+const _v = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const _beamFrom = new THREE.Vector3();
+const _beamTo = new THREE.Vector3();
+
+/** 取飞船类原始配置：桌面版走 IPC，浏览器回退 fetch */
+async function readClassRaw(classId) {
+  try {
+    if (window.shipAPI?.readClass) {
+      const r = await window.shipAPI.readClass(classId);
+      if (r?.ok && r.classDef) return r.classDef;
+      return null;
+    }
+    const r = await fetch(`app://bundle/ships/${encodeURIComponent(classId)}/ship.json`);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
+/** 已制作完成（含模型）的舰船类集合；取不到时返回 null（不据此过滤） */
+async function readModelReadyClasses() {
+  try {
+    if (!window.shipAPI?.listClasses) return null;
+    const r = await window.shipAPI.listClasses();
+    if (!r?.ok || !Array.isArray(r.classes)) return null;
+    const ok = new Set();
+    for (const c of r.classes) if (c.model) ok.add(c.classId);
+    return ok;
+  } catch {
+    return null;
+  }
+}
+
+/** 读取已安装战役列表与单个战役内容 */
+export async function listCampaigns() {
+  try {
+    if (window.shipAPI?.campaignsList) {
+      const r = await window.shipAPI.campaignsList();
+      if (r?.ok) return r.campaigns || [];
+    }
+  } catch { /* 忽略 */ }
+  return [];
+}
+
+export async function readCampaign(id) {
+  if (!id) return null;
+  try {
+    if (window.shipAPI?.readCampaign) {
+      const r = await window.shipAPI.readCampaign(id);
+      if (r?.ok && r.campaign) return r.campaign;
+    }
+  } catch { /* 忽略 */ }
+  return null;
+}
+
+/** 合并 AI 参数：默认 < 预设 aiProfiles < 角色覆盖 < 单舰覆盖（支持 {profile:'名称'} 引用） */
+function resolveAiParams(campaign, inst, shipId, role) {
+  const ai = campaign?.ai ?? {};
+  const profiles = campaign?.aiProfiles ?? {};
+  const pick = (src) => {
+    if (!src || typeof src !== 'object') return {};
+    const out = { ...src };
+    if (src.profile && profiles[src.profile]) {
+      Object.assign(out, profiles[src.profile], src);
+    }
+    delete out.profile;
+    delete out.script;
+    return out;
+  };
+  const params = {
+    ...pick(ai.default),
+    ...pick(ai.role?.[role]),
+    ...pick(ai.ships?.[shipId]),
+    ...pick(inst?.ai),
+  };
+  // 常用倍率展开成具体参数，方便 JSON 写“更凶/更快/更准”
+  const aggression = Number(params.aggression);
+  if (Number.isFinite(aggression) && aggression > 0) {
+    if (params.detectRange_m != null) params.detectRange_m *= aggression;
+    if (params.loseRange_m != null) params.loseRange_m *= aggression;
+    if (params.fireRange_m != null) params.fireRange_m *= aggression;
+    if (params.approachSpeed_mps != null) params.approachSpeed_mps *= Math.min(3, 0.5 + aggression * 0.5);
+    delete params.aggression;
+  }
+  const rate = Number(params.fireRateMul);
+  if (Number.isFinite(rate) && rate > 0) {
+    if (params.phaserCooldown_s != null) params.phaserCooldown_s = Math.max(0.2, params.phaserCooldown_s / rate);
+    if (params.torpedoCooldown_s != null) params.torpedoCooldown_s = Math.max(0.2, params.torpedoCooldown_s / rate);
+    delete params.fireRateMul;
+  }
+  const spd = Number(params.speedMul);
+  if (Number.isFinite(spd) && spd > 0) {
+    if (params.approachSpeed_mps != null) params.approachSpeed_mps *= spd;
+    if (params.accel_mps2 != null) params.accel_mps2 *= spd;
+    if (params.turnRate_rad_s != null) params.turnRate_rad_s *= Math.min(2, 0.6 + spd * 0.4);
+    delete params.speedMul;
+  }
+  const dmg = Number(params.damageMul);
+  if (Number.isFinite(dmg) && dmg > 0) {
+    for (const k of ['phaserShieldDamage', 'phaserHullDamage', 'torpedoShieldDamage', 'torpedoHullDamage']) {
+      if (params[k] != null) params[k] *= dmg;
+    }
+    delete params.damageMul;
+  }
+  // 脚本：单舰 ai.script 优先，其次 ai.ships[shipId].script，最后全局 ai.script
+  const scripts = [];
+  for (const src of [ai.ships?.[shipId], inst?.ai]) {
+    if (src?.script) scripts.push(String(src.script));
+  }
+  return { params, scriptSources: scripts };
+}
+
+/** 编译战役 AI 脚本：函数体签名 (ship, ctx) */
+function compileScript(src) {
+  if (!src) return null;
+  try {
+    // eslint-disable-next-line no-new-func
+    const fn = new Function('ship', 'ctx', String(src));
+    return typeof fn === 'function' ? fn : null;
+  } catch (e) {
+    console.warn('CAMPAIGN_SCRIPT_COMPILE_FAIL ' + (e?.message || e));
+    return null;
+  }
+}
+
+/** 构造朝目标看的姿态（+Z 为船头，与游戏内 AI 一致） */
+function faceQuat(pos, target, upHint = [0, 1, 0]) {
+  const f = new THREE.Vector3(target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]);
+  if (f.lengthSq() < 1e-12) f.set(0, 0, 1);
+  f.normalize();
+  const u = new THREE.Vector3(upHint[0], upHint[1], upHint[2]);
+  if (Math.abs(u.dot(f)) > 0.995) u.set(0, 0, 1);
+  const r = new THREE.Vector3().crossVectors(u, f).normalize();
+  u.crossVectors(f, r).normalize();
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(r, u, f));
+}
+
+const norm3 = (v) => {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+};
+const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+/**
+ * 解析战役：读取舰船类配置、合并出要追加的 defs，生成运行时配置。
+ * @returns {Promise<{runtime: CampaignRuntime, defs: object[], skipped: object[]}>}
+ */
+export async function prepareCampaign(campaign, catalogDefs = []) {
+  if (!campaign || typeof campaign !== 'object') return { runtime: null, defs: [], skipped: [] };
+  const classesReady = await readModelReadyClasses();
+  const classCache = new Map();
+  const existingIds = new Set(catalogDefs.map((d) => String(d.id)));
+  const skipped = [];
+  const defs = [];
+  const shipDefs = [];
+  const scripts = new Map();       // def.id -> { fn, source }
+  const globalSources = [];
+  if (campaign.ai?.script) globalSources.push(String(campaign.ai.script));
+
+  const usedIds = new Set();
+  const shipsArr = Array.isArray(campaign.ships) ? campaign.ships : [];
+  for (let i = 0; i < shipsArr.length; i++) {
+    const inst = shipsArr[i] || {};
+    const classId = String(inst.classId ?? inst.id ?? '');
+    if (!classId) { skipped.push({ id: inst.id ?? `#${i}`, classId: '', reason: 'no-class' }); continue; }
+    if (classesReady && !classesReady.has(classId)) {
+      skipped.push({ id: inst.id ?? classId, classId, reason: 'ship-missing' });
+      continue;
+    }
+    if (!classCache.has(classId)) classCache.set(classId, await readClassRaw(classId));
+    const rawClass = classCache.get(classId);
+    if (!rawClass) {
+      skipped.push({ id: inst.id ?? classId, classId, reason: 'ship-missing' });
+      continue;
+    }
+    let def;
+    try {
+      def = mergeShipInstance(rawClass, inst);
+    } catch (e) {
+      skipped.push({ id: inst.id ?? classId, classId, reason: 'merge-fail' });
+      continue;
+    }
+    def.sceneDefault = true;        // 战役飞船一定进场景
+    // id：默认追加；与已有 id 冲突时自动加后缀（除非 inst.replace === true 显式覆盖）
+    let id = String(inst.id ?? classId);
+    if (inst.replace === true) {
+      // 覆盖已有单位：由调用方按同 id 替换
+    } else if (existingIds.has(id) || usedIds.has(id)) {
+      let k = 2;
+      while (existingIds.has(`${id}-c${k}`) || usedIds.has(`${id}-c${k}`)) k++;
+      id = `${id}-c${k}`;
+    }
+    def.id = id;
+    usedIds.add(id);
+    def.campaignShip = { sourceId: String(inst.id ?? classId), replace: inst.replace === true };
+    const aiRes = resolveAiParams(campaign, inst, String(inst.id ?? classId), def.role);
+    if (Object.keys(aiRes.params).length) def.campaignAi = { params: aiRes.params };
+    const scriptSources = [...globalSources, ...aiRes.scriptSources];
+    if (scriptSources.length) {
+      const compiled = scriptSources.map(compileScript).filter(Boolean);
+      if (compiled.length) scripts.set(def.id, compiled); // 多个脚本按顺序执行
+    }
+    shipDefs.push(def);
+    defs.push(def);
+  }
+
+  const runtime = new CampaignRuntime({
+    id: String(campaign.id ?? ''),
+    name: String(campaign.name ?? campaign.id ?? ''),
+    description: String(campaign.description ?? ''),
+    data: campaign,
+    scripts,
+    fleetHud: campaign.fleetHud && typeof campaign.fleetHud === 'object' ? campaign.fleetHud : null,
+    fleetDefaults: campaign.fleetDefaults && typeof campaign.fleetDefaults === 'object' ? campaign.fleetDefaults : null,
+    skipped,
+  });
+  runtime.shipDefs = shipDefs;
+  return { runtime, defs, skipped };
+}
+
+export class CampaignRuntime {
+  constructor({ id, name, description, data, scripts, fleetHud, fleetDefaults, skipped }) {
+    this.id = id;
+    this.name = name;
+    this.description = description;
+    this.data = data ?? {};
+    this.scripts = scripts ?? new Map();
+    this.fleetHud = fleetHud ?? null;
+    this.fleetDefaults = fleetDefaults ?? null;
+    this.skipped = skipped ?? [];
+    this.time = 0;
+    this.aiShips = [];
+    this.hooks = null;
+    this.beams = new Map();          // beamKey -> PhaserBeam
+    this.beamInfo = new Map();       // beamKey -> { ship, target }（世界坐标端点，每帧按当前相机重锚）
+    this.scriptErrors = 0;
+  }
+
+  /** 挂接运行环境（combat/fleetAI/audio/fx/aiShips） */
+  attach({ aiShips, combat, fleetAI, audio, fx, getPlayer, camRenderRef, onBanner }) {
+    this.aiShips = aiShips;
+    this.hooks = { combat, fleetAI, audio, fx, getPlayer, camRenderRef, onBanner };
+    for (const s of aiShips) this.attachShip(s);
+    // 舰队 HUD 覆盖 / 默认档
+    if (fleetAI) {
+      fleetAI.setCampaignOverrides({
+        fleetHud: this.fleetHud,
+        fleetDefaults: this.fleetDefaults,
+        onAction: (id) => this.runHudAction(id, this.hooks?.getPlayer?.() ?? null),
+      });
+    }
+    return this;
+  }
+
+  /** 把战役脚本挂到新生成的 AI 舰上（战斗/编队 AI 会跳过被脚本接管的舰） */
+  attachShip(s) {
+    if (!s?.def) return;
+    const compiled = this.scripts.get(String(s.def.id));
+    if (!compiled?.length) return;
+    s.__campaignScripts = compiled;
+    s.__campaignState = s.__campaignState ?? {};
+    s.campaignScripted = true;
+    s.campaignAi = { params: s.def.campaignAi?.params ?? {} };
+  }
+
+  /** 新生成的战役舰同步挂脚本（运行时加载战役时调用） */
+  attachNewShips(list) {
+    for (const s of list) this.attachShip(s);
+  }
+
+  runHudAction(id, player) {
+    const fn = this.data?.fleetHud?.actions?.[id];
+    if (typeof fn !== 'string') return;
+    const code = compileScript(fn);
+    if (!code) return;
+    try { code(player, this._ctx(null, 0)); } catch (e) {
+      console.warn('CAMPAIGN_HUD_ACTION_FAIL ' + (e?.message || e));
+    }
+  }
+
+  _ctx(ship, dt) {
+    const h = this.hooks ?? {};
+    const player = h.getPlayer?.() ?? null;
+    const ships = this.aiShips;
+    const self = this;
+    const playerTarget = () => (player?.pos ? { type: 'player', pos: player.pos, def: player.def, name: player.name } : null);
+    const targetPosOf = (t) => {
+      if (!t) return null;
+      if (Array.isArray(t)) return t;
+      if (t.type === 'player') return player?.pos ?? null;
+      return t.pos ?? null;
+    };
+    const damageTarget = (target, shieldDmg, hullDmg, hitPoint) => {
+      const h2 = self.hooks ?? {};
+      if (!target || Array.isArray(target)) return;
+      if ((shieldDmg ?? 0) === 0 && (hullDmg ?? 0) === 0) return;
+      if (target.type === 'player') {
+        h2.combat?.damagePlayer(shieldDmg, hullDmg, hitPoint ? new THREE.Vector3(...hitPoint) : new THREE.Vector3());
+      } else {
+        const t = target.ship ?? target;
+        if (!t || t.dead) return;
+        const hp = hitPoint ?? t.pos;
+        h2.combat?.hitShield(t, hp ? new THREE.Vector3(...hp) : new THREE.Vector3(), 1);
+        h2.combat?.damageShip(t, shieldDmg, hullDmg, hp ? new THREE.Vector3(...hp) : undefined);
+      }
+    };
+    const ctx = {
+      dt,
+      time: this.time,
+      campaign: this,
+      player,
+      ships,
+      shipById: (id) => ships.find((x) => x && x.id === id) ?? null,
+      state: (s) => {
+        if (!s.__campaignState) s.__campaignState = {};
+        return s.__campaignState;
+      },
+      distance: dist3,
+      norm: norm3,
+      sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+      add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+      isEnemyOf: (a, b) => {
+        if (!a || !b) return false;
+        const ar = a.def?.role === 'enemy';
+        const br = b.def?.role === 'enemy';
+        return ar !== br;
+      },
+      enemiesOf: (s) => {
+        const out = [];
+        if (player?.pos && player.alive !== false && !player.stealth && s.def?.role === 'enemy') out.push({ type: 'player', pos: player.pos, def: player.def, name: player.name });
+        for (const o of ships) {
+          if (!o || o === s || o.dead) continue;
+          if ((o.def?.role === 'enemy') !== (s.def?.role === 'enemy')) out.push(o);
+        }
+        return out;
+      },
+      nearestEnemy: (s) => {
+        const cands = ctx.enemiesOf(s);
+        let best = null, bd = Infinity;
+        for (const c of cands) {
+          const p = targetPosOf(c);
+          if (!p) continue;
+          const d = dist3(s.pos, p);
+          if (d < bd) { bd = d; best = c; }
+        }
+        return best;
+      },
+      targetPos: targetPosOf,
+      bodyPos: (key) => bodyGamePos(key),
+      faceTo: (s, pos, upHint) => {
+        if (!s || !pos) return;
+        s.quat.copy(faceQuat(s.pos, pos, upHint ?? [0, 1, 0]));
+        s.engaged = true;
+      },
+      moveToward: (s, pos, speed, stopDist = 0) => {
+        if (!s || !pos) return 0;
+        const dx = pos[0] - s.pos[0], dy = pos[1] - s.pos[1], dz = pos[2] - s.pos[2];
+        const d = Math.hypot(dx, dy, dz);
+        if (d <= stopDist + 1e-6) {
+          s.vel = [0, 0, 0]; s.aiVel = [0, 0, 0]; s.engaged = true; return d;
+        }
+        const dir = [dx / d, dy / d, dz / d];
+        const step = Math.min(Math.max(0, speed) * dt, d - stopDist);
+        s.pos = [s.pos[0] + dir[0] * step, s.pos[1] + dir[1] * step, s.pos[2] + dir[2] * step];
+        s.vel = [dir[0] * speed, dir[1] * speed, dir[2] * speed];
+        s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
+        s.relBody = null;
+        s.renderRel = null;
+        s.engaged = true;
+        return d;
+      },
+      setVelocity: (s, v) => {
+        if (!s || !v) return;
+        s.vel = [v[0], v[1], v[2]];
+        s.aiVel = [v[0], v[1], v[2]];
+        s.engaged = true;
+        s.relBody = null;
+        s.renderRel = null;
+      },
+      damage: damageTarget,
+      hitscanBeam: (s, target, opts = {}) => {
+        // 代码级开火：在舰与目标之间画一条相位光束并立刻结算伤害
+        const h2 = self.hooks ?? {};
+        const tp = targetPosOf(target);
+        if (!s || !tp || s.dead) return false;
+        if (!allowFire(0)) return false;       // 战役舰可连续/多炮位同时开火，间隔由脚本控制
+        const cam = h2.camRenderRef?.() ?? null;
+        if (!cam) return false;
+        const from = [
+          (s.pos[0] - cam.ax) - cam.x + (s.quat ? 0 : 0),
+          (s.pos[1] - cam.ay) - cam.y,
+          (s.pos[2] - cam.az) - cam.z,
+        ];
+        const to = [
+          (tp[0] - cam.ax) - cam.x,
+          (tp[1] - cam.ay) - cam.y,
+          (tp[2] - cam.az) - cam.z,
+        ];
+        // 支持多炮位/多光束：默认每艘舰一条，opts.slot 区分不同炮位
+        const slot = Number(opts.slot) || 0;
+        const beamKey = `${s.id ?? 'ship'}#${slot}`;
+        let beam = self.beams.get(beamKey);
+        if (!beam) {
+          beam = new PhaserBeam({ width: opts.width ?? 8, duration: opts.duration ?? 1.15 });
+          h2.fx?.scene?.add(beam);
+          self.beams.set(beamKey, beam);
+        }
+        if (opts.color) beam.setColor(opts.color);
+        beam.fire(new THREE.Vector3(...from), new THREE.Vector3(...to), opts.duration ?? 1.15, cam);
+        // 记住世界坐标端点：之后每帧按当前相机重锚（与舰队/敌舰光束同一套做法），
+        // 拖动视角/移动镜头时光束两端仍钉在发射舰与目标上，不会穿帮。
+        self.beamInfo.set(beamKey, { ship: s, target });
+        const dmg = opts.damage ?? {};
+        damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp);
+        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.22 });
+        return true;
+      },
+    };
+    return ctx;
+  }
+
+  /** 每帧驱动战役脚本（在 npcCombat 之后、渲染位置写入之前调用） */
+  update(dt, camRender) {
+    this.time += dt;
+    if (!this.hooks) return;
+    const player = this.hooks.getPlayer?.() ?? null;
+    for (const s of this.aiShips) {
+      if (!s || s.dead) continue;
+      if (s.playerFleet) { s.campaignScripted = false; continue; } // 玩家收编后交回编队 AI
+      const scripts = s.__campaignScripts;
+      if (!scripts?.length) continue;
+      s.engaged = true;
+      s.relBody = null;
+      s.renderRel = null;
+      const ctx = this._ctx(s, dt);
+      for (const fn of scripts) {
+        try {
+          fn(s, ctx);
+        } catch (e) {
+          if (this.scriptErrors < 5) {
+            console.warn('CAMPAIGN_SCRIPT_RUNTIME_FAIL ' + (s.id ?? '?') + ' :: ' + (e?.message || e));
+            this.scriptErrors++;
+          }
+        }
+      }
+    }
+    // 光束端点每帧重锚：世界坐标 → 当前相机相对坐标（与 fleetAI / npcCombat 完全一致），
+    // 镜头拖动或移动时两端跟着发射舰/目标走，不会留在旧画面位置上。
+    const cam = camRender;
+    const h = this.hooks;
+    const playerNow = h.getPlayer?.() ?? null;
+    for (const [key, beam] of this.beams) {
+      const info = this.beamInfo.get(key);
+      if (beam.visible && info) {
+        const s = info.ship;
+        const target = info.target;
+        let tp = null;
+        let targetDead = false;
+        if (Array.isArray(target)) {
+          tp = target;                                  // 固定世界点（如地表落点）
+        } else if (target?.type === 'player') {
+          if (playerNow?.pos && playerNow.alive !== false) tp = playerNow.pos;
+          else targetDead = true;
+        } else if (target && !target.dead) {
+          tp = target.pos ?? null;
+        } else {
+          targetDead = true;
+        }
+        if (!s || s.dead || targetDead || !tp) {
+          beam.stopNow();
+        } else if (cam) {
+          _beamFrom.set(
+            (s.pos[0] - cam.ax) - cam.x,
+            (s.pos[1] - cam.ay) - cam.y,
+            (s.pos[2] - cam.az) - cam.z,
+          );
+          _beamTo.set(
+            (tp[0] - cam.ax) - cam.x,
+            (tp[1] - cam.ay) - cam.y,
+            (tp[2] - cam.az) - cam.z,
+          );
+          beam.setEndpoints(_beamFrom, _beamTo);
+        }
+      }
+      beam.update(dt);
+    }
+  }
+
+  dispose() {
+    const fx = this.hooks?.fx;
+    for (const beam of this.beams.values()) fx?.scene?.remove(beam);
+    this.beams.clear();
+    this.beamInfo.clear();
+  }
+}

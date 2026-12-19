@@ -1,7 +1,7 @@
 // 武器特效共用件：辉光贴图 / 火花群 / 护盾 / 相位汇聚球
 import {
   Group, Mesh, SphereGeometry, MeshBasicMaterial, AdditiveBlending, DoubleSide,
-  Sprite, SpriteMaterial, CanvasTexture, SRGBColorSpace, Vector3, Color,
+  Sprite, SpriteMaterial, CanvasTexture, SRGBColorSpace, Vector3, Vector4, Color,
   RepeatWrapping,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
@@ -177,14 +177,19 @@ function shieldBubbleGeometry() {
   return _shieldBubbleGeo;
 }
 
+const SHIELD_MAX_SPOTS = 6;      // 同时保留的受击亮斑数（多舰从不同方向命中时各亮各的，不再共用一个点来回跳）
+const SHIELD_BEAM_FADE_S = 0.18; // 光束停止命中后的淡出时间（按秒衰减，不受帧率影响）
+const _shieldP = new Vector3();
+const _shieldDir = new Vector3();
+
 function makeShieldBubble() {
-  const uHit = uniform(new Vector3(0, 1, 0));
   const uTime = uniform(0);
-  const uFlash = uniform(0);
-  const uPoke = uniform(0);
   const uBase = uniform(0);
   const uColA = uniform(new Color(0.18, 0.46, 1.0));   // 远处：淡蓝
   const uColB = uniform(new Color(0.55, 0.82, 1.0));   // 命中：更白
+  // 每个亮斑一个 vec4 uniform：xyz = 单位球上的命中方向，w = 当前亮度
+  const uH = [];
+  for (let i = 0; i < SHIELD_MAX_SPOTS; i++) uH.push(uniform(new Vector4(0, 1, 0, 0)));
   const px = float(3.0);
 
   const mat = new NodeMaterial();
@@ -194,12 +199,15 @@ function makeShieldBubble() {
   mat.depthTest = true;
   mat.side = DoubleSide;
 
-  // 撞击鼓包：命中点附近沿法线微微鼓起
+  // 撞击鼓包：各处亮斑在命中点附近沿法线微微鼓起（按亮度叠加）
   mat.positionNode = Fn(() => {
-    const d = distance(positionGeometry, uHit);
-    return positionGeometry.add(
-      normalize(positionGeometry).mul(exp(d.mul(d).mul(-2.2)).mul(uPoke)),
-    );
+    const bulge = float(0).toVar();
+    for (let i = 0; i < SHIELD_MAX_SPOTS; i++) {
+      const h = uH[i];
+      const d = distance(positionGeometry, h.xyz);
+      bulge.addAssign(exp(d.mul(d).mul(-2.2)).mul(h.w));
+    }
+    return positionGeometry.add(normalize(positionGeometry).mul(bulge.mul(0.05)));
   })();
 
   mat.colorNode = Fn(() => {
@@ -208,43 +216,46 @@ function makeShieldBubble() {
     const ndv = abs(dot(n, v));
     const fres = pow(float(1.0).sub(ndv), 2.0);
 
-    // 到命中点的球面距离（单位球，比例固定）
-    const dn = clamp(distance(positionLocal, uHit), float(0.0), float(2.0));
-
     // 颗粒尺寸按像素反算：护盾多大、镜头多近，颗粒屏幕大小都不变
     const worldPerPx = max(length(fwidth(positionLocal)), float(1e-5));
     const cellW = worldPerPx.mul(px);
     const g = shieldGrain(positionLocal.div(cellW), float(0.50));
-
-    const fq = floor(uTime.mul(22.0).add(shieldHash13(uHit.mul(7.3)).mul(9.0)));
-    const twinkle = float(0.75).add(
-      float(0.40).mul(shieldHash13(vec3(fq, float(3.7), float(1.1)))),
-    );
-
-    // 受击区：角半径固定且比原示例更小，保证是"一小片圆斑"而不是大半个护盾
-    const cap = exp(dn.mul(dn).mul(-8.0));
-    const edge = float(1.0).sub(smoothstep(float(0.05), float(0.42), dn));
 
     // 大尺度尘云，让亮斑浓淡不均
     const clouds = clamp(
       shieldGrain(positionLocal.div(cellW.mul(26.0)), float(0.95)),
       float(0.0), float(1.6),
     );
-    const fall = cap.mul(edge).mul(float(0.45).add(clouds.mul(0.95)));
 
-    let a = uFlash.mul(g).mul(fall).mul(1.05).mul(twinkle);
-    a = a.add(uFlash.mul(pow(cap, float(2.4))).mul(0.30).mul(twinkle));
-    a = a.add(uBase.mul(fres.mul(0.75).add(0.25)).mul(0.5));
-    a = a.mul(mix(float(0.45), float(1.0), smoothstep(float(0.0), float(0.30), ndv)));
+    const a = float(0).toVar();
+    const hot = float(0).toVar();
+    for (let i = 0; i < SHIELD_MAX_SPOTS; i++) {
+      const h = uH[i];
+      const fl = h.w;
+      // 到命中点的球面距离（单位球，比例固定）
+      const dn = clamp(distance(positionLocal, h.xyz), float(0.0), float(2.0));
+      const fq = floor(uTime.mul(22.0).add(shieldHash13(h.xyz.mul(7.3)).mul(9.0)));
+      const twinkle = float(0.75).add(
+        float(0.40).mul(shieldHash13(vec3(fq, float(3.7), float(1.1)))),
+      );
+      // 受击区：角半径固定且比原示例更小，保证是"一小片圆斑"而不是大半个护盾
+      const cap = exp(dn.mul(dn).mul(-8.0));
+      const edge = float(1.0).sub(smoothstep(float(0.05), float(0.42), dn));
+      const fall = cap.mul(edge).mul(float(0.45).add(clouds.mul(0.95)));
+      a.addAssign(fl.mul(g).mul(fall).mul(1.05).mul(twinkle));
+      a.addAssign(fl.mul(pow(cap, float(2.4))).mul(0.30).mul(twinkle));
+      hot.addAssign(fl.mul(clamp(cap.mul(1.15).sub(0.28), float(0.0), float(1.0))));
+    }
+    a.addAssign(uBase.mul(fres.mul(0.75).add(0.25)).mul(0.5));
+    a.mulAssign(mix(float(0.45), float(1.0), smoothstep(float(0.0), float(0.30), ndv)));
 
-    const hot = clamp(cap.mul(1.15).sub(0.28), float(0.0), float(1.0));
-    return vec4(mix(uColA, uColB, hot).mul(a), float(1.0));
+    return vec4(mix(uColA, uColB, clamp(hot, float(0.0), float(1.0))).mul(a), float(1.0));
   })();
 
-  return { mat, u: { uHit, uTime, uFlash, uPoke, uBase } };
+  return { mat, u: { uH, uTime, uBase, uColA, uColB } };
 }
 
-/** 护盾：平时不可见，被击中时只在命中一侧出现原版颗粒圆斑 */
+/** 护盾：平时不可见，被击中时只在命中一侧出现原版颗粒圆斑（可同时显示多处弹着点） */
 export class ShieldEffect extends Group {
   constructor({ radius = [200, 100, 300], color = '#4d8dff', base = 0.0 } = {}) {
     super();
@@ -252,6 +263,21 @@ export class ShieldEffect extends Group {
     this.flash = 0;
     this.time = 0;
     this.radius = radius.slice();
+
+    // 每个亮斑槽位：dir 单位球方向；t 一次性命中后的衰减计时；beamEnv 光束持续命中包络
+    this.spots = [];
+    for (let i = 0; i < SHIELD_MAX_SPOTS; i++) {
+      this.spots.push({
+        dir: new Vector3(0, 1, 0),
+        used: false,
+        t: 99,
+        strength: 1,
+        flash: 0,
+        beamEnv: 0,
+        beamStrength: 1,
+        beamSeen: false,
+      });
+    }
 
     // 旧六边形壳保留对象但不再参与显示（原版没有整圈亮）
     this.shell = new Mesh(
@@ -277,81 +303,136 @@ export class ShieldEffect extends Group {
 
     this._t = 99;
     this._strength = 1;
-    this._beamHold = 0;        // 光束持续命中的保持时间（秒）
-    this._beamStrength = 1;
   }
 
-  /** 把亮斑放到命中的护盾表面：命中点 → 单位球参数方向（之后按椭球半径缩放） */
-  _placeHit(worldPoint) {
-    if (!this.bubble) {
-      const b = makeShieldBubble();
-      this.bubbleU = b.u;
-      this.bubble = new Mesh(shieldBubbleGeometry(), b.mat);
-      // 特效就长在这层护盾椭球上：与 ship.json 的护盾同尺寸，包住飞船
-      this.bubble.scale.set(this.radius[0], this.radius[1], this.radius[2]);
-      this.bubble.renderOrder = 9;
-      this.bubble.visible = false;
-      this.add(this.bubble);
-    }
+  /** 命中点 → 单位球方向（按椭球半径缩放）：亮斑边界就是护盾表面上的圆，整圆正好包住飞船 */
+  _dirOf(worldPoint) {
     this.updateWorldMatrix(true, false);
-    const p = this.worldToLocal(worldPoint.clone());
+    const p = this.worldToLocal(_shieldP.copy(worldPoint));
     const r = this.radius;
-    // 除以椭球半径得到单位球方向：亮斑边界就是护盾表面上的圆，整圆正好包住飞船
-    const d = new Vector3(
+    const d = _shieldDir.set(
       p.x / Math.max(1e-6, r[0]),
       p.y / Math.max(1e-6, r[1]),
       p.z / Math.max(1e-6, r[2]),
     );
     if (d.lengthSq() < 1e-9) d.set(0, 1, 0);
     else d.normalize();
-    this.bubbleU.uHit.value.set(d.x, d.y, d.z);
-    this.bubble.visible = true;
+    return _shieldDir;
   }
 
-  /** 一次性命中（鱼雷 / 脉冲弹）：亮起后自然衰减 */
+  _ensureBubble() {
+    if (this.bubble) return;
+    const b = makeShieldBubble();
+    this.bubbleU = b.u;
+    this.bubble = new Mesh(shieldBubbleGeometry(), b.mat);
+    // 特效就长在这层护盾椭球上：与 ship.json 的护盾同尺寸，包住飞船
+    this.bubble.scale.set(this.radius[0], this.radius[1], this.radius[2]);
+    this.bubble.renderOrder = 9;
+    this.bubble.visible = false;
+    this.add(this.bubble);
+  }
+
+  /** 选亮斑槽位：同一方向复用（持续命中不跳槽），否则占空闲槽，最后替换最弱的非光束槽 */
+  _pickSpot(dir) {
+    const spots = this.spots;
+    let near = -1;
+    let nearDot = 0.94;
+    let free = -1;
+    let freeScore = Infinity;
+    let weak = -1;
+    let weakScore = Infinity;
+    let weakest = 0;
+    let weakestScore = Infinity;
+    for (let i = 0; i < spots.length; i++) {
+      const sp = spots[i];
+      const score = Math.max(sp.flash, sp.beamEnv);
+      if (sp.used) {
+        const dd = sp.dir.dot(dir);
+        if (dd > nearDot) { nearDot = dd; near = i; }
+      }
+      if (!sp.used || (sp.t >= 1.5 && sp.beamEnv <= 0)) {
+        if (score < freeScore) { freeScore = score; free = i; }
+        continue;
+      }
+      if (score < weakestScore) { weakestScore = score; weakest = i; }
+      if (sp.beamEnv > 0) continue;          // 优先不动持续照射中的亮斑
+      if (score < weakScore) { weakScore = score; weak = i; }
+    }
+    if (near >= 0) return spots[near];
+    if (free >= 0) return spots[free];
+    if (weak >= 0) return spots[weak];
+    return spots[weakest];
+  }
+
+  /** 一次性命中（鱼雷 / 脉冲弹 / 敌舰单发光束）：亮起后自然衰减 */
   impact(worldPoint, strength = 1) {
+    this._ensureBubble();
+    const sp = this._pickSpot(this._dirOf(worldPoint));
+    sp.dir.copy(_shieldDir);
+    sp.used = true;
+    sp.t = 0;
+    if (sp.beamEnv <= 0) sp.strength = strength;
     this._t = 0;
     this._strength = strength;
     this.flash = Math.max(this.flash, strength);
-    this._placeHit(worldPoint);
+    this.bubble.visible = true;
   }
 
   /**
-   * 光束持续命中：每帧调用一次，亮斑保持连续明亮；
-   * 击中停止后 0.15 秒内淡出，不会中途闪烁。
+   * 光束持续命中：每帧调用一次，亮斑保持连续明亮（亮度按「本帧是否仍被命中」推进，帧率低也不熄）；
+   * 击中停止后 0.18 秒内淡出，不会中途闪烁。
    */
   beamHit(worldPoint, strength = 1) {
-    this._beamHold = 0.15;
-    this._beamStrength = strength;
-    this._placeHit(worldPoint);
+    this._ensureBubble();
+    const sp = this._pickSpot(this._dirOf(worldPoint));
+    sp.dir.copy(_shieldDir);
+    sp.used = true;
+    sp.beamEnv = 1;
+    sp.beamStrength = strength;
+    sp.beamSeen = true;
+    this.bubble.visible = true;
   }
 
   update(dt) {
     this.time += dt;
     this._t += dt;
-    this._beamHold = Math.max(0, this._beamHold - dt);
     if (!this.bubble) return;
-    const t = this._t;
-    let env = 0;
-    if (this._beamHold > 0) {
-      // 持续命中：稳定亮度 + 轻微闪烁（不会熄）
-      const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(this.time * 43))
-        * (0.5 + 0.5 * Math.sin(this.time * 17 + 1.1));
-      const fade = Math.min(1, this._beamHold / 0.15);
-      env = this._beamStrength * (0.82 + 0.18 * flick) * fade;
-    } else if (t < 1.5) {
-      const decay = Math.exp(-t * 1.9);
-      const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(t * 61))
-        * (0.5 + 0.5 * Math.sin(t * 23 + 1.1));
-      env = (this._strength || 1) * decay * (0.55 + 0.5 * flick);
+    const spots = this.spots;
+    const uH = this.bubbleU.uH;
+    let maxFlash = 0;
+    let any = false;
+    for (let i = 0; i < spots.length; i++) {
+      const sp = spots[i];
+      if (!sp.used) continue;
+      sp.t += dt;
+      if (sp.beamSeen) {
+        sp.beamSeen = false;
+      } else if (sp.beamEnv > 0) {
+        sp.beamEnv = Math.max(0, sp.beamEnv - dt / SHIELD_BEAM_FADE_S);
+      }
+      let env = 0;
+      if (sp.beamEnv > 0) {
+        // 持续命中：稳定亮度 + 轻微闪烁（不会熄）
+        const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(this.time * 43))
+          * (0.5 + 0.5 * Math.sin(this.time * 17 + 1.1));
+        env = sp.beamStrength * (0.90 + 0.10 * flick) * sp.beamEnv;
+      } else if (sp.t < 1.5) {
+        const decay = Math.exp(-sp.t * 1.9);
+        const flick = 0.5 + 0.5 * (0.5 + 0.5 * Math.sin(sp.t * 61))
+          * (0.5 + 0.5 * Math.sin(sp.t * 23 + 1.1));
+        env = (sp.strength || 1) * decay * (0.55 + 0.5 * flick);
+      } else {
+        sp.used = false;
+      }
+      sp.flash = env;
+      uH[i].value.set(sp.dir.x, sp.dir.y, sp.dir.z, env);
+      if (env > 0.002) any = true;
+      if (env > maxFlash) maxFlash = env;
     }
-    this.flash = env;
-    const u = this.bubbleU;
-    u.uTime.value = this.time;
-    u.uFlash.value = env;
-    u.uPoke.value = 0.05 * Math.max(0, 1 - t);
-    u.uBase.value = this.base;
-    if (this._beamHold <= 0 && t >= 1.5) this.bubble.visible = false;
+    this.flash = maxFlash;
+    this.bubbleU.uTime.value = this.time;
+    this.bubbleU.uBase.value = this.base;
+    this.bubble.visible = any || this.base > 0;
   }
 }
 

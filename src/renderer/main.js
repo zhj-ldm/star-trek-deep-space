@@ -27,6 +27,7 @@ import {
 import { ShipAudio } from './audio/shipAudio.js';
 import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
+import { prepareCampaign, readCampaign, listCampaigns } from './campaign/campaignRuntime.js';
 import { CombatSystem } from './combat/CombatSystem.js';
 import { NpcCombat } from './combat/npcCombat.js';
 import { FleetAI } from './fleet/fleetAI.js';
@@ -387,6 +388,11 @@ let playerGroup = null;
 let combat = null;
 let npcCombat = null;
 let fleetAI = null;              // 编队 AI（敌我共用）：集结 / 驾驶模式 / 攻击模式
+// 战役（JSON 叠加层）：运行时可在开始界面或游戏内菜单即时切换
+let campaignRuntime = null;
+let campaignList = [];
+let currentCampaignId = '';
+let worldCatalogDefs = [];       // 世界原始飞船配置（未被战役合并前的副本）
 // ---------------- 临时调试：隐形扭曲幅度（只在本局生效，不写进任何配置）
 // 舰桥内饰状态放在这里：opsMenu 的 state() 在模块初始化阶段就会读它，不能等到相机段才声明
 let interiorGroup = null;          // 玩家舰的内饰模型（null = 这艘船没配置内饰）
@@ -452,6 +458,145 @@ function aiOrbitPose(body, R, e1, e2, omega, phase) {
 const shipModelTemplates = new Map();
 const templateKeyOf = (def) => `${resolveShipModelUrl(def)}|${def.length_m ?? ''}`;
 
+/** 准备一艘 AI 舰的模型组（模板缓存/同级克隆；模型缺失或加载失败返回 null → 跳过该舰） */
+async function createAiShipGroup(def, playerModelGroup) {
+  const playerUrl = resolveShipModelUrl(playerDef);
+  try {
+    if (playerModelGroup && resolveShipModelUrl(def) === playerUrl) {
+      // 同级舰：直接克隆玩家模型（几何/材质共享，省内存）
+      return { g: playerModelGroup.clone(true), metrics: null };
+    }
+    const key = templateKeyOf(def);
+    let tpl = shipModelTemplates.get(key);
+    if (!tpl) {
+      const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
+      tpl = { group: r.group, metrics: r.metrics };
+      shipModelTemplates.set(key, tpl);
+    }
+    return { g: tpl.group.clone(true), metrics: tpl.metrics };
+  } catch (e) {
+    console.warn('SHIP_MODEL_SKIP ' + (def.id ?? def.classId) + ' :: ' + (e?.message || e));
+    return null;
+  }
+}
+
+/** 把模型组挂进场景并按 def 的部署方式创建 AI 实体，加入 aiShips */
+function createAiShipEntity(def, g, metrics, aiIdx) {
+  const earth = env.bodies.find((b) => b.key === 'earth');
+  if (!earth) return null;
+  // 调试辅助节点不参与 AI 渲染，也避免克隆后 Box3Helper 丢失 box 引用
+  const drop = [];
+  g.traverse((o) => {
+    if (o.name === 'noseAxisDebug' || o.name === 'colliderDebug') drop.push(o);
+  });
+  for (const o of drop) o.parent?.remove(o);
+  scene.add(g);
+  // 深度代理：武器特效在独立 fx 场景里渲染，需要这艘舰/站点的一份只写深度副本，
+  // 否则光束会直接穿透舰体（特效层没有主场景的深度缓冲）
+  fxLayer?.addHullProxy(g, true);
+
+  const placement = placementOf(def);
+  const isStation = def.kind === 'station';
+  const orbit = placement === 'fixed' && def.fixed?.bodyKey
+    ? { ...def.fixed, bodyKey: def.fixed.bodyKey }
+    : (def.orbit ?? {
+      ...DEFAULT_AI_ORBITS[aiIdx % DEFAULT_AI_ORBITS.length],
+      bodyKey: 'earth',
+      direction: 'prograde',
+      // 同类默认轨道按序号错开相位，避免多艘无 orbit 配置的舰完全重叠
+      phase: DEFAULT_AI_ORBITS[aiIdx % DEFAULT_AI_ORBITS.length].phase
+        + Math.floor(aiIdx / DEFAULT_AI_ORBITS.length) * 1.15,
+    });
+  const requestedKey = placement === 'fixed'
+    ? (def.fixed?.bodyKey ?? null)
+    : (orbit.bodyKey ?? 'earth');
+  const body = requestedKey
+    ? (env.bodies.find((b) => b.key === requestedKey) ?? earth)
+    : earth;
+  const basis = orbitBasis(orbit.inc_deg ?? 28, orbit.node_deg ?? 20);
+  const R = body.R + (Number(orbit.alt_m) || defaultOrbitKm(body.key) * 1000);
+  const direction = orbit.direction === 'retrograde' ? -1 : 1;
+  const omega = Math.sqrt((body.mu ?? EARTH_MU) / (R * R * R)) * direction;
+  const ent = {
+    id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
+    group: g, metrics, placement, bodyKey: body.key,
+    center: body.center.slice(), R, e1: basis.e1, e2: basis.e2,
+    omega, phase: Number(orbit.phase) || 0,
+    pos: [0, 0, 0], vel: [0, 0, 0],
+    quat: new Quaternion(),
+    static: false,
+    orbitLike: placement === 'orbit' || (placement === 'fixed' && !!def.fixed?.bodyKey),
+    patrol: null,
+    dockedTo: def.dockedTo ?? null,
+    engaged: false,
+  };
+
+  if (placement === 'patrol' && Array.isArray(def.patrol?.waypoints_helio_m)
+    && def.patrol.waypoints_helio_m.length >= 2) {
+    const pts = def.patrol.waypoints_helio_m.map((p) => helioToGame(p));
+    const first = pts[0];
+    const next = pts[1];
+    ent.patrol = {
+      pts, warpFactor: def.patrol.warpFactor ?? 0.5, i: 0, dir: 1, lastT: null,
+    };
+    ent.pos = first.slice();
+    ent.vel = [0, 0, 0];
+    const up = new Vector3(...env.up);
+    ent.quat.copy(aiFaceQuat(first, next, [up.x, up.y, up.z]));
+    ent.bodyKey = nearestBodyKeyHelio(def.patrol.waypoints_helio_m[0]);
+    ent.orbitLike = false;
+  } else if (placement === 'fixed' && !def.fixed?.bodyKey) {
+    // 深空定点：存档使用日心坐标
+    const hp = def.fixed?.position_helio_m ?? [0, 0, 0];
+    const gp = helioToGame(hp);
+    ent.pos = gp;
+    ent.vel = [0, 0, 0];
+    ent.bodyKey = nearestBodyKeyHelio(hp);
+    ent.center = bodyGamePos(ent.bodyKey);
+    ent.R = Math.hypot(gp[0] - ent.center[0], gp[1] - ent.center[1], gp[2] - ent.center[2]);
+    ent.quat.copy(aiFaceQuat(gp, ent.center));
+    ent.static = true;
+    ent.staticPos = ent.pos.slice();
+    ent.staticQuat = ent.quat.clone();
+    ent.orbitLike = false;
+  } else if (isStation && orbit.aboveStart && body.key === 'earth') {
+    // 旧存档：地球船坞停在玩家出生点正上方，保持不公转
+    const tangent = new Vector3(...env.initialEast).normalize();
+    const up = new Vector3(...env.up);
+    if (Math.abs(tangent.dot(up)) > 0.999) tangent.set(1, 0, 0);
+    const radial = up;
+    const lateral = (orbit.lateral_m ?? 0);
+    const base = new Vector3(...env.p).sub(new Vector3(...earth.center)).normalize()
+      .multiplyScalar(R).add(new Vector3(...earth.center));
+    const pos = base.addScaledVector(tangent, lateral);
+    ent.pos = [pos.x, pos.y, pos.z];
+    ent.vel = [0, 0, 0];
+    const x = new Vector3().crossVectors(radial, tangent).normalize();
+    const y = new Vector3().crossVectors(tangent, x).normalize();
+    ent.quat.setFromRotationMatrix(_aiM.makeBasis(x, y, tangent));
+    ent.static = true;
+    ent.staticPos = ent.pos.slice();
+    ent.staticQuat = ent.quat.clone();
+  } else {
+    const pose = aiOrbitPose(body, R, basis.e1, basis.e2, omega, ent.phase);
+    ent.pos = pose.pos;
+    ent.vel = [
+      (-basis.e1[0] * Math.sin(ent.phase) + basis.e2[0] * Math.cos(ent.phase)) * R * omega,
+      (-basis.e1[1] * Math.sin(ent.phase) + basis.e2[1] * Math.cos(ent.phase)) * R * omega,
+      (-basis.e1[2] * Math.sin(ent.phase) + basis.e2[2] * Math.cos(ent.phase)) * R * omega,
+    ];
+    ent.quat.copy(pose.quat);
+    ent.static = placement === 'fixed';
+    if (ent.static) {
+      ent.staticPos = ent.pos.slice();
+      ent.staticQuat = ent.quat.clone();
+      ent.orbitLike = true;
+    }
+  }
+  aiShips.push(ent);
+  return ent;
+}
+
 async function buildAiShips(otherDefs, playerModelGroup) {
   const earth = env.bodies.find((b) => b.key === 'earth');
   if (!earth) return;
@@ -474,133 +619,12 @@ async function buildAiShips(otherDefs, playerModelGroup) {
 
   let idx = 0;
   for (const def of otherDefs) {
-    let g;
-    let metrics = null;
-    if (resolveShipModelUrl(def) === playerUrl) {
-      // 同级舰：直接克隆玩家模型（几何/材质共享，省内存）
-      g = playerModelGroup.clone(true);
-    } else {
-      const tpl = shipModelTemplates.get(templateKeyOf(def));
-      if (tpl) {
-        g = tpl.group.clone(true);
-        metrics = tpl.metrics;
-      } else {
-        const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
-        g = r.group;
-        metrics = r.metrics;
-      }
+    const gm = await createAiShipGroup(def, playerModelGroup);
+    if (!gm) {
+      console.warn('SHIP_SKIP_MISSING ' + (def.id ?? def.classId));
+      continue;
     }
-    // 调试辅助节点不参与 AI 渲染，也避免克隆后 Box3Helper 丢失 box 引用
-    const drop = [];
-    g.traverse((o) => {
-      if (o.name === 'noseAxisDebug' || o.name === 'colliderDebug') drop.push(o);
-    });
-    for (const o of drop) o.parent?.remove(o);
-    scene.add(g);
-    // 深度代理：武器特效在独立 fx 场景里渲染，需要这艘舰/站点的一份只写深度副本，
-    // 否则光束会直接穿透舰体（特效层没有主场景的深度缓冲）
-    fxLayer?.addHullProxy(g, true);
-
-    const placement = placementOf(def);
-    const isStation = def.kind === 'station';
-    const aiIdx = idx++;
-    const orbit = placement === 'fixed' && def.fixed?.bodyKey
-      ? { ...def.fixed, bodyKey: def.fixed.bodyKey }
-      : (def.orbit ?? {
-        ...DEFAULT_AI_ORBITS[aiIdx % DEFAULT_AI_ORBITS.length],
-        bodyKey: 'earth',
-        direction: 'prograde',
-        // 同类默认轨道按序号错开相位，避免多艘无 orbit 配置的舰完全重叠
-        phase: DEFAULT_AI_ORBITS[aiIdx % DEFAULT_AI_ORBITS.length].phase
-          + Math.floor(aiIdx / DEFAULT_AI_ORBITS.length) * 1.15,
-      });
-    const requestedKey = placement === 'fixed'
-      ? (def.fixed?.bodyKey ?? null)
-      : (orbit.bodyKey ?? 'earth');
-    const body = requestedKey
-      ? (env.bodies.find((b) => b.key === requestedKey) ?? earth)
-      : earth;
-    const basis = orbitBasis(orbit.inc_deg ?? 28, orbit.node_deg ?? 20);
-    const R = body.R + (Number(orbit.alt_m) || defaultOrbitKm(body.key) * 1000);
-    const direction = orbit.direction === 'retrograde' ? -1 : 1;
-    const omega = Math.sqrt((body.mu ?? EARTH_MU) / (R * R * R)) * direction;
-    const ent = {
-      id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
-      group: g, metrics, placement, bodyKey: body.key,
-      center: body.center.slice(), R, e1: basis.e1, e2: basis.e2,
-      omega, phase: Number(orbit.phase) || 0,
-      pos: [0, 0, 0], vel: [0, 0, 0],
-      quat: new Quaternion(),
-      static: false,
-      orbitLike: placement === 'orbit' || (placement === 'fixed' && !!def.fixed?.bodyKey),
-      patrol: null,
-      dockedTo: def.dockedTo ?? null,
-      engaged: false,
-    };
-
-    if (placement === 'patrol' && Array.isArray(def.patrol?.waypoints_helio_m)
-      && def.patrol.waypoints_helio_m.length >= 2) {
-      const pts = def.patrol.waypoints_helio_m.map((p) => helioToGame(p));
-      const first = pts[0];
-      const next = pts[1];
-      ent.patrol = {
-        pts, warpFactor: def.patrol.warpFactor ?? 0.5, i: 0, dir: 1, lastT: null,
-      };
-      ent.pos = first.slice();
-      ent.vel = [0, 0, 0];
-      const up = new Vector3(...env.up);
-      ent.quat.copy(aiFaceQuat(first, next, [up.x, up.y, up.z]));
-      ent.bodyKey = nearestBodyKeyHelio(def.patrol.waypoints_helio_m[0]);
-      ent.orbitLike = false;
-    } else if (placement === 'fixed' && !def.fixed?.bodyKey) {
-      // 深空定点：存档使用日心坐标
-      const hp = def.fixed?.position_helio_m ?? [0, 0, 0];
-      const gp = helioToGame(hp);
-      ent.pos = gp;
-      ent.vel = [0, 0, 0];
-      ent.bodyKey = nearestBodyKeyHelio(hp);
-      ent.center = bodyGamePos(ent.bodyKey);
-      ent.R = Math.hypot(gp[0] - ent.center[0], gp[1] - ent.center[1], gp[2] - ent.center[2]);
-      ent.quat.copy(aiFaceQuat(gp, ent.center));
-      ent.static = true;
-      ent.staticPos = ent.pos.slice();
-      ent.staticQuat = ent.quat.clone();
-      ent.orbitLike = false;
-    } else if (isStation && orbit.aboveStart && body.key === 'earth') {
-      // 旧存档：地球船坞停在玩家出生点正上方，保持不公转
-      let tangent = new Vector3(...env.initialEast).normalize();
-      const up = new Vector3(...env.up);
-      if (Math.abs(tangent.dot(up)) > 0.999) tangent.set(1, 0, 0);
-      const radial = up;
-      const lateral = (orbit.lateral_m ?? 0);
-      const base = new Vector3(...env.p).sub(new Vector3(...earth.center)).normalize()
-        .multiplyScalar(R).add(new Vector3(...earth.center));
-      const pos = base.addScaledVector(tangent, lateral);
-      ent.pos = [pos.x, pos.y, pos.z];
-      ent.vel = [0, 0, 0];
-      const x = new Vector3().crossVectors(radial, tangent).normalize();
-      const y = new Vector3().crossVectors(tangent, x).normalize();
-      ent.quat.setFromRotationMatrix(_aiM.makeBasis(x, y, tangent));
-      ent.static = true;
-      ent.staticPos = ent.pos.slice();
-      ent.staticQuat = ent.quat.clone();
-    } else {
-      const pose = aiOrbitPose(body, R, basis.e1, basis.e2, omega, ent.phase);
-      ent.pos = pose.pos;
-      ent.vel = [
-        (-basis.e1[0] * Math.sin(ent.phase) + basis.e2[0] * Math.cos(ent.phase)) * R * omega,
-        (-basis.e1[1] * Math.sin(ent.phase) + basis.e2[1] * Math.cos(ent.phase)) * R * omega,
-        (-basis.e1[2] * Math.sin(ent.phase) + basis.e2[2] * Math.cos(ent.phase)) * R * omega,
-      ];
-      ent.quat.copy(pose.quat);
-      ent.static = placement === 'fixed';
-      if (ent.static) {
-        ent.staticPos = ent.pos.slice();
-        ent.staticQuat = ent.quat.clone();
-        ent.orbitLike = true;
-      }
-    }
-    aiShips.push(ent);
+    createAiShipEntity(def, gm.g, gm.metrics, idx++);
   }
 
   // 初始停靠在某个对接口上的舰（例如奥德赛号停在 DS9）：先算好位姿
@@ -616,6 +640,87 @@ async function buildAiShips(otherDefs, playerModelGroup) {
     orbitRkm: Math.round((s.R ?? 0) / 1000),
     dockedTo: s.dockedTo?.targetId ?? null,
   }))));
+}
+
+/**
+ * 游戏内即时加载 / 切换 / 关闭战役（主菜单 9 → 战役）。
+ * 只增删战役自己的舰船与覆盖项，不改当前世界场景里的原有单位。
+ */
+async function applyCampaignRuntime(id) {
+  if (campaignRuntime) {
+    campaignRuntime.dispose();
+    for (const s of [...aiShips]) {
+      if (!s?.campaignSpawned) continue;
+      try { scene.remove(s.group); fxLayer?.removeHullProxy?.(s.group); } catch { /* 忽略 */ }
+      s.dead = true;
+      const i = aiShips.indexOf(s);
+      if (i >= 0) aiShips.splice(i, 1);
+    }
+    campaignRuntime = null;
+    window.__campaign = null;
+    currentCampaignId = '';
+  }
+  let added = [];
+  let skipped = [];
+  if (id) {
+    const data = await readCampaign(id);
+    const prep = await prepareCampaign(data, worldCatalogDefs);
+    if (!prep.runtime) {
+      fleetAI?.setCampaignOverrides({});
+      opsMenu?.render();
+      flashBanner(L('战役加载失败（看控制台）', 'Campaign failed to load (see console)'));
+      return;
+    }
+    campaignRuntime = prep.runtime;
+    campaignRuntime.campaignId = id;
+    currentCampaignId = id;
+    skipped = prep.skipped.map((s) => s.classId || s.id);
+    for (const def of prep.runtime.shipDefs ?? []) {
+      if (def.campaignShip?.replace) {
+        const old = aiShips.find((s) => s.id === def.id && s.def?.role !== 'player');
+        if (old) {
+          try { scene.remove(old.group); fxLayer?.removeHullProxy?.(old.group); } catch { /* 忽略 */ }
+          old.dead = true;
+          const oi = aiShips.indexOf(old);
+          if (oi >= 0) aiShips.splice(oi, 1);
+        }
+      }
+      let gm = null;
+      try { gm = await createAiShipGroup(def, playerGroup); } catch { gm = null; }
+      if (!gm) { skipped.push(def.classId || def.id); continue; }
+      let ent = null;
+      try { ent = createAiShipEntity(def, gm.g, gm.metrics, aiShips.length); } catch (e) {
+        console.warn('CAMPAIGN_SPAWN_FAIL ' + def.id + ' :: ' + (e?.message || e));
+      }
+      if (!ent) { skipped.push(def.classId || def.id); continue; }
+      ent.campaignSpawned = true;
+      ent.group.visible = false;
+      ent.group.quaternion.copy(ent.quat);
+      added.push(ent);
+    }
+    campaignRuntime.attach({
+      aiShips, combat, fleetAI, audio: shipAudio, fx: fxLayer,
+      getPlayer: () => ({
+        pos: env.p, vel: env.v, quat: controller.quaternion,
+        name: playerDef.shortName ?? playerDef.name, def: playerDef,
+        alive: (combat?.playerHealth?.hull ?? 1) > 0, stealth: !!combat?.playerHidden,
+      }),
+      camRenderRef: () => camRender,
+      onBanner: (msg) => flashBanner(msg),
+    });
+    window.__campaign = campaignRuntime;
+    flashBanner(L(
+      `战役开始：${campaignRuntime.name}（+${added.length} 艘${skipped.length ? ` · 跳过 ${skipped.length} 艘` : ''}）`,
+      `Campaign: ${campaignRuntime.name} (+${added.length}${skipped.length ? ` · skipped ${skipped.length}` : ''})`,
+    ));
+  } else {
+    fleetAI?.setCampaignOverrides({});
+    flashBanner(L('已关闭战役，恢复原版世界', 'Campaign cleared'));
+  }
+  opsMenu?.render();
+  console.log('CAMPAIGN_APPLIED ' + JSON.stringify({
+    id, name: campaignRuntime?.name ?? null, added: added.map((s) => s.id), skipped,
+  }));
 }
 
 /** 巡逻航线：按设定曲速在两点之间往返；不使用玩家曲速的灰色条状飞星特效 */
@@ -1066,7 +1171,9 @@ function updateVelSync() {
   // 只同步目标的「轨道/惯性速度」：扣掉它 AI 主动机动（开发动机）产生的速度，
   // 敌舰抵近、脱离等 AI 行为不会把玩家一起带走。
   const f = env.syncFrameVel ?? (env.syncFrameVel = [0, 0, 0]);
-  const ai = ent.engaged ? (ent.aiVel ?? null) : null;
+  // 战役脚本舰的 vel 就是真实速度（aiVel 与 vel 相同，不是轨道基准），不能扣掉，
+  // 否则速度同步/拦截成功后玩家会按零速度停住，跟不上高速目标
+  const ai = (ent.engaged && !ent.campaignScripted) ? (ent.aiVel ?? null) : null;
   f[0] = ent.vel[0] - (ai ? ai[0] : 0);
   f[1] = ent.vel[1] - (ai ? ai[1] : 0);
   f[2] = ent.vel[2] - (ai ? ai[2] : 0);
@@ -3340,6 +3447,7 @@ function playOpsKey() {
 opsMenu = new OpsMenu({
   root: document.getElementById('ops-menu'),
   actions: {
+    campaignApply: (id) => { void applyCampaignRuntime(id); },
     stop: () => { setRcsGear(0); setImpulseLevel(0); },
     mode: (m) => setImpulseMode(m),
     gear: (n) => setImpulseLevel(n),
@@ -3463,6 +3571,13 @@ opsMenu = new OpsMenu({
       colliders: !!colliderGroup?.visible,
       noseAxis: !!axisLine?.visible,
       interior: { available: interiorAvailable(), on: interiorOn },
+      campaign: {
+        list: campaignList,
+        active: !!campaignRuntime,
+        activeId: currentCampaignId,
+        name: campaignRuntime?.name ?? '',
+        skipped: campaignRuntime?.skipped?.length ?? 0,
+      },
     };
   },
 });
@@ -4613,6 +4728,8 @@ function frame(now) {
   }
   // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）
   npcCombat?.update(raw, camRender);
+  // 战役脚本 AI（代码级自定义行为；被脚本接管的舰 npcCombat/fleetAI 会跳过）
+  campaignRuntime?.update(raw, camRender);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。
   fleetAI?.updateRenderRel?.();
@@ -4815,8 +4932,29 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   const autoShip = params.get('ship') || (NO_INPUT ? true : null);
   const defs = await loadShipCatalog();
-  const selected = await presentStartScreen(defs, { auto: autoShip });
+  campaignList = await listCampaigns();
+  const picked = await presentStartScreen(defs, { auto: autoShip, campaign: params.get('campaign') });
+  const selected = picked?.def ?? picked;
+  const startCampaignId = picked?.campaignId ?? '';
   if (!selected) throw new Error(L('ships/ 中没有可用飞船，请用飞船编辑器新建', 'No usable ships in ships/ · create one with the ship editor'));
+  worldCatalogDefs = defs.slice();
+  // 战役：只在当前世界基础上追加飞船/行为（引用的飞船类不存在则跳过该艘，世界场景保持不变）
+  {
+    const campData = startCampaignId ? await readCampaign(startCampaignId) : null;
+    const prep = await prepareCampaign(campData, defs);
+    campaignRuntime = prep.runtime;
+    if (campaignRuntime) {
+      currentCampaignId = startCampaignId;
+      for (const d of prep.defs) {
+        const i = defs.findIndex((x) => x.id === d.id);
+        if (i >= 0) defs[i] = d; else defs.push(d);
+      }
+      console.log('CAMPAIGN_PREPARED ' + JSON.stringify({
+        id: startCampaignId, name: campaignRuntime.name,
+        added: prep.defs.map((d) => d.id), skipped: prep.skipped.map((s) => s.classId || s.id),
+      }));
+    }
+  }
   playerDef = selected;
   env.applyColliders(selected.colliders);
   env.initParked();
@@ -4974,6 +5112,33 @@ async function boot() {
     onBanner: (msg) => flashBanner(msg),
   });
   window.__fleetAI = fleetAI;
+  // 战役运行时挂载：确保战役舰都在场景里（模型缺失的直接跳过），挂 AI 脚本与 HUD 覆盖
+  if (campaignRuntime) {
+    for (const d of campaignRuntime.shipDefs ?? []) {
+      if (aiShips.some((s) => s.id === d.id)) continue;
+      try {
+        const gm = await createAiShipGroup(d, playerGroup);
+        if (!gm) continue;
+        const ent = createAiShipEntity(d, gm.g, gm.metrics, aiShips.length);
+        if (ent) { ent.campaignSpawned = true; ent.group.visible = false; ent.group.quaternion.copy(ent.quat); }
+      } catch (e) { console.warn('CAMPAIGN_SHIP_SKIP ' + d.id + ' :: ' + (e?.message || e)); }
+    }
+    for (const s of aiShips) {
+      if (campaignRuntime.shipDefs?.some((d) => d.id === s.def?.id)) s.campaignSpawned = true;
+    }
+    campaignRuntime.attach({
+      aiShips, combat, fleetAI, audio: shipAudio, fx: fxLayer,
+      getPlayer: () => ({
+        pos: env.p, vel: env.v, quat: controller.quaternion,
+        name: playerDef.shortName ?? playerDef.name, def: playerDef,
+        alive: (combat?.playerHealth?.hull ?? 1) > 0, stealth: !!combat?.playerHidden,
+      }),
+      camRenderRef: () => camRender,
+      onBanner: (msg) => flashBanner(msg),
+    });
+    window.__campaign = campaignRuntime;
+    if (campaignRuntime.name) flashBanner(L(`战役：${campaignRuntime.name}`, `Campaign: ${campaignRuntime.name}`));
+  }
   // 玩家从场景编队选的舰：开局首帧就把整支编队排到玩家周围（和场景里一样已经成型）
   if (playerDef?.fleet?.id && playerDef.role !== 'enemy') fleetAI.snapFleetToPlayer();
   await combat.prepareAudio();

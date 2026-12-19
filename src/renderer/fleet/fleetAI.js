@@ -148,6 +148,9 @@ export class FleetAI {
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
     this.time = 0;
+    // 战役覆盖：舰队 HUD 面板内容（null = 默认面板）与舰队默认档
+    this.fleetHudCfg = null;
+    this.fleetHudAction = null;
     this.hudTick = 0;
     // 玩家（友方）舰队的编队参数：由 HUD 实时修改
     this.playerFleet = {
@@ -187,6 +190,40 @@ export class FleetAI {
   isSelecting() { return this.selecting; }
   isSelected(id) { return this.selected.has(id); }
   selectedIds() { return this.selected; }
+
+  /**
+   * 战役对舰队系统的覆盖（可缺省；不改就保持默认）：
+   *   fleetHud：面板标题/副标题/显示哪些区块/按钮改名/额外信息行/action 脚本
+   *   fleetDefaults：玩家编队初始档位（driveMode / attackMode / rows / cols / attackRange_m / range_m / leaderPos）
+   */
+  setCampaignOverrides({ fleetHud = null, fleetDefaults = null, onAction = null } = {}) {
+    this.fleetHudCfg = fleetHud;
+    this.fleetHudAction = onAction;
+    const fd = fleetDefaults;
+    const pf = this.playerFleet;
+    if (fd && typeof fd === 'object') {
+      // 首次应用战役默认档前先快照当前玩家编队设置，关闭战役时可恢复
+      if (!this._preCampaignFleetCfg) {
+        this._preCampaignFleetCfg = {
+          driveMode: pf.driveMode, attackMode: pf.attackMode, leaderPos: pf.leaderPos,
+          rows: pf.rows, cols: pf.cols, attackRange_m: pf.attackRange_m, range_m: pf.range_m,
+        };
+      }
+      if (fd.driveMode && [DRIVE_MODE.FOLLOW, DRIVE_MODE.HOLD, DRIVE_MODE.FREE].includes(fd.driveMode)) pf.driveMode = fd.driveMode;
+      if (fd.attackMode && ATTACK_MODE_LIST.includes(fd.attackMode)) pf.attackMode = fd.attackMode;
+      if (fd.leaderPos != null) pf.leaderPos = clamp(Number(fd.leaderPos) || 0, 0, 1);
+      if (fd.rows != null) pf.rows = clamp(Math.round(Number(fd.rows) || 1), 1, FORM_LAYERS_MAX);
+      if (fd.cols != null) pf.cols = clamp(Math.round(Number(fd.cols) || 1), 1, FORM_COLS_MAX);
+      if (fd.attackRange_m != null) pf.attackRange_m = clamp(Number(fd.attackRange_m) || 0, 0, FLEET_ATTACK_RANGE_MAX);
+      if (fd.range_m != null) pf.range_m = Math.max(0, Number(fd.range_m) || 0);
+    } else if (this._preCampaignFleetCfg) {
+      Object.assign(pf, this._preCampaignFleetCfg);
+      this._preCampaignFleetCfg = null;
+    }
+    this._buildHud();
+    this._bindHud();
+    this._renderHud();
+  }
 
   setDriveMode(mode) {
     const next = mode === DRIVE_MODE.FREE ? DRIVE_MODE.FREE
@@ -477,6 +514,8 @@ export class FleetAI {
       const cfg = s.def?.fleet ?? null;
       const inPlayer = s.playerFleet === true || cfg?.id === 'player';
       if (!inPlayer && !cfg?.id) continue;
+      // 战役脚本接管的舰由脚本驱动；被玩家集结收编（playerFleet）后交回编队 AI
+      if (s.campaignScripted && !s.playerFleet) continue;
       const id = inPlayer ? 'player' : cfg.id;
       let f = map.get(id);
       if (!f) {
@@ -2012,12 +2051,15 @@ export class FleetAI {
     this.states.delete(s);
   }
 
-  // ---------------- 左侧 HUD（驾驶 / 攻击 两竖列）
+  // ---------------- 左侧 HUD（驾驶 / 攻击 两竖列；支持战役 fleetHud 覆盖）
   _buildHud() {
     const host = document.getElementById('fleet-dock');
     if (!host) return;
-    host.style.display = 'none';       // 默认不显示：只有存在编队时才出现
-    host.innerHTML = `
+    const hc = this.fleetHudCfg;
+    if (!hc) {
+      // 默认面板（无战役覆盖时与原版完全一致）
+      host.style.display = 'none';       // 默认不显示：只有存在编队时才出现
+      host.innerHTML = `
       <div class="fh-col">
         <div class="fh-title" data-en="Helm">驾驶</div>
         <button type="button" data-drive="follow">跟随</button>
@@ -2046,9 +2088,91 @@ export class FleetAI {
         <button type="button" data-atk="focus">集火</button>
         <button type="button" data-atk="orbit">环绕</button>
       </div>`;
+      return;
+    }
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+    const show = new Set(Array.isArray(hc.show)
+      ? hc.show
+      : ['drive', 'attack', 'leader', 'attackRange', 'range', 'formation', 'hudButtons']);
+    const hideBtns = new Set(Array.isArray(hc.hideButtons) ? hc.hideButtons : []);
+    const lbl = (path, def) => esc(hc.labels?.[path] ?? def);
+    const titleDrive = esc(hc.titles?.drive ?? hc.driveTitle ?? '驾驶');
+    const titleAtk = esc(hc.titles?.attack ?? hc.attackTitle ?? '攻击');
+    let html = '';
+    if (hc.title) html += `<div class="fh-head" style="grid-column:1/-1">${esc(hc.title)}</div>`;
+    // 驾驶列
+    const driveBtns = [
+      ['follow', lbl('drive.follow', '跟随')],
+      ['hold', lbl('drive.hold', '驻留')],
+      ['free', lbl('drive.free', '自由')],
+    ].filter(([k]) => !hideBtns.has(`drive.${k}`));
+    const driveParts = [];
+    if (show.has('hudButtons') || show.has('drive')) {
+      if (driveBtns.length) driveParts.push(`<div class="fh-title">${titleDrive}</div>`
+        + driveBtns.map(([k, t]) => `<button type="button" data-drive="${k}">${t}</button>`).join(''));
+    }
+    if (show.has('leader')) {
+      driveParts.push(`<div class="fh-slider"><input type="range" id="fh-order" min="0" max="100" step="1" value="50" title="我在编队中的前后位置" /><span id="fh-order-label">居中</span></div>`);
+    }
+    if (show.has('attackRange')) {
+      driveParts.push(`<div class="fh-slider"><input type="range" id="fh-atkrange" min="0" max="100" step="1" value="25" title="编队攻击范围：范围内自动攻击，出范围不攻击" /><span id="fh-atkrange-label">18 km</span></div>`);
+    }
+    if (show.has('range')) {
+      driveParts.push(`<button type="button" id="fh-range">${lbl('range', '无限制')}</button>`);
+    }
+    if (show.has('formation')) {
+      driveParts.push(`<div class="fh-pair"><input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" /><input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" /></div>`);
+    }
+    if (driveParts.length) html += `<div class="fh-col">${driveParts.join('')}</div>`;
+    // 攻击列
+    if (show.has('attack')) {
+      const atkBtns = [
+        ['hold', lbl('attack.hold', '禁火')],
+        ['guard', lbl('attack.guard', '固守')],
+        ['aim', lbl('attack.aim', '随队')],
+        ['pursue', lbl('attack.pursue', '追击')],
+        ['focus', lbl('attack.focus', '集火')],
+        ['orbit', lbl('attack.orbit', '环绕')],
+      ].filter(([k]) => !hideBtns.has(`attack.${k}`));
+      if (atkBtns.length) {
+        html += `<div class="fh-col"><div class="fh-title">${titleAtk}</div>`
+          + atkBtns.map(([k, t]) => `<button type="button" data-atk="${k}">${t}</button>`).join('') + '</div>';
+      }
+    }
+    // 战役自定义信息行（信息行在前，note 在最后，顺序与 _renderHud 的令牌替换一致）
+    const lines = [
+      ...(Array.isArray(hc.lines) ? hc.lines : []),
+      ...(hc.note ? [hc.note] : []),
+    ];
+    if (lines.length) {
+      html += '<div class="fh-extra" style="grid-column:1/-1">';
+      lines.forEach((ln, i) => {
+        const label = typeof ln === 'string' ? '' : String(ln?.label ?? '');
+        const value = typeof ln === 'string' ? ln : String(ln?.value ?? '');
+        html += `<div class="fh-extra-line"><span>${esc(label)}</span><b data-fh-line="${i}">${esc(value)}</b></div>`;
+      });
+      html += '</div>';
+    }
+    // 战役自定义动作按钮
+    const actions = Array.isArray(hc.buttons) ? hc.buttons : [];
+    if (actions.length) {
+      html += '<div class="fh-actions" style="grid-column:1/-1">'
+        + actions.map((b) => `<button type="button" data-fh-action="${esc(b.id)}">${esc(b.label ?? b.id)}</button>`).join('') + '</div>';
+    }
+    host.innerHTML = html || '<div class="fh-col"><div class="fh-title">—</div></div>';
   }
 
   _bindHud() {
+    const host = document.getElementById('fleet-dock');
+    if (host && !host._fhActionBound) {
+      host._fhActionBound = true;
+      host.addEventListener('click', (e) => {
+        const b = e.target?.closest?.('[data-fh-action]');
+        if (b) this.fleetHudAction?.(b.dataset.fhAction);
+      });
+    }
     for (const b of document.querySelectorAll('#fleet-dock [data-drive]')) {
       b.addEventListener('click', () => this.setDriveMode(b.dataset.drive));
     }
@@ -2071,8 +2195,9 @@ export class FleetAI {
     // 只有存在「玩家编队」时才显示左侧舰队面板；默认/解散后隐藏
     const host = document.getElementById('fleet-dock');
     const hasFleet = this.aiShips.some((s) => s && !s.dead && s.playerFleet);
-    if (host) host.style.display = hasFleet ? '' : 'none';
-    if (!hasFleet) return;
+    const showAlways = this.fleetHudCfg?.alwaysVisible === true;
+    if (host) host.style.display = (hasFleet || showAlways) ? '' : 'none';
+    if (!hasFleet && !showAlways) return;
     for (const b of document.querySelectorAll('#fleet-dock [data-drive]')) {
       b.classList.toggle('on', b.dataset.drive === this.playerFleet.driveMode);
     }
@@ -2106,9 +2231,31 @@ export class FleetAI {
       b.classList.toggle('on', b.dataset.atk === this.playerFleet.attackMode);
     }
     const cnt = document.getElementById('fh-fleet-count');
-    if (cnt) {
-      const n = this.aiShips.filter((s) => s && !s.dead && s.playerFleet).length;
-      cnt.textContent = String(n);
+    const fleetN = this.aiShips.filter((s) => s && !s.dead && s.playerFleet).length;
+    if (cnt) cnt.textContent = String(fleetN);
+    // 战役自定义信息行 / 副标题：支持令牌 {count} {flagship} {driveMode} {attackMode} {rows} {cols} {attackRange}
+    const hc = this.fleetHudCfg;
+    if (hc && (Array.isArray(hc.lines) || hc.note)) {
+      const p = this.getPlayer?.();
+      const tok = {
+        count: String(fleetN),
+        flagship: p?.name ?? p?.def?.shortName ?? '—',
+        driveMode: this.playerFleet.driveMode,
+        attackMode: this.playerFleet.attackMode,
+        rows: String(this.playerFleet.rows),
+        cols: String(this.playerFleet.cols),
+        attackRange: (this.playerFleet.attackRange_m ?? 0) <= 0 ? '∞' : `${Math.round(this.playerFleet.attackRange_m / 1000)} km`,
+        campaign: hc.campaignName ?? '',
+      };
+      const lines = [
+        ...(Array.isArray(hc.lines) ? hc.lines.map((ln) => (typeof ln === 'string' ? ln : String(ln?.value ?? ''))) : []),
+        ...(hc.note ? [String(hc.note)] : []),
+      ];
+      lines.forEach((tpl, i) => {
+        const el = document.querySelector(`#fleet-dock [data-fh-line="${i}"]`);
+        if (!el) return;
+        el.textContent = tpl.replace(/\{(\w+)\}/g, (m, k) => (tok[k] ?? m));
+      });
     }
   }
 

@@ -13,12 +13,15 @@ import {
 import { radialTexture } from './effects.js';
 
 const PI2 = 6.2831853;
-// 鱼雷出膛速度 = 基础速度的 25%，缓慢加速到 50%；二次曲线保证起步更慢（观感更"看得见飞行"）
-const TORP_SPEED_START = 0.25;     // 出膛速度 = 配置速度的 25%
-const TORP_SPEED_END = 0.5;        // 加速到配置速度的 50%
-const TORP_ACCEL_T_S = 0.5;        // 加速时间（秒）
+// 鱼雷出膛速度 = 基础速度的 12%，缓慢加速到 26%；二次曲线保证起步更慢（全程肉眼能跟住）
+const TORP_SPEED_START = 0.12;     // 出膛速度 = 配置速度的 12%（6000 → 720 m/s）
+const TORP_SPEED_END = 0.26;       // 加速到配置速度的 26%（6000 → 1560 m/s）
+const TORP_ACCEL_T_S = 0.8;        // 加速时间（秒）
 const TORP_TURN_TAU_S = 0.12;      // 追踪转向的时间常数（越小越灵）
-const TORP_MAX_LIFE_S = 12;
+const TORP_MAX_LIFE_S = 40;        // 最长飞行时间（秒）：降速后仍能打到约 60 km 外
+// 屏幕最小尺寸：镜头越远，弹体等比放大，保证画面里始终有约 13 px 的星芒（近距离保持原尺寸）
+const TORP_MIN_DIST_M = 1500;      // 小于该距离用原尺寸
+const TORP_MAX_VIS_SCALE = 90;     // 最大放大倍数（约 135 km 以外不再继续放大）
 const _dirDesired = new Vector3();
 const _eInvQ = new Quaternion();
 const _eLocal = new Vector3();
@@ -249,7 +252,7 @@ export class PhotonTorpedo extends Group {
     if (this.dir.lengthSq() < 1e-8) this.dir.set(0, 0, 1);
     else this.dir.normalize();
 
-    // 出膛 1/10 基础速度，缓慢加速到 1/5（前期加速度最小）
+    // 出膛为配置速度的 12%，缓慢加速到 26%（前期加速度最小，看得清飞行过程）
     this.v0 = Math.max(10, speed) * TORP_SPEED_START;
     this.v1 = Math.max(10, speed) * TORP_SPEED_END;
     this.startTime = this.time;
@@ -332,8 +335,13 @@ export class PhotonTorpedo extends Group {
         this.glow.material.opacity = 0.75 + 0.25 * flick;
         this.glow.scale.setScalar((0.22 + 0.05 * flick) * this.size);
 
-        // billboard：始终正对相机
-        if (camera) this.rays.quaternion.copy(camera.quaternion);
+        // billboard：始终正对相机；并按镜头距离放大弹体，保证远处也看得见
+        if (camera) {
+          this.rays.quaternion.copy(camera.quaternion);
+          const camDist = this.head.position.length();   // 相机在原点（相机相对坐标）
+          const q = Math.min(TORP_MAX_VIS_SCALE, Math.max(1, camDist / TORP_MIN_DIST_M));
+          this.head.scale.setScalar(q);
+        }
       }
     }
 

@@ -275,8 +275,10 @@ export class Autopilot {
     if (!wi || !T || T.dead || !T.pos) { this.cancel(); return; }
     const rel = sub(T.pos, this.env.p);
     const dist = mag(rel) || 1;
-    const targetSpeed = mag(T.vel ?? [0, 0, 0]);
-    this.controller.aimAt(n3(rel), (60 * DEG) * dt);
+    const los = scale(rel, 1 / dist);
+    const tvel = T.vel ?? [0, 0, 0];
+    const targetSpeed = mag(tvel);
+    this.controller.aimAt(los, (60 * DEG) * dt);
 
     if (!this.env.warpActive) {
       wi.waitT += dt;
@@ -288,8 +290,12 @@ export class Autopilot {
       return;
     }
 
-    // 与星图曲速导航相同的接近减速：剩余距离越短，允许速度越低
-    this.env.warpSpeedLimit = Math.max(1, (dist - wi.hold) / 0.6);
+    // 与星图曲速导航相同的接近减速：剩余距离越短，允许速度越低。
+    // 目标在高速移动（如冲刺中的敌舰/战役舰）时，必须叠加目标沿视线的退行速度，
+    // 否则限速在还没追上时就掉到目标速度以下，永远被拖在身后。
+    const closing = Math.max(1, (dist - wi.hold) / 0.6);
+    const tvLos = dot(tvel, los);
+    this.env.warpSpeedLimit = Math.max(1, closing + Math.max(0, tvLos));
     wi.minDist = Math.min(wi.minDist, dist);
 
     const caught = dist <= wi.hold + 1000
@@ -298,8 +304,10 @@ export class Autopilot {
 
     // 普通轨道速度约 6–8 km/s；只有真正的高速曲速巡航目标才进入伴飞
     if (targetSpeed < 50e3 || T.def?.role === 'enemy') {
-      // 目标低速（或敌舰会主动停船交战）：退出曲速 → 速度匹配
+      // 目标低速（或敌舰会主动停船交战）：退出曲速 → 速度匹配。
+      // 退出曲速会清零玩家速度，这里立刻补回目标速度，避免被高速目标瞬间甩开一大截
       this.onWarpStop?.();
+      this.env.v = (T.vel ?? [0, 0, 0]).slice();
       this.mode = 'none';
       this.wi = null;
       this.startVelocityMatch(T, true);
@@ -490,21 +498,31 @@ export class Autopilot {
     const rel = sub(T.pos, env.p);
     const dist = mag(rel) || 1;
     const los = n3(rel);
+    const tvel = T.vel ?? [0, 0, 0];
+    const tspeed = mag(tvel);
+    const maxSpeed = CONFIG.impulse?.Vmax_mps ?? 400e3;
 
+    // 相对接近速度（相对目标），再叠加目标自身速度 → 机动目标也能追上并停住
     const closing = clamp(
       (dist - hold) * (cfg.directCloseRate ?? 0.55),
       0,
       cfg.directMax_mps ?? 300e3,
     );
-    this.controller.aimAt(los, turn * dt);
-    env.autoVel = this._noseVel(los, closing, 0.35);
+    let desired = add(tvel, scale(los, closing));
+    const dMag = mag(desired);
+    if (dMag > maxSpeed) desired = scale(desired, maxSpeed / dMag);
+    const aim = mag(desired) > 1e-6 ? n3(desired) : los;
+    this.controller.aimAt(aim, turn * dt);
+    env.autoVel = this._noseVel(aim, mag(desired), 0.35);
 
     const speed = mag(env.v);
-    const settled = dist < hold + 500 && speed < 150;
+    const dv = mag(sub(tvel, env.v));
+    const settled = dist < hold + 500 && (tspeed > 200 ? dv < 2000 : speed < 150);
     ic.settleT = settled ? (ic.settleT ?? 0) + dt : 0;
     if (ic.settleT >= 0.4) {
+      const tvelNow = T.vel ?? [0, 0, 0];
       env.autoVel = null;
-      env.v = (T.vel ?? [0, 0, 0]).slice();
+      env.v = tvelNow.slice();
       env.setImpulse(false, 0);
       env.setImpulseMode('normal');
       this.mode = 'none';

@@ -193,6 +193,38 @@ export class OpsMenu {
             : []),
           // 直接集结：在顶栏用数字键选数量（星图只保留手动选舰）
           { k: '8', label: L('舰队', 'Fleet'), to: 'fleet' },
+          // 战役：可在游戏内即时加载/切换/关闭（叠加在当前世界场景上）
+          ...(s.campaign
+            ? [{
+              k: '9',
+              label: L(
+                `战役 · ${s.campaign.active ? s.campaign.name : '无'}`,
+                `Campaign · ${s.campaign.active ? s.campaign.name : 'none'}`,
+              ),
+              to: 'campaign',
+            }]
+            : []),
+        ],
+      },
+      campaign: {
+        title: L('战役', 'Campaign'),
+        note: L('战役 = 在当前世界场景上即时叠加飞船 / AI 行为 / 舰队 HUD（JSON 文件，可随时切换或关闭）',
+          'Campaign = hot-load ships / AI behavior / fleet HUD on top of the current world (JSON, switchable anytime)'),
+        items: [
+          {
+            k: '1',
+            label: L('无（关闭战役，恢复默认）', 'None (disable campaign, defaults)'),
+            on: !s.campaign?.active,
+            run: () => this.actions.campaignApply?.(null),
+          },
+          ...(s.campaign?.list ?? []).slice(0, 8).map((c, i) => ({
+            k: String(i + 2),
+            label: `${c.name} · +${c.missingCount ? (c.installedCount ?? c.shipCount) : c.shipCount} ${L('艘', 'ships')}${c.missingCount ? L(`（缺 ${c.missingCount} 跳过）`, ` (${c.missingCount} skipped)`) : ''}`,
+            on: s.campaign?.activeId === c.id,
+            dot: true,
+            title: c.description || '',
+            run: () => this.actions.campaignApply?.(c.id),
+          })),
         ],
       },
       fleet: {

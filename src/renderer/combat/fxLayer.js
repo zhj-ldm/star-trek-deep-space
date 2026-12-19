@@ -82,6 +82,17 @@ export class FxLayer {
     this._proxySet = null;
   }
 
+  /** 移除某艘舰体对应的深度代理（运行时卸载战役舰时用） */
+  removeHullProxy(root) {
+    const keep = [];
+    for (const p of this._proxies) {
+      if (p.root === root) this.scene.remove(p.proxy);
+      else keep.push(p);
+    }
+    this._proxies = keep;
+    this._proxySet = null;
+  }
+
   /**
    * 实例化舰队（ShipInstancer）的深度代理：整批复制 instanceMatrix，
    * 一个代理覆盖所有同型舰，避免逐舰建代理。

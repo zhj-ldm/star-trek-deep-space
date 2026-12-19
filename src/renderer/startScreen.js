@@ -113,7 +113,7 @@ function cardHtml(def, byId) {
  * 显示开始界面。返回选中的飞船配置。
  * auto：测试/命令行跳过的自动选择（传 id 或 true）。
  */
-export function presentStartScreen(defs, { auto = null } = {}) {
+export function presentStartScreen(defs, { auto = null, campaign = null } = {}) {
   // 不再按“角色”筛选：每一艘飞船都可以驾驶，也不再限定为友军/敌军
   return new Promise((resolve) => {
     const root = document.getElementById('start-screen');
@@ -138,6 +138,20 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     const worldCancelBtn = document.getElementById('ss-world-cancel');
     const worldApi = !!(window.shipAPI?.worldsList && window.shipAPI?.worldsCreate
       && window.shipAPI?.worldsActivate && window.shipAPI?.worldsRename);
+    // 战役（JSON，叠加在当前世界场景上）
+    const campaignSelect = document.getElementById('ss-campaign-select');
+    const campaignInfo = document.getElementById('ss-campaign-info');
+    const campaignApi = !!(window.shipAPI?.campaignsList && window.shipAPI?.readCampaign);
+    let campaigns = [];
+    let activeCampaignId = '';
+    try {
+      activeCampaignId = String(campaign ?? localStorage.getItem('campaignId') ?? '');
+    } catch {
+      activeCampaignId = String(campaign ?? '');
+    }
+    if (campaign != null) {
+      try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
+    }
     // 飞船管理（管理可被场景引用的飞船型号，同级舰只显示一艘）
     const managerBtn = document.getElementById('ss-ship-manager');
     const manager = document.getElementById('ss-manager');
@@ -164,7 +178,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     if (autoId) {
       const hit = defs.find((d) => d.id === autoId) ?? available[0] ?? null;
       root.style.display = 'none';
-      resolve(hit);
+      resolve({ def: hit, campaignId: activeCampaignId });
       return;
     }
 
@@ -238,13 +252,14 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       root.style.display = 'none';
       window.removeEventListener('focus', onFocus);
       window.shipAPI?.focusWindow?.();
-      resolve(selected);
+      resolve({ def: selected, campaignId: activeCampaignId });
     };
     const onFocus = () => {
       /* 编辑器保存后返回：刷新列表、各世界单位数与飞船管理 */
       refresh();
       refreshWorlds();
       refreshManager();
+      refreshCampaigns();
     };
 
     async function refresh() {
@@ -494,6 +509,50 @@ export function presentStartScreen(defs, { auto = null } = {}) {
     }
 
     worldSelect?.addEventListener('change', () => switchWorld(worldSelect.value));
+
+    // ---------------- 战役（读取 ships/campaigns/*.json，可叠加到任意世界上）
+    function updateCampaignInfo() {
+      if (!campaignInfo) return;
+      const c = campaigns.find((x) => x.id === activeCampaignId);
+      if (!c) { campaignInfo.textContent = ''; campaignInfo.title = ''; return; }
+      const cnt = c.missingCount ? `${c.installedCount ?? c.shipCount} ${L('艘', 'ships')}${L(`（缺 ${c.missingCount} 艘将跳过）`, ` (missing ${c.missingCount}, skipped)`)}` : `+${c.shipCount} ${L('艘', 'ships')}`;
+      const txt = c.description
+        ? `${c.name} · ${cnt} · ${c.description}`
+        : `${c.name} · ${cnt}`;
+      campaignInfo.textContent = txt;
+      campaignInfo.title = txt;
+    }
+
+    async function refreshCampaigns() {
+      if (!campaignSelect) return;
+      if (!campaignApi) {
+        campaignSelect.innerHTML = `<option value="">${L('无（仅桌面版支持）', 'None (desktop only)')}</option>`;
+        campaignSelect.disabled = true;
+        return;
+      }
+      const r = await window.shipAPI.campaignsList();
+      campaigns = (r?.ok ? r.campaigns : []) || [];
+      campaignSelect.innerHTML = '';
+      const none = document.createElement('option');
+      none.value = '';
+      none.textContent = L('无（原版世界）', 'None (vanilla world)');
+      campaignSelect.appendChild(none);
+      for (const c of campaigns) {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = `${c.name} · +${c.missingCount ? (c.installedCount ?? c.shipCount) : c.shipCount} ${L('艘', 'ships')}${c.missingCount ? L(`（缺 ${c.missingCount}）`, ` (${c.missingCount} missing)`) : ''}`;
+        campaignSelect.appendChild(opt);
+      }
+      if (!campaigns.some((c) => c.id === activeCampaignId)) activeCampaignId = '';
+      campaignSelect.value = activeCampaignId;
+      campaignSelect.disabled = false;
+      updateCampaignInfo();
+    }
+    campaignSelect?.addEventListener('change', () => {
+      activeCampaignId = campaignSelect.value || '';
+      try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
+      updateCampaignInfo();
+    });
     // 帧率上限（60 / 30）：存 localStorage，并通知主循环即时生效（见 main.js 的 fpscap 监听）
     const fpsCapSelect = document.getElementById('ss-fps-cap');
     if (fpsCapSelect) {
@@ -546,6 +605,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       render();
       refreshWorlds();
       refreshManager();
+      refreshCampaigns();
     });
 
     if (worldApi) {
@@ -556,6 +616,7 @@ export function presentStartScreen(defs, { auto = null } = {}) {
       if (bar) bar.style.display = 'none';
       if (worldCreate) worldCreate.style.display = 'none';
     }
+    refreshCampaigns();
     if (window.shipAPI?.getShipsDir) {
       window.shipAPI.getShipsDir()
         .then((r) => { if (r?.ok) { shipsDir = r.dir; render(); } })

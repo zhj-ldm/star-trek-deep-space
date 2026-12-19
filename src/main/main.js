@@ -748,6 +748,67 @@ ipcMain.handle('worlds:rename', (_e, payload = {}) => {
   }
 });
 
+// ---------------- 战役（叠加在世界场景上的 JSON 模组）
+// ships/campaigns/<任意名>.json：不替换世界，只在当前世界基础上追加舰船 / AI 行为 / 舰队 HUD 覆盖。
+const CAMPAIGNS_DIR = path.join(SHIPS_DIR, 'campaigns');
+
+function scanCampaigns() {
+  const out = [];
+  try {
+    if (!fs.existsSync(CAMPAIGNS_DIR)) return out;
+    for (const d of fs.readdirSync(CAMPAIGNS_DIR, { withFileTypes: true })) {
+      if (!d.isFile() || !/\.json$/i.test(d.name)) continue;
+      const j = readJsonSafe(path.join(CAMPAIGNS_DIR, d.name));
+      if (!j || typeof j !== 'object') continue;
+      const fileId = d.name.replace(/\.json$/i, '');
+      const id = String(j.id ?? fileId);
+      const ships = Array.isArray(j.ships) ? j.ships : [];
+      // 统计已安装（ships/<classId>/ship.json 存在）与缺失的舰船数，菜单里如实显示
+      let installed = 0;
+      for (const sh of ships) {
+        const cid = String(sh?.classId ?? sh?.id ?? '');
+        if (cid && fs.existsSync(path.join(SHIPS_DIR, cid, 'ship.json'))) installed++;
+      }
+      out.push({
+        id,
+        file: d.name,
+        name: String(j.name ?? id),
+        description: String(j.description ?? ''),
+        version: j.version ?? null,
+        shipCount: ships.length,
+        installedCount: installed,
+        missingCount: Math.max(0, ships.length - installed),
+      });
+    }
+    out.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  } catch (e) {
+    console.warn('CAMPAIGNS_SCAN_FAIL ' + (e?.message || e));
+  }
+  return out;
+}
+
+ipcMain.handle('campaigns:list', () => {
+  try {
+    return { ok: true, dir: CAMPAIGNS_DIR, campaigns: scanCampaigns() };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+ipcMain.handle('campaigns:read', (_e, id) => {
+  try {
+    const want = String(id ?? '');
+    if (!want) return { ok: true, campaign: null };
+    const meta = scanCampaigns().find((c) => c.id === want || c.file === want);
+    if (!meta) throw new Error(L('战役不存在', 'Campaign not found'));
+    const campaign = readJsonSafe(path.join(CAMPAIGNS_DIR, meta.file));
+    if (!campaign || typeof campaign !== 'object') throw new Error(L('战役文件解析失败', 'Failed to parse campaign JSON'));
+    return { ok: true, campaign: { ...campaign, id: meta.id }, file: meta.file };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
 ipcMain.handle('window:close', (e) => {
   BrowserWindow.fromWebContents(e.sender)?.close();
   return { ok: true };
@@ -3488,6 +3549,8 @@ async function createWindow() {
   if (PHASERTEST) q.push('phasertest=1');
   if (planetArg) q.push('planet=' + encodeURIComponent(planetArg));
   if (shipArg) q.push('ship=' + encodeURIComponent(shipArg));
+  const campaignArg = (process.argv.find((a) => a.startsWith('--campaign=')) || '').split('=')[1];
+  if (campaignArg) q.push('campaign=' + encodeURIComponent(campaignArg));
   await win.loadURL('app://bundle/src/renderer/index.html' + (q.length ? '?' + q.join('&') : ''));
   if (SMOKE) {
     // 兜底：20 s 未就绪则失败退出
