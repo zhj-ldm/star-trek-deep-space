@@ -174,9 +174,6 @@ export class Autopilot {
     this.cancel();
     if (this.env.orbitHold) this.env.stopOrbitHold();
     if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
-    // 战役脚本舰（如博格方块）不走开普勒圆轨道（直线/自定义轨迹），轨道插入+相位追赶
-    // 永远追不上；这类远距离高速目标直接改走曲速追击。
-    if (target.campaignScripted) return this.startWarpIntercept(target);
     const maxGear = CONFIG.impulse?.levels ?? 6;
     this.env.setImpulseMode('high');
     this.env.setImpulse(true, maxGear);     // 追赶段默认最高档
@@ -185,7 +182,7 @@ export class Autopilot {
     // 空间站是固定位姿、停靠舰被钉在母舰对接口上、巡逻舰走自定义航线：
     // 它们并不沿自己的 e1/e2 轨道绕飞，再走"插入圆轨道 → 相位追赶"永远追不上。
     // 直接按视线直线接近并停住（曲速巡逻目标请用曲速拦截）。
-    if (target.static || target.dockedTo || target.patrol) {
+    if (target.static || target.dockedTo || target.patrol || target.campaignScripted) {
       const tlen = Number(target.def?.length_m) || 0;
       this.ic = {
         target,
@@ -504,19 +501,29 @@ export class Autopilot {
     const tvel = T.vel ?? [0, 0, 0];
     const tspeed = mag(tvel);
     const maxSpeed = CONFIG.impulse?.Vmax_mps ?? 400e3;
-
-    // 相对接近速度（相对目标），再叠加目标自身速度 → 机动目标也能追上并停住
+    // 沿视线可用的最大相对接近速度：叠加目标自身速度后仍不超过高速脉冲上限。
+    // 例：迎面 267 km/s 的目标，400 km/s 的脉冲可飞出 667 km/s 的相对接近速度；
+    // 只按“自身速度减去目标速度”限幅会让高速目标永远被拖在远处。
+    const tvLos = dot(tvel, los);
+    const tSpd2 = tvel[0] * tvel[0] + tvel[1] * tvel[1] + tvel[2] * tvel[2];
+    const reach = maxSpeed * maxSpeed - tSpd2;
+    const closeCap = reach > 0
+      ? Math.max(0, -tvLos + Math.sqrt(tvLos * tvLos + reach))
+      : Math.max(0, -tvLos);
     const closing = clamp(
       (dist - hold) * (cfg.directCloseRate ?? 0.55),
       0,
-      cfg.directMax_mps ?? 300e3,
+      closeCap,
     );
     let desired = add(tvel, scale(los, closing));
     const dMag = mag(desired);
     if (dMag > maxSpeed) desired = scale(desired, maxSpeed / dMag);
     const aim = mag(desired) > 1e-6 ? n3(desired) : los;
     this.controller.aimAt(aim, turn * dt);
-    env.autoVel = this._noseVel(aim, mag(desired), 0.35);
+    // 高速目标（如 267 km/s 的博格方块）：直接按 desired 速度飞行。
+    // 若仍用机头对齐门控，贴近时 desired 要从“迎头飞向目标”翻成“与目标同向飞行”，
+    // 机头 180° 转不过来就会把速度压到 0，目标直接擦身而过、永远停不住。
+    env.autoVel = tspeed > 50e3 ? desired : this._noseVel(aim, mag(desired), 0.35);
 
     const speed = mag(env.v);
     const dv = mag(sub(tvel, env.v));

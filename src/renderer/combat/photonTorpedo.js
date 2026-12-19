@@ -243,11 +243,14 @@ export class PhotonTorpedo extends Group {
     }
   }
 
-  fire(from, to, speed = this.speed, targetFn = null, onHit = null) {
+  fire(from, to, speed = this.speed, targetFn = null, onHit = null, inheritVel = null) {
     this.from.copy(from);
     this.to.copy(to);
     this.targetFn = targetFn;
     this.onHit = onHit;
+    // 发射平台的世界速度：鱼雷应继承（否则玩家高速飞行时鱼雷留在原地，
+    // 在镜头里会以玩家速度“嗖”地倒退/前冲，看起来速度飘忽甚至瞬间命中）
+    this.inherit = inheritVel ? [inheritVel[0], inheritVel[1], inheritVel[2]] : null;
     this.dir.subVectors(this.to, this.from);
     if (this.dir.lengthSq() < 1e-8) this.dir.set(0, 0, 1);
     else this.dir.normalize();
@@ -282,6 +285,14 @@ export class PhotonTorpedo extends Group {
         this.head.position.z -= dz;
         if (!this.targetFn) {
           this.to.x -= dx; this.to.y -= dy; this.to.z -= dz;
+        }
+        // 1b) 继承发射平台的世界速度：与相机位移补偿相抵，鱼雷相对本舰只按自身
+        //     推进速度飞行（高速飞行/速度同步时观感与静止时一致）。
+        //     首帧没有 prevCam 无法补偿相机位移，不能单独加继承速度，否则会瞬移一大段。
+        if (this.inherit) {
+          this.head.position.x += this.inherit[0] * dt;
+          this.head.position.y += this.inherit[1] * dt;
+          this.head.position.z += this.inherit[2] * dt;
         }
       }
       // 2) 追踪：目标在动就每帧把落点修正到护盾表面最近点（由调用方提供）
@@ -404,11 +415,11 @@ export class TorpedoPool extends Group {
     }
   }
 
-  fire(from, to, speed, targetFn, onHit, color = null) {
+  fire(from, to, speed, targetFn, onHit, color = null, inheritVel = null) {
     const u = this.units.find((x) => x.state === 'idle') ?? this.units[0];
     if (color) u.setColor(color);
     u.onBurst = this.onBurst;
-    u.fire(from, to, speed, targetFn, onHit);
+    u.fire(from, to, speed, targetFn, onHit, inheritVel);
     return u;
   }
 

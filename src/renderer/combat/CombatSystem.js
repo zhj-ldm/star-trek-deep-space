@@ -1703,7 +1703,7 @@ export class CombatSystem {
         .add(new Vector3(...(sh.center ?? [0, 0, 0])).applyQuaternion(targetShip.quat));
       return closestPointOnEllipsoid(fromPos, center, targetShip.quat, sh.radius ?? [1, 1, 1], new Vector3());
     };
-    this.torpedoes.fire(from, to, cfg.speed_mps, track, onHit);
+    this.torpedoes.fire(from, to, cfg.speed_mps, track, onHit, null, this.getShipVel?.() ?? null);
     this.audio?.playTorpedoLaunch();
 
     t.loaded -= 1;
