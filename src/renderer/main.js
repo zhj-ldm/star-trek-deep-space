@@ -4799,8 +4799,10 @@ function frame(now) {
   rebuildShipGrid();
   for (let i = 0; i < aiSteps; i++) npcCombat?.update(AI_DT, camRender);
   npcCombat?.updateWeapons(raw, camRender);
-  // 战役脚本 AI（代码级自定义行为；被脚本接管的舰 npcCombat/fleetAI 会跳过）；脚本走固定步长，光束逐帧重锚
-  for (let i = 0; i < aiSteps; i++) campaignRuntime?.update(AI_DT, camRender);
+  // 战役脚本 AI（代码级自定义行为；被脚本接管的舰 npcCombat/fleetAI 会跳过）。
+  // 必须逐渲染帧用 raw dt 推进：脚本舰（如博格方块）常以 267 km/s 高速直行，
+  // 若按 30 Hz 固定步长走，隔帧才移动 8.9 km，近距离会来回闪、距离抖动。
+  campaignRuntime?.update(raw, camRender);
   campaignRuntime?.updateVisuals?.(raw, camRender);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。

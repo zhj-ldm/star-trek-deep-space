@@ -174,6 +174,9 @@ export class Autopilot {
     this.cancel();
     if (this.env.orbitHold) this.env.stopOrbitHold();
     if (this.env.warpActive || this.env.warpSpeedNow > 0) this.onWarpStop?.();
+    // 战役脚本舰（如博格方块）不走开普勒圆轨道（直线/自定义轨迹），轨道插入+相位追赶
+    // 永远追不上；这类远距离高速目标直接改走曲速追击。
+    if (target.campaignScripted) return this.startWarpIntercept(target);
     const maxGear = CONFIG.impulse?.levels ?? 6;
     this.env.setImpulseMode('high');
     this.env.setImpulse(true, maxGear);     // 追赶段默认最高档
