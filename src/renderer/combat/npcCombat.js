@@ -404,7 +404,8 @@ export class NpcCombat {
     if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
     const slen = s.def.length_m ?? 300;
     const role = s.def.role === 'enemy';
-    const r = 3 * Math.max(slen, grid.maxLen || slen);
+    // 查询半径 = 最大可能的 safe 距离 = 1.5×(本舰长度 + 网格内最大非空间站长度)
+    const r = 1.5 * (slen + (grid.maxLen || slen));
     const cands = grid.query(s.pos[0], s.pos[1], s.pos[2], r, _sepCands);
     for (let i = 0; i < cands.length; i++) {
       const o = cands[i];

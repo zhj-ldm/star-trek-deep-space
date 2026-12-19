@@ -888,6 +888,8 @@ function rebuildShipGrid() {
   aiGrid.clear();
   for (const s of aiShips) {
     if (!s || s.dead || !s.pos || s.dockedTo) continue;
+    // 空间站不参与 AI 软分离：其舰长（数千米）会把查询半径撑大 → 网格跨格数量爆炸掉帧
+    if (s.def?.kind === 'station') continue;
     aiGrid.insert(s, s.pos[0], s.pos[1], s.pos[2], s.def?.length_m ?? 300, 0);
   }
   if (!playerDead && !onFoot && playerDef && env.p) {
@@ -1007,6 +1009,11 @@ function resolveShipCollisions() {
       const cands = aiGrid.query(a.cx, a.cy, a.cz, a.maxR + rMax, _colCands);
       for (const b of cands) {
         if (!b || b.idx <= i) continue;
+        // 解除对接碰撞宽限：玩家刚解锁仍停在接口原位时，不与原目标做碰撞推开
+        if ((a.kind === 'player' || b.kind === 'player')) {
+          const other = a.kind === 'player' ? b : a;
+          if (other.s?.id && other.s.id === docking.graceTargetId() && docking.graceActive()) continue;
+        }
         const dx = b.cx - a.cx, dy = b.cy - a.cy, dz = b.cz - a.cz;
         const d2 = dx * dx + dy * dy + dz * dz;
         const maxSum = a.maxR + b.maxR;
@@ -1020,7 +1027,13 @@ function resolveShipCollisions() {
         const pen = ra + rb - dist;
         if (pen <= 0.01) continue;
 
-        // 按质量分配推开量（都不可推动时各让一半，至少不穿模）
+        // 同阵营：只推开位置，不反弹速度（避免伺服↔碰撞互相打架产生振荡）
+        const sameSide = a.isEnemy === b.isEnemy;
+        if (sameSide && a.invMass === 0 && b.invMass === 0) {
+          // 双方都不可推动（空间站/静态舰/编队舰）：都不动，避免互相顶出漂移/抖动
+          continue;
+        }
+        // 按质量分配推开量（敌对双方都不可推动时各让一半，至少不穿模）
         let ia = a.invMass, ib = b.invMass;
         if (ia === 0 && ib === 0) { ia = 1; ib = 1; }
         const wsum = ia + ib;
@@ -1029,8 +1042,7 @@ function resolveShipCollisions() {
         _colMove(a, -nx * sa, -ny * sa, -nz * sa);
         _colMove(b, nx * sb, ny * sb, nz * sb);
 
-        // 同阵营：只推开位置，不反弹速度（避免伺服↔碰撞互相打架产生振荡）
-        if (a.isEnemy === b.isEnemy) continue;
+        if (sameSide) continue;
 
         // 敌对阵营：反弹，只处理相向而行，给一点弹性
         const av = a.vel, bv = b.vel;

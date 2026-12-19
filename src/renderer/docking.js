@@ -149,6 +149,8 @@ export class DockingSystem {
     this.menuTargetId = null;
     this.myPortIndex = null;        // 菜单里选中的本舰对接口（未选 = 自动挑船头方向的口）
     this.dockMyPortIndex = null;    // 本次停靠实际使用的本舰对接口（保持在整个停靠期间）
+    // 解除对接后的碰撞宽限：玩家仍停在解锁时的对接口原位时，不被原目标的护盾椭球碰撞顶开
+    this.undockGrace = null;        // { targetId, rel: [x,y,z] }
   }
 
   get isDocked() { return this.mode === 'docked' && !!this.docked; }
@@ -163,8 +165,24 @@ export class DockingSystem {
     return this.getPlayerDef()?.id ?? null;
   }
 
+  /** 解除对接碰撞宽限：玩家仍停在解锁时的对接口相对位置附近才生效 */
+  graceActive() {
+    const g = this.undockGrace;
+    if (!g) return false;
+    const t = this.entityById(g.targetId);
+    if (!t) { this.undockGrace = null; return false; }
+    const rx = this.env.p[0] - t.pos[0] - g.rel[0];
+    const ry = this.env.p[1] - t.pos[1] - g.rel[1];
+    const rz = this.env.p[2] - t.pos[2] - g.rel[2];
+    if (Math.hypot(rx, ry, rz) > 600) { this.undockGrace = null; return false; }
+    return true;
+  }
+
+  graceTargetId() { return this.undockGrace?.targetId ?? null; }
+
   /** 由切换飞船流程直接设置停靠关系（不做动画） */
   setPlayerDocked(rel) {
+    this.undockGrace = null;
     this.docked = rel ? { targetId: rel.targetId, portIndex: rel.portIndex ?? 0 } : null;
     if (this.docked) {
       this.mode = 'docked';
@@ -358,6 +376,7 @@ export class DockingSystem {
 
     this.mode = 'approach';
     this.docked = null;
+    this.undockGrace = null;
     this.targetId = targetId;
     this.portIndex = idx;
     // 航点不再存世界坐标：目标移动/公转时每帧根据当前对接口位姿重新计算。
@@ -390,16 +409,24 @@ export class DockingSystem {
     if (!this.isDocked) return false;
     const t = this.entityById(this.docked.targetId);
     const pose = t ? dockingPose(t, this.docked.portIndex, this.getPlayerDef(), this.dockMyPortIndex) : null;
-    // 解除对接 = 平移让开 60 m，但速度仍与母船/空间站完全同步（不额外加减速）
+    // 解除对接 = 原地解锁：位置/姿态与停靠时完全一致（不再平移 60 m 造成“跳一下”），
+    // 速度仍与母船/空间站完全同步（不额外加减速）。
     this.env.autoVel = null;
     this.env.impulseActive = false;
     this.env.impulseBraking = false;
     this.env.orbitHold = null;
     if (pose && t) {
-      const p = pose.pos.clone().addScaledVector(pose.portDir, 60);
+      const p = pose.pos;
       this.env.p = [p.x, p.y, p.z];
       this.env.v = [t.vel[0], t.vel[1], t.vel[2]];
+      this.controller.setAttitude(pose.forward, pose.up, 0);
       this.controller.position.set(p.x, p.y, p.z);
+      // 解锁时急停护盾碰撞：玩家停在接口原位（可能落在目标护盾椭球内）时不被顶开，
+      // 否则解除对接后下一帧会被碰撞推开一段距离，看起来像“突然跳到接口上方”。
+      this.undockGrace = {
+        targetId: t.id,
+        rel: [this.env.p[0] - t.pos[0], this.env.p[1] - t.pos[1], this.env.p[2] - t.pos[2]],
+      };
     }
     this.docked = null;
     this.mode = 'idle';
@@ -421,8 +448,8 @@ export class DockingSystem {
     const pose = dockingPose(parent, child.dockedTo.port ?? 0, child.def);
     child.dockedTo = null;
     if (pose) {
-      // 与子舰侧解除一致：沿口外向平移 60 m，速度与母舰完全同步
-      const p = pose.pos.clone().addScaledVector(pose.portDir, 60);
+      // 与子舰侧解除一致：原地解锁（位置与停靠时一致），速度与母舰完全同步
+      const p = pose.pos;
       child.pos = [p.x, p.y, p.z];
       child.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
       child.quat.copy(pose.quat);
