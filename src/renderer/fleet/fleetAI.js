@@ -39,6 +39,8 @@ const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
 const _base = new Vector3();   // 原地待命成员的基准位置（相机相对，小量全精度）
+const _sep = new Vector3();    // 同阵营软分离期望速度
+const _sepCands = [];          // 空间网格邻居查询缓冲
 
 // 「同一行星系统」判定（与 npcCombat 同一套逻辑）：远系舰不参与交战、不绘制光束。
 // 否则远系舰会用当前锚点渲染，产生几亿公里长、既无来源也无命中点的残留光束。
@@ -81,6 +83,8 @@ const ORBIT_RADIUS_MAX = 5200;   // 绕飞最大半径（米）
 const ORBIT_SWEEP = 0.55;        // 基础环速（rad/s ≈ 1 rad/s 以内）
 const ORBIT_BAND = 1200;         // 俯仰/横滚起伏幅度
 const TARGET_FIRE_MAX_PER_S = 6; // 同一目标每秒最多被放行开火次数（防秒杀）
+const SEP_GAIN = 300;            // 同阵营软分离最大排斥速度（m/s）
+const FORM_TURN = 0.5;           // 编队参考姿态低通角速度上限（rad/s，约 28°/s）
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
@@ -110,13 +114,14 @@ function attitude(forward, upHint, bank = 0) {
 export class FleetAI {
   constructor({
     scene, camera, fx, audio, aiShips, getPlayer, getPlayerRel, getPlayerLock, getCamRender, getSystemKey, getWarpState,
-    damageShip, damagePlayer, hitShield, onBanner, getEnvTime,
+    damageShip, damagePlayer, hitShield, onBanner, getEnvTime, spatialGrid,
   }) {
     this.scene = scene;
     this.camera = camera;
     this.fx = fx;
     this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
+    this.spatialGrid = spatialGrid ?? null;   // 共享空间网格（同阵营软分离用，可缺省）
     this.getPlayer = getPlayer || (() => null);
     // 玩家相对渲染锚点（天体中心）的高精度偏移：远星系绝对坐标 ULP 数十米，
     // 直接拿 s.pos − cam.ax 会让编队跟随/攻击时一跳一跳。env.rel 是全程在相对空间积分的精确值。
@@ -148,6 +153,9 @@ export class FleetAI {
     // 强制友军交火（仅调试面板可开，默认关）：开火/结算两层都看它
     this.allowFriendlyFire = false;
     this._targetFireLog = new Map();   // 每目标受击节流：targetKey -> { count, windowStart }
+    this.targetQuota = new Map();      // T4 目标配额：shipId -> 在锁攻击者数（npcCombat 共享读取）
+    this.fleetSmoothQuat = new Map();  // T5 各编队参考姿态低通（fleetId -> Quaternion）
+    this.fleetTurnState = new Map();   // T5 领航过弯检测（fleetId -> { prev, t, on }）
     this.slotAssign = new Map();   // fleetId -> 有序 shipId 列表（固定号位）
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
@@ -333,7 +341,7 @@ export class FleetAI {
       s.renderCamRel = null;
       const st = this.states.get(s);
       if (st) {
-        st.target = null; st.charge = null; st.off = null; st.wantFire = false;
+        this._setTarget(st, null); st.charge = null; st.off = null; st.wantFire = false;
         st.pendingFirePos = null; st.wander = null; st.vel.set(0, 0, 0);
       }
       this._disposeShipFx(s);
@@ -415,6 +423,12 @@ export class FleetAI {
     for (const s of [...this.states.keys()]) {
       if (!this.aiShips.includes(s) || s.dead) this._disposeState(s);
     }
+    // T4: 目标配额表按当前状态重建（存活目标的在锁数），避免增删舰导致计数漂移
+    this.targetQuota.clear();
+    for (const st of this.states.values()) {
+      const sh = st.target?.kind === 'ship' ? st.target.ship : null;
+      if (sh && !sh.dead) this.targetQuota.set(sh.id, (this.targetQuota.get(sh.id) ?? 0) + 1);
+    }
 
     const now = new Set();
     for (const fleet of this.fleets) {
@@ -429,9 +443,36 @@ export class FleetAI {
       // 整个阵型的槽位就绕着它旋转，看起来像友舰在「原地打转」。
       if (!this.formQuatLock.has(fleet.id)) this.formQuatLock.set(fleet.id, lead.quat.clone());
       fleet.formQuat = (fleet.id === 'player' || driveMode !== DRIVE_MODE.HOLD)
-        ? this._fleetQuat(lead, bodyKey)
+        ? this._fleetQuat(lead, fleet, dt)
         : this.formQuatLock.get(fleet.id);
       fleet.leadPos = lead.pos.slice();
+      // T5.3 领航过弯检测：角速度 > 0.3 rad/s 持续 0.2s → 发 turnStart，成员按横排列号依次延迟
+      {
+        const ts = this.fleetTurnState.get(fleet.id) ?? { prev: null, t: 0, on: false };
+        if (!ts.prev) ts.prev = lead.quat.clone ? lead.quat.clone() : new Quaternion().copy(lead.quat);
+        else {
+          const ang = ts.prev.angleTo(lead.quat);
+          const rate = dt > 0 ? ang / dt : 0;
+          if (rate > 0.3) ts.t += dt; else { ts.t = 0; ts.on = false; }
+          if (ts.t >= 0.2 && !ts.on) {
+            ts.on = true;
+            const baseLen = Math.max(60, lead.def?.length_m ?? 300);
+            for (const s of fleet.ships) {
+              if (s.dead || s === fleet.leaderShip) continue;
+              const st = this.states.get(s);
+              if (!st) continue;
+              const slotIdx = (fleet.slotOf?.get(s.id) ?? 0) + (fleet.id === 'player' ? 1 : 0);
+              const slot = fleet.slots?.[slotIdx];
+              const rank = slot ? Math.min(3, Math.round(Math.abs(slot.x) / (baseLen * 1.3))) : 0;
+              st.quatDelay = 0.1 * rank;
+              if (!st.quatHoldQuat) st.quatHoldQuat = new Quaternion();
+              st.quatHoldQuat.copy(fleet.formQuat ?? lead.quat);
+            }
+          }
+          if (ts.prev.copy) ts.prev.copy(lead.quat); else ts.prev = lead.quat.clone();
+        }
+        this.fleetTurnState.set(fleet.id, ts);
+      }
       const offset = fleet.id === 'player' ? 1 : 0;
       // 场景编辑器里预设的编队（非玩家集结）：首帧直接按阵列槽位摆好，
       // 不再让成员从各自部署点飞过来「集结」。
@@ -456,7 +497,8 @@ export class FleetAI {
               z: -Math.ceil(slotIdx / 6) * L,
             };
           }
-          const formQuat = fleet.formQuat ?? lead.quat;
+          // 虫洞瞬移 snap：刻意用领航瞬时姿态，保持一步到位（不走姿态低通）
+          const formQuat = lead.quat;
           _v.set(slot.x, slot.y, slot.z).applyQuaternion(formQuat);
           const st = this._state(s);
           if (!st.off) st.off = new Vector3();
@@ -496,6 +538,17 @@ export class FleetAI {
       s.engaged = true;
     }
     this.controlled = now;
+
+    this.hudTick += dt;
+    if (this.hudTick > 0.4) { this.hudTick = 0; this._renderHud(); }
+  }
+
+  /**
+   * T6: 武器调度与表现（每渲染帧调用，不跟 AI 固定步长——开火节奏/充能/光束视觉必须跟帧）。
+   * 必须在 update(dt)（所有舰位姿/目标更新）之后调用。
+   */
+  updateWeapons(dt, camRender) {
+    const player = this.getPlayer();
     // 开火调度（必须在所有舰的位姿/目标都更新之后）
     this._dispatchFire(camRender, player);
     // 充能推进（汇聚球 → 到点亮光束）
@@ -505,9 +558,6 @@ export class FleetAI {
     // 光束推进：PhaserBeam 只有 update 才会真正显示（active/透明度/生长），
     // 少了这一步，友军开火就只有伤害和音效、看不到光束。
     for (const st of this.states.values()) st.beam.update(dt);
-
-    this.hudTick += dt;
-    if (this.hudTick > 0.4) { this.hudTick = 0; this._renderHud(); }
   }
 
   // ---------------- 编队组装
@@ -592,11 +642,23 @@ export class FleetAI {
   }
 
   /**
-   * 编队参考姿态 = 指挥舰的完整姿态（船头 + 上方 + 横滚全部一致）。
-   * 这样编队才是「和玩家一样」：玩家滚转时全队同步滚转，不会反、不会差。
+   * 编队参考姿态 = 指挥舰的完整姿态（船头 + 上方 + 横滚全部一致），
+   * T5：返回按 FORM_TURN 低通后的副本（不再直接返回 lead.quat 引用），
+   * 领航急转/滚转时阵面连续缓动，成员伺服不再追“瞬移”的槽位。
    */
-  _fleetQuat(lead) {
-    return lead.quat;
+  _fleetQuat(lead, fleet = null, dt = 0) {
+    if (!fleet) return lead.quat;
+    let q = this.fleetSmoothQuat.get(fleet.id);
+    if (!q) {
+      q = lead.quat.clone ? lead.quat.clone() : new Quaternion().copy(lead.quat);
+      this.fleetSmoothQuat.set(fleet.id, q);
+    }
+    if (dt > 0 && !(this._snapFleet && fleet.id === 'player')) {
+      q.rotateTowards(lead.quat, FORM_TURN * dt);
+    } else {
+      q.copy(lead.quat);
+    }
+    return q;
   }
 
   _slotWorld(lead, slot, quat = lead.quat) {
@@ -678,7 +740,8 @@ export class FleetAI {
     }
     if (playerWarp && drive === DRIVE_MODE.FOLLOW && !isLeader) {
       const slot = fleet.slots[slotIdx] ?? fleet.slots[fleet.slots.length - 1];
-      const formQuat = fleet.formQuat ?? lead.quat;
+      // 曲速刚性贴槽：刻意用领航瞬时姿态，保持既有行为
+      const formQuat = lead.quat;
       _v.set(slot.x, slot.y, slot.z).applyQuaternion(formQuat);
       if (!st.off) st.off = new Vector3();
       st.off.copy(_v);
@@ -726,9 +789,20 @@ export class FleetAI {
       const slot = fleet.slots[slotIdx] ?? fleet.slots[fleet.slots.length - 1];
       // 槽位与姿态都用编队参考姿态 → 全队共面、朝向一致，成为规整长方体阵列
       // 驻留模式下 lead 是冻结锚点（_leaderPose 返回 holdPose），因此成员停在原地不动
-      const formQuat = fleet.formQuat ?? lead.quat;
+      let formQuat = fleet.formQuat ?? lead.quat;
+      // T5.3 过弯依次延迟：延迟期内保持上一姿态，延迟结束后才跟随平滑后的编队姿态
+      if (st.quatDelay > 0) {
+        st.quatDelay -= dt;
+        if (st.quatHoldQuat) formQuat = st.quatHoldQuat;
+      } else if (st.quatHoldQuat) {
+        st.quatHoldQuat = null;
+      }
+      // T5.2 槽位随速度拉伸：领航超过巡航档时纵深 ×(1 + v/vmax×0.3)
+      const lv = lead.vel ? Math.hypot(lead.vel[0], lead.vel[1], lead.vel[2]) : 0;
+      const stretch = (drive === DRIVE_MODE.FOLLOW && lv > this._cruiseSpeed())
+        ? 1 + Math.min(1, lv / Math.max(1, maxSpeed)) * 0.3 : 1;
       // 目标偏移在小量空间里算好再传下去：远星系用绝对坐标相减会被量化成百公里台阶
-      _offT.set(slot.x, slot.y, slot.z).applyQuaternion(formQuat);
+      _offT.set(slot.x, slot.y, slot.z * stretch).applyQuaternion(formQuat);
       const target = [lead.pos[0] + _offT.x, lead.pos[1] + _offT.y, lead.pos[2] + _offT.z];
       this._servo(s, st, dt, target, lead, maxSpeed, aimPos, fullAim, formQuat, _offT);
     } else if (isLeader) {
@@ -996,6 +1070,14 @@ export class FleetAI {
     }
     _v.set(toX - st.off.x, toY - st.off.y, toZ - st.off.z);
     const err = _v.length();
+    // T5.4 掉队截击：偏差 > 3×正常编队间距时，目标点加上领航速度提前量（追上后自动回落）
+    const normSpacing = Math.max(300, lead.def?.length_m ?? s.def?.length_m ?? 300) * 1.7;
+    if (err > normSpacing * 3 && lead.vel) {
+      const k = Math.min(2, err / Math.max(1, maxSpeed));
+      _v.x += (lead.vel[0] ?? 0) * k;
+      _v.y += (lead.vel[1] ?? 0) * k;
+      _v.z += (lead.vel[2] ?? 0) * k;
+    }
     const cap = Math.min(maxSpeed, Math.max(12, err * 1.4));
     if (err > 1e-6) _v.multiplyScalar(Math.min(1.4, cap / err));
     else _v.set(0, 0, 0);
@@ -1003,6 +1085,12 @@ export class FleetAI {
     if (!lockQuat && st.jitter.lengthSq() > 1e-4) {
       _v.add(st.jitter);
       st.jitter.multiplyScalar(Math.max(0, 1 - dt * 1.5));
+    }
+
+    // T3 同阵营软分离：邻近友舰产生排斥期望速度，叠加在伺服期望速度上（走既有 ACCEL/maxSpeed 钳制）
+    if (this.spatialGrid) {
+      this._separationVel(s, _sep);
+      if (_sep.lengthSq() > 1e-6) _v.add(_sep);
     }
 
     const spd = _v.length();
@@ -1056,6 +1144,45 @@ export class FleetAI {
     s.quat.rotateTowards(attitude(_f, upRef, bank), TURN_RATE * dt);
   }
 
+  /**
+   * T3 · 同阵营软分离：返回邻近同阵营舰只的排斥期望速度（m/s）。
+   * 同一编队成员靠固定槽位排布，不做分离（否则会和阵型间距打架）；跨编队/散舰/玩家才推开。
+   */
+  _separationVel(s, out) {
+    out.set(0, 0, 0);
+    const grid = this.spatialGrid;
+    if (!grid || !s?.pos || !s.def) return out;
+    const ws = this.getWarpState?.();
+    if (ws && (ws.active === true || ws.pending === true)) return out;
+    // 远星系绝对坐标 ULP 远大于舰距：位置差不可信，跳过（不干扰现有精度工程）
+    if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
+    const slen = s.def.length_m ?? 300;
+    const role = s.def.role === 'enemy';
+    const r = 3 * Math.max(slen, grid.maxLen || slen);
+    const cands = grid.query(s.pos[0], s.pos[1], s.pos[2], r, _sepCands);
+    for (let i = 0; i < cands.length; i++) {
+      const o = cands[i];
+      if (!o || o === s || o.dead || !o.pos || !o.def) continue;
+      if ((o.def.role === 'enemy') !== role) continue;
+      if (!o.isPlayer) {
+        if (o.playerFleet && s.playerFleet) continue;                        // 玩家编队内部靠槽位排布
+        if (o._fleetId && s._fleetId && o._fleetId === s._fleetId) continue; // 同编队
+      }
+      const olen = o.def.length_m ?? 300;
+      const safe = (slen + olen) * 1.5;
+      const dx = s.pos[0] - o.pos[0], dy = s.pos[1] - o.pos[1], dz = s.pos[2] - o.pos[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 >= safe * safe || d2 < 1e-6) continue;
+      const d = Math.sqrt(d2);
+      // 侵入 < 0.6*safe 时排斥加倍：直接压过追击/伺服意图，避免穿模
+      const w = ((safe - d) / safe) * SEP_GAIN * (d < safe * 0.6 ? 2.5 : 1);
+      out.x += (dx / d) * w;
+      out.y += (dy / d) * w;
+      out.z += (dz / d) * w;
+    }
+    return out;
+  }
+
   _freeFly(s, st, dt, lead, range, maxSpeed, aimPos, fullAim = false) {
     st.wanderT -= dt;
     const cruise = Math.min(maxSpeed, this._cruiseSpeed());
@@ -1099,7 +1226,7 @@ export class FleetAI {
       if (st.pursueT > 6 || dist > 15000) {
         st.phase = 'approach';
         st.pursueT = 0;
-        st.target = null;
+        this._setTarget(st, null);
         st.targetCd = 1.5;
       }
     } else {
@@ -1284,13 +1411,18 @@ export class FleetAI {
   _pickTarget(s, rangeR = null, lead = null) {
     const enemySide = s.def?.role === 'enemy';
     const ref = lead?.pos ?? s.pos;
+    const myCls = this._shipClassOf(s.def);
     let best = null;
-    let bestD = DETECT_RANGE;
+    let bestScore = Infinity;
     if (enemySide) {
       const p = this.getPlayer();
       if (p?.pos && p.alive !== false && !p.stealth) {
         const d = dist3(s.pos, p.pos);
-        if (d < bestD && (rangeR == null || dist3(ref, p.pos) <= rangeR)) { best = { kind: 'player' }; bestD = d; }
+        // 玩家目标不限配额（独占一个目标，没有别的可挑时会全员对其施压）
+        if (d <= DETECT_RANGE && (rangeR == null || dist3(ref, p.pos) <= rangeR)) {
+          best = { kind: 'player' };
+          bestScore = d;
+        }
       }
     }
     for (const o of this.aiShips) {
@@ -1298,7 +1430,12 @@ export class FleetAI {
       const isEnemy = o.def?.role === 'enemy';
       if (isEnemy === enemySide) continue;
       const d = dist3(s.pos, o.pos);
-      if (d < bestD && (rangeR == null || dist3(ref, o.pos) <= rangeR)) { best = { kind: 'ship', ship: o }; bestD = d; }
+      if (d > DETECT_RANGE) continue;
+      if (rangeR != null && dist3(ref, o.pos) > rangeR) continue;
+      // T4: 配额满的候选直接跳过（索敌阶段过滤）；舰级匹配加分（同 1.0 / 跨 1.4）
+      if ((this.targetQuota.get(o.id) ?? 0) >= this.quotaLimitOf(o)) continue;
+      const score = d * (this._shipClassOf(o.def) === myCls ? 1.0 : 1.4);
+      if (score < bestScore) { best = { kind: 'ship', ship: o }; bestScore = score; }
     }
     return best;
   }
@@ -1322,31 +1459,59 @@ export class FleetAI {
     return dist3(ref, tp) <= r;
   }
 
+  /** T4 · 目标配额上限（按目标舰级）：主力舰 5、中型 3、其余 2 */
+  quotaLimitOf(ship) {
+    const len = ship?.def?.length_m ?? 0;
+    return len >= 500 ? 5 : (len >= 250 ? 3 : 2);
+  }
+
+  /** 舰级档（与配额同口径）：≥500 大 / ≥250 中 / 其余小 */
+  _shipClassOf(def) {
+    const len = def?.length_m ?? 0;
+    return len >= 500 ? 2 : (len >= 250 ? 1 : 0);
+  }
+
+  /** 统一的 st.target 写入口：同步维护 targetQuota 计数（T4） */
+  _setTarget(st, next) {
+    const old = st.target;
+    const oldId = old?.kind === 'ship' ? old.ship?.id : null;
+    const newId = next?.kind === 'ship' ? next.ship?.id : null;
+    if (oldId !== newId) {
+      if (oldId != null) {
+        const c = (this.targetQuota.get(oldId) ?? 1) - 1;
+        if (c > 0) this.targetQuota.set(oldId, c); else this.targetQuota.delete(oldId);
+      }
+      if (newId != null) this.targetQuota.set(newId, (this.targetQuota.get(newId) ?? 0) + 1);
+    }
+    st.target = next;
+  }
+
   _updateTarget(s, st, dt, attack, fleetId = null, lead = null) {
-    if (attack === ATTACK_MODE.HOLD) { st.target = null; st.stallT = 0; return; }
+    if (attack === ATTACK_MODE.HOLD) { this._setTarget(st, null); st.stallT = 0; return; }
     const p = this.getPlayer();
     const rangeR = this._attackRangeOf(fleetId);
     // 集火：全队锁定「玩家当前锁定的那艘敌舰」（T2 层2：只认敌舰，锁友舰视为无目标）
+    // T4: 集火允许超配额（玩家显式指令），受 T0 每目标受击节流保护
     if (attack === ATTACK_MODE.FOCUS) {
       const lock = this.getPlayerLock?.();
       if (lock && !lock.dead && this.aiShips.includes(lock) && lock.def?.role === 'enemy') {
-        st.target = { kind: 'ship', ship: lock };
-      } else st.target = null;
+        this._setTarget(st, { kind: 'ship', ship: lock });
+      } else this._setTarget(st, null);
       st.stallT = 0;
       return;
     }
-    if (st.target && !this._validTarget(st.target, s)) st.target = null;
+    if (st.target && !this._validTarget(st.target, s)) this._setTarget(st, null);
     if (st.target) {
       const tp = this._targetPos(st.target, p);
-      if (!tp || dist3(s.pos, tp) > LOSE_RANGE) { st.target = null; st.stallT = 0; }
+      if (!tp || dist3(s.pos, tp) > LOSE_RANGE) { this._setTarget(st, null); st.stallT = 0; }
       else if (rangeR != null && dist3(lead?.pos ?? s.pos, tp) > rangeR) {
-        // 目标已离开攻击范围：放弃目标，不出范围就不攻击
-        st.target = null; st.stallT = 0;
-        st.targetCd = Math.min(st.targetCd, 0.6);
+        // 目标已离开攻击范围：放弃目标，不出范围就不攻击；重选冷却至少 3s（防来回摆头）
+        this._setTarget(st, null); st.stallT = 0;
+        st.targetCd = Math.max(st.targetCd, 3);
       }
     }
     if (!st.target && st.targetCd <= 0) {
-      st.target = this._pickTarget(s, rangeR, lead);
+      this._setTarget(st, this._pickTarget(s, rangeR, lead));
       st.targetCd = 1.5 + Math.random() * 2;
       st.stallT = 0;
       st.lastDist = Infinity;
@@ -1365,7 +1530,7 @@ export class FleetAI {
       if (st.stallT > 5) {
         st.stallT = 0;
         st.lastDist = Infinity;
-        st.target = null;
+        this._setTarget(st, null);
         st.targetCd = 2.5 + Math.random() * 2;
         st.jitter.set(
           (Math.random() - 0.5) * 400,
@@ -1442,7 +1607,8 @@ export class FleetAI {
       // 瞄点：目标护盾椭球面上离发射口最近的点（与鱼雷一致，不打中心）
       const phAim = this._shieldAimCamRel(fromPhaser, fireTarget, camRender, player) ?? worldTo.clone();
       st.beam.fire(fromPhaser.clone(), phAim.clone(), 1.15, camRender);
-      applyDamage(CONFIG.aiCombat.phaserShieldDamage, CONFIG.aiCombat.phaserHullDamage, phAim.clone());
+      const pd = this._weaponDamage(s, 'phaser');
+      applyDamage(pd.shield, pd.hull, phAim.clone());
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
       fired = true;
     }
@@ -1455,18 +1621,28 @@ export class FleetAI {
       const side = (L0.position?.[2] ?? 0) >= 0 ? 1 : -1;
       const muzzle = len * 0.5 + Math.max(2, len * 0.01);
       const fromTorp = new Vector3(0, 0, side * muzzle).applyQuaternion(s.quat).add(worldFrom);
-      // 瞄点：目标护盾椭球面上离发射口最近的点（不是飞船中心）
+      // 鱼雷速度与玩家舰的鱼雷完全一致（玩家舰配置优先，缺省回落到 AI 配置）
+      const torpSpeed = player?.def?.torpedo?.speed_mps ?? CONFIG.aiCombat.torpedoSpeed_mps;
+      // 瞄点：目标护盾椭球面上离发射口最近的点（T7：先按目标速度做一阶提前量预测）
       const isPlayer = fireTarget.kind === 'player';
       const tDef = isPlayer ? player?.def : fireTarget.ship?.def;
       const tPos = isPlayer ? player?.pos : fireTarget.ship?.pos;
       const tQuat = isPlayer ? player?.quat : fireTarget.ship?.quat;
+      const tVel = isPlayer ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.vel ?? [0, 0, 0]);
       let aim = worldTo.clone();
       if (tDef && tPos && tQuat) {
-        const center = new Vector3(
-          (tPos[0] - camRender.ax) - camRender.x,
-          (tPos[1] - camRender.ay) - camRender.y,
-          (tPos[2] - camRender.az) - camRender.z,
-        ).add(new Vector3(...(tDef.shield?.center ?? [0, 0, 0])).applyQuaternion(tQuat));
+        let ax = (tPos[0] - camRender.ax) - camRender.x;
+        let ay = (tPos[1] - camRender.ay) - camRender.y;
+        let az = (tPos[2] - camRender.az) - camRender.z;
+        const bx = ax, by = ay, bz = az;
+        for (let it = 0; it < 2; it++) {
+          const t = Math.hypot(ax - fromTorp.x, ay - fromTorp.y, az - fromTorp.z) / Math.max(1, torpSpeed);
+          ax = bx + (tVel[0] ?? 0) * t;
+          ay = by + (tVel[1] ?? 0) * t;
+          az = bz + (tVel[2] ?? 0) * t;
+        }
+        const center = new Vector3(ax, ay, az)
+          .add(new Vector3(...(tDef.shield?.center ?? [0, 0, 0])).applyQuaternion(tQuat));
         const radii = tDef.shield?.radius ?? [1, 1, 1];
         aim = closestPointOnEllipsoid(fromTorp, center, tQuat, radii, new Vector3());
       }
@@ -1484,11 +1660,10 @@ export class FleetAI {
         return closestPointOnEllipsoid(fromPos, c, tQ, tD.shield?.radius ?? [1, 1, 1], new Vector3());
       };
       const pool = s.def?.role === 'enemy' ? this.torpEnemy : this.torpFriendly;
-      // 鱼雷速度与玩家舰的鱼雷完全一致（玩家舰配置优先，缺省回落到 AI 配置）
-      const torpSpeed = player?.def?.torpedo?.speed_mps ?? CONFIG.aiCombat.torpedoSpeed_mps;
       pool.fire(fromTorp, aim, torpSpeed, track,
         (hitPoint) => {
-          applyDamage(CONFIG.aiCombat.torpedoShieldDamage, CONFIG.aiCombat.torpedoHullDamage, hitPoint);
+          const td = this._weaponDamage(s, 'torpedo');
+          applyDamage(td.shield, td.hull, hitPoint);
           playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.28 });
         },
         s.def?.torpedo?.color,
@@ -1497,6 +1672,24 @@ export class FleetAI {
       fired = true;
     }
     return fired;
+  }
+
+  /** T7 伤害取值链：战役 aiProfiles 覆盖（绝对值）> ship.json 武器伤害×shipDamageScale > CONFIG.aiCombat 默认 */
+  _weaponDamage(s, kind) {
+    const cp = s.campaignAi?.params ?? {};
+    const k = CONFIG.aiCombat.shipDamageScale ?? 1;
+    if (kind === 'torpedo') {
+      const tp = s.def?.torpedo ?? {};
+      return {
+        shield: cp.torpedoShieldDamage ?? (tp.shieldDamage != null ? tp.shieldDamage * k : CONFIG.aiCombat.torpedoShieldDamage),
+        hull: cp.torpedoHullDamage ?? (tp.hullDamage != null ? tp.hullDamage * k : CONFIG.aiCombat.torpedoHullDamage),
+      };
+    }
+    const ph = s.def?.phaser ?? {};
+    return {
+      shield: cp.phaserShieldDamage ?? (ph.shieldDamage != null ? ph.shieldDamage * k : CONFIG.aiCombat.phaserShieldDamage),
+      hull: cp.phaserHullDamage ?? (ph.hullDamage != null ? ph.hullDamage * k : CONFIG.aiCombat.phaserHullDamage),
+    };
   }
 
   // ---------------- 集结（最高曲速 · 约 30 s · 无拖线特效）
@@ -1532,7 +1725,7 @@ export class FleetAI {
       s.aiVel = [0, 0, 0];
       const st = this._state(s);
       st.vel.set(0, 0, 0);
-      st.target = null;
+      this._setTarget(st, null);
       st.off = null;
       st.wander = null;
       st.pendingFirePos = null;
@@ -1541,7 +1734,7 @@ export class FleetAI {
     this._rebuildFleets(player);
     const pf = this.fleets.find((f) => f.id === 'player');
     const lead = { pos: player.pos, vel: player.vel ?? [0, 0, 0], quat: player.quat };
-    const formQuat = this._fleetQuat(lead, pf?.leaderShip?.bodyKey ?? list[0].bodyKey ?? null);
+    const formQuat = this._fleetQuat(lead, pf, 0);
     const slots = pf?.slots ?? [];
     let eta = 0;
     // 到达时间：以 RALLY_BASE_S（30 s）为基准，按「本次新增舰数」和随机漂移加减，
@@ -2097,6 +2290,7 @@ export class FleetAI {
     const st = this.states.get(s);
     this._disposeChargeFx(s);
     if (!st) return;
+    this._setTarget(st, null);
     this.fx?.scene?.remove(st.beam);
     this.states.delete(s);
   }

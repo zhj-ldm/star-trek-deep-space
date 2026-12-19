@@ -461,11 +461,17 @@ export class CampaignRuntime {
         }
       }
     }
+  }
+
+  /**
+   * T6: 光束表现（每渲染帧调用，不跟 AI 固定步长）：
+   * 端点每帧重锚（世界坐标 → 当前相机相对坐标，镜头移动时两端跟着发射舰/目标走）+ 生命周期推进。
+   */
+  updateVisuals(dt, camRender) {
     // 光束端点每帧重锚：世界坐标 → 当前相机相对坐标（与 fleetAI / npcCombat 完全一致），
     // 镜头拖动或移动时两端跟着发射舰/目标走，不会留在旧画面位置上。
     const cam = camRender;
-    const h = this.hooks;
-    const playerNow = h.getPlayer?.() ?? null;
+    const playerNow = this.hooks?.getPlayer?.() ?? null;
     for (const [key, beam] of this.beams) {
       const info = this.beamInfo.get(key);
       if (beam.visible && info) {

@@ -32,6 +32,7 @@ import { CombatSystem } from './combat/CombatSystem.js';
 import { NpcCombat } from './combat/npcCombat.js';
 import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
+import { SpatialGrid } from './combat/spatialGrid.js';
 import { ShipExplosion } from './combat/shipExplosion.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
 import { interiorCameraPose } from '../shared/ship/interiorView.js';
@@ -868,16 +869,34 @@ function resolveDockedPoses() {
   }
 }
 
-// ---------------- 舰船碰撞（仅友舰 ↔ 敌舰，用护盾椭球做碰撞体）
+// ---------------- 舰船碰撞（同阵营对 + 敌我对，用护盾椭球做碰撞体）
 // 规则：
-//   · 只检测 友方(玩家 + 非敌方 AI 舰) × 敌方(role === 'enemy') 的配对；
-//     友舰之间、敌舰之间不碰撞。
+//   · 检测 所有舰对（敌我 + 同阵营）；同阵营对只做位置推开、不反弹速度。
 //   · 碰撞体 = 护盾椭球（center + radius[x,y,z] 随舰体姿态旋转，完整椭球形状）。
 //   · 双方按“质量”（椭球体积）分配推开量与反弹冲量；脚本控制的舰（编队/轨道/空间站）
 //     视为不可推动，由另一方承担位移。
 //   · 曲速中不做碰撞（FTL 穿过一切）。
 const _colFriendly = [];
 const _colEnemies = [];
+const _colAll = [];
+const _colCands = [];
+// T3：共享空间网格（AI 软分离 + 舰船碰撞共用同一份），格子边长 4 km ≈ 2×最大安全距离
+const aiGrid = new SpatialGrid(4000);
+let _gridPlayer = null;
+/** 用当前舰位重建舰船网格（供 fleetAI / npcCombat 的软分离查询） */
+function rebuildShipGrid() {
+  aiGrid.clear();
+  for (const s of aiShips) {
+    if (!s || s.dead || !s.pos || s.dockedTo) continue;
+    aiGrid.insert(s, s.pos[0], s.pos[1], s.pos[2], s.def?.length_m ?? 300, 0);
+  }
+  if (!playerDead && !onFoot && playerDef && env.p) {
+    if (!_gridPlayer) _gridPlayer = { def: playerDef, pos: env.p, isPlayer: true };
+    _gridPlayer.def = playerDef;
+    _gridPlayer.pos = env.p;
+    aiGrid.insert(_gridPlayer, env.p[0], env.p[1], env.p[2], playerDef.length_m ?? 300, 0);
+  }
+}
 let _colRx = 0, _colRy = 0, _colRz = 0;      // quatApply 临时输出
 function _quatApply(q, x, y, z) {
   const qx = q.x, qy = q.y, qz = q.z, qw = q.w;
@@ -971,12 +990,23 @@ function resolveShipCollisions() {
     e.invMass = movable ? 1 / (e.rx * e.ry * e.rz) : 0;
     (isEnemy ? enemies : friendly).push(e);
   }
-  if (!friendly.length || !enemies.length) return;
+  // T3：碰撞扩展到「同阵营对 + 敌我对」；同阵营对只做位置推开、不做速度反弹
+  const all = _colAll; all.length = 0;
+  for (const e of friendly) { e.isEnemy = false; e.idx = all.length; all.push(e); }
+  for (const e of enemies) { e.isEnemy = true; e.idx = all.length; all.push(e); }
+  if (all.length < 2) return;
 
   // 两次迭代：多艘挤在一起时也能收敛
   for (let iter = 0; iter < 2; iter++) {
-    for (const a of friendly) {
-      for (const b of enemies) {
+    // 空间哈希：按当前椭球中心重建网格，每对只处理一次（idx 顺序约束）
+    aiGrid.clear();
+    for (const e of all) aiGrid.insert(e, e.cx, e.cy, e.cz, 0, e.maxR);
+    const rMax = aiGrid.maxR;
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i];
+      const cands = aiGrid.query(a.cx, a.cy, a.cz, a.maxR + rMax, _colCands);
+      for (const b of cands) {
+        if (!b || b.idx <= i) continue;
         const dx = b.cx - a.cx, dy = b.cy - a.cy, dz = b.cz - a.cz;
         const d2 = dx * dx + dy * dy + dz * dz;
         const maxSum = a.maxR + b.maxR;
@@ -999,7 +1029,10 @@ function resolveShipCollisions() {
         _colMove(a, -nx * sa, -ny * sa, -nz * sa);
         _colMove(b, nx * sb, ny * sb, nz * sb);
 
-        // 反弹：只处理相向而行，给一点弹性
+        // 同阵营：只推开位置，不反弹速度（避免伺服↔碰撞互相打架产生振荡）
+        if (a.isEnemy === b.isEnemy) continue;
+
+        // 敌对阵营：反弹，只处理相向而行，给一点弹性
         const av = a.vel, bv = b.vel;
         const vn = (bv[0] - av[0]) * nx + (bv[1] - av[1]) * ny + (bv[2] - av[2]) * nz;
         if (vn < 0) {
@@ -4614,6 +4647,9 @@ function updateHud() {
 const DT = CONFIG.sim.fixedStep_s;
 let last = performance.now();
 let acc = 0;
+// T6: AI 固定步长累加器（30Hz）：帧率波动不再进入 AI 的转向/伺服积分
+const AI_DT = 1 / 30;
+let aiAcc = 0;
 let fps = 0;
 let frames = 0;
 let fpsT = 0;
@@ -4699,14 +4735,25 @@ function frame(now) {
   }
   perfAccum(pAcc, 'physics');
 
-  // 编队 AI（必须在 updateAiPoses 之前：它接管编队舰的位姿并置 engaged）
-  fleetAI?.update(raw, camRender);
+  // T6: 本帧要跑的 AI 固定步数（30Hz）；帧间残余计入 aiAcc，积压过多时丢弃避免追帧
+  aiAcc += Math.min(raw, 0.1);
+  let aiSteps = 0;
+  while (aiAcc >= AI_DT - 1e-4 && aiSteps < 3) { aiAcc -= AI_DT; aiSteps++; }
+  if (aiAcc < 0) aiAcc = 0;
+  if (aiAcc >= AI_DT) aiAcc = AI_DT - 1e-4;
+
+  // 共享舰船网格（T3：AI 软分离查询用；碰撞阶段会按当前位姿再重建）
+  rebuildShipGrid();
+  // 编队 AI（必须在 updateAiPoses 之前：它接管编队舰的位姿并置 engaged）；运动/决策走固定步长
+  for (let i = 0; i < aiSteps; i++) fleetAI?.update(AI_DT, camRender);
+  // 开火调度/充能/光束表现跟渲染帧跑（不能跟 AI 步长，否则视觉会跳）
+  fleetAI?.updateWeapons(raw, camRender);
   // AI 世界位姿 → 曲速伴飞跟随 → 停靠跟随（玩家）→ 停靠链（AI）→ 相机
   updateAiPoses(env.time);
   autopilot.postUpdate();
   docking.syncDocked();
   resolveDockedPoses();
-  // 舰船碰撞（仅友舰 ↔ 敌舰，护盾椭球碰撞；在相机定位前处理，玩家位移本帧即生效）
+  // 舰船碰撞（同阵营对 + 敌我对，护盾椭球碰撞；在相机定位前处理，玩家位移本帧即生效）
   resolveShipCollisions();
   // 近地视觉抬升先算出来：室内相机要跟着一起抬，否则舰体被抬起、相机不动，看着像视角被往前拉。
   // 只影响表现，不改物理。
@@ -4736,10 +4783,13 @@ function frame(now) {
     shipRoot.visible = true;
     shipRoot.scale.set(1, 1, 1);
   }
-  // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）
-  npcCombat?.update(raw, camRender);
-  // 战役脚本 AI（代码级自定义行为；被脚本接管的舰 npcCombat/fleetAI 会跳过）
-  campaignRuntime?.update(raw, camRender);
+  // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）；运动/决策走固定步长，武器表现逐帧
+  rebuildShipGrid();
+  for (let i = 0; i < aiSteps; i++) npcCombat?.update(AI_DT, camRender);
+  npcCombat?.updateWeapons(raw, camRender);
+  // 战役脚本 AI（代码级自定义行为；被脚本接管的舰 npcCombat/fleetAI 会跳过）；脚本走固定步长，光束逐帧重锚
+  for (let i = 0; i < aiSteps; i++) campaignRuntime?.update(AI_DT, camRender);
+  campaignRuntime?.updateVisuals?.(raw, camRender);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。
   fleetAI?.updateRenderRel?.();
@@ -5075,7 +5125,7 @@ async function boot() {
   window.__combat = combat;
   window.__fxLayer = fxLayer;
   npcCombat = new NpcCombat({
-    scene, camera, fx: fxLayer, aiShips, audio: shipAudio,
+    scene, camera, fx: fxLayer, aiShips, audio: shipAudio, spatialGrid: aiGrid,
     getPlayer: () => ({
       pos: env.p,
       vel: env.v,
@@ -5097,7 +5147,7 @@ async function boot() {
   window.__npcCombat = npcCombat;
   // 编队 AI：接管 def.fleet 配置的敌舰编队 + 玩家集结的友舰编队
   fleetAI = new FleetAI({
-    scene, camera, fx: fxLayer, aiShips, audio: shipAudio,
+    scene, camera, fx: fxLayer, aiShips, audio: shipAudio, spatialGrid: aiGrid,
     getPlayer: () => ({
       pos: env.p,
       vel: env.v,
@@ -5125,6 +5175,8 @@ async function boot() {
     onBanner: (msg) => flashBanner(msg),
   });
   window.__fleetAI = fleetAI;
+  // T4: 敌舰战斗机与编队共用同一张目标配额表
+  if (npcCombat) npcCombat.targetQuota = fleetAI.targetQuota;
   // 战役运行时挂载：确保战役舰都在场景里（模型缺失的直接跳过），挂 AI 脚本与 HUD 覆盖
   if (campaignRuntime) {
     for (const d of campaignRuntime.shipDefs ?? []) {

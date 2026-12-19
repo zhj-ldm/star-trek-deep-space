@@ -28,6 +28,9 @@ const _bt = new Vector3();
 
 const _q = new Quaternion();
 const _vv = new Vector3();
+const _sep = new Vector3();    // 同阵营软分离期望速度
+const _sepCands = [];          // 空间网格邻居查询缓冲
+const SEP_GAIN = 300;          // 软分离最大排斥速度（m/s）
 
 // 「同一行星系统」判定：场景里同时存在太阳系 / 巴久等天体，AI 舰只应在相机当前锚点所在系统内交战。
 // 1e12 m（约 6.7 AU）远大于一个行星系统、又远小于星系间距（~1e17 m），足够区分。
@@ -62,13 +65,14 @@ const norm3 = (v) => {
 export class NpcCombat {
   constructor({
     scene, camera, fx, aiShips, audio, getPlayer, getCamWorld, getCamRender,
-    damageShip, damagePlayer, hitShield, onBanner,
+    damageShip, damagePlayer, hitShield, onBanner, spatialGrid,
   }) {
     this.scene = scene;
     this.camera = camera;
     this.fx = fx;
     this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
+    this.spatialGrid = spatialGrid ?? null;   // 共享空间网格（同阵营软分离用，可缺省）
     this.getPlayer = getPlayer || (() => null);
     this.getCamWorld = getCamWorld || (() => ({ x: 0, y: 0, z: 0 }));
     // 渲染相机帧（锚点+相机小偏移）；缺省时由 getCamWorld 退化合成
@@ -81,6 +85,10 @@ export class NpcCombat {
     this.hitShield = hitShield || (() => {});
     this.onBanner = onBanner || (() => {});
     this.allowFriendlyFire = false;   // 仅调试面板可开：敌舰 AI 也不准误伤同阵营
+    // T4: 目标配额。targetQuota 与 fleetAI 共享（main.js 注入引用）；战斗机自身的锁定数单记一张表
+    this.targetQuota = null;
+    this.fighterQuota = new Map();
+    this._pendingFires = [];          // T6: 本 AI 步内想开火的舰，由 updateWeapons 逐帧统一调度
     this.states = new Map();          // enemy ship -> { beam, target, phaserCd, torpCd }
     this.chargeFx = new Map();        // 敌舰 -> 相位炮汇聚球（逐舰独立，惰性创建）
     // 敌舰鱼雷共用一个池（场景坐标 = 相机相对坐标）
@@ -101,13 +109,23 @@ export class NpcCombat {
     const F = base.fighter ?? {};
     const P = s?.campaignAi?.params;
     const defMode = s?.def?.aiMode === 'fighter' ? 'fighter' : 'fixed';
-    if (!P || !Object.keys(P).length) return { ...base, fighter: { ...F }, mode: defMode };
+    // T7 伤害取值链：战役 aiProfiles 覆盖（P，下面展开在最后）> ship.json 武器伤害 > CONFIG.aiCombat 默认
+    const ph = s?.def?.phaser ?? {};
+    const tp = s?.def?.torpedo ?? {};
+    const k = base.shipDamageScale ?? 1;
+    const shipDmg = {
+      phaserShieldDamage: ph.shieldDamage != null ? ph.shieldDamage * k : base.phaserShieldDamage,
+      phaserHullDamage: ph.hullDamage != null ? ph.hullDamage * k : base.phaserHullDamage,
+      torpedoShieldDamage: tp.shieldDamage != null ? tp.shieldDamage * k : base.torpedoShieldDamage,
+      torpedoHullDamage: tp.hullDamage != null ? tp.hullDamage * k : base.torpedoHullDamage,
+    };
+    if (!P || !Object.keys(P).length) return { ...base, ...shipDmg, fighter: { ...F }, mode: defMode };
     const f = { ...F };
     for (const k of ['detectRange_m', 'fireRange_m', 'aimDot', 'passDistance_m', 'egressTime_s', 'egressDist_m',
       'turnRate_rad_s', 'accel_mps2', 'gearIndex', 'slowGearIndex']) {
       if (P[k] != null) f[k] = P[k];
     }
-    return { ...base, ...P, fighter: f, mode: (P.mode === 'fighter' || P.mode === 'fixed') ? P.mode : defMode };
+    return { ...base, ...shipDmg, ...P, fighter: f, mode: (P.mode === 'fighter' || P.mode === 'fixed') ? P.mode : defMode };
   }
 
   _initState(s) {
@@ -140,8 +158,35 @@ export class NpcCombat {
     this._disposeChargeFx(s);
     const st = this.states.get(s);
     if (!st) return;
+    this._setFighterTarget(st, null);
     this.fx.scene.remove(st.beam);
     this.states.delete(s);
+  }
+
+  /** T4: 战斗机目标配额上限（按目标舰级）：≥500→5 / ≥250→3 / 其余→2 */
+  _quotaLimitOf(ship) {
+    const len = ship?.def?.length_m ?? 0;
+    return len >= 500 ? 5 : (len >= 250 ? 3 : 2);
+  }
+
+  /** 统一写 st.target：同步维护 fighterQuota 计数（仅 kind==='ship'） */
+  _setFighterTarget(st, next) {
+    const old = st.target;
+    const oldId = old?.type === 'ship' ? old.ship?.id : null;
+    const newId = next?.type === 'ship' ? next.ship?.id : null;
+    if (oldId !== newId) {
+      if (oldId != null) {
+        const c = (this.fighterQuota.get(oldId) ?? 1) - 1;
+        if (c > 0) this.fighterQuota.set(oldId, c); else this.fighterQuota.delete(oldId);
+      }
+      if (newId != null) this.fighterQuota.set(newId, (this.fighterQuota.get(newId) ?? 0) + 1);
+    }
+    st.target = next;
+  }
+
+  /** 某目标上已锁定的攻击者总数（共享配额表 + 战斗机自身计数） */
+  _quotaUsed(id) {
+    return (this.targetQuota?.get(id) ?? 0) + (this.fighterQuota.get(id) ?? 0);
   }
 
   _validShipTarget(ship) {
@@ -203,6 +248,8 @@ export class NpcCombat {
     }
     for (const o of this.aiShips) {
       if (o === s || !this._validShipTarget(o)) continue;
+      // T4: 配额已满的目标不进候选（与 fleetAI 共享同一张配额表）
+      if (this._quotaUsed(o.id) >= this._quotaLimitOf(o)) continue;
       const d = dist3(s.pos, o.pos);
       if (d <= range) cands.push({ type: 'ship', ship: o, d });
     }
@@ -251,14 +298,14 @@ export class NpcCombat {
     st.torpCd -= dt;
     st.retargetCd = Math.max(0, (st.retargetCd ?? 0) - dt);
 
-    if (!this._validTarget(st, player)) st.target = null;
+    if (!this._validTarget(st, player)) this._setFighterTarget(st, null);
     if (st.target) {
       const tp = this._targetPos(st, player);
-      if (!tp || dist3(s.pos, tp) > range) st.target = null;
+      if (!tp || dist3(s.pos, tp) > range) this._setFighterTarget(st, null);
     }
     // 丢目标后加冷却再重选，避免在两个等距目标之间每帧随机摆头
     if (!st.target && st.retargetCd <= 0) {
-      st.target = this._pickFighterTarget(s, player);
+      this._setFighterTarget(st, this._pickFighterTarget(s, player));
       st.retargetCd = 0.8 + Math.random() * 0.7;
     }
     const targetPos = this._targetPos(st, player);
@@ -291,7 +338,7 @@ export class NpcCombat {
         st.prevTargetKey = this._targetKey(st.target);
         st.phase = 'approach';
         st.phaseT = 0;
-        st.target = null;   // 下一帧随机选新目标
+        this._setFighterTarget(st, null);   // 下一帧随机选新目标
         st.retargetCd = 0;  // 脱离结束立刻允许挑选新目标
       }
       return;
@@ -301,7 +348,19 @@ export class NpcCombat {
     const to = norm3([
       targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
     ]);
-    this._steerFighter(s, to, dt, upHint);
+    // T3 同阵营软分离：与友机/友舰过近时把分离速度混入转向方向，避免全叠在目标附近
+    let steerDir = to;
+    if (this.spatialGrid) {
+      this._separationVel(s, _sep);
+      if (_sep.lengthSq() > 1) {
+        const mx = to[0] + _sep.x / 220;
+        const my = to[1] + _sep.y / 220;
+        const mz = to[2] + _sep.z / 220;
+        const ml = Math.hypot(mx, my, mz) || 1;
+        steerDir = [mx / ml, my / ml, mz / ml];
+      }
+    }
+    this._steerFighter(s, steerDir, dt, upHint);
     const fwd = _u.set(0, 0, 1).applyQuaternion(s.quat);
     const aimDot = fwd.x * to[0] + fwd.y * to[1] + fwd.z * to[2];
     this._flyFighter(s, st, dt, aimDot);
@@ -317,10 +376,53 @@ export class NpcCombat {
 
     // 必须飞到极近距离（默认 200 m）才掉头脱离，避免远距离放一枪就跑
     st.lastDist = dist;
-    if (dist <= (F.passDistance_m ?? 200)) {
+    // T3.4 脱离距离自适应：至少 max(200, 目标舰长)，同目标攻击者 ≥3 时再 ×1.5 分层
+    const tLen = st.target?.type === 'player'
+      ? (player?.def?.length_m ?? 300)
+      : (st.target?.ship?.def?.length_m ?? 300);
+    const attackers = this._targetAttackers(st.target);
+    const passDist = Math.max(F.passDistance_m ?? 200, tLen) * (attackers >= 3 ? 1.5 : 1);
+    if (dist <= passDist) {
       st.phase = 'egress';
       st.phaseT = 0;
     }
+  }
+
+  /** 当前锁在目标上的攻击者数量（本类战斗机 + fleetAI 编队配额表共享计数） */
+  _targetAttackers(t) {
+    if (!t || t.type === 'player') return 0;
+    const id = t.ship?.id;
+    if (!id) return 0;
+    return (this.fighterQuota?.get(id) ?? 0) + (this.targetQuota?.get(id) ?? 0);
+  }
+
+  /** T3 · 同阵营软分离期望速度（战斗机用）：只对同阵营（enemy）舰只/战斗机生效 */
+  _separationVel(s, out) {
+    out.set(0, 0, 0);
+    const grid = this.spatialGrid;
+    if (!grid || !s?.pos || !s.def) return out;
+    if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
+    const slen = s.def.length_m ?? 300;
+    const role = s.def.role === 'enemy';
+    const r = 3 * Math.max(slen, grid.maxLen || slen);
+    const cands = grid.query(s.pos[0], s.pos[1], s.pos[2], r, _sepCands);
+    for (let i = 0; i < cands.length; i++) {
+      const o = cands[i];
+      if (!o || o === s || o.dead || !o.pos || !o.def) continue;
+      if ((o.def.role === 'enemy') !== role) continue;
+      if (!o.isPlayer && o._fleetId && s._fleetId && o._fleetId === s._fleetId) continue;
+      const olen = o.def.length_m ?? 300;
+      const safe = (slen + olen) * 1.5;
+      const dx = s.pos[0] - o.pos[0], dy = s.pos[1] - o.pos[1], dz = s.pos[2] - o.pos[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 >= safe * safe || d2 < 1e-6) continue;
+      const d = Math.sqrt(d2);
+      const w = ((safe - d) / safe) * SEP_GAIN * (d < safe * 0.6 ? 2.5 : 1);
+      out.x += (dx / d) * w;
+      out.y += (dy / d) * w;
+      out.z += (dz / d) * w;
+    }
+    return out;
   }
 
   _pickTarget(s, player) {
@@ -441,7 +543,9 @@ export class NpcCombat {
       st.phaserCd = Math.max(st.phaserCd, 0.5);   // 给个短冷却，避免下一帧立刻又从头充能出声
       return;
     }
-    this._fire(s, st, c.tp, camRender, this.getPlayer(), true);
+    // T7：充能 1s 期间目标会移动——发射瞬间重取目标当前位置（拿不到才退回充能开始时的点）
+    const liveTp = this._targetPos(st.target, this.getPlayer()) ?? c.tp;
+    this._fire(s, st, liveTp, camRender, this.getPlayer(), true);
   }
 
   /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却）；camWorld 实为 camRender */
@@ -538,18 +642,30 @@ export class NpcCombat {
     const hasTorp = !cfg.noTorpedo && (s.def?.torpedo?.launchers?.length ?? 0) > 0;
     if (hasTorp && st.torpCd <= 0) {
       st.torpCd = cfg.torpedoCooldown_s;
-      // 瞄点：目标护盾椭球表面上离本次发射口最近的那一点（不是目标中心）
+      // 鱼雷速度与玩家舰的鱼雷完全一致（玩家舰配置优先，缺省回落到 AI 配置）
+      const torpSpeed = player?.def?.torpedo?.speed_mps ?? cfg.torpedoSpeed_mps;
+      // 瞄点：T7 先按目标速度做一阶提前量预测（两次迭代），再取目标护盾椭球表面最近点
       const toTorp = (() => {
         const e = this._targetShield(fireTarget, camWorld, player);
-        return e ? closestPointOnEllipsoid(fromTorp, e.center, e.q, e.r, new Vector3()) : to.clone();
+        if (!e) return to.clone();
+        const isPlayer = fireTarget.type === 'player';
+        const tVel = isPlayer ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.vel ?? [0, 0, 0]);
+        let ax = e.center.x, ay = e.center.y, az = e.center.z;
+        const bx = ax, by = ay, bz = az;
+        for (let it = 0; it < 2; it++) {
+          const t = Math.hypot(ax - fromTorp.x, ay - fromTorp.y, az - fromTorp.z) / Math.max(1, torpSpeed);
+          ax = bx + (tVel[0] ?? 0) * t;
+          ay = by + (tVel[1] ?? 0) * t;
+          az = bz + (tVel[2] ?? 0) * t;
+        }
+        const center = new Vector3(ax, ay, az);
+        return closestPointOnEllipsoid(fromTorp, center, e.q, e.r, new Vector3());
       })();
       // 追踪：飞行中每帧修正到目标护盾表面最近点（目标移动也打得到）
       const track = (fromPos) => {
         const e = this._targetShield(fireTarget, camWorld, player);
         return e ? closestPointOnEllipsoid(fromPos, e.center, e.q, e.r, new Vector3()) : null;
       };
-      // 鱼雷速度与玩家舰的鱼雷完全一致（玩家舰配置优先，缺省回落到 AI 配置）
-      const torpSpeed = player?.def?.torpedo?.speed_mps ?? cfg.torpedoSpeed_mps;
       this.torpedoes.fire(
         fromTorp.clone(), toTorp, torpSpeed, track,
         (hitPoint) => {
@@ -568,7 +684,8 @@ export class NpcCombat {
     this.time += dt;
     const cfg = CONFIG.aiCombat;
     const player = this.getPlayer();
-    const pendingFires = [];     // 本帧想开火的舰，最后统一错开调度
+    const pendingFires = this._pendingFires;
+    pendingFires.length = 0;     // 本 AI 步想开火的舰，交给 updateWeapons 逐帧统一错开调度
 
     // 清理已被玩家摧毁的敌舰
     for (const s of [...this.states.keys()]) {
@@ -672,15 +789,22 @@ export class NpcCombat {
         pendingFires.push({ s, st, pos: targetPos });
       }
     }
+  }
 
+  /**
+   * T6: 武器调度与表现（每渲染帧调用，不跟 AI 固定步长）：
+   * 开火放行（先充能汇聚，最久未开火优先）、充能推进、光束每帧重锚、鱼雷/爆炸特效。
+   */
+  updateWeapons(dt, camWorld) {
+    const pendingFires = this._pendingFires;
     // 全舰错开开火：最久未开火的先打，其余下一帧再来（不会被饿死）
-    // 全舰错开开火：先充能（与玩家同款汇聚），最久未开火的先来，其余下一帧再来
     if (pendingFires.length) {
       pendingFires.sort((a, b) => (a.st.lastShotAt ?? 0) - (b.st.lastShotAt ?? 0));
       const pick = pendingFires[0];
       if (allowFire('npc') && this._startCharge(pick.s, pick.st, pick.pos, camWorld)) {
         pick.st.lastShotAt = this.time;
       }
+      pendingFires.length = 0;
     }
     // 充能推进：到点亮光束
     for (const [s, st] of this.states) {

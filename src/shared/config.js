@@ -199,6 +199,12 @@ export const CONFIG = {
     phaserHullDamage: 350,
     torpedoShieldDamage: 2200,
     torpedoHullDamage: 1800,
+    // T7：ship.json 武器伤害 → AI 实际伤害的换算系数（保持"银河级 > 穿梭机"的舰级差异；
+    // 战役 aiProfiles 覆盖值为绝对值，不再乘该系数）
+    shipDamageScale: 6,
+    // T1：定点模式姿态/移动平滑（rad/s、m/s²）
+    turnRate_rad_s: 0.8,
+    accel_mps2: 150,
     torpedoSpeed_mps: 6000,
     // 战斗机模式（场景编辑器里敌方单位的 AI 模式可选"定点 / 战斗机"）
     fighter: {
