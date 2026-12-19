@@ -4872,7 +4872,7 @@ function frame(now) {
   shipInstancer.update();
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
-  combat?.update(raw);
+  combat?.update(raw, simDt);
   // 本舰被摧毁：爆炸碎片；10 秒安静期结束后才弹出死亡/接管界面
   for (let i = deathExplosions.length - 1; i >= 0; i--) {
     if (!deathExplosions[i].update(raw, camRender)) deathExplosions.splice(i, 1);

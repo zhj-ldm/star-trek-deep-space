@@ -270,7 +270,7 @@ export class PhotonTorpedo extends Group {
     this.visible = true;
   }
 
-  update(dt, camera, camWorld = null) {
+  update(dt, camera, camWorld = null, physDt = dt) {
     this.time += dt;
 
     if (this.state === 'flying') {
@@ -289,10 +289,13 @@ export class PhotonTorpedo extends Group {
         // 1b) 继承发射平台的世界速度：与相机位移补偿相抵，鱼雷相对本舰只按自身
         //     推进速度飞行（高速飞行/速度同步时观感与静止时一致）。
         //     首帧没有 prevCam 无法补偿相机位移，不能单独加继承速度，否则会瞬移一大段。
+        // 注意用 physDt（本帧实际推进的物理/相机时间）而不是渲染帧 raw dt：
+        // 玩家与相机按固定物理步长走，raw 的毫秒级抖动在高速下会变成每帧上百米的
+        // 继承位移误差，鱼雷在画面里高频前后抖（看起来像一颗抖成好几颗）。
         if (this.inherit) {
-          this.head.position.x += this.inherit[0] * dt;
-          this.head.position.y += this.inherit[1] * dt;
-          this.head.position.z += this.inherit[2] * dt;
+          this.head.position.x += this.inherit[0] * physDt;
+          this.head.position.y += this.inherit[1] * physDt;
+          this.head.position.z += this.inherit[2] * physDt;
         }
       }
       // 2) 追踪：目标在动就每帧把落点修正到护盾表面最近点（由调用方提供）
@@ -423,7 +426,7 @@ export class TorpedoPool extends Group {
     return u;
   }
 
-  update(dt, camera, camWorld = null) {
-    for (const u of this.units) u.update(dt, camera, camWorld);
+  update(dt, camera, camWorld = null, physDt = dt) {
+    for (const u of this.units) u.update(dt, camera, camWorld, physDt);
   }
 }

@@ -1871,7 +1871,7 @@ export class CombatSystem {
   }
 
   // ---------------------------------------------------------------- 主循环
-  update(dt) {
+  update(dt, physDt = dt) {
     this.time += dt;
     this.shipRoot.updateMatrixWorld(true);
     this._updateManualAim();
@@ -1881,7 +1881,7 @@ export class CombatSystem {
     // 传「相机相对锚点的高精度偏移」而不是绝对世界坐标：后者在远星系(1e17 m)会被量化成
     // 64 m 台阶，鱼雷做相机位移补偿时会跟着一抖一抖。锚点在同一星系内不变，偏移增量即真实位移。
     const cr = this.getCamRender?.();
-    this.torpedoes.update(dt, this.camera, cr ? [cr.x, cr.y, cr.z] : null);
+    this.torpedoes.update(dt, this.camera, cr ? [cr.x, cr.y, cr.z] : null, physDt);
     this.boomFx.update(dt, cr ? [cr.x, cr.y, cr.z] : null);
     // 火斑寿命：5 分钟后熄灭（舰体被击毁时由 clearHullBurns 统一清理）
     updateHullBurns(dt);
