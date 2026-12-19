@@ -1006,6 +1006,7 @@ function _colMove(e, dx, dy, dz) {
   _colUpdateCenter(e);
 }
 function resolveShipCollisions() {
+  if (!CONFIG.collision?.enabled) return;
   if (env.warpActive || warpPending) return;
   const friendly = _colFriendly; friendly.length = 0;
   const enemies = _colEnemies; enemies.length = 0;

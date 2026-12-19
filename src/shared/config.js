@@ -32,6 +32,11 @@ export const CONFIG = {
     ],
   },
 
+  collision: {
+    // 舰船之间碰撞（护盾椭球互推 + 碰撞护盾亮斑）总开关：true 开启 / false 关闭（当前关闭）
+    enabled: false,
+  },
+
   camera: {
     fovDeg: 60,
     // 速度感：FOV 随速度从 fovDeg 线性扩张到 fovMaxDeg（高速时更"快"）
