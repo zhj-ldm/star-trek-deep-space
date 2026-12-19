@@ -26,10 +26,11 @@ function fmtDist(m) {
 }
 
 export class Autopilot {
-  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish, onMatchVel, onUndock }) {
+  constructor({ env, controller, onWarpStart, onWarpStop, onStatus, onFinish, onMatchVel, onUndock, getPlayerDef }) {
     this.onUndock = onUndock;
     this.env = env;
     this.controller = controller;
+    this.getPlayerDef = getPlayerDef ?? (() => null);
     this.onWarpStart = onWarpStart;
     this.onWarpStop = onWarpStop;
     this.onStatus = onStatus;
@@ -184,10 +185,19 @@ export class Autopilot {
     // 直接按视线直线接近并停住（曲速巡逻目标请用曲速拦截）。
     if (target.static || target.dockedTo || target.patrol || target.campaignScripted) {
       const tlen = Number(target.def?.length_m) || 0;
+      // 保持距离必须大于双方护盾椭球半径之和（再留安全余量）：
+      // 否则停稳后两舰护盾重叠，碰撞每帧把玩家推开、伺服又把玩家拉回，表现为目标/画面来回抖。
+      const tShieldR = Math.max(0, ...(target.def?.shield?.radius ?? [0]));
+      const pDef = this.getPlayerDef?.();
+      const pShieldR = Math.max(0, ...(pDef?.shield?.radius ?? [0]));
       this.ic = {
         target,
         direct: true,
-        hold: Math.max(cfg.directHoldMin_m ?? 2200, tlen * (cfg.directHoldMargin ?? 0.8)),
+        hold: Math.max(
+          cfg.directHoldMin_m ?? 2200,
+          tlen * (cfg.directHoldMargin ?? 0.8),
+          tShieldR + pShieldR + (cfg.directHoldGap_m ?? 250),
+        ),
       };
       this.mode = 'intercept-direct';
       this.onStatus?.(L(`拦截 ${target.name} · 直线接近`, `Intercept ${target.name} · direct approach`));

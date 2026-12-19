@@ -880,6 +880,45 @@ const _colFriendly = [];
 const _colEnemies = [];
 const _colAll = [];
 const _colCands = [];
+// 护盾-护盾碰撞时的轻微护盾受击特效（比武器命中弱很多）：先收集世界坐标接触点，待相机定位后换算场景坐标触发
+const COLLISION_SHIELD_FX_STRENGTH = 0.16;
+const COLLISION_SHIELD_FX_GAP_MS = 240;
+const _collisionFxEvents = [];
+const _collisionFxAt = new Map();
+function flushCollisionShieldFx(cam) {
+  if (!_collisionFxEvents.length) return;
+  const now = performance.now();
+  for (const ev of _collisionFxEvents) {
+    if (!combat) continue;
+    if (ev.player) {
+      if ((combat.playerHealth?.shield ?? 0) <= 0) continue;
+      const last = _collisionFxAt.get('__player') ?? -1e9;
+      if (now - last < COLLISION_SHIELD_FX_GAP_MS) continue;
+      _collisionFxAt.set('__player', now);
+      const pt = _colTmpPt.set(
+        (ev.p[0] - cam.ax) - cam.x,
+        (ev.p[1] - cam.ay) - cam.y,
+        (ev.p[2] - cam.az) - cam.z,
+      );
+      combat.playerShield?.impact(pt, COLLISION_SHIELD_FX_STRENGTH);
+    } else {
+      const s = ev.s;
+      if (!s || s.dead) continue;
+      if ((combat.aiHealth?.get(s)?.shield ?? 0) <= 0) continue;
+      const last = _collisionFxAt.get(s) ?? -1e9;
+      if (now - last < COLLISION_SHIELD_FX_GAP_MS) continue;
+      _collisionFxAt.set(s, now);
+      const pt = _colTmpPt.set(
+        (ev.p[0] - cam.ax) - cam.x,
+        (ev.p[1] - cam.ay) - cam.y,
+        (ev.p[2] - cam.az) - cam.z,
+      );
+      combat.aiShields?.get(s)?.impact(pt, COLLISION_SHIELD_FX_STRENGTH);
+    }
+  }
+  _collisionFxEvents.length = 0;
+}
+const _colTmpPt = new Vector3();
 // T3：共享空间网格（AI 软分离 + 舰船碰撞共用同一份），格子边长 4 km ≈ 2×最大安全距离
 const aiGrid = new SpatialGrid(4000);
 let _gridPlayer = null;
@@ -985,10 +1024,11 @@ function resolveShipCollisions() {
     const isEnemy = s.def.role === 'enemy';
     const e = _colMakeEntity('ai', s, s.pos, s.quat, s.def, s.vel ?? [0, 0, 0]);
     if (!e) continue;
-    // 只给“由 AI 主动机动”的舰质量：编队舰 / 轨道舰 / 停靠舰 / 空间站视为不可推动（无穷大质量）
-    const movable = isEnemy
+    // 只给“由 AI 主动机动”的舰质量：编队舰 / 轨道舰 / 停靠舰 / 空间站 / 战役脚本舰视为不可推动（无穷大质量）。
+    // 战役脚本舰的位姿/速度由脚本直接驱动，被碰撞推开会和脚本每帧互相顶 → 目标来回抖。
+    const movable = !s.campaignScripted && (isEnemy
       ? (s.engaged && !s.static && s.def.kind !== 'station')
-      : (s.engaged && !s.fleetCtl && !s.static && !s.holdTo && !s.patrol && s.def.kind !== 'station');
+      : (s.engaged && !s.fleetCtl && !s.static && !s.holdTo && !s.patrol && s.def.kind !== 'station'));
     e.invMass = movable ? 1 / (e.rx * e.ry * e.rz) : 0;
     (isEnemy ? enemies : friendly).push(e);
   }
@@ -1032,6 +1072,16 @@ function resolveShipCollisions() {
         if (sameSide && a.invMass === 0 && b.invMass === 0) {
           // 双方都不可推动（空间站/静态舰/编队舰）：都不动，避免互相顶出漂移/抖动
           continue;
+        }
+        // 护盾边缘撞击点（世界坐标）：两椭球沿中心连线方向表面重叠区的中点
+        if (pen > 0.5) {
+          const mx = a.cx + nx * (ra - pen * 0.5);
+          const my = a.cy + ny * (ra - pen * 0.5);
+          const mz = a.cz + nz * (ra - pen * 0.5);
+          if (a.kind === 'player') _collisionFxEvents.push({ player: true, p: [mx, my, mz] });
+          else if (a.s) _collisionFxEvents.push({ s: a.s, p: [mx, my, mz] });
+          if (b.kind === 'player') _collisionFxEvents.push({ player: true, p: [mx, my, mz] });
+          else if (b.s) _collisionFxEvents.push({ s: b.s, p: [mx, my, mz] });
         }
         // 按质量分配推开量（敌对双方都不可推动时各让一半，至少不穿模）
         let ia = a.invMass, ib = b.invMass;
@@ -1128,6 +1178,7 @@ const autopilot = new Autopilot({
   },
   // 自动驾驶启动前若处于对接状态，先解除对接（否则姿态/位置被 syncDocked 每帧钉死）
   onUndock: () => { try { docking?.undock?.(); } catch { /* docking 尚未初始化时忽略 */ } },
+  getPlayerDef: () => playerDef,
 });
 window.__autopilot = autopilot;
 
@@ -4809,6 +4860,8 @@ function frame(now) {
   fleetAI?.updateRenderRel?.();
   // AI 舰（相机相对渲染）
   updateAiShips(camRender);
+  // 护盾-护盾碰撞的轻微护盾受击亮斑（碰撞阶段已记录世界坐标接触点，此时 camRender 已就绪）
+  flushCollisionShieldFx(camRender);
   // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）
   fleetAI?.updateWarpFx(raw);
   shipInstancer.update();
