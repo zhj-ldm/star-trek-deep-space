@@ -4,7 +4,7 @@ import {
   CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
 } from 'three';
 import { PhaserBeam } from './phaserBeam.js';
-import { TorpedoPool, torpedoFlightTime, closestPointOnEllipsoid } from './photonTorpedo.js';
+import { TorpedoPool, torpedoDistanceAt, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
@@ -878,15 +878,47 @@ export class CombatSystem {
     const rx = tv[0] - pv[0];
     const ry = tv[1] - pv[1];
     const rz = tv[2] - pv[2];
-    if (Math.hypot(rx, ry, rz) < 0.5) return base;
-    const p = base.clone();
-    let t = torpedoFlightTime(p.distanceTo(from), speed);
-    // 迭代几次收敛（飞行时间本身依赖拦截点距离）
-    for (let i = 0; i < 3; i++) {
-      p.set(base.x + rx * t, base.y + ry * t, base.z + rz * t);
-      t = torpedoFlightTime(p.distanceTo(from), speed);
+    const rv = Math.hypot(rx, ry, rz);
+    if (rv < 0.5) return base;
+    // 目标相对发射口：r(t) = r0 + rv·t。拦截时间 t 需满足 |r(t)| = 鱼雷 t 秒飞过的距离
+    //（含出膛加速段）。不能做不动点迭代 base + rv·f(|p-from|)：目标迎面高速接近时
+    // 迭代发散（t 越大瞄点越近、越近 t 又算得更大），瞄点会甩到玩家身后，
+    // 鱼雷一发射就判定“已越过瞄点”而原地起爆 —— 锁定发射看起来瞬间命中。
+    const r0x = base.x - from.x, r0y = base.y - from.y, r0z = base.z - from.z;
+    const dist0 = Math.hypot(r0x, r0y, r0z);
+    const g = (t) => Math.hypot(r0x + rx * t, r0y + ry * t, r0z + rz * t)
+      - torpedoDistanceAt(t, speed);
+    const r0dotrv = r0x * rx + r0y * ry + r0z * rz;
+    const tClose = r0dotrv < 0 ? -r0dotrv / (rv * rv) : -1;   // 最近接近时刻
+    // 采样找 g 的首个正→非正区间，再二分精化；时间点覆盖近距离加密到 40 s 上限
+    const ts = [];
+    for (let i = 1; i <= 48; i++) ts.push(0.02 * Math.pow(40 / 0.02, i / 48));
+    if (tClose > 0 && tClose < 40) ts.push(tClose);
+    ts.sort((a, b) => a - b);
+    let t = 0;
+    let prevT = 0;
+    for (const cur of ts) {
+      if (g(cur) <= 0) {
+        let lo = prevT, hi = cur;
+        for (let i = 0; i < 24; i++) {
+          const mid = (lo + hi) * 0.5;
+          if (g(mid) > 0) lo = mid; else hi = mid;
+        }
+        t = (lo + hi) * 0.5;
+        break;
+      }
+      prevT = cur;
     }
-    return p;
+    if (t <= 0) {
+      // 追不上（目标比鱼雷快/横向错过）：迎面目标瞄最近接近点（仍在玩家前方），
+      // 其余瞄当前护盾表面点，发射后的逐帧追踪会继续修正。
+      t = tClose > 0 ? Math.min(tClose, 40) : 0;
+    }
+    if (t <= 0.01) return base;
+    const x = base.x + rx * t, y = base.y + ry * t, z = base.z + rz * t;
+    // 防御：瞄点必须仍在发射口视线前方，否则退回当前护盾表面点
+    if ((x - from.x) * r0x + (y - from.y) * r0y + (z - from.z) * r0z <= 0) return base;
+    return new Vector3(x, y, z);
   }
 
   /** 开火瞬间对准护盾表面（破盾后为中心）；之后转向受最大角速度限制 */
