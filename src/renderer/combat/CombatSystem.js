@@ -3,7 +3,7 @@ import {
   Vector3, Quaternion, Matrix4, Matrix3, Mesh, PlaneGeometry, MeshBasicMaterial,
   CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
 } from 'three';
-import { PhaserBeam } from './phaserBeam.js';
+import { PhaserBeam, extendBeamEnd } from './phaserBeam.js';
 import { TorpedoPool, torpedoDistanceAt, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
@@ -37,6 +37,7 @@ const _local = new Vector3();
 const _mat = new Matrix4();
 const _origin = new Vector3();  // 保留：部分共享路径使用
 const _aimDir = new Vector3();
+const _beamVisEnd = new Vector3();  // 视觉光束延伸终点（复用，避免逐帧分配）
 const _anchor = new Vector3();
 // 鱼雷射界（船头/船尾锥形）判定用的临时量
 const _torpQ = new Quaternion();
@@ -832,6 +833,26 @@ export class CombatSystem {
     return { center, r: sh.radius ?? [1, 1, 1], q: ship.group.quaternion };
   }
 
+  /**
+   * 视觉光柱的延伸终点：实际瞄准/伤害判定仍用 this.fireTarget（护盾表面），
+   * 只把可见光柱沿射线继续往前延伸进目标舰体，由舰体深度代理在模型表面遮挡截断。
+   */
+  _visualBeamEnd(origin, out) {
+    let ship = null;
+    if (this.manualAim) {
+      _aimDir.subVectors(this.fireTarget, origin);
+      const len = _aimDir.length();
+      if (len >= 1e-6) {
+        _aimDir.multiplyScalar(1 / len);
+        ship = this._firstShieldHit(origin, _aimDir, len, null);
+      }
+    } else {
+      ship = this.lock;
+    }
+    const e = ship?.group ? this._shieldEllipsoid(ship) : null;
+    return extendBeamEnd(origin, this.fireTarget, e, out);
+  }
+
   /** 从 from 方向看椭球的表面点（沿中心放射投影，即朝向射手一侧的最近面） */
   _shieldSurfacePoint(ship, from) {
     const e = this._shieldEllipsoid(ship);
@@ -1130,7 +1151,8 @@ export class CombatSystem {
         // 光束的 from/to 冻在旧坐标上——看着就是你拖视角时「光束留在原地没对上发射点」。
         this._beamOriginOf(shot, _origin);
         shot.origin.copy(_origin);
-        beam.setEndpoints(_origin, this.fireTarget);
+        this._visualBeamEnd(_origin, _beamVisEnd);
+        beam.setEndpoints(_origin, _beamVisEnd, this.fireTarget);
       }
       if (bt < beamDur && beam.active > 0) {
         // 持续阶段：与原版 firing 分支逐字一致
@@ -1188,7 +1210,8 @@ export class CombatSystem {
     const beam = this._getSalvoBeam(shot.i);
     beam.width = Math.max(this.def.length_m * 0.014, 2.5);
     beam.setColor(this.def.phaser.color);
-    beam.fire(shot.origin, this.fireTarget, BEAM_DURATION_S);
+    this._visualBeamEnd(shot.origin, _beamVisEnd);
+    beam.fire(shot.origin, _beamVisEnd, BEAM_DURATION_S, this.fireTarget);
     shot.beam = beam;
     shot.pulseT = 0;
     // 注意：不把 this.beam 指向 salvo beam——this.beam 是独立主光束实例，

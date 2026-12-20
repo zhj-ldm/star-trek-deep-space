@@ -2,7 +2,7 @@
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
   Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3,
-  Vector3, Color, Sprite, SpriteMaterial, AdditiveBlending,
+  Vector3, Quaternion, Color, Sprite, SpriteMaterial, AdditiveBlending,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
@@ -140,6 +140,33 @@ const LAYERS = [
 
 const _tan = new Vector3();
 
+// 视觉光束延伸用的临时量（避开逐帧分配）
+const _extDir = new Vector3();
+const _extInvQ = new Quaternion();
+
+/**
+ * 视觉光束终点：实际瞄准/伤害仍落在护盾表面 hitAt 上，只把可见光柱沿射线再往前延伸一段，
+ * 伸进舰体内部后由 FxLayer 的舰体深度代理在模型表面遮挡截断（不做 CPU 射线求交）。
+ * e：目标护盾椭球 { r: [rx,ry,rz], q: Quaternion }，按射线方向上的有效半径给延伸量；
+ * 没有椭球（没打中任何舰）时不延伸，终点就是 hitAt 本身。
+ */
+export function extendBeamEnd(from, hitAt, e, out) {
+  out.subVectors(hitAt, from);
+  const d = out.length();
+  if (d < 1e-6) return out.copy(hitAt);
+  const r = e?.r;
+  if (r && e.q) {
+    _extDir.copy(out).multiplyScalar(1 / d).applyQuaternion(_extInvQ.copy(e.q).invert());
+    const rx = Math.max(1e-6, r[0]), ry = Math.max(1e-6, r[1]), rz = Math.max(1e-6, r[2]);
+    const k = Math.hypot(_extDir.x / rx, _extDir.y / ry, _extDir.z / rz);
+    // rEff = 该射线方向上的椭球半径（世界单位）；延伸约 0.4 rEff：
+    // 越过护盾-舰壳间隙（约 0.2r）进入舰体内部，又不会从舰体背面穿出
+    const rEff = 1 / Math.max(k, 1e-6);
+    return out.multiplyScalar(1 + (rEff * 0.40) / d).add(from);
+  }
+  return out.copy(hitAt);
+}
+
 export class PhaserBeam extends Group {
   /**
    * @param {object} o
@@ -156,6 +183,8 @@ export class PhaserBeam extends Group {
     this.active = 0;
     this.from = new Vector3();
     this.to = new Vector3();
+    // 命中点（护盾表面瞄点）：闪光/火花落在这里，不随视觉光柱的延伸终点走
+    this.hitAt = new Vector3();
     this._scale = width / 0.24;
     this._boost = 1;
     this._lod = 1;
@@ -209,10 +238,15 @@ export class PhaserBeam extends Group {
     for (const l of this._layers) l.u.uTint.value.copy(this._tint);
   }
 
-  /** 发射。from / to 为场景坐标。 */
-  fire(from, to, duration = this.defaultDuration) {
+  /**
+   * 发射。from / to 为场景坐标（to 可延伸进舰体，由模型深度遮挡截断）。
+   * hitAt 为真实命中点（护盾瞄点），闪光/火花落在这里；不传则等于 to。
+   */
+  fire(from, to, duration = this.defaultDuration, hitAt = null) {
     this.from.copy(from);
     this.to.copy(to);
+    if (hitAt?.isVector3) this.hitAt.copy(hitAt);
+    else this.hitAt.copy(to);
     this.duration = duration;
     this._scale = this.width / 0.24;
     for (const l of this._layers) l.u.uWobble.value = l.L.wobble * this._scale;
@@ -221,9 +255,9 @@ export class PhaserBeam extends Group {
     this._rebuild();
 
     // 命中特效归位
-    this._flash.position.copy(this.to);
-    const back = _tan.subVectors(this.from, this.to).normalize();
-    this.sparks.spawn(this.to, () => new Vector3()
+    this._flash.position.copy(this.hitAt);
+    const back = _tan.subVectors(this.from, this.hitAt).normalize();
+    this.sparks.spawn(this.hitAt, () => new Vector3()
       .copy(back)
       .add(new Vector3(
         (Math.random() - 0.5) * 1.6,
@@ -238,11 +272,13 @@ export class PhaserBeam extends Group {
   }
 
   /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标），不重置火花与计时 */
-  setEndpoints(from, to) {
+  setEndpoints(from, to, hitAt = null) {
     this.from.copy(from);
     this.to.copy(to);
+    if (hitAt?.isVector3) this.hitAt.copy(hitAt);
+    else this.hitAt.copy(to);
     this._rebuild();
-    this._flash.position.copy(this.to);
+    this._flash.position.copy(this.hitAt);
   }
 
   _rebuild() {
@@ -325,7 +361,7 @@ export class PhaserBeam extends Group {
     this._flash.material.opacity = pulse;
     let flashScale = (0.50 + 0.50 * pulse) * this._scale;
     if (VIEW.focalPx > 0) {
-      const pxU = VIEW.focalPx / Math.max(1, this.to.length());
+      const pxU = VIEW.focalPx / Math.max(1, this.hitAt.length());
       const minScale = 14 / Math.max(pxU, 1e-6);
       flashScale = Math.min(Math.max(flashScale, minScale), flashScale * 3.5);
     }

@@ -8,7 +8,7 @@
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG, warpSpeed } from '../../shared/config.js';
 import { L } from '../../shared/i18n.js';
-import { PhaserBeam } from '../combat/phaserBeam.js';
+import { PhaserBeam, extendBeamEnd } from '../combat/phaserBeam.js';
 import { TorpedoPool, closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
 import { WarpFx } from '../effects/warpFx.js';
@@ -38,6 +38,7 @@ const _up = new Vector3();
 const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
+const _btHit = new Vector3();  // 护盾表面命中点（视觉光柱终点延伸前的基准）
 const _slewDes = new Vector3();  // 期望方向（用于限速转向）
 const _base = new Vector3();   // 原地待命成员的基准位置（相机相对，小量全精度）
 const _sep = new Vector3();    // 同阵营软分离期望速度
@@ -1995,8 +1996,9 @@ export class FleetAI {
       st.beamDir.copy(phAim).sub(fromPhaser);
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
-      // 光束终点直接落在护盾表面瞄点 phAim 上
-      st.beam.fire(fromPhaser.clone(), phAim.clone(), 1.15, camRender);
+      // 视觉光柱从护盾瞄点继续延伸进舰体，由舰体模型深度遮挡截断；命中特效仍落在 phAim
+      extendBeamEnd(fromPhaser, phAim, eShield, _bt);
+      st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
       const pd = this._weaponDamage(s, 'phaser');
       applyDamage(pd.shield, pd.hull, phAim.clone());
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
@@ -2570,7 +2572,10 @@ export class FleetAI {
         else sst.beamDir.lerp(_slewDes, maxRad / ang).normalize();
         _bt.copy(_bf).addScaledVector(sst.beamDir, dist);
       }
-      sst.beam.setEndpoints(_bf, _bt, cam);
+      // 视觉光柱沿射线从护盾瞄点继续延伸进舰体（深度遮挡截断），闪光/命中点仍在护盾表面
+      _btHit.copy(_bt);
+      extendBeamEnd(_bf, _btHit, eShield, _bt);
+      sst.beam.setEndpoints(_bf, _bt, _btHit);
     }
     // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（不是绝对坐标：远星系量化为 64 m 台阶会抖）
     const cw = [cam.x, cam.y, cam.z];
