@@ -1595,11 +1595,12 @@ export class CombatSystem {
   }
 
   _damage(target, shieldDmg, hullDmg, hitPoint = null, attacker = null, force = false) {
-    // T2 层4 · 伤害结算：同阵营互伤默认不结算（玩家手滑锁友舰/友军 AI 误射都拦在这里）；
-    // 调试开关 allowFriendlyFire 或战役脚本显式 force 时才放行。
-    if (!force && target?.def) {
+    // T2 层4 · 伤害结算：AI 同阵营互伤默认不结算（友军 AI 误射拦在这里）；
+    // 玩家主动攻击（attacker 为空）一律结算伤害——方便锁定友舰测试着火/护盾效果；
+    // 调试开关 allowFriendlyFire 或战役脚本显式 force 时全部放行。
+    if (!force && attacker && target?.def) {
       const tEnemy = target.def.role === 'enemy';
-      const aEnemy = attacker ? attacker.def?.role === 'enemy' : false;
+      const aEnemy = attacker.def?.role === 'enemy';
       if (tEnemy === aEnemy && !this.allowFriendlyFire) return;
     }
     const h = this.aiHealth.get(target);
