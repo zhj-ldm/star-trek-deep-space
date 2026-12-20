@@ -1,32 +1,210 @@
-// 舰体燃烧斑（材质着色器版）：不额外挂平面贴片，火直接画在舰体材质上。
+// 舰体表面损伤着色（燃烧斑 + 焦黑痕）：都直接画在舰体材质上，不额外挂平面贴片。
 // 设计要点：
-//  - 火斑用舰体局部坐标定义（片元世界坐标经 frame 的逆矩阵换算回舰体局部），
-//    只在真实舰体片元上出火：曲面/缝隙自动贴合，没有模型的地方不会冒出亮片；
-//  - 画面效果与旧贴片版完全一致：两道 Perlin 噪声（热度 + 细节）驱动形变与闪烁，
-//    暗红 → 橙 → 黄白三段配色，圆形径向衰减、纯发光叠加（不改舰体底色，不再画烧焦黑底）；
-//  - 火焰只加进自发光（emissiveNode），保留原材质的贴图/颜色/自发光，
-//    也保留隐形系统的 positionNode/opacityNode；
-//  - 每艘舰首次着火时把舰壳材质克隆一份并注入节点，之后永久保留这份克隆
-//    （反复替换材质会在 three 的渲染对象表里累积旧 RenderObject），熄灭只把火斑半径清零；
-//  - 火斑位置按舰体外壳三角形面积加权采样（按舰型缓存），命中点附近优先、
-//    同一处重复命中原地放大，最多 10 处；寿命 5 分钟，末尾 4 秒缩掉淡出。
+//  - 火斑/焦痕用舰体局部坐标定义（片元世界坐标经 frame 的逆矩阵换算回舰体局部），
+//    只在真实舰体片元上出效果：曲面/缝隙自动贴合，没有模型的地方不会冒出亮片；
+//  - 火焰：两道 Perlin 噪声（热度 + 细节）驱动形变与闪烁，暗红 → 橙 → 黄白三段配色，
+//    圆形径向衰减、纯发光叠加（只加进 emissiveNode，不改舰体底色）；
+//  - 焦痕：与 scorch_preview.html 同一套六层程序化分层（热影响环 → 烟灰晕 → 放射喷溅
+//    → 焦黑层 → 碳化核心 → 灰烬散点），挂在 colorNode 上压暗底色，并用 matte 提高粗糙度、
+//    压低金属度，做出烧蚀后哑光发黑的质感；
+//  - 每艘舰首次受损伤时把舰壳材质克隆一份并注入节点，之后永久保留这份克隆
+//    （反复替换材质会在 three 的渲染对象表里累积旧 RenderObject），熄灭只把斑块清零；
+//  - 火斑与焦痕位置都按舰体外壳三角形面积加权采样（按舰型缓存），全舰表面随机、
+//    不跟随命中点，且新增时避开已有火斑/焦痕，不挤在同一处；寿命 5 分钟，末尾淡出。
 import { Matrix4, Vector4, Vector3 } from 'three';
 import {
-  uniform, uniformArray, vec3, vec4, float, mix, smoothstep, Fn, If,
-  time, positionWorld, materialEmissive, color, mx_noise_float,
+  uniform, uniformArray, vec2, vec3, vec4, float, mix, smoothstep, Fn, If, Loop,
+  time, positionWorld, materialEmissive, materialColor, materialRoughness, materialMetalness,
+  color, mx_noise_float, abs, max, clamp, floor, fract, dot, length, normalize, cross,
+  step, sin, cos,
 } from 'three/tsl';
 
 const MAX_PATCHES = 10;
+const MAX_SCORCH = 10;
 const SAMPLE_COUNT = 192;
 
-/* ---------------- 舰体材质上的燃烧节点 ---------------- */
+/* ---------------- 焦痕用的 2D 值噪声（与 scorch_preview.html 同一套） ---------------- */
+
+const hash12 = Fn(([p]) => {
+  const p3 = fract(vec3(p.x, p.y, p.x).mul(0.1031));
+  const q = p3.add(vec3(dot(p3, p3.yzx.add(vec3(33.33)))));
+  return fract(q.x.add(q.y).mul(q.z));
+});
+
+const vnoise2 = Fn(([p]) => {
+  const i = floor(p);
+  const f0 = fract(p);
+  const f = f0.mul(f0).mul(vec2(3.0, 3.0).sub(f0.mul(2.0)));
+  const a = hash12(i);
+  const b = hash12(i.add(vec2(1.0, 0.0)));
+  const c = hash12(i.add(vec2(0.0, 1.0)));
+  const d = hash12(i.add(vec2(1.0, 1.0)));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+});
+
+const fbm2 = Fn(([p]) => {
+  const o = vec2(17.7, 9.2);
+  const q1 = p.mul(2.03).add(o);
+  const q2 = q1.mul(2.03).add(o);
+  const q3 = q2.mul(2.03).add(o);
+  return vnoise2(p).mul(0.5)
+    .add(vnoise2(q1).mul(0.25))
+    .add(vnoise2(q2).mul(0.125))
+    .add(vnoise2(q3).mul(0.0625));
+});
+
+/* ---------------- 焦痕着色节点 ---------------- */
 
 /**
- * 为一艘舰建一套燃烧着色节点（所有舰壳材质克隆共享这一套节点与 uniforms）。
- * 返回的对象里：shipInv/spots/active/dim 是每帧可改的 uniform，
- * emissiveNode/colorNode 直接挂到材质克隆上。
+ * 焦痕颜色节点：输入原底色，叠加所有焦痕层，返回 vec4(albedo.rgb, matte)。
+ * 每个槽位用 If 做 3D 距离粗筛，远处片元不进噪声计算；整段包在 If(active) 里。
+ * 焦痕数据：A = (中心xyz, 有效半径)，B = (旋转, 拉伸, 强度, seed)，N = 采样点法线。
  */
-function buildBurnNodes(length_m) {
+function buildScorchNode(shipInv, scorchA, scorchB, scorchN, active) {
+  const aNode = uniformArray(scorchA, 'vec4');
+  const bNode = uniformArray(scorchB, 'vec4');
+  const nNode = uniformArray(scorchN, 'vec4');
+
+  const scorch = Fn(() => {
+    const col = materialColor.toVar();
+    const spec = float(1.0).toVar();
+    If(active.greaterThan(0.5), () => {
+      const p = shipInv.mul(vec4(positionWorld, 1.0)).xyz;
+      Loop(MAX_SCORCH, ({ i }) => {
+        const A = aNode.element(i);
+        const B = bNode.element(i);
+        const N = nNode.element(i).xyz;
+        If(A.w.greaterThan(1e-4), () => {
+          If(B.z.greaterThan(0.001), () => {
+            const d = p.sub(A.xyz);
+            If(dot(d, d).lessThan(A.w.mul(A.w).mul(10.0)), () => {
+              // 只烧在贴痕这一侧的表面：法线方向的偏移太大（背面/平行层）直接跳过
+              If(abs(dot(d, N)).lessThan(A.w.mul(0.95)), () => {
+                // 以采样点法线建切平面，焦痕图案投影在切平面上
+                const nrm = normalize(N).toVar();
+                const ref = mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), step(0.9, abs(nrm.y))).toVar();
+                const tan = normalize(cross(nrm, ref)).toVar();
+                const bit = normalize(cross(nrm, tan)).toVar();
+                const q0 = vec2(dot(d, tan), dot(d, bit));
+                const cr = cos(B.x);
+                const sr = sin(B.x);
+                const qx = q0.x.mul(cr).add(q0.y.mul(sr));
+                const qy = q0.y.mul(cr).sub(q0.x.mul(sr));
+                const u = vec2(qx.mul(B.y), qy.div(B.y)).div(A.w).toVar();
+                const r = length(u).toVar();
+                const dir = u.div(max(r, 1e-4)).toVar();
+                const strength = B.z;
+                const so = vec2(B.w.mul(17.13), B.w.mul(9.71)).toVar();
+
+                const nLow = fbm2(u.mul(1.25).add(so)).toVar();
+                const nMid = fbm2(u.mul(2.75).add(so.mul(1.7)).add(vec2(5.3, 5.3))).toVar();
+                const nHi = fbm2(u.mul(7.2).add(so.mul(0.7)).add(vec2(9.1, 9.1))).toVar();
+                const angA = vnoise2(dir.mul(3.3).add(so.mul(0.6)).add(vec2(1.3, 1.3))).toVar();
+                const angB = vnoise2(dir.mul(7.6).add(so.mul(0.3)).add(vec2(4.2, 4.2))).toVar();
+                const angC = vnoise2(dir.mul(19.0).add(so.mul(0.8)).add(vec2(11.0, 11.0))).toVar();
+
+                // 1) 热影响环：高温氧化后的回火色（禾黄 → 暗褐紫 → 钢蓝灰）
+                const rwT = r.add(nMid.sub(0.5).mul(0.62)).add(nLow.sub(0.5).mul(0.40))
+                  .add(angA.sub(0.5).mul(0.34)).toVar();
+                const ring = smoothstep(0.60, 1.00, rwT)
+                  .mul(float(1.0).sub(smoothstep(1.06, 1.46, rwT))).toVar();
+                const tp = clamp(rwT.sub(0.74).div(0.86), 0.0, 1.0).toVar();
+                const temper0 = mix(vec3(0.34, 0.26, 0.13), vec3(0.22, 0.155, 0.175), smoothstep(0.0, 0.42, tp));
+                const temper = mix(temper0, vec3(0.125, 0.155, 0.205), smoothstep(0.38, 0.85, tp)).toVar();
+                const tA = ring.mul(float(0.18).add(float(0.82).mul(smoothstep(0.22, 0.78, nMid))))
+                  .mul(0.66).mul(strength).toVar();
+                col.assign(mix(col, col.mul(0.42).add(temper.mul(0.58)), tA));
+                spec.assign(spec.mul(float(1.0).sub(tA.mul(0.35))));
+
+                // 2) 烟灰晕：大范围云团状熏黑，外沿略微拖出烟舌
+                const wS = fbm2(u.mul(1.45).add(so).add(vec2(2.1, 2.1))).sub(0.5).mul(1.05)
+                  .add(fbm2(u.mul(3.1).add(so.mul(2.3)).add(vec2(1.7, 1.7))).sub(0.5).mul(0.50))
+                  .add(angA.sub(0.5).mul(0.34)).toVar();
+                const soot0 = float(1.0)
+                  .sub(smoothstep(0.26, 1.55, r.add(wS.mul(smoothstep(0.05, 0.55, r))))).toVar();
+                const soot = soot0.mul(float(0.45).add(float(0.55).mul(clamp(nMid.mul(1.45), 0.0, 1.0)))).toVar();
+                const sootCol = mix(vec3(0.094, 0.076, 0.062), vec3(0.028, 0.023, 0.020), smoothstep(0.1, 1.0, r)).toVar();
+                const sootA = clamp(soot, 0.0, 1.0).mul(0.72).mul(strength).toVar();
+                col.assign(mix(col, sootCol, sootA));
+                spec.assign(spec.mul(float(1.0).sub(sootA.mul(0.88))));
+
+                // 3) 放射喷溅：贴着焦黑外缘甩出的短促烟尘拖痕，断续不连贯
+                const streak = max(
+                  smoothstep(0.66, 0.90, angC),
+                  smoothstep(0.60, 0.86, angB).mul(0.50),
+                ).toVar();
+                const spRadial = smoothstep(0.60, 0.88, r)
+                  .mul(float(1.0).sub(smoothstep(0.92, 1.50,
+                    r.add(nMid.sub(0.5).mul(0.45)).add(angA.sub(0.5).mul(0.30))))).toVar();
+                const spA = streak.mul(spRadial)
+                  .mul(float(0.30).add(float(0.70).mul(smoothstep(0.30, 0.62, nHi))))
+                  .mul(0.42).mul(strength).toVar();
+                col.assign(mix(col, vec3(0.050, 0.039, 0.031), spA));
+                spec.assign(spec.mul(float(1.0).sub(spA.mul(0.80))));
+
+                // 4) 焦黑层：褐黑色烧蚀区，边缘用高频噪声撕出细碎毛边
+                const nUltra = fbm2(u.mul(15.0).add(so.mul(2.1)).add(vec2(3.7, 3.7))).toVar();
+                const eC = float(0.82)
+                  .add(angA.sub(0.5).mul(0.24)).add(angB.sub(0.5).mul(0.20))
+                  .add(nLow.sub(0.5).mul(0.28)).add(nMid.sub(0.5).mul(0.42))
+                  .add(nHi.sub(0.5).mul(0.44)).add(nUltra.sub(0.5).mul(0.22)).toVar();
+                const charM = float(1.0).sub(smoothstep(eC.sub(0.11), eC.add(0.07), r)).toVar();
+                const charCol0 = mix(vec3(0.072, 0.055, 0.043), vec3(0.030, 0.024, 0.020), smoothstep(0.10, 0.92, charM));
+                const charCol = charCol0.mul(float(0.74).add(float(0.52).mul(nMid))).toVar();
+                const charA = charM.mul(float(0.92).add(float(0.08).mul(nHi))).mul(strength).toVar();
+                col.assign(mix(col, charCol, charA));
+                spec.assign(spec.mul(float(1.0).sub(charA.mul(0.94))));
+
+                // 5) 碳化核心：近黑焦炭壳 + 灰烬浮灰 + 暗褐细裂纹，完全哑光
+                const eK = float(0.50)
+                  .add(angA.sub(0.5).mul(0.22)).add(nLow.sub(0.5).mul(0.40))
+                  .add(nMid.sub(0.5).mul(0.52)).add(nHi.sub(0.5).mul(0.30)).toVar();
+                const coreM = float(1.0).sub(smoothstep(eK.sub(0.15), eK.add(0.09), r)).toVar();
+                const crust = fbm2(u.mul(6.8).add(so.mul(1.3)).add(vec2(2.7, 2.7))).toVar();
+                const crackN = abs(fbm2(u.mul(4.4).add(so).add(vec2(8.0, 8.0)).add(u.mul(0.6)))
+                  .mul(2.0).sub(1.0)).toVar();
+                const cracks = float(1.0).sub(smoothstep(0.0, 0.045, crackN))
+                  .mul(smoothstep(0.32, 0.78, crust)).toVar();
+                const coreCol0 = vec3(0.009, 0.009, 0.010).mul(float(0.70).add(float(0.75).mul(crust)));
+                const coreCol1 = coreCol0.add(vec3(0.040, 0.039, 0.038)
+                  .mul(smoothstep(0.60, 0.92, crust)).mul(0.55));
+                const coreCol = coreCol1.add(vec3(0.058, 0.044, 0.031).mul(cracks).mul(0.62)).toVar();
+                const coreA = coreM.mul(float(0.96).add(float(0.04).mul(crust))).mul(strength).toVar();
+                col.assign(mix(col, coreCol, coreA));
+                spec.assign(spec.mul(float(1.0).sub(coreA.mul(0.99))));
+
+                // 6) 灰烬散点：焦痕外圈零星的细灰烬点
+                const ac = u.mul(26.0);
+                const cell = floor(ac).toVar();
+                const h1 = hash12(cell.add(so)).toVar();
+                const h2 = hash12(cell.mul(1.7).add(so).add(vec2(4.1, 4.1))).toVar();
+                const cf = fract(ac).sub(0.5).add(vec2(h2.sub(0.5), h1.sub(0.5)).mul(0.7)).toVar();
+                const dotM = step(0.91, h1)
+                  .mul(float(1.0).sub(smoothstep(0.03, float(0.11).add(float(0.07).mul(h2)), length(cf)))).toVar();
+                const ashRing = smoothstep(0.60, 0.88, r)
+                  .mul(float(1.0).sub(smoothstep(1.15, 1.75, r))).toVar();
+                const ashA = dotM.mul(ashRing).mul(0.55).mul(strength).toVar();
+                col.assign(mix(col, vec3(0.34, 0.32, 0.30), ashA));
+              });
+            });
+          });
+        });
+      });
+    });
+    return vec4(col, float(1.0).sub(spec));
+  });
+
+  return scorch();
+}
+
+/* ---------------- 舰体材质上的燃烧 / 焦痕节点 ---------------- */
+
+/**
+ * 为一艘舰建一套损伤着色节点（所有舰壳材质克隆共享这一套节点与 uniforms）。
+ * 返回的对象里：shipInv/spots/scorch* 是每帧可改的 uniform，
+ * emissiveNode/colorNode/roughnessNode/metalnessNode 直接挂到材质克隆上。
+ */
+function buildDamageNodes(length_m) {
   const L = Math.max(1, length_m);
   const spots = [];
   for (let i = 0; i < MAX_PATCHES; i++) spots.push(new Vector4(0, 0, 0, 0));
@@ -80,12 +258,36 @@ function buildBurnNodes(length_m) {
   const res = burn();
   // 主场景走 ACES tonemap、没有 bloom，火焰发光提亮一些保持“烧穿装甲”的高亮感
   const glowOut = res.mul(dim).mul(2.6);
+
+  // ---- 焦痕 ----
+  const scorchA = [];
+  const scorchB = [];
+  const scorchN = [];
+  for (let i = 0; i < MAX_SCORCH; i++) {
+    scorchA.push(new Vector4(0, 0, 0, 0));
+    scorchB.push(new Vector4(0, 0, 0, 0));
+    scorchN.push(new Vector4(0, 0, 0, 0));
+  }
+  const scorchActive = uniform(0);
+  const scorchRes = buildScorchNode(shipInv, scorchA, scorchB, scorchN, scorchActive);
+  const matte = scorchRes.w;
+  const colorNode = scorchRes.xyz;
+  const roughnessNode = mix(materialRoughness, float(1.0), matte);
+  const metalnessNode = materialMetalness.mul(float(1.0).sub(matte));
+
   return {
     spots,
+    scorchA,
+    scorchB,
+    scorchN,
     shipInv,
     activeNode: active,
+    scorchActiveNode: scorchActive,
     dimNode: dim,
     emissiveNode: materialEmissive.add(glowOut),
+    colorNode,
+    roughnessNode,
+    metalnessNode,
   };
 }
 
@@ -102,7 +304,7 @@ function collectHullMeshes(frame) {
   frame.traverse((o) => {
     if (!o.isMesh || !o.geometry || o.isInstancedMesh) return;
     if (o.userData && o.userData.noFragment) return;
-    // 特效环/光晕/护盾/碰撞代理之类不是舰壳，不能拿来采点或画火
+    // 特效环/光晕/护盾/碰撞代理之类不是舰壳，不能拿来采点或画火/焦痕
     if (/ring|glow|halo|aura|beam|trail|warp|light|shield|collider|proxy|helper/i.test(o.name || '')) return;
     let p = o;
     while (p && p !== frame) {
@@ -113,7 +315,7 @@ function collectHullMeshes(frame) {
     if (!mats.length) return;
     for (const m of mats) {
       // cloakHull = 隐形系统克隆出来的舰体材质（transparent 只是为了做透明度渐变，
-      // 仍然写深度、仍然是舰壳），照常参与火斑采样与画火
+      // 仍然写深度、仍然是舰壳），照常参与采样与画火/焦痕
       if (!m || (m.transparent && m.userData?.cloakHull !== true) || m.depthWrite === false) return;
     }
     if (!o.geometry.getAttribute('position')) return;
@@ -131,6 +333,7 @@ function collectHullMeshes(frame) {
 
 const sampleCache = new Map();
 
+/** 采样结果：每个点 6 个 float = 位置 xyz + 面法线 xyz（都在舰体局部坐标系） */
 function buildSamples(frame, count) {
   const meshes = collectHullMeshes(frame);
   if (!meshes.length) return fallbackSamples(count);
@@ -144,6 +347,7 @@ function buildSamples(frame, count) {
   const c = new Vector3();
   const rel = new Matrix4();
   const verts = [];
+  const norms = [];
   const cum = [];
   let total = 0;
   for (const item of pool) {
@@ -165,16 +369,18 @@ function buildSamples(frame, count) {
       const nx = e1y * e2z - e1z * e2y;
       const ny = e1z * e2x - e1x * e2z;
       const nz = e1x * e2y - e1y * e2x;
-      const area = 0.5 * Math.sqrt(nx * nx + ny * ny + nz * nz);
+      const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      const area = 0.5 * len;
       if (area < 1e-5) continue;
       total += area;
       verts.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+      norms.push(nx / len, ny / len, nz / len);
       cum.push(total);
     }
   }
   if (!(total > 0)) return fallbackSamples(count);
 
-  const out = new Float32Array(count * 3);
+  const out = new Float32Array(count * 6);
   for (let s = 0; s < count; s++) {
     // 按面积加权抽三角形
     const target = Math.random() * total;
@@ -189,19 +395,28 @@ function buildSamples(frame, count) {
     const cx2 = verts[v + 6], cy2 = verts[v + 7], cz2 = verts[v + 8];
     let u = Math.random(), w = Math.random();
     if (u + w > 1) { u = 1 - u; w = 1 - w; }
-    out[s * 3] = ax + (bx - ax) * u + (cx2 - ax) * w;
-    out[s * 3 + 1] = ay + (by - ay) * u + (cy2 - ay) * w;
-    out[s * 3 + 2] = az + (bz - az) * u + (cz2 - az) * w;
+    out[s * 6] = ax + (bx - ax) * u + (cx2 - ax) * w;
+    out[s * 6 + 1] = ay + (by - ay) * u + (cy2 - ay) * w;
+    out[s * 6 + 2] = az + (bz - az) * u + (cz2 - az) * w;
+    out[s * 6 + 3] = norms[lo * 3];
+    out[s * 6 + 4] = norms[lo * 3 + 1];
+    out[s * 6 + 5] = norms[lo * 3 + 2];
   }
   return out;
 }
 
 function fallbackSamples(count) {
-  const out = new Float32Array(count * 3);
+  const out = new Float32Array(count * 6);
   for (let s = 0; s < count; s++) {
-    out[s * 3] = (Math.random() - 0.5) * 10;
-    out[s * 3 + 1] = (Math.random() - 0.5) * 10;
-    out[s * 3 + 2] = (Math.random() - 0.5) * 10;
+    out[s * 6] = (Math.random() - 0.5) * 10;
+    out[s * 6 + 1] = (Math.random() - 0.5) * 10;
+    out[s * 6 + 2] = (Math.random() - 0.5) * 10;
+    let nx = Math.random() - 0.5, ny = Math.random() - 0.5, nz = Math.random() - 0.5;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nx /= l; ny /= l; nz /= l;
+    out[s * 6 + 3] = nx;
+    out[s * 6 + 4] = ny;
+    out[s * 6 + 5] = nz;
   }
   return out;
 }
@@ -216,10 +431,13 @@ function samplesFor(frame, key) {
   return s;
 }
 
-/* ---------------- 燃烧斑管理 ---------------- */
+/* ---------------- 火斑 / 焦痕管理 ---------------- */
 
-const PATCH_LIFE = 300;    // 舰体没被击毁时，每个火斑存活 5 分钟后熄灭
-const PATCH_FADE = 4;      // 熄灭前用 4 秒慢慢缩掉，不是"啪"一下消失
+const PATCH_LIFE = 300;      // 舰体没被击毁时，每个火斑存活 5 分钟后熄灭
+const PATCH_FADE = 4;        // 熄灭前用 4 秒慢慢缩掉，不是"啪"一下消失
+const SCORCH_LIFE = 300;     // 焦痕同样 5 分钟后淡去（让实例化 AI 舰能回到批次渲染）
+const SCORCH_FADE = 6;
+const SCORCH_GROW = 0.3;     // 新生焦痕 0.3 秒内长开
 
 const states = new WeakMap();
 const activeFrames = new Set();
@@ -228,10 +446,10 @@ const _p = new Vector3();
 function stateFor(frame, length_m = 300) {
   let st = states.get(frame);
   if (st) return st;
-  const nodes = buildBurnNodes(length_m);
+  const nodes = buildDamageNodes(length_m);
 
-  // 克隆舰壳材质并注入燃烧节点：只克隆一次，之后永久保留（熄灭只把半径清零），
-  // 避免在“原材质 ↔ 燃烧材质”之间反复替换导致渲染对象表累积
+  // 克隆舰壳材质并注入燃烧/焦痕节点：只克隆一次，之后永久保留（熄灭只把斑块清零），
+  // 避免在“原材质 ↔ 损伤材质”之间反复替换导致渲染对象表累积
   const clones = new Map();
   for (const { o } of collectHullMeshes(frame)) {
     const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -244,6 +462,9 @@ function stateFor(frame, length_m = 300) {
         if (m.positionNode) c.positionNode = m.positionNode;
         if (m.opacityNode) c.opacityNode = m.opacityNode;
         c.emissiveNode = nodes.emissiveNode;
+        c.colorNode = nodes.colorNode;
+        c.roughnessNode = nodes.roughnessNode;
+        c.metalnessNode = nodes.metalnessNode;
         c.needsUpdate = true;
         clones.set(m, c);
       }
@@ -259,6 +480,8 @@ function stateFor(frame, length_m = 300) {
     patches: [],
     used: new Set(),
     n: 0,
+    scorches: [],
+    usedScorch: new Set(),
     samples: null,
     onExpire: null,
   };
@@ -266,7 +489,7 @@ function stateFor(frame, length_m = 300) {
   return st;
 }
 
-/** 把舰体当前的世界矩阵逆写进着色器 uniform（火斑坐标 → 世界坐标的唯一桥梁） */
+/** 把舰体当前的世界矩阵逆写进着色器 uniform（斑块坐标 → 世界坐标的唯一桥梁） */
 function syncShipInv(frame, st) {
   frame.updateWorldMatrix(true, false);
   st.nodes.shipInv.value.copy(frame.matrixWorld).invert();
@@ -277,10 +500,38 @@ function writePatch(st, p) {
   st.spots[p.idx].set(p.pos.x, p.pos.y, p.pos.z, p.r * (p.fade ?? 1));
 }
 
-/** 全部熄灭：关掉出火开关并清空槽位，通知外部（用于把实例化 AI 舰放回批次） */
+/** 把焦痕记录写进 uniform 槽位 */
+function writeScorch(st, s) {
+  const grow = Math.max(0.02, s.grow ?? 1);
+  st.nodes.scorchA[s.idx].set(s.pos.x, s.pos.y, s.pos.z, s.r * grow);
+  st.nodes.scorchB[s.idx].set(s.rot, s.stretch, s.strength * (s.fade ?? 1), s.seed);
+  st.nodes.scorchN[s.idx].set(s.nrm.x, s.nrm.y, s.nrm.z, 0);
+}
+
+/** 清空焦痕的着色器槽位（重排或全部结束时） */
+function clearScorchSlotsFrom(st, from) {
+  for (let i = from; i < MAX_SCORCH; i++) {
+    st.nodes.scorchA[i].set(0, 0, 0, 0);
+    st.nodes.scorchB[i].set(0, 0, 0, 0);
+    st.nodes.scorchN[i].set(0, 0, 0, 0);
+  }
+}
+
+/** 焦痕数组成员变少后重排下标并重写槽位 */
+function reindexScorches(st) {
+  for (let i = 0; i < st.scorches.length; i++) {
+    st.scorches[i].idx = i;
+    writeScorch(st, st.scorches[i]);
+  }
+  clearScorchSlotsFrom(st, st.scorches.length);
+}
+
+/** 火斑与焦痕全部结束：关掉开关并清空槽位，通知外部（用于把实例化 AI 舰放回批次） */
 function deactivate(frame, st, notify) {
   st.nodes.activeNode.value = 0;
+  st.nodes.scorchActiveNode.value = 0;
   for (const s of st.spots) s.set(0, 0, 0, 0);
+  clearScorchSlotsFrom(st, 0);
   activeFrames.delete(frame);
   if (notify) {
     const cb = st.onExpire;
@@ -290,10 +541,45 @@ function deactivate(frame, st, notify) {
 }
 
 /**
+ * 在空闲采样点里随机挑一个，且尽量和已有火斑/焦痕错开（不挤在一起）。
+ * 192 个采样点一般用不完；真的一个空闲点都没有时退回全表面随机。
+ */
+function pickFreeSample(st, pts, r) {
+  const total = pts.length / 6;
+  const free = [];
+  for (let j = 0; j < total; j++) {
+    if (!st.used.has(j) && !st.usedScorch.has(j)) free.push(j);
+  }
+  const clearOf = (j) => {
+    const x = pts[j * 6], y = pts[j * 6 + 1], z = pts[j * 6 + 2];
+    for (const p of st.patches) {
+      const need = p.r * 1.1 + r * 0.9;
+      const dx = p.pos.x - x, dy = p.pos.y - y, dz = p.pos.z - z;
+      if (dx * dx + dy * dy + dz * dz < need * need) return false;
+    }
+    for (const s of st.scorches) {
+      const need = (s.r + r) * 1.05;
+      const dx = s.pos.x - x, dy = s.pos.y - y, dz = s.pos.z - z;
+      if (dx * dx + dy * dy + dz * dz < need * need) return false;
+    }
+    return true;
+  };
+  if (free.length) {
+    for (let k = 0; k < 24; k++) {
+      const j = free[(Math.random() * free.length) | 0];
+      if (clearOf(j)) return j;
+    }
+    // 实在错不开（舰体很小/斑块很多）：至少别用同一个采样点
+    return free[(Math.random() * free.length) | 0];
+  }
+  return (Math.random() * total) | 0;
+}
+
+/**
  * 在舰体表面加一个燃烧斑。
  * @param {Object3D} frame 舰体局部坐标系的根（AI 为 ship.group，玩家为 shipRoot）
  * @param {{ key?: string, length_m?: number, onExpire?: Function }} opts
- *        onExpire = 火斑全部自然熄灭后的回调（舰体被击毁走 clearHullBurns 时不触发）
+ *        onExpire = 火斑与焦痕都自然结束后回调（舰体被击毁走 clearHullBurns 时不触发）
  * @returns {boolean} 是否真的新增/放大了火斑
  */
 export function addHullBurn(frame, {
@@ -304,20 +590,16 @@ export function addHullBurn(frame, {
   if (onExpire) st.onExpire = onExpire;
   if (!st.samples) st.samples = samplesFor(frame, key);
   const pts = st.samples;
-  const total = pts.length / 3;
+  const total = pts.length / 6;
 
   // 半径严格按舰体等比：舰长的 7%~13%（再小也有 4 m，免得小艇上出现针尖）
   const r = Math.max(4, length_m * 0.1 * (0.7 + Math.random() * 0.6));
   const capR = Math.max(r, length_m * 0.26);
 
-  // 采样：火斑位置全舰表面随机（不跟命中点走），优先选还没用过的采样点
-  const free = [];
-  for (let j = 0; j < total; j++) if (!st.used.has(j)) free.push(j);
-  const best = free.length
-    ? free[(Math.random() * free.length) | 0]
-    : (Math.random() * total) | 0;
+  // 采样：火斑位置全舰表面随机（不跟命中点走），优先选还没用过的采样点并避开已有焦痕
+  const best = pickFreeSample(st, pts, r);
 
-  _p.set(pts[best * 3], pts[best * 3 + 1], pts[best * 3 + 2]);
+  _p.set(pts[best * 6], pts[best * 6 + 1], pts[best * 6 + 2]);
 
   st.nodes.activeNode.value = 1;
   activeFrames.add(frame);
@@ -360,8 +642,76 @@ export function addHullBurn(frame, {
 }
 
 /**
- * 每帧推进火斑寿命：5 分钟后开始缩小并在 4 秒内熄灭，腾出的槽位可以再被新命中使用。
- * 同时刷新每艘着火舰的 shipInv（舰体移动/旋转后火斑仍贴死在表面）。
+ * 在舰体表面加一枚焦痕（与火斑同一套随机表面采样，自动避开已有火斑/焦痕）。
+ * @param {Object3D} frame 舰体局部坐标系的根
+ * @param {{ key?: string, length_m?: number, onExpire?: Function }} opts
+ * @returns {boolean} 是否真的新增/放大了焦痕
+ */
+export function addHullScorch(frame, {
+  key, length_m = 300, onExpire = null,
+} = {}) {
+  if (!frame) return false;
+  const st = stateFor(frame, length_m);
+  if (onExpire) st.onExpire = onExpire;
+  if (!st.samples) st.samples = samplesFor(frame, key);
+  const pts = st.samples;
+
+  // 焦痕半径按舰长取 6%~11%（焦黑核心约 0.8R，烟灰晕到 1.6R）
+  const r = Math.max(3, length_m * 0.082 * (0.75 + Math.random() * 0.55));
+  const capR = Math.max(r, length_m * 0.2);
+
+  const best = pickFreeSample(st, pts, r);
+  const px = pts[best * 6], py = pts[best * 6 + 1], pz = pts[best * 6 + 2];
+  _p.set(px, py, pz);
+
+  st.nodes.scorchActiveNode.value = 1;
+  activeFrames.add(frame);
+  syncShipInv(frame, st);
+
+  // 太靠近已有焦痕：叠在同一处略微扩大，而不是旁边再贴一枚
+  for (const s of st.scorches) {
+    if (s.pos.distanceTo(_p) < Math.max(s.r, r) * 0.7) {
+      s.r = Math.min(capR, s.r * 1.25);
+      s.t = 0;
+      s.grow = 0.02;
+      s.fade = 1;
+      writeScorch(st, s);
+      return true;
+    }
+  }
+  // 满 10 枚：丢掉最旧的一枚，空出槽位给新焦痕
+  if (st.scorches.length >= MAX_SCORCH) {
+    const old = st.scorches.shift();
+    st.usedScorch.delete(old.sample);
+    reindexScorches(st);
+  }
+
+  let nx = pts[best * 6 + 3], ny = pts[best * 6 + 4], nz = pts[best * 6 + 5];
+  const nl = Math.hypot(nx, ny, nz);
+  if (nl > 1e-6) { nx /= nl; ny /= nl; nz /= nl; } else { nx = 0; ny = 1; nz = 0; }
+
+  const patch = {
+    idx: st.scorches.length,
+    pos: _p.clone(),
+    nrm: new Vector3(nx, ny, nz),
+    r,
+    rot: Math.random() * Math.PI * 2,
+    stretch: 0.85 + Math.random() * 0.3,
+    strength: 0.88 + Math.random() * 0.12,
+    seed: Math.random() * 1000,
+    sample: best,
+    t: 0,
+    grow: 0.02,
+    fade: 1,
+  };
+  st.usedScorch.add(best);
+  st.scorches.push(patch);
+  writeScorch(st, patch);
+  return true;
+}
+
+/**
+ * 每帧推进火斑/焦痕寿命并刷新 shipInv（舰体移动/旋转后斑块仍贴死在表面）。
  * 舰体被击毁时走 clearHullBurns，不在这里处理。
  */
 export function updateHullBurns(dt) {
@@ -369,9 +719,10 @@ export function updateHullBurns(dt) {
   for (const frame of activeFrames) {
     const st = states.get(frame);
     if (!st) { activeFrames.delete(frame); continue; }
-    if (!st.patches.length) { deactivate(frame, st, false); continue; }
+    if (!st.patches.length && !st.scorches.length) { deactivate(frame, st, false); continue; }
     syncShipInv(frame, st);
 
+    // ---- 火斑寿命 ----
     let removed = false;
     for (let i = st.patches.length - 1; i >= 0; i--) {
       const p = st.patches[i];
@@ -394,8 +745,36 @@ export function updateHullBurns(dt) {
         writePatch(st, st.patches[i]);
       }
       for (let i = st.patches.length; i < MAX_PATCHES; i++) st.spots[i].set(0, 0, 0, 0);
-      if (!st.patches.length) deactivate(frame, st, true);
     }
+    if (!st.patches.length) st.nodes.activeNode.value = 0;
+
+    // ---- 焦痕生长 / 寿命 ----
+    let removedS = false;
+    for (let i = st.scorches.length - 1; i >= 0; i--) {
+      const s = st.scorches[i];
+      s.t += dt;
+      let dirty = false;
+      if (s.t < SCORCH_GROW) {
+        const k = Math.min(1, s.t / SCORCH_GROW);
+        s.grow = Math.max(0.02, k * k * (3 - 2 * k));
+        dirty = true;
+      }
+      if (s.t > SCORCH_LIFE) {
+        s.fade = 1 - (s.t - SCORCH_LIFE) / SCORCH_FADE;
+        if (s.fade <= 0) {
+          st.scorches.splice(i, 1);
+          st.usedScorch.delete(s.sample);
+          removedS = true;
+          continue;
+        }
+        dirty = true;
+      }
+      if (dirty) writeScorch(st, s);
+    }
+    if (removedS) reindexScorches(st);
+    if (!st.scorches.length) st.nodes.scorchActiveNode.value = 0;
+
+    if (!st.patches.length && !st.scorches.length) deactivate(frame, st, true);
   }
 }
 
@@ -405,13 +784,15 @@ export function setHullBurnDim(frame, dim) {
   if (st) st.nodes.dimNode.value = Math.max(0, Math.min(1, dim));
 }
 
-/** 舰体被拆解/玩家换舰时清掉燃烧斑（舰壳材质上的节点保留但已归零，不再出火） */
+/** 舰体被拆解/玩家换舰时清掉火斑与焦痕（舰壳材质上的节点保留但已归零，不再出效果） */
 export function clearHullBurns(frame) {
   const st = frame && states.get(frame);
   if (!st) return;
   for (const p of st.patches) st.used.delete(p.sample);
   st.patches.length = 0;
   st.n = 0;
+  for (const s of st.scorches) st.usedScorch.delete(s.sample);
+  st.scorches.length = 0;
   st.onExpire = null;
   st.nodes.dimNode.value = 1;
   deactivate(frame, st, false);

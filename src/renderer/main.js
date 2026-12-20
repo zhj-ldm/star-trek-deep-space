@@ -1412,7 +1412,7 @@ function rebuildCombat() {
     canFire: () => !playerDead && !warpPending,
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
-    // 着火前把实例化 AI 舰摘出批次（火画在它自己的舰体材质上才看得到）；火熄灭后放回
+    // 着火/留焦痕前把实例化 AI 舰摘出批次（火斑/焦痕画在它自己的舰体材质上才看得到）；两者都淡去后放回
     onHullBurn: (t) => shipInstancer.detach(t),
     onHullBurnExpire: (t) => {
       if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
@@ -5483,7 +5483,7 @@ async function boot() {
     canFire: () => !playerDead && !warpPending,
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
-    // 着火前把实例化 AI 舰摘出批次（火画在它自己的舰体材质上才看得到）；火熄灭后放回
+    // 着火/留焦痕前把实例化 AI 舰摘出批次（火斑/焦痕画在它自己的舰体材质上才看得到）；两者都淡去后放回
     onHullBurn: (t) => shipInstancer.detach(t),
     onHullBurnExpire: (t) => {
       if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);

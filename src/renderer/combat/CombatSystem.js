@@ -1,8 +1,5 @@
 // 武器系统：锁定、相位环汇聚、相位光束、光子鱼雷弹夹、护盾反馈、HUD
-import {
-  Vector3, Quaternion, Matrix4, Matrix3, Mesh, PlaneGeometry, MeshBasicMaterial,
-  CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
-} from 'three';
+import { Vector3, Quaternion, Matrix4, Raycaster } from 'three';
 import { PhaserBeam, extendBeamEnd } from './phaserBeam.js';
 import { TorpedoPool, torpedoDistanceAt, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
@@ -10,7 +7,7 @@ import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
 import {
-  addHullBurn, clearHullBurns, updateHullBurns, setHullBurnDim,
+  addHullBurn, addHullScorch, clearHullBurns, updateHullBurns, setHullBurnDim,
 } from './hullBurn.js';
 import {
   uniform, vec4, sin, positionLocal, positionWorld, modelWorldMatrixInverse,
@@ -52,94 +49,6 @@ const _sD = new Vector3();
 // AI 舰受击方位记录（环绕规避用）：受击点相对舰体的方向（舰体局部系）
 const _hitLocal = new Vector3();
 const _hitQ = new Quaternion();
-
-// ---------------- 舰体烧焦痕（鱼雷破盾/命中舰体时贴到模型表面）
-let _scorchTex = null;
-let _scorchGeo = null;
-let _scorchMat = null;
-
-function scorchTexture() {
-  if (_scorchTex) return _scorchTex;
-  const S = 128;
-  const cv = document.createElement('canvas');
-  cv.width = cv.height = S;
-  const ctx = cv.getContext('2d');
-  // 外圈灰：大范围不规则灰斑
-  for (let i = 0; i < 26; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const d = Math.random() * 38;
-    const x = S / 2 + Math.cos(a) * d;
-    const y = S / 2 + Math.sin(a) * d;
-    const r = 18 + Math.random() * 24;
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, 'rgba(98,92,86,0.30)');
-    g.addColorStop(0.6, 'rgba(74,68,62,0.16)');
-    g.addColorStop(1, 'rgba(60,55,50,0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // 内圈黑：多个随机椭圆叠加，避免标准的圆
-  for (let i = 0; i < 16; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const d = Math.random() * 24;
-    const x = S / 2 + Math.cos(a) * d;
-    const y = S / 2 + Math.sin(a) * d;
-    const rx = 12 + Math.random() * 22;
-    const ry = rx * (0.5 + Math.random() * 0.95);
-    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
-    g.addColorStop(0, 'rgba(6,5,4,0.92)');
-    g.addColorStop(0.55, 'rgba(14,11,9,0.68)');
-    g.addColorStop(1, 'rgba(32,26,22,0)');
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(Math.random() * Math.PI);
-    ctx.scale(1, ry / rx);
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(0, 0, rx, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-  // 放射状拖痕：沿爆炸冲击方向甩出的焦痕
-  for (let i = 0; i < 10; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const r0 = 8 + Math.random() * 16;
-    const r1 = r0 + 18 + Math.random() * 30;
-    const g = ctx.createLinearGradient(
-      S / 2 + Math.cos(a) * r0, S / 2 + Math.sin(a) * r0,
-      S / 2 + Math.cos(a) * r1, S / 2 + Math.sin(a) * r1,
-    );
-    g.addColorStop(0, 'rgba(18,14,12,0.55)');
-    g.addColorStop(1, 'rgba(60,55,50,0)');
-    ctx.strokeStyle = g;
-    ctx.lineWidth = 2 + Math.random() * 5;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(S / 2 + Math.cos(a) * r0, S / 2 + Math.sin(a) * r0);
-    ctx.lineTo(S / 2 + Math.cos(a) * r1, S / 2 + Math.sin(a) * r1);
-    ctx.stroke();
-  }
-  _scorchTex = new CanvasTexture(cv);
-  _scorchTex.colorSpace = SRGBColorSpace;
-  return _scorchTex;
-}
-
-function scorchResources() {
-  if (!_scorchGeo) _scorchGeo = new PlaneGeometry(1, 1);
-  if (!_scorchMat) {
-    _scorchMat = new MeshBasicMaterial({
-      map: scorchTexture(),
-      transparent: true,
-      depthWrite: false,
-      side: DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-    });
-  }
-  return { geo: _scorchGeo, mat: _scorchMat };
-}
 
 export class CombatSystem {
   constructor(opts) {
@@ -383,7 +292,6 @@ export class CombatSystem {
     this.el.clearBtn?.addEventListener('click', () => this.clearLock(true));
     this.impacts = [];        // 命中反馈计时（用于战斗镜头）
     this.explosions = [];     // 被摧毁飞船的碎片爆炸
-    this._scorches = new Map();   // 每艘舰体上的烧焦痕（ship -> [{ mesh, t, size }]）
     this._playerBurn = 0;         // 玩家舰体已生成的燃烧斑数量（每掉 10% 加一个）
     this._hudT = 0;
     this._v = new Vector3();
@@ -421,7 +329,6 @@ export class CombatSystem {
     this.boomFx.dispose();
     for (const e of this.explosions) e.dispose();
     this.explosions.length = 0;
-    this._scorches.clear();
     clearHullBurns(this.shipRoot);
     this._playerBurn = 0;
     // 隐形：恢复舰体材质原状（扭曲/透明节点归零，材质回到不透明）
@@ -468,9 +375,11 @@ export class CombatSystem {
           const nodes = this._makeCloakNodes();
           c.positionNode = nodes.position;
           c.opacityNode = nodes.opacity;
-          // 舰体已经着火的话，保留燃烧节点的 colorNode/emissiveNode（clone 不会自动带过去）
+          // 舰体已经有火斑/焦痕的话，保留损伤节点（clone 不会自动带过去）
           if (m.colorNode) c.colorNode = m.colorNode;
           if (m.emissiveNode) c.emissiveNode = m.emissiveNode;
+          if (m.roughnessNode) c.roughnessNode = m.roughnessNode;
+          if (m.metalnessNode) c.metalnessNode = m.metalnessNode;
           clones.set(m, c);
           out.push({ mat: c, opacity: c.opacity, transparent: c.transparent });
         }
@@ -1339,8 +1248,7 @@ export class CombatSystem {
     // 护盾被这一轮光束打掉、或已经在打裸舰体：在舰体上留焦痕（每轮光束最多一枚）
     const willBreak = shieldWasUp && hp.shield - this.def.phaser.shieldDamage <= 0;
     if ((shieldWasUp && willBreak) || (!shieldWasUp && !this._beamHullScorch)) {
-      const dir = new Vector3().subVectors(this.fireTarget, this.beamOrigin).normalize();
-      this._addHullScorch(ship, hitPoint, dir);
+      this._addHullScorch(ship);
       if (!shieldWasUp) this._beamHullScorch = true;
     }
     // 固定伤害：每次脉冲扣固定 HP，不随目标最大血量缩放
@@ -1389,8 +1297,8 @@ export class CombatSystem {
       this.playerShield.shell.visible = false;
       this.onBanner?.(L('护盾已被击破 · 舰体直接受创', 'Shields down · hull taking damage'));
     }
-    // 护盾破 + 舰体每掉 10%：舰体表面长出一个燃烧斑（烧在被打的那一侧）
-    this._maybeBurnPlayer(beforeShield, hitPoint);
+    // 护盾破 + 舰体每掉 10%：舰体表面随机长出一个燃烧斑
+    this._maybeBurnPlayer(beforeShield);
     if (h.hull <= 0 && !this.playerDead) {
       this.playerDead = true;
       this.onBanner?.(L('本舰已被摧毁', 'Ship destroyed'));
@@ -1451,64 +1359,25 @@ export class CombatSystem {
   }
 
   /**
-   * 在舰体表面贴一枚烧焦痕：从命中点朝目标做一次射线检测，取最近舰体面；
-   * 贴片是舰体模型的子节点，会跟随飞船移动/旋转。每艘船最多保留 10 枚。
+   * 在舰体表面加一枚烧焦痕：位置由 hullBurn 在舰体表面随机采样（不跟命中点走），
+   * 自动避开已有火斑/焦痕。焦痕与火斑共用同一套材质节点和寿命计时，每艘船最多保留 10 枚。
    */
-  _addHullScorch(ship, hitPoint, dir) {
-    if (!ship?.group || !hitPoint) return;
-    const away = dir ? dir.clone().normalize()
-      : ship.group.position.clone().sub(this.shipRoot.position).normalize();
-    const sh = ship.def?.shield ?? {};
-    const maxR = Math.max(...(sh.radius ?? [100, 100, 100]));
-    const meshes = [];
-    ship.group.traverse((o) => {
-      if (!o.isMesh || !o.visible) return;
-      if (o.userData?.noFragment) return;                 // 跳过已贴的烧焦痕
-      if (!o.material || o.material.depthWrite === false) return;   // 跳过护盾/光效
-      meshes.push(o);
+  _addHullScorch(ship) {
+    if (!ship?.group) return;
+    // 焦痕画在舰壳材质上：实例化渲染的 AI 舰必须先摘出批次才看得到
+    this.onHullBurn(ship);
+    addHullScorch(ship.group, {
+      key: ship.def?.classId,
+      length_m: ship.def?.length_m ?? 300,
+      onExpire: () => this.onHullBurnExpire(ship),
     });
-    if (!meshes.length) return;
-
-    ship.group.updateWorldMatrix(true, true);
-    const ray = new Raycaster(
-      ship.group.position.clone().addScaledVector(away, -(maxR * 2 + 50)), away,
-    );
-    const hits = ray.intersectObjects(meshes, false);
-    if (!hits.length) return;
-    const hit = hits[0];
-    const nWorld = hit.face.normal.clone()
-      .applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize();
-    const localPos = ship.group.worldToLocal(hit.point.clone());
-    const localN = nWorld.applyQuaternion(ship.group.getWorldQuaternion(new Quaternion()).invert());
-    const size = clamp((ship.def?.length_m ?? 300) * 0.045, 15, 60);
-
-    const { geo, mat } = scorchResources();
-    const mesh = new Mesh(geo, mat);
-    mesh.position.copy(localPos).addScaledVector(localN, Math.max(0.5, size * 0.015));
-    mesh.quaternion.setFromUnitVectors(new Vector3(0, 0, 1), localN);
-    // 随机绕法线转一下，让每次焦痕形状朝向都不同
-    mesh.quaternion.multiply(new Quaternion().setFromAxisAngle(
-      new Vector3(0, 0, 1), Math.random() * Math.PI * 2,
-    ));
-    mesh.scale.setScalar(0.001);
-    mesh.renderOrder = 6;
-    mesh.userData.noFragment = true;
-    ship.group.add(mesh);
-
-    let list = this._scorches.get(ship);
-    if (!list) { list = []; this._scorches.set(ship, list); }
-    if (list.length >= 10) {
-      const old = list.shift();
-      old.mesh.parent?.remove(old.mesh);
-    }
-    list.push({ mesh, t: 0, size });
   }
 
   /**
    * 舰体燃烧斑：护盾被击破时加一枚；之后舰体每掉 10% 再加一枚（最多到 10 枚）。
    * 火直接画在舰体材质上，位置按舰型缓存，新增时只有一次表面采样。
    */
-  _maybeBurnShip(target, beforeShield, hitPoint = null) {
+  _maybeBurnShip(target, beforeShield) {
     const h = this.aiHealth.get(target);
     const max = this.aiMaxHealth.get(target);
     if (!h || !max || !target?.group) return;
@@ -1516,7 +1385,7 @@ export class CombatSystem {
       key: target.def?.classId,
       length_m: target.def?.length_m ?? 300,
       // 火斑位置由 hullBurn 在舰体表面随机采样，不再跟着命中点走
-      // 火斑自然熄灭完 → 通知外部（把仍属于 AI 的舰放回实例批次）
+      // 火斑/焦痕都自然结束后 → 通知外部（把仍属于 AI 的舰放回实例批次）
       onExpire: () => this.onHullBurnExpire(target),
     };
     if (beforeShield > 0 && h.shield <= 0) {
@@ -1534,7 +1403,7 @@ export class CombatSystem {
   }
 
   /** 玩家舰体版：逻辑同上，燃烧斑挂在 shipRoot 下 */
-  _maybeBurnPlayer(beforeShield, hitPoint = null) {
+  _maybeBurnPlayer(beforeShield) {
     const h = this.playerHealth;
     const max = this.playerMaxHealth;
     if (!h || !max || !this.shipRoot) return;
@@ -1629,7 +1498,7 @@ export class CombatSystem {
       const shield = this.aiShields.get(target);
       if (shield) shield.shell.visible = false;   // 护盾已破：不再显示护盾闪光
     }
-    if (h.hull > 0) this._maybeBurnShip(target, beforeShield, hitPoint);
+    if (h.hull > 0) this._maybeBurnShip(target, beforeShield);
     if (h.hull <= 0) this._destroyShip(target);
   }
 
@@ -1769,7 +1638,7 @@ export class CombatSystem {
         ?? this._weaponAimPoint(targetShip, from);
     }
     if (!to) { this.onBanner?.(L('鱼雷无法发射', 'Cannot fire torpedo')); return; }
-    const onHit = (hitPoint, hitDir) => {
+    const onHit = (hitPoint) => {
       this.audio?.playTorpedoHit();
       if (!targetShip) return;           // 空射：没穿过任何护盾，不结算伤害
       const sh = this.aiShields.get(targetShip);
@@ -1782,7 +1651,7 @@ export class CombatSystem {
       // 护盾已破、或这一发把护盾打掉：在舰体表面留下烧焦痕
       const hp = this.aiHealth.get(targetShip);
       const exposed = !hp || hp.shield <= 0 || hp.shield - cfg.shieldDamage <= 0;
-      if (exposed) this._addHullScorch(targetShip, hitPoint, hitDir);
+      if (exposed) this._addHullScorch(targetShip);
       // 固定伤害：每发鱼雷扣固定 HP，不随目标最大血量缩放
       this._damage(targetShip, cfg.shieldDamage, cfg.hullDamage, hitPoint);
     };
@@ -1958,7 +1827,7 @@ export class CombatSystem {
     const cr = this.getCamRender?.();
     this.torpedoes.update(dt, this.camera, cr ? [cr.x, cr.y, cr.z] : null, physDt);
     this.boomFx.update(dt, cr ? [cr.x, cr.y, cr.z] : null);
-    // 火斑寿命：5 分钟后熄灭（舰体被击毁时由 clearHullBurns 统一清理）
+    // 火斑/焦痕寿命与生长：5 分钟后淡去（舰体被击毁时由 clearHullBurns 统一清理）
     updateHullBurns(dt);
     this._updatePulse(dt);
     for (let i = this.explosions.length - 1; i >= 0; i--) {
@@ -1986,16 +1855,6 @@ export class CombatSystem {
       this.impacts[i].t += dt;
       if (this.impacts[i].t > 0.7) this.impacts.splice(i, 1);
     }
-    // 烧焦痕扩散：0.3 秒内从一点铺开到最终大小
-    for (const list of this._scorches.values()) {
-      for (const s of list) {
-        if (s.t >= 0.3) continue;
-        s.t += dt;
-        const k = Math.min(1, s.t / 0.3);
-        s.mesh.scale.setScalar(s.size * k * k * (3 - 2 * k));
-      }
-    }
-
     // 按住 E 连发
     if (this.hasTorpedo && this.torp.held && !this.torp.reloading && this.torp.loaded > 0) {
       if (this.time - this.torp.lastFire >= this.def.torpedo.burstInterval_s) this.tryFireTorpedo();
