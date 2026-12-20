@@ -121,13 +121,23 @@ export class NpcCombat {
       torpedoShieldDamage: tp.shieldDamage != null ? tp.shieldDamage * k : base.torpedoShieldDamage,
       torpedoHullDamage: tp.hullDamage != null ? tp.hullDamage * k : base.torpedoHullDamage,
     };
-    if (!P || !Object.keys(P).length) return { ...base, ...shipDmg, fighter: { ...F }, mode: defMode };
+    // 空间站：武器射程与伤害取 ship.json 的 defense（场景编辑器写入），不在代码里写死
+    const defense = s?.def?.kind === 'station' ? s.def.defense : null;
+    const stationDmg = defense ? {
+      detectRange_m: defense.range_m ?? base.detectRange_m,
+      loseRange_m: (defense.range_m ?? base.detectRange_m) * 1.2,
+      phaserShieldDamage: defense.phaserDamage ?? base.phaserShieldDamage,
+      phaserHullDamage: defense.phaserDamage ?? base.phaserHullDamage,
+      torpedoShieldDamage: defense.torpedoDamage ?? base.torpedoShieldDamage,
+      torpedoHullDamage: defense.torpedoDamage ?? base.torpedoHullDamage,
+    } : {};
+    if (!P || !Object.keys(P).length) return { ...base, ...shipDmg, ...stationDmg, fighter: { ...F }, mode: defMode };
     const f = { ...F };
     for (const k of ['detectRange_m', 'fireRange_m', 'aimDot', 'passDistance_m', 'egressTime_s', 'egressDist_m',
       'turnRate_rad_s', 'accel_mps2', 'gearIndex', 'slowGearIndex']) {
       if (P[k] != null) f[k] = P[k];
     }
-    return { ...base, ...shipDmg, ...P, fighter: f, mode: (P.mode === 'fighter' || P.mode === 'fixed') ? P.mode : defMode };
+    return { ...base, ...shipDmg, ...stationDmg, ...P, fighter: f, mode: (P.mode === 'fighter' || P.mode === 'fixed') ? P.mode : defMode };
   }
 
   _initState(s) {
@@ -136,6 +146,7 @@ export class NpcCombat {
     beam.setColor(s.def?.phaser?.color ?? '#ff6b6b');
     this.fx.scene.add(beam);
     const st = {
+      owner: s,           // 所属舰/空间站，用于按敌友阵营筛选目标
       beam,
       target: null,
       phaserCd: 1.5 + Math.random() * 2,
@@ -192,17 +203,23 @@ export class NpcCombat {
     return (this.targetQuota?.get(id) ?? 0) + (this.fighterQuota.get(id) ?? 0);
   }
 
-  _validShipTarget(ship) {
-    return ship && !ship.dead && this.aiShips.includes(ship) && ship.def?.role !== 'enemy';
+  _validShipTarget(ship, attacker) {
+    if (!ship || ship.dead || !this.aiShips.includes(ship)) return false;
+    // 敌对方（enemy）攻击非敌方目标；友方（空间站等）只攻击敌方目标
+    const hostile = attacker?.def?.role === 'enemy';
+    return hostile ? ship.def?.role !== 'enemy' : ship.def?.role === 'enemy';
   }
 
   _validTarget(st, player) {
     if (!st.target) return false;
+    const owner = st.owner;
     if (st.target.type === 'player') {
+      // 只有敌方单位（含敌方空间站）打玩家；友方空间站绝不向玩家开火
+      if (owner?.def?.role !== 'enemy') return false;
       // stealth = 玩家隐形中：敌舰看不到，目标立即失效
       return !!player && player.alive !== false && player.pos && !player.stealth;
     }
-    return this._validShipTarget(st.target.ship);
+    return this._validShipTarget(st.target.ship, owner);
   }
 
   _targetPos(st, player) {
@@ -245,12 +262,12 @@ export class NpcCombat {
     const F = this._aiParams(s).fighter ?? {};
     const range = F.detectRange_m ?? 50000;
     const cands = [];
-    if (player?.pos && player.alive !== false && !player.stealth) {
+    if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth) {
       const d = dist3(s.pos, player.pos);
       if (d <= range) cands.push({ type: 'player', d });
     }
     for (const o of this.aiShips) {
-      if (o === s || !this._validShipTarget(o)) continue;
+      if (o === s || !this._validShipTarget(o, s)) continue;
       // T4: 配额已满的目标不进候选（与 fleetAI 共享同一张配额表）
       if (this._quotaUsed(o.id) >= this._quotaLimitOf(o)) continue;
       const d = dist3(s.pos, o.pos);
@@ -432,12 +449,13 @@ export class NpcCombat {
   _pickTarget(s, player) {
     const cfg = this._aiParams(s);
     let best = null, bestD = Infinity;
-    if (player?.pos && player.alive !== false && !player.stealth) {
+    // 只有敌方单位（敌舰/敌方空间站）把玩家列为目标；友方空间站只打敌方阵营
+    if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth) {
       const d = dist3(s.pos, player.pos);
       if (d <= cfg.detectRange_m) { best = { type: 'player' }; bestD = d; }
     }
     for (const o of this.aiShips) {
-      if (o === s || !this._validShipTarget(o)) continue;
+      if (o === s || !this._validShipTarget(o, s)) continue;
       const d = dist3(s.pos, o.pos);
       if (d <= cfg.detectRange_m && d < bestD) {
         best = { type: 'ship', ship: o };
@@ -555,8 +573,12 @@ export class NpcCombat {
   /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却）；camWorld 实为 camRender */
   _fire(s, st, targetPos, camWorld, player, skipSound = false) {
     if (!st.target) return;                 // 目标已丢失/被摧毁：不再结算伤害
-    // T2 层3 兜底：敌舰 AI 只对敌对阵营开火（本类只接管 enemy 舰）
-    if (st.target.type === 'ship' && st.target.ship?.def?.role === 'enemy' && !this.allowFriendlyFire) return;
+    // 阵营兜底：敌对方不打敌对方、友方不打友方（友方空间站只打敌方目标）
+    if (st.target.type === 'ship' && !this.allowFriendlyFire) {
+      const targetHostile = st.target.ship?.def?.role === 'enemy';
+      const selfHostile = s.def?.role === 'enemy';
+      if (targetHostile === selfHostile) return;
+    }
     if (!sameAnchor(s.pos, camWorld)) return; // 远系舰：不发射（否则光束长度会成为天文数字）
     const cfg = this._aiParams(s);
     const len = s.def?.length_m ?? 300;
@@ -703,7 +725,12 @@ export class NpcCombat {
     }
 
     for (const s of [...this.aiShips]) {
-      if (s.dead || s.def?.role !== 'enemy') continue;
+      if (s.dead) continue;
+      const isStation = s.def?.kind === 'station';
+      // 空间站也接入武器 AI（敌友都会自动对敌对目标开火）；未武装的空间站不参战
+      if (isStation) {
+        if (!s.def?.defense || s.def.defense.armed === false) continue;
+      } else if (s.def?.role !== 'enemy') continue;
       // 已被编队 AI 接管的敌舰（场景编辑器里配置了编队）：不再由定点/战斗机逻辑驱动
       if (s.fleetCtl) continue;
       // 战役脚本接管的舰：行为完全由战役脚本决定
@@ -746,7 +773,8 @@ export class NpcCombat {
       // 缓慢接近并停下开火；空间站/停靠舰保持原位
       const dist = dist3(s.pos, targetPos);
       const canMove = !s.static && !s.dockedTo && s.def?.kind !== 'station';
-      st.fixedFace = !canMove;
+      // 空间站不移动也不转向（保持场景姿态），只有可移动的舰船才转向
+      st.fixedFace = !canMove && !isStation;
       if (canMove) {
         // T1: 速度标量平滑加减速（不再 0 ↔ approachSpeed 瞬变、到位急停）
         const want = dist > P.holdDistance_m ? P.approachSpeed_mps : 0;
@@ -790,10 +818,11 @@ export class NpcCombat {
             s.quat.rotateTowards(_q, (P.turnRate_rad_s ?? 0.8) * dt);
           }
         }
-      } else {
-        // 不可移动的定点目标（静态敌舰/空间站/停靠舰）：朝向目标。这里每 AI 步也设一次；
+      } else if (!isStation) {
+        // 不可移动的定点目标（静态敌舰/停靠舰）：朝向目标。这里每 AI 步也设一次；
         // 同时 st.fixedFace=true，由逐渲染帧的 updateWeapons 每帧重算，
         // 避免 updateAiPoses 在非 AI 帧把 s.quat 重置回轨道姿态 → 模型 30Hz 来回翻转“抖/散架”。
+        // 空间站例外：保持场景摆放的固定姿态，不旋转。
         s.quat.copy(faceQuat(s.pos, targetPos, upHint));
       }
       // 只有会移动的舰船才接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
