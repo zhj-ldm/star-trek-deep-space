@@ -80,7 +80,7 @@
         -66.1
       ]
     ],
-    "color": "#ffcb66",
+    "color": "#f1c163",
     "ring": {
       "center": [
         0,
@@ -97,7 +97,7 @@
         150
       ],
       "tube_m": 2.4,
-      "color": "#ffcb66"
+      "color": "#f1c163"
     },
     "reload_s": 2,
     "shieldDamage": 25,

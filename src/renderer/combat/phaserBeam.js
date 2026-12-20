@@ -22,8 +22,8 @@ import {
   fract, floor, dot, sin,
 } from 'three/tsl';
 
-/** 默认光束色：按参考截屏采样的金琥珀（色相≈40°、饱和≈0.60，sRGB R:G:B≈1:0.80:0.40）；各舰仍可用 ship.json 的 phaser.color 覆盖 */
-export const DEFAULT_BEAM_COLOR = '#ffcb66';
+/** 默认光束色：取自用户给定色块的 #f1c163（rgb 241,193,99，色相≈40°）；各舰仍可用 ship.json 的 phaser.color 覆盖 */
+export const DEFAULT_BEAM_COLOR = '#f1c163';
 
 // 屏幕空间保底 / LOD 常量
 const MIN_OUTER_PX = 3.0;     // 光晕可见最小半径（像素），远处按住这个下限
@@ -210,7 +210,7 @@ export class PhaserBeam extends Group {
     this.visible = false;
   }
 
-  /** 设置光束颜色（如 '#ffcb66'、'#8b3ffd'）；未传则用默认金色 */
+  /** 设置光束颜色（如 '#f1c163'、'#8b3ffd'）；未传则用默认金色 */
   setColor(hex) {
     this._baseColor.set(hex || DEFAULT_BEAM_COLOR);
     this._applyColor();
