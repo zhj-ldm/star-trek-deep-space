@@ -2,16 +2,18 @@
 // 设计要点：
 //  - 火斑用舰体局部坐标定义（片元世界坐标经 frame 的逆矩阵换算回舰体局部），
 //    只在真实舰体片元上出火：曲面/缝隙自动贴合，没有模型的地方不会冒出亮片；
-//  - 同时压暗烧焦底色（colorNode）并把火焰加进自发光（emissiveNode），
-//    保留原材质的贴图/颜色/自发光，也保留隐形系统的 positionNode/opacityNode；
+//  - 画面效果与旧贴片版完全一致：两道 Perlin 噪声（热度 + 细节）驱动形变与闪烁，
+//    暗红 → 橙 → 黄白三段配色，圆形径向衰减、纯发光叠加（不改舰体底色，不再画烧焦黑底）；
+//  - 火焰只加进自发光（emissiveNode），保留原材质的贴图/颜色/自发光，
+//    也保留隐形系统的 positionNode/opacityNode；
 //  - 每艘舰首次着火时把舰壳材质克隆一份并注入节点，之后永久保留这份克隆
 //    （反复替换材质会在 three 的渲染对象表里累积旧 RenderObject），熄灭只把火斑半径清零；
 //  - 火斑位置按舰体外壳三角形面积加权采样（按舰型缓存），命中点附近优先、
 //    同一处重复命中原地放大，最多 10 处；寿命 5 分钟，末尾 4 秒缩掉淡出。
 import { Matrix4, Vector4, Vector3 } from 'three';
 import {
-  uniform, uniformArray, vec3, vec4, float, mix, smoothstep, sin, Fn, If,
-  time, positionWorld, materialColor, materialEmissive, color,
+  uniform, uniformArray, vec3, vec4, float, mix, smoothstep, Fn, If,
+  time, positionWorld, materialEmissive, color, mx_noise_float,
 } from 'three/tsl';
 
 const MAX_PATCHES = 10;
@@ -33,72 +35,57 @@ function buildBurnNodes(length_m) {
   const active = uniform(0);   // 0 = 当前没有火斑（全部熄灭后不再出火）
   const dim = uniform(1);      // 玩家隐形时把火一起压暗
 
-  const freq = 10 / L;
+  // 噪声频率对齐旧贴片版：贴片 uv*3.2 / uv*9 覆盖宽 2r（r ≈ 0.1L）的整张方形贴片，
+  // 换算到舰体局部坐标即 1.6/r ≈ 16/L、4.5/r ≈ 45/L
+  const freqHeat = 16 / L;
+  const freqDetail = 45 / L;
 
   // 燃烧计算整个包在 If(active) 里：火斑全灭时片元直接跳过噪声和 10 槽循环，
   // 只有真正着火的舰体才付这笔片元开销（材质克隆会永久保留在舰体上）。
   const burn = Fn(() => {
     const glow = vec3(0.0).toVar();
-    const charMask = float(0.0).toVar();
-    const wEdge = float(0.0).toVar();
-    const wMid = float(0.0).toVar();
-    const wCore = float(0.0).toVar();
     If(active.greaterThan(0.5), () => {
       // 片元 → 舰体局部坐标（与表面采样同一坐标系，火斑随舰体变换自动贴死在表面）
       const p = shipInv.mul(vec4(positionWorld, 1.0)).xyz;
-      // 火焰扰动：三组不同方向/频率的正弦波随时间流动叠加。
-      // 原先用两道 MaterialX 3D Perlin（每片元 8 次哈希+梯度+三线性插值），
-      // 整块舰体逐像素算太贵，换成 3 次 sin 便宜一个数量级，火舌观感基本一致。
-      const q = p.mul(freq);
       const t = time;
-      const w1 = sin(q.x.mul(1.7).add(q.y.mul(0.9)).add(q.z.mul(1.3)).add(t.mul(1.9)));
-      const w2 = sin(q.x.mul(-2.3).add(q.y.mul(1.6)).add(q.z.mul(-0.7)).sub(t.mul(1.3)));
-      const w3 = sin(q.x.mul(4.1).add(q.y.mul(-3.3)).add(q.z.mul(2.7)).add(t.mul(2.7)));
-      const heatN = w1.add(w2).mul(0.2).add(w3.mul(0.14)).add(0.5);
+      // 与旧贴片着色器同一套公式：热度噪声 + 细节噪声，h 驱动配色与形状，
+      // 细节噪声额外驱动闪烁；噪声整块舰体只算一遍，所有火斑共用（不再逐槽位算噪声）
+      const heat = mx_noise_float(p.mul(freqHeat).add(vec3(0.0, 0.0, t.mul(1.9)))).mul(0.5).add(0.5);
+      const detail = mx_noise_float(p.mul(freqDetail).add(vec3(0.0, 0.0, t.mul(4.6)))).mul(0.5).add(0.5);
+      const h = heat.mul(0.68).add(detail.mul(0.32));
+      const flicker = float(0.7).add(detail.mul(0.5));
 
+      // 核心白黄 → 边缘暗红（与旧贴片完全相同的三段配色与阈值）
+      let col = mix(color(0x5a1a08), color(0xff7a1e), smoothstep(0.28, 0.62, h));
+      col = mix(col, color(0xffe6b0), smoothstep(0.66, 0.94, h));
+      // 旧贴片是「圆盘 + 加色混合」：形状 = 噪声阈值 × 径向衰减，多个火斑叠加更亮
+      const shape = smoothstep(0.2, 0.55, h);
+      const radialSum = float(0.0).toVar();
       for (let i = 0; i < MAX_PATCHES; i++) {
         const s = spotsNode.element(i);         // xyz = 火斑中心，w = 有效半径（0 = 空槽）
         const r = s.w;
-        // 半径归零时整枚火斑关闭；淡出末端也靠它平滑收掉
-        const on = smoothstep(0.0, 0.05, r);
-        // 归一化到火斑半径的距离（0 = 中心，1 = 边缘），再用噪声把边缘撕成参差的火舌
+        // 归一化到火斑半径的距离（0 = 中心，1 = 贴片边缘中点），对应旧贴片 |uv-0.5| 的 2 倍
         const d = p.sub(s.xyz).length().div(r.add(1e-3));
-        const edge = d.add(heatN.sub(0.5).mul(0.7));
-        const rim = float(1.0).sub(smoothstep(0.18, 1.0, edge)).mul(on);
-        const hot = float(1.0).sub(smoothstep(0.0, 0.68, edge)).mul(on);
-        const hotMix = hot.mul(float(0.55).add(heatN.mul(0.85)));
-        // 暗红边缘 → 橙 → 黄白核心：按标量权重累加，颜色混合挪到循环外只算一次
-        const t1 = smoothstep(0.10, 0.46, hotMix);
-        const t2 = smoothstep(0.50, 0.92, hotMix);
-        const wt = rim.mul(float(0.65).add(heatN.mul(0.65)));
-        wEdge.addAssign(wt.mul(float(1.0).sub(t1)));
-        wMid.addAssign(wt.mul(t1.mul(float(1.0).sub(t2))));
-        wCore.addAssign(wt.mul(t2));
-        // 烧焦底色比火焰略大一圈
-        const ce = d.add(heatN.sub(0.5).mul(0.45));
-        const ch = float(1.0).sub(smoothstep(0.35, 1.25, ce)).mul(on);
-        charMask.assign(charMask.max(ch));
+        // 旧贴片 radial = 1 - smoothstep(0.26, 0.5, |uv-0.5|)，换算成 d 即 0.52..1.0；
+        // r 归零时 d 极大，radial 自然为 0，空槽不贡献
+        radialSum.addAssign(float(1.0).sub(smoothstep(0.52, 1.0, d)));
       }
-      glow.assign(
-        color(0x5a1104).mul(wEdge)
-          .add(color(0xff5a10).mul(wMid))
-          .add(color(0xffd88a).mul(wCore)),
-      );
+      // 旧贴片加色混合：RGB = col * flicker * 2.6，alpha = burn * flicker，
+      // 合起来加到画面上的量 = col * flicker² * 2.6 * shape * radial
+      glow.assign(col.mul(flicker).mul(flicker).mul(shape).mul(radialSum));
     });
-    return vec4(glow, charMask);
+    return glow;
   });
 
   const res = burn();
   // 主场景走 ACES tonemap、没有 bloom，火焰发光提亮一些保持“烧穿装甲”的高亮感
-  const glowOut = res.xyz.mul(dim).mul(2.3);
-  const charOut = res.w.mul(dim).clamp(0.0, 1.0);
+  const glowOut = res.mul(dim).mul(2.6);
   return {
     spots,
     shipInv,
     activeNode: active,
     dimNode: dim,
     emissiveNode: materialEmissive.add(glowOut),
-    colorNode: materialColor.mul(mix(float(1.0), float(0.2), charOut)),
   };
 }
 
@@ -259,7 +246,6 @@ function stateFor(frame, length_m = 300) {
         if (m.positionNode) c.positionNode = m.positionNode;
         if (m.opacityNode) c.opacityNode = m.opacityNode;
         c.emissiveNode = nodes.emissiveNode;
-        c.colorNode = nodes.colorNode;
         c.needsUpdate = true;
         clones.set(m, c);
       }
