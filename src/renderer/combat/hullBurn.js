@@ -223,8 +223,6 @@ const PATCH_FADE = 4;      // 熄灭前用 4 秒慢慢缩掉，不是"啪"一下
 
 const states = new WeakMap();
 const activeFrames = new Set();
-const _inv = new Matrix4();
-const _near = new Vector3();
 const _p = new Vector3();
 
 function stateFor(frame, length_m = 300) {
@@ -268,16 +266,6 @@ function stateFor(frame, length_m = 300) {
   return st;
 }
 
-/** 命中点（场景坐标）→ 舰体局部坐标；没有命中点返回 null */
-function nearLocal(frame, near) {
-  if (!near) return null;
-  frame.updateWorldMatrix(true, false);
-  _inv.copy(frame.matrixWorld).invert();
-  return _near
-    .set(near.x ?? near[0], near.y ?? near[1], near.z ?? near[2])
-    .applyMatrix4(_inv);
-}
-
 /** 把舰体当前的世界矩阵逆写进着色器 uniform（火斑坐标 → 世界坐标的唯一桥梁） */
 function syncShipInv(frame, st) {
   frame.updateWorldMatrix(true, false);
@@ -304,13 +292,12 @@ function deactivate(frame, st, notify) {
 /**
  * 在舰体表面加一个燃烧斑。
  * @param {Object3D} frame 舰体局部坐标系的根（AI 为 ship.group，玩家为 shipRoot）
- * @param {{ key?: string, length_m?: number, near?: object, onExpire?: Function }} opts
- *        near = 命中点（场景坐标，鱼雷/光束打到的位置）；给了就优先烧在它附近
+ * @param {{ key?: string, length_m?: number, onExpire?: Function }} opts
  *        onExpire = 火斑全部自然熄灭后的回调（舰体被击毁走 clearHullBurns 时不触发）
  * @returns {boolean} 是否真的新增/放大了火斑
  */
 export function addHullBurn(frame, {
-  key, length_m = 300, near = null, onExpire = null,
+  key, length_m = 300, onExpire = null,
 } = {}) {
   if (!frame) return false;
   const st = stateFor(frame, length_m);
@@ -323,23 +310,12 @@ export function addHullBurn(frame, {
   const r = Math.max(4, length_m * 0.1 * (0.7 + Math.random() * 0.6));
   const capR = Math.max(r, length_m * 0.26);
 
-  // 采样：命中点附近优先（鱼雷/脉冲打哪就烧哪），没有命中点就全舰随机
-  const lp = nearLocal(frame, near);
-  let best = -1;
-  let bestW = -1;
-  for (let j = 0; j < total; j++) {
-    if (st.used.has(j)) continue;
-    let w = 0.5 + Math.random();
-    if (lp) {
-      const dx = pts[j * 3] - lp.x;
-      const dy = pts[j * 3 + 1] - lp.y;
-      const dz = pts[j * 3 + 2] - lp.z;
-      // 与命中点的距离越近权重越高（平方反比太尖，用 1/(0.03+d) 就够集中）
-      w /= 0.03 + Math.sqrt(dx * dx + dy * dy + dz * dz);
-    }
-    if (w > bestW) { bestW = w; best = j; }
-  }
-  if (best < 0) best = (Math.random() * total) | 0;
+  // 采样：火斑位置全舰表面随机（不跟命中点走），优先选还没用过的采样点
+  const free = [];
+  for (let j = 0; j < total; j++) if (!st.used.has(j)) free.push(j);
+  const best = free.length
+    ? free[(Math.random() * free.length) | 0]
+    : (Math.random() * total) | 0;
 
   _p.set(pts[best * 3], pts[best * 3 + 1], pts[best * 3 + 2]);
 

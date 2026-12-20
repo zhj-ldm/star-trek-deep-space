@@ -1515,7 +1515,7 @@ export class CombatSystem {
     const opts = {
       key: target.def?.classId,
       length_m: target.def?.length_m ?? 300,
-      near: hitPoint,   // 打哪烧哪：命中点附近
+      // 火斑位置由 hullBurn 在舰体表面随机采样，不再跟着命中点走
       // 火斑自然熄灭完 → 通知外部（把仍属于 AI 的舰放回实例批次）
       onExpire: () => this.onHullBurnExpire(target),
     };
@@ -1541,7 +1541,6 @@ export class CombatSystem {
     const opts = {
       key: this.def.classId,
       length_m: this.def.length_m ?? 300,
-      near: hitPoint,
     };
     if (beforeShield > 0 && h.shield <= 0) addHullBurn(this.shipRoot, opts);
     if (!(max.hull > 0)) return;
