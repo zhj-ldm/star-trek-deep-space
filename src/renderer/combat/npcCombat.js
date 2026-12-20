@@ -253,6 +253,8 @@ export class NpcCombat {
     if (st.target.type === 'player') {
       // 只有敌方单位（含敌方空间站）打玩家；友方空间站绝不向玩家开火
       if (owner?.def?.role !== 'enemy') return false;
+      // 曲速巡逻舰不把曲速中的玩家当交战目标：保持巡逻曲速巡航，不停机减速
+      if (owner?.patrol && player?.warp) return false;
       // stealth = 玩家隐形中：敌舰看不到，目标立即失效
       return !!player && player.alive !== false && player.pos && !player.stealth;
     }
@@ -654,7 +656,9 @@ export class NpcCombat {
     const cfg = this._aiParams(s);
     let best = null, bestD = Infinity;
     // 只有敌方单位（敌舰/敌方空间站）把玩家列为目标；友方空间站只打敌方阵营
-    if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth) {
+    // 曲速巡逻舰不追打曲速中的玩家（否则会退出巡逻并减速停机）
+    if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth
+      && !(s.patrol && player.warp)) {
       const d = dist3(s.pos, player.pos);
       if (d <= cfg.detectRange_m) { best = { type: 'player' }; bestD = d; }
     }

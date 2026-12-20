@@ -91,6 +91,7 @@ export class Autopilot {
     if (this.mode === 'warp-intercept') {
       this.wi = null;
       this._clearWarpTargetRef();
+      this.env.warpFollowVel = null;
       this.onWarpStop?.();
     }
     this.env.autoVel = null;
@@ -114,6 +115,7 @@ export class Autopilot {
     if (this.mode === 'warp-intercept') {
       this.wi = null;
       this._clearWarpTargetRef();
+      this.env.warpFollowVel = null;
       this.onWarpStop?.();
     }
     this.env.autoVel = null;
@@ -277,14 +279,17 @@ export class Autopilot {
     this.cancel();
     if (this.env.orbitHold) this.env.stopOrbitHold();
     if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
+    // 曲速伴飞使用正常脉冲档位微调：退出高速模式，避免脱离后残留高速档/减速
+    this.env.setImpulseMode('normal');
     if (this.env.warpActive) this.onWarpStop?.();
-    // 巡逻敌舰：追进其交战探测范围（默认 6000 m）内，npcCombat 接管后它会减速交战，
-    // 随后自动退出曲速转入速度匹配，直接进入战斗；其余目标保持安全伴飞距离
+    // 巡逻敌舰：贴近到其探测范围内（默认 6000 m 内，便于曲速中开火），
+    // 双方继续保持曲速伴飞（巡逻舰不因曲速中的玩家停机交战）；其余目标保持安全伴飞距离
     const lenHold = Math.max(12000, (Number(target.def?.length_m) || 300) * 8);
     const detect = CONFIG.aiCombat?.detectRange_m ?? 6000;
     const hold = target.patrol && target.def?.role === 'enemy'
       ? Math.max(2800, Math.min(lenHold, detect - 1500))
       : lenHold;
+    this.env.warpFollowVel = null;
     this.wi = {
       target,
       phase: 'chase',
@@ -293,6 +298,8 @@ export class Autopilot {
       waitT: 0,
       formationOffset: null,
       lastP: null,
+      lastTargetPos: null,
+      followUsed: null,
     };
     this.mode = 'warp-intercept';
     this.onStatus?.(L(`曲速拦截 · ${target.name}`, `Warp intercept · ${target.name}`));
@@ -309,10 +316,33 @@ export class Autopilot {
     const tvel = T.vel ?? [0, 0, 0];
 
     if (wi.phase === 'formation') {
-      this.env.p = add(T.pos, wi.formationOffset);
-      this.env.v = tvel.slice();
-      this.env.warpSpeedNow = mag(tvel);
-      this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
+      // 曲速伴飞：位置位移已由 physics 按「曲速基准（目标速度）+ 脉冲微调相对速度」推进。
+      // 这里只校正基准速度的误差：巡逻舰到达航点瞬间会掉头，上一帧的基准方向已失效，
+      // 用目标本帧实际位移替换基准位移，保证贴着目标飞；脉冲带来的相对位移原样保留。
+      if (this.env.warpActive && simDt > 0) {
+        const prevT = wi.lastTargetPos ?? T.pos;
+        const follow = wi.followUsed ?? tvel;
+        const err = sub(sub(T.pos, prevT), scale(follow, simDt));
+        this.env.p = add(this.env.p, err);
+        // 相对速度 = physics 本帧相对基准的脉冲微调速度；换到目标新速度上
+        const relV = sub(this.env.v, follow);
+        this.env.v = add(tvel, relV);
+        this.env.warpSpeedNow = mag(tvel);
+        // 防穿插：太贴近目标时沿视线推开并清掉朝目标的相对速度
+        const off = sub(this.env.p, T.pos);
+        const dOff = mag(off);
+        const minSep = Math.max(800, (Number(T.def?.length_m) || 300) * 2);
+        if (dOff < minSep) {
+          const u = dOff > 1e-6 ? scale(off, 1 / dOff) : [0, 1, 0];
+          this.env.p = add(T.pos, scale(u, minSep));
+          const vr = dot(sub(this.env.v, tvel), u);
+          if (vr < 0) this.env.v = add(this.env.v, scale(u, -vr));
+        }
+        this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
+        wi.formationOffset = sub(this.env.p, T.pos);
+      }
+      wi.lastTargetPos = T.pos.slice();
+      wi.lastP = this.env.p.slice();
       return;
     }
 
@@ -360,20 +390,27 @@ export class Autopilot {
     if (targetSpeed < 50e3 || (T.def?.role === 'enemy' && !T.patrol)) {
       this._finishWarpIntercept(T);
     } else {
-      // 目标仍在曲速：保持曲速伴飞，玩家可按 Z/手动输入脱离
+      // 目标仍在曲速：保持曲速伴飞（双方都在曲速中），玩家可用 O/L 脉冲微调相对速度
       wi.phase = 'formation';
       wi.formationOffset = sub(np, T.pos);
-      wi.lastP = null;
-      this.env.warpSpeedLimit = 0;
+      wi.lastP = np.slice();
+      wi.lastTargetPos = T.pos.slice();
+      wi.followUsed = tvel.slice();
+      this.env.navTargetPos = null;
+      this.env.navArrive = Infinity;
+      this.env.navReached = false;
+      this.env.warpSpeedLimit = Infinity;
+      this.env.warpFollowVel = tvel.slice();
       this.env.v = tvel.slice();
       this.env.warpSpeedNow = targetSpeed;
-      this.onStatus?.(L('曲速伴飞 · 已追上目标（按 Z 脱离）', 'Warp formation · target caught (press Z to disengage)'));
+      this.onStatus?.(L('曲速伴飞 · 已追上目标（O/L 微调航速，Z 脱离）', 'Warp formation · target caught (O/L trim, Z disengage)'));
     }
   }
 
-  /** 曲速拦截收尾：退曲速、补上目标速度并转入速度匹配（目标低速或被敌舰接管减速时调用） */
+  /** 曲速拦截收尾：退曲速、补上目标速度并转入速度匹配（目标减速到非曲速时调用） */
   _finishWarpIntercept(T) {
     this._clearWarpTargetRef();
+    this.env.warpFollowVel = null;
     this.onWarpStop?.();
     this.env.v = (T?.vel ?? [0, 0, 0]).slice();
     this.env.warpSpeedNow = 0;
@@ -393,12 +430,17 @@ export class Autopilot {
     // 曲速机动可以快速把船头对准目标（镜头在船后，机头不对着目标就看不见它）
     this.controller.aimAt(los, (540 * DEG) * dt);
 
-    // 曲速伴飞中目标已减速（如巡逻敌舰被 npcCombat 接管交战）：退出曲速并转入速度匹配
+    // 曲速伴飞：双方都保持在曲速中；目标若真的减速（< 50 km/s）才退出曲速转入速度匹配
     if (wi.phase === 'formation') {
-      if (mag(T.vel ?? [0, 0, 0]) < 50e3) { this._finishWarpIntercept(T); return; }
-      // 位置由 postUpdate 钉住，physics 本帧不自行位移
-      this.env.warpSpeedLimit = 0;
-      this._clearWarpTargetRef();
+      const tvel = T.vel ?? [0, 0, 0];
+      if (mag(tvel) < 50e3) { this._finishWarpIntercept(T); return; }
+      // 目标速度作为 physics 的曲速基准速度，玩家的 O/L 档位和 RCS 微调相对速度叠加其上
+      this.env.navTargetPos = null;
+      this.env.navArrive = Infinity;
+      this.env.navReached = false;
+      this.env.warpSpeedLimit = Infinity;
+      this.env.warpFollowVel = tvel.slice();
+      wi.followUsed = tvel.slice();
       return;
     }
 

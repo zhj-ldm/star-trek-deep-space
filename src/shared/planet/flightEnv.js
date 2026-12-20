@@ -64,6 +64,8 @@ export class PlanetFlight {
     this.warpSpeedNow = 0;
     // 导航接近减速用：曲速实际速度不得高于此上限（Infinity = 不限制）
     this.warpSpeedLimit = Infinity;
+    // 曲速伴飞基准速度：非 null 时曲速位移 = 该基准速度 + 正常脉冲/RCS 相对速度
+    this.warpFollowVel = null;
     // 导航到达保护：高时间倍率下一次子步可能走几光年，必须按目标距离逐子步判断
     this.navTargetPos = null;
     this.navArrive = Infinity;
@@ -339,47 +341,86 @@ export class PlanetFlight {
       // 曲速：速度严格沿船头，直接位移（无惯性、不受重力/阻力影响）。
       // 但必须防"穿透"：一步位移可能跨过整个星球体，所以这里做线段-球体求交，
       // 命中地表就落回地面并自动退出曲速（否则会出现"飞到星球下面"）。
-      let ws = Math.min(warpSpeed(this.warpFactor), this.warpSpeedLimit);
       const prevR = near.dist;
-      const tgt = this.navTargetPos;
-      let dist = 0, dx = 0, dy = 0, dz = 0;
-      if (tgt) {
-        dx = tgt[0] - this._p[0];
-        dy = tgt[1] - this._p[1];
-        dz = tgt[2] - this._p[2];
-        dist = Math.hypot(dx, dy, dz);
-        // 子步硬限速：一步最多消耗剩余距离的一半。
-        // 上层（updateNav）的限速是每帧算一次的，高时间倍率下一帧有几百个子步，
-        // 它们共用同一个"很大"的限速 → 单步位移直接跨过目标（或瞬移贴上去）。
-        // 这里按**本子步**的 dt 与实时剩余距离收缩速度，任何倍率/任何转向误差下
-        // 都不会跨过到达球面，后续子步自然收敛到 arr。
-        const rem = dist - this.navArrive;
-        if (rem > 0) ws = Math.min(ws, rem / Math.max(dt * 2, 1e-6));
-      }
-      this.warpSpeedNow = ws;
-      // 高时间倍率（10 万倍）下一子步可能位移上光年：逐子步检查到目标的真实距离，
-      // 一旦这一步会进入到达球面，就直接落到球面上并退出曲速；否则会飞过目标几十光年。
-      const stepLen = ws * dt;
-      if (tgt) {
-        if (dist <= this.navArrive + stepLen) {
-          if (dist > this.navArrive && dist > 1e-9) {
-            const s = (dist - this.navArrive) / dist;
-            moveBy([dx * s, dy * s, dz * s]);
-          }
-          this.navReached = true;
-          this.warpActive = false;
-          this.warpSpeedNow = 0;
-          this.v = [0, 0, 0];
-          this.mode = 'space';
-        } else {
-          // 导航曲速：位移方向直接朝目标，不再只沿船头。
-          // 高倍率下一帧要飞过目标周围几十度甚至掉头，靠姿态转向（有转速上限）永远追不上，
-          // 会以一条偏差极大的直线掠过目标 → 距离开始变大 → 被判"冲过头"停在半路。
-          // 船身姿态仍由 controller 继续转向，只是不再决定轨迹。
-          moveBy([(dx / dist) * stepLen, (dy / dist) * stepLen, (dz / dist) * stepLen]);
+      const follow = this.warpFollowVel;
+      let ws = 0;
+      let vNoseWarp = 0;
+      let thrustWarp = 0;
+      if (follow) {
+        // 曲速伴飞：基准 = 目标曲速速度；正常脉冲档位/RCS 相对速度叠加在曲速速度上
+        // （O/L 档位、[ ] 前后微调、←→↑↓ 平移，与常规脉冲手感一致）。
+        const rg = this.cfg.rcsGear ?? {};
+        const speeds = rg.speeds_mps ?? [80, 120, 180, 300, 460, 600, 800, 1000];
+        const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear ?? 0)));
+        const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
+        const relV = sub(this.v, follow);
+        const cur = dot(relV, fwd);
+        const speeding = target !== 0
+          && (Math.abs(cur) < 1e-9 || (Math.sign(cur) === Math.sign(target) && Math.abs(target) > Math.abs(cur)));
+        const dvN = target - cur;
+        const aN = Math.max(Math.abs(dvN) / Math.max((rg.slewTime_s ?? 3) / 4, 0.1),
+          speeding ? (rg.accel_mps2 ?? 150) : (rg.brake_mps2 ?? 100));
+        const stepN = Math.sign(dvN) * Math.min(Math.abs(dvN), aN * dt);
+        const upC = [this.controller.up.x, this.controller.up.y, this.controller.up.z];
+        const right = n3(cross(fwd, upC));
+        const rcsA = rg.lateralAccel_mps2 ?? 40;
+        const rcsFwd = rcs[2] || 0;
+        let vPerp = sub(relV, scale(fwd, cur));
+        if (!rcsFwd) {
+          if (rcs[0] !== 0) vPerp = add(vPerp, scale(right, rcs[0] * rcsA * dt));
+          if (rcs[1] !== 0) vPerp = add(vPerp, scale(upC, rcs[1] * rcsA * dt));
         }
+        vPerp = scale(vPerp, Math.exp(-dt / Math.max(rg.lateralTau_s ?? 0.6, 1e-4)));
+        const curNext = rcsFwd ? cur + rcsFwd * rcsA * dt : cur + stepN;
+        this.v = add(follow, add(scale(fwd, curNext), vPerp));
+        moveBy(scale(this.v, dt));
+        ws = mag(follow);
+        this.warpSpeedNow = ws;
+        vNoseWarp = curNext;
+        thrustWarp = (curNext - cur) / Math.max(dt, 1e-6);
       } else {
-        moveBy(scale(fwd, stepLen));
+        ws = Math.min(warpSpeed(this.warpFactor), this.warpSpeedLimit);
+        const tgt = this.navTargetPos;
+        let dist = 0, dx = 0, dy = 0, dz = 0;
+        if (tgt) {
+          dx = tgt[0] - this._p[0];
+          dy = tgt[1] - this._p[1];
+          dz = tgt[2] - this._p[2];
+          dist = Math.hypot(dx, dy, dz);
+          // 子步硬限速：一步最多消耗剩余距离的一半。
+          // 上层（updateNav）的限速是每帧算一次的，高时间倍率下一帧有几百个子步，
+          // 它们共用同一个"很大"的限速 → 单步位移直接跨过目标（或瞬移贴上去）。
+          // 这里按**本子步**的 dt 与实时剩余距离收缩速度，任何倍率/任何转向误差下
+          // 都不会跨过到达球面，后续子步自然收敛到 arr。
+          const rem = dist - this.navArrive;
+          if (rem > 0) ws = Math.min(ws, rem / Math.max(dt * 2, 1e-6));
+        }
+        this.warpSpeedNow = ws;
+        // 高时间倍率（10 万倍）下一子步可能位移上光年：逐子步检查到目标的真实距离，
+        // 一旦这一步会进入到达球面，就直接落到球面上并退出曲速；否则会飞过目标几十光年。
+        const stepLen = ws * dt;
+        if (tgt) {
+          if (dist <= this.navArrive + stepLen) {
+            if (dist > this.navArrive && dist > 1e-9) {
+              const s = (dist - this.navArrive) / dist;
+              moveBy([dx * s, dy * s, dz * s]);
+            }
+            this.navReached = true;
+            this.warpActive = false;
+            this.warpSpeedNow = 0;
+            this.v = [0, 0, 0];
+            this.mode = 'space';
+          } else {
+            // 导航曲速：位移方向直接朝目标，不再只沿船头。
+            // 高倍率下一帧要飞过目标周围几十度甚至掉头，靠姿态转向（有转速上限）永远追不上，
+            // 会以一条偏差极大的直线掠过目标 → 距离开始变大 → 被判"冲过头"停在半路。
+            // 船身姿态仍由 controller 继续转向，只是不再决定轨迹。
+            moveBy([(dx / dist) * stepLen, (dy / dist) * stepLen, (dz / dist) * stepLen]);
+          }
+        } else {
+          moveBy(scale(fwd, stepLen));
+        }
+        vNoseWarp = ws;
       }
       const near2 = this.nearestBody();
       const upW = n3(near2.offset);
@@ -401,13 +442,14 @@ export class PlanetFlight {
         }
         this.v = [0, 0, 0];
         this.warpActive = false;
+        this.warpFollowVel = null;
         this.warpSpeedNow = 0;
         this.mode = 'surface';
         this.landed = true;
       }
-      this.thrustAccel = 0;
+      this.thrustAccel = thrustWarp;
       this.dragAccel = 0;
-      this.vNose = ws;
+      this.vNose = vNoseWarp;
       this.mode = this.warpActive ? 'warp' : 'surface';
       this.inKepler = false;
     } else if (this.orbitHold) {
@@ -692,6 +734,7 @@ export class PlanetFlight {
     if (this.warpActive === active) return;
     this.warpActive = active;
     this.warpSpeedLimit = Infinity;   // 每次开关曲速都重置接近减速上限
+    this.warpFollowVel = null;
     if (active) {
       // 曲速优先：接管所有其他推进/自动驾驶
       this.impulseActive = false;

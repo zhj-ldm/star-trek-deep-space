@@ -1403,12 +1403,12 @@ function rebuildCombat() {
     aiShips,
     audio: shipAudio,
     onBanner: (msg) => flashBanner(msg),
-    canFire: () => !playerDead && !env.warpActive && !warpPending,
+    canFire: () => !playerDead && !warpPending,
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
     onTargetDestroyed: (t) => {
-      if (autopilot.ic?.target === t || autopilot.mv?.target === t) autopilot.cancel();
+      if (autopilot.ic?.target === t || autopilot.mv?.target === t || autopilot.wi?.target === t) autopilot.cancel();
       if (docking.menuTargetId && docking.menuTargetId === t.id) docking.cancelApproach();
     },
   });
@@ -3893,6 +3893,9 @@ window.addEventListener('keydown', (e) => {
   const rcsKey = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
     || k === '[' || k === ']';
   const thrustManual = rcsKey || ((k === 'o' || k === 'l') && env.impulseMode !== 'high');
+  // 曲速伴飞中：O/L 档位与 RCS 键 = 在曲速速度上叠加脉冲微调，不取消曲速拦截
+  const warpEscort = autopilot.mode === 'warp-intercept' && autopilot.wi?.phase === 'formation';
+  const escortThrottle = warpEscort && (k === 'o' || k === 'l' || rcsKey);
   const manualKey = 'wsadkp'.includes(k) || thrustManual;
   if (manualKey) {
     // 自动对接中按飞行键 = 中止对接；已停靠时锁住飞行键
@@ -3904,7 +3907,7 @@ window.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (manualKey && (autopilot.mode.startsWith('intercept')
+  if (manualKey && !escortThrottle && (autopilot.mode.startsWith('intercept')
     || autopilot.mode === 'warp-intercept' || autopilot.mode === 'wormhole' || autopilot.mode === 'landing')) {
     autopilot.cancel();
     refreshSmFocusUi();
@@ -3958,11 +3961,13 @@ window.addEventListener('keydown', (e) => {
     combat?.clearLock(true);
   }
   else if (k === 'o') {
-    if (env.impulseMode === 'high') stepImpulse(+1);
+    if (warpEscort) setRcsGear(rcsGear + 1);
+    else if (env.impulseMode === 'high') stepImpulse(+1);
     else setRcsGear(rcsGear + 1);
   }
   else if (k === 'l') {
-    if (env.impulseMode === 'high') stepImpulse(-1);
+    if (warpEscort) setRcsGear(rcsGear - 1);
+    else if (env.impulseMode === 'high') stepImpulse(-1);
     else setRcsGear(rcsGear - 1);
   }
   else if (k === 'w') keys.pitchDown = true;
@@ -4971,10 +4976,14 @@ function frame(now) {
     keys.rcsUp ? 1 : (keys.rcsDown ? -1 : 0),
     keys.rcsFwd ? 1 : (keys.rcsBack ? -1 : 0),
   ];
-  const gearAllowed = !inWormhole
-    && env.impulseMode !== 'high' && !env.warpActive && !warpPending
-    && !env.impulseActive && !env.impulseBraking && !env.orbitHold
-    && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked;
+  // 曲速伴飞：允许用正常脉冲档位/RCS 微调相对速度（叠加在曲速基准速度上）
+  const warpEscortFormation = autopilot.mode === 'warp-intercept' && autopilot.wi?.phase === 'formation';
+  const gearAllowed = !inWormhole && (
+    (env.impulseMode !== 'high' && !env.warpActive && !warpPending
+      && !env.impulseActive && !env.impulseBraking && !env.orbitHold
+      && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked)
+    || (warpEscortFormation && env.warpActive)
+  );
   env.rcsGear = (gearAllowed && !onFoot) ? rcsGear : null;
   if (!inWormhole) {
     updateVelHold();
@@ -5385,12 +5394,12 @@ async function boot() {
     aiShips,
     audio: shipAudio,
     onBanner: (msg) => flashBanner(msg),
-    canFire: () => !playerDead && !env.warpActive && !warpPending,
+    canFire: () => !playerDead && !warpPending,
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
     onTargetDestroyed: (t) => {
-      if (autopilot.ic?.target === t || autopilot.mv?.target === t) autopilot.cancel();
+      if (autopilot.ic?.target === t || autopilot.mv?.target === t || autopilot.wi?.target === t) autopilot.cancel();
       if (docking.menuTargetId && docking.menuTargetId === t.id) docking.cancelApproach();
     },
   });
@@ -5407,6 +5416,8 @@ async function boot() {
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
       // 隐形生效：敌舰 AI 不再把它当目标（不会攻击）
       stealth: !!combat?.playerHidden,
+      // 曲速中：巡逻舰不把玩家当交战目标，保持曲速巡航
+      warp: env.warpActive || warpPending,
     }),
     getCamWorld: () => camWorld,
     getCamRender: () => camRender,
