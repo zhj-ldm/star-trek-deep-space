@@ -1,7 +1,7 @@
 // 相位光束：照 phaser-demo/PhaserBeam.js 移植到 WebGPU（TSL）。
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
-  Group, Mesh, BufferGeometry, BufferAttribute,
+  Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3,
   Vector3, Quaternion, Color, AdditiveBlending,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
@@ -37,7 +37,7 @@ const fbm = Fn(([p]) => {
   const q = vec3(p).toVar();
   const a = float(0.5).toVar();
   const s = float(0).toVar();
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     s.addAssign(a.mul(vnoise(q)));
     q.assign(q.mul(2.03).add(vec3(7.13, 3.71, 5.27)));
     a.mulAssign(0.5);
@@ -45,7 +45,7 @@ const fbm = Fn(([p]) => {
   return s;
 });
 
-const DEFAULT_TINT = new Color('#ffd147');
+const DEFAULT_TINT = new Color('#ffd66b');
 
 // 屏幕空间视口参数：焦距（设备像素）= 绘制缓冲高度 / (2·tan(fov/2))。
 // 用于把远处亚像素的光柱/命中点保底到最小像素宽度，消除「远看像一串珠子 + 来回闪」。
@@ -92,12 +92,10 @@ function beamMaterial(cfg) {
   const q = vec3(uv().x.mul(uNoiseScale).sub(t), circ.x, circ.y.add(t.mul(0.18)));
 
   // domain warp：用另一层噪声扭曲采样坐标 -> 湍流感
-  // 性能：warp 只用单层 value noise（原来 3 次 4 阶 fbm，片元开销大 4 倍），观感接近
-  const qw = q.mul(1.7);
   const warp = vec3(
-    vnoise(qw.add(vec3(11, 0, 0))),
-    vnoise(qw.add(vec3(0, 9, 0))),
-    vnoise(qw.add(vec3(0, 0, 13))),
+    fbm(q.mul(1.7).add(vec3(11, 0, 0))),
+    fbm(q.mul(1.7).add(vec3(0, 9, 0))),
+    fbm(q.mul(1.7).add(vec3(0, 0, 13))),
   );
   // 远处（uLod→0）噪声混到常量，避免亚像素采样混叠成闪烁颗粒
   const n = mix(float(0.5), fbm(q.add(warp.mul(1.6)).sub(vec3(t.mul(0.35), 0, 0))), uLod);
@@ -133,11 +131,10 @@ const LAYERS = [
     wobble: 0.008, edge: 0.80, bandMix: 0.10, radial: 8, seg: 150 },
   { k: 0.26, a: '#ffe0a8', b: '#ffa634', intensity: 1.55, noise: 20, speed: 1.8,
     wobble: 0.014, edge: 1.05, bandMix: 0.34, radial: 10, seg: 150 },
-  // 外层两圈去掉条带（bandMix: 0）：原本噪声条带绕柱体流动会在边缘形成一根旋转的亮线
   { k: 0.56, a: '#ffc468', b: '#ff8618', intensity: 0.50, noise: 13, speed: 1.2,
-    wobble: 0.022, edge: 1.45, bandMix: 0.0, radial: 12, seg: 130 },
+    wobble: 0.022, edge: 1.45, bandMix: 0.70, radial: 12, seg: 130 },
   { k: 1.00, a: '#ff9636', b: '#ff5a08', intensity: 0.06, noise: 8, speed: 0.8,
-    wobble: 0.034, edge: 2.40, bandMix: 0.0, radial: 14, seg: 110 },
+    wobble: 0.034, edge: 2.40, bandMix: 0.88, radial: 14, seg: 110 },
 ];
 
 // 视觉光束延伸用的临时量（避开逐帧分配）
@@ -167,45 +164,6 @@ export function extendBeamEnd(from, hitAt, e, out) {
   return out.copy(hitAt);
 }
 
-/** 单位圆柱（半径 1、长 1，沿本地 +Z 从 0 到 1，uv.x=轴向 / uv.y=周向）：只建一次，平移/旋转/缩放由矩阵完成 */
-function makeUnitTube(radial, seg) {
-  const vc = (seg + 1) * (radial + 1);
-  const pos = new Float32Array(vc * 3);
-  const nor = new Float32Array(vc * 3);
-  const uvs = new Float32Array(vc * 2);
-  const idx = [];
-  let k = 0;
-  for (let i = 0; i <= seg; i++) {
-    const t = i / seg;
-    for (let j = 0; j <= radial; j++) {
-      const a = (j / radial) * Math.PI * 2;
-      const c = Math.cos(a), s = Math.sin(a);
-      pos[k * 3] = c; pos[k * 3 + 1] = s; pos[k * 3 + 2] = t;
-      nor[k * 3] = c; nor[k * 3 + 1] = s; nor[k * 3 + 2] = 0;
-      uvs[k * 2] = t; uvs[k * 2 + 1] = j / radial;
-      k++;
-    }
-  }
-  for (let i = 0; i < seg; i++) {
-    for (let j = 0; j < radial; j++) {
-      const a = i * (radial + 1) + j;
-      const b = a + radial + 1;
-      const c = b + 1;
-      const d = a + 1;
-      idx.push(a, d, b, b, c, d);
-    }
-  }
-  const geo = new BufferGeometry();
-  geo.setAttribute('position', new BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new BufferAttribute(nor, 3));
-  geo.setAttribute('uv', new BufferAttribute(uvs, 2));
-  geo.setIndex(idx);
-  return geo;
-}
-
-const _zAxis = new Vector3(0, 0, 1);
-const _beamDir = new Vector3();
-
 export class PhaserBeam extends Group {
   /**
    * @param {object} o
@@ -228,8 +186,7 @@ export class PhaserBeam extends Group {
 
     const mk = (cfg) => {
       const { material, u } = beamMaterial(cfg);
-      // 固定单位圆柱几何，复用不重建（原来每帧 setEndpoints 都 dispose/new 4 个 TubeGeometry，明显掉帧）
-      const mesh = new Mesh(makeUnitTube(cfg.radial, cfg.seg), material);
+      const mesh = new Mesh(new BufferGeometry(), material);
       mesh.frustumCulled = false;
       mesh.visible = false;
       this.add(mesh);
@@ -244,7 +201,7 @@ export class PhaserBeam extends Group {
 
   /** 舰船配置的光束颜色（默认黄色不加偏移） */
   setColor(hex) {
-    const c = new Color(hex || '#ffd147');
+    const c = new Color(hex || '#ffd66b');
     this._tint.setRGB(
       c.r / Math.max(1e-4, DEFAULT_TINT.r),
       c.g / Math.max(1e-4, DEFAULT_TINT.g),
@@ -303,17 +260,11 @@ export class PhaserBeam extends Group {
     this._lod = lod;
     this._viewFocal = VIEW.focalPx;
 
-    // 只更新矩阵：把单位圆柱拉伸/旋转到 from→to，半径按层与屏幕保底放大
-    _beamDir.subVectors(this.to, this.from);
-    const len = Math.max(_beamDir.length(), 1e-5);
-    _beamDir.multiplyScalar(1 / len);
+    const curve = new LineCurve3(this.from, this.to);
     for (const l of this._layers) {
-      const m = l.mesh;
-      const r = this.width * l.L.k * boost;
-      m.position.copy(this.from);
-      m.quaternion.setFromUnitVectors(_zAxis, _beamDir);
-      m.scale.set(r, r, len);
-      m.visible = true;
+      l.mesh.geometry.dispose();
+      l.mesh.geometry = new TubeGeometry(curve, l.L.seg, this.width * l.L.k * boost, l.L.radial, false);
+      l.mesh.visible = true;
     }
   }
 
@@ -371,7 +322,10 @@ export class PhaserBeam extends Group {
   }
 
   _disposeGeometry() {
-    // 几何固定复用，只隐藏（不再销毁重建）
-    for (const l of this._layers) l.mesh.visible = false;
+    for (const l of this._layers) {
+      l.mesh.geometry.dispose();
+      l.mesh.geometry = new BufferGeometry();
+      l.mesh.visible = false;
+    }
   }
 }
