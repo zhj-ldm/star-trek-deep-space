@@ -583,10 +583,11 @@ export class Autopilot {
   }
 
   /**
-   * 虫洞进近（连续飞行，全程不停车）：
-   *   - 始终以受限角速度平滑转向洞心，边飞边转，姿态（俯仰/偏航/滚转）连续过渡；
-   *   - 远处按距离平滑收油，40 km 外就把速度收到进洞速度并完成对准，之后匀速穿入；
-   *   - 真正的"穿洞"由虫洞系统在 16 km 扇形入口接管，这里不再用"停下再原地转"的分段。
+   * 虫洞进近（保留三段式 goto → align → run，但段间不停车、无等待，一口气连贯飞入）：
+   *   goto  —— 飞向洞口法线外侧 44 km 的盘前对准点（保证 40 km 外完成对准，从正面进）；
+   *   align —— 进至对准点前 4 km 就开始边飞边平滑转向洞心，按对准程度给推进（保底 600 m/s，
+   *            绝不收油停住），姿态俯仰/偏航/滚转连续过渡；
+   *   run   —— 机头对准后保持 3000 m/s 沿轴飞入，持续对洞心做极平滑微调。
    * 位置全用「relBase 相对坐标」算：Idran 端绝对坐标 ULP 131 km，用 env.p 终端段会失准。
    */
   _updateWormhole(dt) {
@@ -607,21 +608,42 @@ export class Autopilot {
     const toHole = sub(holeRel, env.rel);
     const dist = mag(toHole) || 1;
     wh.dist = dist;
-    const los = n3(toHole);
+    if (!wh.phase) wh.phase = 'goto';
 
-    // 连续追踪洞心：越接近越严格指向圆心，40 km 外已完成收油与对准
-    this.controller.aimAt(los, turn * dt);
-    const fw = this.controller.forward;
-    const align = clamp(fw.x * los[0] + fw.y * los[1] + fw.z * los[2], 0, 1);
-    const speed = clamp(3200 + Math.max(0, dist - 40e3) * 0.25, 3200, 60e3);
-    // 机头偏得越多推进越弱，但保留底速让转向是一道连贯弧线而不是停车原地转
-    const gate = 0.15 + 0.85 * align;
-    const v = speed * gate;
-    env.autoVel = [fw.x * v, fw.y * v, fw.z * v];
+    // 船在盘面的哪一侧：对准点放在同一侧的法线上，保证从正面沿轴进
+    const side = dot(sub(env.rel, holeRel), n) >= 0 ? 1 : -1;
+    const gateD = Math.max(S.radius * 5.5, 44e3);
+    const gate = add(holeRel, scale(n, side * gateD));
 
-    if (!wh.aligned && dist <= 40e3) {
-      wh.aligned = true;
-      this.onStatus?.(L('虫洞已对准 · 连续飞入', 'Wormhole aligned · flying in'));
+    if (wh.phase === 'goto') {
+      const toGate = sub(gate, env.rel);
+      const gateDist = mag(toGate);
+      const los = gateDist > 1 ? n3(toGate) : n3(toHole);
+      // 越近越收油，但保底 900 m/s 进近，不停车
+      const closing = clamp(gateDist * 0.2, 900, 60e3);
+      this.controller.aimAt(los, turn * dt);
+      env.autoVel = this._noseVel(los, closing, 0.25);
+      // 提前 4 km 进入边飞边转向，让转向过程与进近连成一体
+      if (gateDist < 4e3) wh.phase = 'align';
+    } else if (wh.phase === 'align') {
+      // 边飞边把机头转向洞心：对准程度越高推进越快，最慢也保留 600 m/s，绝不停住等待
+      const los = n3(toHole);
+      this.controller.aimAt(los, turn * dt);
+      const fw = this.controller.forward;
+      const align = clamp(fw.x * los[0] + fw.y * los[1] + fw.z * los[2], 0, 1);
+      const v = 600 + 2400 * align;
+      env.autoVel = [fw.x * v, fw.y * v, fw.z * v];
+      const err = Math.acos(align);
+      if (err < 0.05) {
+        wh.phase = 'run';
+        this.onStatus?.(L('虫洞已对准 · 保持直行飞入', 'Wormhole aligned · flying in'));
+      }
+    } else {
+      // 机头已对准：沿轴保持 3000 m/s 飞入，只留极小的平滑指向微调
+      const los = n3(toHole);
+      this.controller.aimAt(los, turn * dt);
+      const fw = this.controller.forward;
+      env.autoVel = [fw.x * 3000, fw.y * 3000, fw.z * 3000];
     }
 
     wh.t += dt;
