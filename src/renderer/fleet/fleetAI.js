@@ -9,7 +9,6 @@ import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG, warpSpeed } from '../../shared/config.js';
 import { L } from '../../shared/i18n.js';
 import { PhaserBeam } from '../combat/phaserBeam.js';
-import { hullPointAlongRay, createHullHitCache, hullSurfacePoint } from '../combat/hullAim.js';
 import { TorpedoPool, closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
 import { WarpFx } from '../effects/warpFx.js';
@@ -39,7 +38,6 @@ const _up = new Vector3();
 const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
-const _hullTo = new Vector3();   // 视觉终点：光束落到舰体上的点
 const _slewDes = new Vector3();  // 期望方向（用于限速转向）
 const _base = new Vector3();   // 原地待命成员的基准位置（相机相对，小量全精度）
 const _sep = new Vector3();    // 同阵营软分离期望速度
@@ -1997,14 +1995,8 @@ export class FleetAI {
       st.beamDir.copy(phAim).sub(fromPhaser);
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
-      // 视觉终点穿过护盾落到舰体真实模型表面（伤害仍用护盾表面瞄点 phAim）
-      const tRoot = fireTarget.kind === 'player' ? player?.root : fireTarget.ship?.group;
-      st.hullHit.root = null;
-      st.hullHit.valid = false;
-      let visEnd = phAim;
-      if (tRoot && hullSurfacePoint(tRoot, fromPhaser, phAim, st.hullHit, _hullTo)) visEnd = _hullTo;
-      else if (eShield && hullPointAlongRay(fromPhaser, phAim, eShield, _hullTo)) visEnd = _hullTo;
-      st.beam.fire(fromPhaser.clone(), visEnd.clone(), 1.15, camRender);
+      // 光束终点直接落在护盾表面瞄点 phAim 上
+      st.beam.fire(fromPhaser.clone(), phAim.clone(), 1.15, camRender);
       const pd = this._weaponDamage(s, 'phaser');
       applyDamage(pd.shield, pd.hull, phAim.clone());
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
@@ -2577,12 +2569,6 @@ export class FleetAI {
         if (ang <= maxRad || ang < 1e-6) sst.beamDir.copy(_slewDes);
         else sst.beamDir.lerp(_slewDes, maxRad / ang).normalize();
         _bt.copy(_bf).addScaledVector(sst.beamDir, dist);
-        // 视觉终点穿过护盾落到舰体：优先真实模型表面，其次内缩椭球
-        const tRoot = sst.aim.kind === 'player' ? player0?.root : sst.aim.ship?.group;
-        let endHit = false;
-        if (tRoot && hullSurfacePoint(tRoot, _bf, _bt, sst.hullHit, _hullTo)) endHit = true;
-        else if (eShield && hullPointAlongRay(_bf, _bt, eShield, _hullTo)) endHit = true;
-        if (endHit) _bt.copy(_hullTo);
       }
       sst.beam.setEndpoints(_bf, _bt, cam);
     }
@@ -2711,7 +2697,6 @@ export class FleetAI {
       beamLocal: null,
       beamLen: len,
       beamDir: new Vector3(),   // 光束当前射出方向：从固定发射点按限速转向跟随目标
-      hullHit: createHullHitCache(), // 光束视觉终点：目标舰体真实模型表面的落点缓存
       wander: null,
       wanderT: 0,
       off: null,

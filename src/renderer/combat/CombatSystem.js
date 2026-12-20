@@ -4,7 +4,6 @@ import {
   CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
 } from 'three';
 import { PhaserBeam } from './phaserBeam.js';
-import { hullPointAlongRay, createHullHitCache, hullSurfacePoint } from './hullAim.js';
 import { TorpedoPool, torpedoDistanceAt, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
@@ -39,10 +38,6 @@ const _mat = new Matrix4();
 const _origin = new Vector3();  // 保留：部分共享路径使用
 const _aimDir = new Vector3();
 const _anchor = new Vector3();
-// 视觉落点（光束穿过护盾打到舰体）用的临时量：不改动命中判定用的 _beamHitPoint / _aimDir
-const _visDir = new Vector3();
-const _visHit = new Vector3();
-const _hullTo = new Vector3();
 // 鱼雷射界（船头/船尾锥形）判定用的临时量
 const _torpQ = new Quaternion();
 const _torpLocal = new Vector3();
@@ -227,7 +222,6 @@ export class CombatSystem {
     this.halfSpread = halfSpreadAngle(this.hullWidth_m, Math.max(...ring.radii));
 
     this.beam = new PhaserBeam({ width: 8, duration: 1.15 });
-    this._beamHitCache = createHullHitCache();
     this.beam.setColor(this.def.phaser.color);
     this.fx.scene.add(this.beam);
     // 鱼雷光效固定尺寸：不随距离或舰体尺寸放大
@@ -823,34 +817,6 @@ export class CombatSystem {
     return out.copy(shot?.origin ?? this.beamOrigin);
   }
 
-  /**
-   * 视觉光束终点：伤害/命中判定仍用护盾表面瞄点（fireTarget / _beamHitPoint），
-   * 但视觉光束穿过护盾继续延伸到舰体真实模型表面；模型求交失败时回退内缩椭球，再回退当前瞄点。
-   */
-  _visualBeamEnd(origin, out, cache = this._beamHitCache) {
-    if (this.manualAim) {
-      _visDir.subVectors(this.fireTarget, origin);
-      const len = _visDir.length();
-      if (len < 1e-6) return this.fireTarget;
-      _visDir.multiplyScalar(1 / len);
-      const ship = this._firstShieldHit(origin, _visDir, len, _visHit);
-      if (ship) {
-        // 首选：真实舰壳网格求交，落在模型表面
-        if (ship.group && hullSurfacePoint(ship.group, origin, _visHit, cache, out)) return out;
-        const e = this._shieldEllipsoid(ship);
-        if (hullPointAlongRay(origin, _visHit, e, out)) return out;
-      }
-      return this.fireTarget;
-    }
-    const ship = this.lock;
-    if (!ship?.group) return this.fireTarget;
-    // 首选：真实舰壳网格求交，落在模型表面
-    if (hullSurfacePoint(ship.group, origin, this.fireTarget, cache, out)) return out;
-    const e = this._shieldEllipsoid(ship);
-    if (hullPointAlongRay(origin, this.fireTarget, e, out)) return out;
-    return this.fireTarget;
-  }
-
   /** 护盾血量是否还在：只用于是否显示护盾闪光；命中判定始终用护盾椭球 */
   _shieldAlive(ship) {
     const h = this.aiHealth.get(ship);
@@ -1053,7 +1019,6 @@ export class CombatSystem {
         startT,
         origin,
         localOrigin: new Vector3(), // 点亮瞬间锁定的舰体局部发射点
-        hullHit: createHullHitCache(), // 本束光束的舰体模型落点缓存（各束独立，互不串点）
         lit: false,
         aim0,                       // 开火时刻该束角度（固定）
         chargeStart: [aim0 + halfSpread0, aim0 - halfSpread0],
@@ -1160,12 +1125,12 @@ export class CombatSystem {
       if (!beam) continue;
       const bt = t - chargeT;          // 本束已点亮的时间
       if (beam.active > 0) {
-        // 端点每帧重算（发射点按锁定局部点随舰体运动 / 终点落在舰体），直到光束完全消失。
+        // 端点每帧重算（发射点按锁定局部点随舰体运动 / 终点落在护盾表面瞄点），直到光束完全消失。
         // 关键：淡出尾巴（bt >= beamDur）期间也要继续更新，否则舰体在动、相机在转时
         // 光束的 from/to 冻在旧坐标上——看着就是你拖视角时「光束留在原地没对上发射点」。
         this._beamOriginOf(shot, _origin);
         shot.origin.copy(_origin);
-        beam.setEndpoints(_origin, this._visualBeamEnd(_origin, _hullTo, shot.hullHit));
+        beam.setEndpoints(_origin, this.fireTarget);
       }
       if (bt < beamDur && beam.active > 0) {
         // 持续阶段：与原版 firing 分支逐字一致
@@ -1220,13 +1185,10 @@ export class CombatSystem {
     }
     this._beamOriginOf(shot, shot.origin);
     this._prepareBeamAim();
-    // 新的一束点亮：重置本束的模型落点缓存，按本次发射点/瞄点重新求交
-    shot.hullHit.root = null;
-    shot.hullHit.valid = false;
     const beam = this._getSalvoBeam(shot.i);
     beam.width = Math.max(this.def.length_m * 0.014, 2.5);
     beam.setColor(this.def.phaser.color);
-    beam.fire(shot.origin, this._visualBeamEnd(shot.origin, _hullTo, shot.hullHit), BEAM_DURATION_S);
+    beam.fire(shot.origin, this.fireTarget, BEAM_DURATION_S);
     shot.beam = beam;
     shot.pulseT = 0;
     // 注意：不把 this.beam 指向 salvo beam——this.beam 是独立主光束实例，
