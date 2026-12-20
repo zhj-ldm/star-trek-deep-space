@@ -1,141 +1,41 @@
-// 相位光束：照 phaser-demo/PhaserBeam.js 移植到 WebGPU（TSL）。
-// 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
+/**
+ * 相位光束（PhaserBeam）——整段重写。
+ *
+ * 视觉设计（参考截屏）：
+ *  - 一根笔直的光柱：极细的颗粒亮芯 + 柔和的内晕 + 宽而平滑的外侧光晕，径向亮度连续衰减，
+ *    在带宽边缘自然归零，没有任何硬边/分层台阶。
+ *  - 芯部带纵向流动的细颗粒（噪点），远处按屏幕像素保底加宽并对高频颗粒做 LOD 退化，避免闪烁与过细。
+ *  - 一条朝相机的条带（billboard ribbon）由顶点着色器按端点/侧向量展开，单次 draw call、零逐帧几何重建。
+ *  - 深度测试开启：光柱伸进舰体的部分会被 FxLayer 的舰体深度代理在模型表面遮挡截断。
+ *
+ * 颜色：默认是银河级等“黄色光束”的金色（DEFAULT_COLOR），其他舰船通过 setColor 按比例染色，行为与以前一致。
+ */
 import {
-  Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3,
-  Vector3, Quaternion, Color, AdditiveBlending,
+  Group, Mesh, BufferGeometry, BufferAttribute, Vector3, Quaternion, Color,
+  AdditiveBlending, DoubleSide,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
-  Fn, uniform, uv, positionLocal, normalLocal, positionView, normalView,
-  vec2, vec3, vec4, float, sin, cos, dot, mix, smoothstep, clamp, pow, fract, floor,
+  Fn, uniform, uv, vec2, vec3, vec4, float, mix, exp, abs, smoothstep,
+  fract, floor, dot, sin,
 } from 'three/tsl';
 
-const hash3 = Fn(([p]) => fract(sin(dot(p, vec3(127.1, 311.7, 74.7))).mul(43758.5453123)));
+/** 默认光束色（原黄色 #ffd66b 改为截图里的纯正金琥珀色；各舰仍可用 ship.json 的 phaser.color 覆盖） */
+export const DEFAULT_BEAM_COLOR = '#ffb43c';
+const _DEFAULT_TINT = new Color(DEFAULT_BEAM_COLOR);
 
-const vnoise = Fn(([p]) => {
-  const i = floor(p);
-  const f = fract(p);
-  const u = f.mul(f).mul(float(3).sub(f.mul(2)));
-  const n000 = hash3(i);
-  const n100 = hash3(i.add(vec3(1, 0, 0)));
-  const n010 = hash3(i.add(vec3(0, 1, 0)));
-  const n110 = hash3(i.add(vec3(1, 1, 0)));
-  const n001 = hash3(i.add(vec3(0, 0, 1)));
-  const n101 = hash3(i.add(vec3(1, 0, 1)));
-  const n011 = hash3(i.add(vec3(0, 1, 1)));
-  const n111 = hash3(i.add(vec3(1, 1, 1)));
-  const nx00 = mix(n000, n100, u.x);
-  const nx10 = mix(n010, n110, u.x);
-  const nx01 = mix(n001, n101, u.x);
-  const nx11 = mix(n011, n111, u.x);
-  const nxy0 = mix(nx00, nx10, u.y);
-  const nxy1 = mix(nx01, nx11, u.y);
-  return mix(nxy0, nxy1, u.z);
-});
+// 屏幕空间保底 / LOD 常量
+const MIN_OUTER_PX = 3.0;     // 光晕可见最小半径（像素），远处按住这个下限
+const LOD_FULL_PX = 5.0;      // 超过这个像素半径后颗粒噪声完全恢复
+const MAX_BOOST = 80;
 
-const fbm = Fn(([p]) => {
-  const q = vec3(p).toVar();
-  const a = float(0.5).toVar();
-  const s = float(0).toVar();
-  for (let i = 0; i < 4; i++) {
-    s.addAssign(a.mul(vnoise(q)));
-    q.assign(q.mul(2.03).add(vec3(7.13, 3.71, 5.27)));
-    a.mulAssign(0.5);
-  }
-  return s;
-});
-
-const DEFAULT_TINT = new Color('#ffd66b');
-
-// 屏幕空间视口参数：焦距（设备像素）= 绘制缓冲高度 / (2·tan(fov/2))。
-// 用于把远处亚像素的光柱/命中点保底到最小像素宽度，消除「远看像一串珠子 + 来回闪」。
+// 由 FxLayer.render 每帧写入：focalPx = (高/2) / tan(fov/2)，相机在场景原点
 const VIEW = { focalPx: 0 };
-const MIN_OUTER_PX = 3.0;   // 外层光晕半径保底像素（保证远处光柱整条连续可见）
-const MAX_BOOST = 80;       // 上限只作极端数值保护，正常距离不再截断（截断会残留亚像素串珠）
-const LOD_FULL_PX = 5.0;    // 从保底像素到完整细节的过渡宽度（远处直接归 0：均匀光柱）
 
-/** 由 FxLayer 每帧调用：同步当前绘制缓冲高度与相机垂直 fov */
+/** FxLayer 每帧渲染前调用，告诉光束当前视口的像素焦距（用于屏幕空间保底加宽） */
 export function setBeamView(heightPx, fovDeg) {
-  const h = +heightPx, f = +fovDeg;
-  if (h > 0 && f > 0) VIEW.focalPx = h / (2 * Math.tan(f * Math.PI / 360));
+  VIEW.focalPx = (heightPx * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
 }
-
-/** 一层光柱的材质（顶点扰动 + 噪声条带），返回材质与可写 uniform */
-function beamMaterial(cfg) {
-  const uTime = uniform(0);
-  const uIntensity = uniform(0);
-  const uHead = uniform(0);
-  const uFlicker = uniform(0);
-  const uLod = uniform(1);
-  const uNoiseScale = uniform(cfg.noise);
-  const uSpeed = uniform(cfg.speed);
-  const uWobble = uniform(cfg.wobble);
-  const uEdgePow = uniform(cfg.edge);
-  const uBandMix = uniform(cfg.bandMix);
-  const uColorA = uniform(new Color(cfg.a));
-  const uColorB = uniform(new Color(cfg.b));
-  // 舰船配置里的武器颜色：相对默认黄色做比值，默认时保持不变
-  const uTint = uniform(new Color(1, 1, 1));
-
-  const material = new NodeMaterial();
-  // 沿轴向的高频扰动：让柱体轮廓像流动的火焰，而不是一根塑料管
-  material.positionNode = positionLocal.add(normalLocal.mul(
-    sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
-      .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
-      .mul(uWobble),
-  ));
-
-  const t = uTime.mul(uSpeed);
-  // 用 (cos, sin) 代替 uv.y，保证柱体周向采样无缝
-  const ang = uv().y.mul(6.2831853);
-  const circ = vec2(cos(ang), sin(ang)).mul(1.35);
-  const q = vec3(uv().x.mul(uNoiseScale).sub(t), circ.x, circ.y.add(t.mul(0.18)));
-
-  // domain warp：用另一层噪声扭曲采样坐标 -> 湍流感
-  const warp = vec3(
-    fbm(q.mul(1.7).add(vec3(11, 0, 0))),
-    fbm(q.mul(1.7).add(vec3(0, 9, 0))),
-    fbm(q.mul(1.7).add(vec3(0, 0, 13))),
-  );
-  // 远处（uLod→0）噪声混到常量，避免亚像素采样混叠成闪烁颗粒
-  const n = mix(float(0.5), fbm(q.add(warp.mul(1.6)).sub(vec3(t.mul(0.35), 0, 0))), uLod);
-
-  // 前端推进遮罩（0 -> 1）
-  const headMask = float(1).sub(smoothstep(uHead.sub(0.05), uHead, uv().x));
-  // 体积感：视线穿过柱体中心的路程最长 -> 中心亮、轮廓淡
-  const body = pow(clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1), uEdgePow);
-  // 丝带状亮纹：核心层几乎不断，外层越碎
-  const band = mix(float(1), smoothstep(0.30, 0.78, n), uBandMix);
-  const flow = mix(
-    float(0.72),
-    float(0.72).add(sin(uv().x.mul(13).sub(uTime.mul(9)).add(n.mul(3))).mul(0.28)),
-    uLod,
-  );
-  const a = body.mul(headMask).mul(float(0.34).add(band.mul(0.95))).mul(float(0.62).add(flow.mul(0.38)));
-
-  const col = mix(uColorB, uColorA, smoothstep(0.30, 0.95, n))
-    .mul(float(0.75).add(n.mul(0.95)))
-    .mul(float(1).add(uFlicker.mul(0.25)));
-
-  material.colorNode = vec4(col.mul(uTint).mul(a).mul(uIntensity), 1);
-  material.transparent = true;
-  material.blending = AdditiveBlending;
-  material.depthWrite = false;
-
-  return { material, u: { uTime, uIntensity, uHead, uFlicker, uWobble, uLod, uTint } };
-}
-
-// 每层半径 = width * k；强度刻意压低，靠 bloom 出光，而不是自己糊成一片白
-const LAYERS = [
-  { k: 0.10, a: '#fffdf6', b: '#ffe2a0', intensity: 1.45, noise: 28, speed: 2.4,
-    wobble: 0.008, edge: 0.80, bandMix: 0.10, radial: 8, seg: 150 },
-  { k: 0.26, a: '#ffe0a8', b: '#ffa634', intensity: 1.55, noise: 20, speed: 1.8,
-    wobble: 0.014, edge: 1.05, bandMix: 0.34, radial: 10, seg: 150 },
-  { k: 0.56, a: '#ffc468', b: '#ff8618', intensity: 0.50, noise: 13, speed: 1.2,
-    wobble: 0.022, edge: 1.45, bandMix: 0.70, radial: 12, seg: 130 },
-  { k: 1.00, a: '#ff9636', b: '#ff5a08', intensity: 0.06, noise: 8, speed: 0.8,
-    wobble: 0.034, edge: 2.40, bandMix: 0.88, radial: 14, seg: 110 },
-];
 
 // 视觉光束延伸用的临时量（避开逐帧分配）
 const _extDir = new Vector3();
@@ -164,168 +64,268 @@ export function extendBeamEnd(from, hitAt, e, out) {
   return out.copy(hitAt);
 }
 
+// ---------- 噪声（片元里做纵向颗粒） ----------
+const hash21 = Fn(([p]) => {
+  const q = vec2(
+    dot(p, vec2(127.1, 311.7)),
+    dot(p, vec2(269.5, 183.3)),
+  );
+  return fract(sin(q).mul(43758.5453123));
+});
+
+/** 2D 值噪声，返回 0..1 */
+const vnoise = Fn(([p]) => {
+  const i = floor(p);
+  const f = fract(p);
+  const u = f.mul(f).mul(f.mul(-2.0).add(3.0));
+  const a = hash21(i);
+  const b = hash21(i.add(vec2(1.0, 0.0)));
+  const c = hash21(i.add(vec2(0.0, 1.0)));
+  const d = hash21(i.add(vec2(1.0, 1.0)));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+});
+
+/** 4 阶分形噪声，返回 0..1 */
+const fbm = Fn(([p]) => {
+  let x = float(0);
+  let y = float(0);
+  let amp = float(0.5);
+  let q = p;
+  for (let i = 0; i < 4; i++) {
+    x = x.add(vnoise(q).mul(amp));
+    y = y.add(amp);
+    q = q.mul(2.03).add(vec2(17.3, 9.1));
+    amp = amp.mul(0.5);
+  }
+  return x.div(y);
+});
+
+/** 创建单条带的相位光束材质（每个光束一个实例，uniform 各自独立） */
+function createBeamMaterial() {
+  const uTime = uniform(0);
+  const uIntensity = uniform(0);
+  const uHead = uniform(0);
+  const uLod = uniform(1);
+  const uFrom = uniform(new Vector3());
+  const uTo = uniform(new Vector3());
+  const uSide = uniform(new Vector3(1, 0, 0));
+  const uHalfW = uniform(1);
+  const uLen = uniform(1);
+  const uGrain = uniform(1);
+  // 金色系三档：白热芯 / 金黄中段 / 琥珀外晕（叠加混合 + 泛光后呈现截屏的质感）
+  const uColorCore = uniform(new Color('#fff2cc'));
+  const uColorMid = uniform(new Color('#ffc95e'));
+  const uColorOuter = uniform(new Color('#e28c1f'));
+  const uTint = uniform(new Color(1, 1, 1));
+
+  const material = new NodeMaterial();
+  material.transparent = true;
+  material.blending = AdditiveBlending;
+  material.depthWrite = false;
+  material.depthTest = true;
+  material.side = DoubleSide;
+
+  // 顶点：展成一条从 from 到 to、沿 side 展开 ±halfW 的相机朝向条带（世界即相机相对坐标）
+  material.positionNode = mix(uFrom, uTo, uv().x).add(uSide.mul(uv().y.mul(uHalfW)));
+
+  material.colorNode = Fn(() => {
+    const u = uv().x;
+    const v = uv().y;
+    const r = abs(v);          // 0（轴心）.. 1（光晕外缘）
+    const r2 = r.mul(r);
+
+    // 颗粒噪声：沿世界长度取样（颗粒大小不随光束长度变化），纵向缓慢流动
+    const gx = u.mul(uLen).div(uGrain).sub(uTime.mul(2.4));
+    const fine = vnoise(vec2(gx.mul(2.6), v.mul(4.6).add(uTime.mul(0.6))));
+    const coarse = fbm(vec2(gx.mul(0.55), v.mul(1.5).sub(uTime.mul(0.35))));
+
+    // 径向剖面：细亮芯 + 柔和内晕 + 宽光晕；光晕在 r=1 前平滑归零，无硬边
+    const core = exp(r2.mul(-170.0));
+    const inner = exp(r2.mul(-20.0));
+    const halo = exp(r2.mul(-4.4)).mul(float(1.0).sub(smoothstep(0.55, 1.0, r)));
+
+    // 远处（uLod→0）高频颗粒退化为常量，避免亚像素闪烁
+    const grainCore = mix(float(1.0), fine.mul(1.75).add(0.18), uLod);
+    const grainInner = mix(float(1.0), coarse.mul(0.62).add(0.69), uLod);
+    const grainHalo = mix(float(1.0), coarse.mul(0.5).add(0.75), uLod.mul(0.7));
+
+    // 前端生长遮罩
+    const headMask = float(1.0).sub(smoothstep(uHead.sub(0.06), uHead, u));
+
+    const energy = core.mul(grainCore).mul(1.9)
+      .add(inner.mul(grainInner).mul(0.55))
+      .add(halo.mul(grainHalo).mul(0.28))
+      .mul(headMask)
+      .mul(uIntensity);
+
+    // 颜色随半径过渡：白热芯 → 金黄 → 琥珀外晕
+    const warm = mix(uColorOuter, uColorMid, float(1.0).sub(smoothstep(0.08, 0.48, r)));
+    const col = mix(warm, uColorCore, float(1.0).sub(smoothstep(0.02, 0.16, r))).mul(uTint);
+    return vec4(col.mul(energy), 1.0);
+  })();
+
+  return {
+    material,
+    u: {
+      uTime, uIntensity, uHead, uLod, uFrom, uTo, uSide, uHalfW, uLen, uGrain,
+      uColorCore, uColorMid, uColorOuter, uTint,
+    },
+  };
+}
+
+// 单条带几何：4 个顶点（沿 uv.x 0..1，横跨 uv.y -1..1），位置在顶点着色器里算
+const BEAM_GEO = new BufferGeometry();
+BEAM_GEO.setAttribute('position', new BufferAttribute(new Float32Array(12), 3));
+BEAM_GEO.setAttribute('uv', new BufferAttribute(new Float32Array([
+  0, -1, 1, -1, 1, 1, 0, 1,
+]), 2));
+BEAM_GEO.setIndex([0, 1, 2, 0, 2, 3]);
+
 export class PhaserBeam extends Group {
-  /**
-   * @param {object} o
-   * @param {number} o.width    外层光晕半径（世界单位），默认 0.24
-   * @param {number} o.duration 默认开火时长（秒），默认 1.15
-   */
   constructor({ width = 0.24, duration = 1.15 } = {}) {
     super();
-    this.width = width;
+    this.width = width;                 // 光晕半径（世界单位）；外部可随时改，下一帧生效
     this.defaultDuration = duration;
-    this.time = 0;
-    this.fireTime = -1e9;
-    this.duration = duration;
-    this.active = 0;
     this.from = new Vector3();
     this.to = new Vector3();
-    this._scale = width / 0.24;
+    this.time = -1000;
+    this.fireTime = -1000;
+    this.duration = 0;
+    this.active = 0;
     this._boost = 1;
-    this._lod = 1;
+    this._tintColor = new Color(DEFAULT_BEAM_COLOR);
 
-    const mk = (cfg) => {
-      const { material, u } = beamMaterial(cfg);
-      const mesh = new Mesh(new BufferGeometry(), material);
-      mesh.frustumCulled = false;
-      mesh.visible = false;
-      this.add(mesh);
-      return { mesh, u, cfg };
-    };
-    this._layers = LAYERS.map((L) => ({ ...mk(L), L }));
-    this._viewFocal = -1;
+    const { material, u } = createBeamMaterial();
+    this._u = u;
+    this.material = material;
+    this.mesh = new Mesh(BEAM_GEO, material);
+    this.mesh.frustumCulled = false;    // 位置在顶点着色器里算，包围球不可靠
+    this.add(this.mesh);
 
+    this._applyColor();
     this.visible = false;
-    this._tint = new Color(1, 1, 1);
   }
 
-  /** 舰船配置的光束颜色（默认黄色不加偏移） */
+  /** 设置光束颜色（如 '#ffb43c'、'#25cc0f'）；未传则用默认金色 */
   setColor(hex) {
-    const c = new Color(hex || '#ffd66b');
-    this._tint.setRGB(
-      c.r / Math.max(1e-4, DEFAULT_TINT.r),
-      c.g / Math.max(1e-4, DEFAULT_TINT.g),
-      c.b / Math.max(1e-4, DEFAULT_TINT.b),
-    );
-    for (const l of this._layers) l.u.uTint.value.copy(this._tint);
+    this._tintColor.set(hex || DEFAULT_BEAM_COLOR);
+    this._applyColor();
   }
 
-  /**
-   * 发射。from / to 为场景坐标（to 可延伸进舰体，由模型深度遮挡截断）。
-   */
+  _applyColor() {
+    const c = this._tintColor;
+    this._u.uTint.value.setRGB(
+      Math.min(4, c.r / Math.max(1e-4, _DEFAULT_TINT.r)),
+      Math.min(4, c.g / Math.max(1e-4, _DEFAULT_TINT.g)),
+      Math.min(4, c.b / Math.max(1e-4, _DEFAULT_TINT.b)),
+    );
+  }
+
+  /** 发射。from / to 为场景坐标（相机相对，to 可延伸进舰体，由模型深度遮挡截断）。 */
   fire(from, to, duration = this.defaultDuration) {
     this.from.copy(from);
     this.to.copy(to);
     this.duration = duration;
-    this._scale = this.width / 0.24;
-    for (const l of this._layers) l.u.uWobble.value = l.L.wobble * this._scale;
-    this._rebuild();
-
     this.fireTime = this.time;
+    this.active = 1;
     this.visible = true;
+    this._sync();
+    this._u.uHead.value = 0;
+    this._u.uIntensity.value = 0;
   }
 
-  /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标） */
+  /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标 / 转向限速） */
   setEndpoints(from, to) {
     this.from.copy(from);
     this.to.copy(to);
-    this._rebuild();
   }
 
-  _rebuild() {
-    // 屏幕空间保底：远处光柱半径只有亚像素时按比例放大几何半径，并用 lod 淡化高频细节
-    let boost = 1;
-    let lod = 1;
-    if (VIEW.focalPx > 0) {
-      const dx = this.to.x - this.from.x;
-      const dy = this.to.y - this.from.y;
-      const dz = this.to.z - this.from.z;
-      const len2 = dx * dx + dy * dy + dz * dz;
-      // 相机位于场景原点：求原点到线段 from→to 的最近距离
-      let tt = len2 > 1e-9
-        ? -(this.from.x * dx + this.from.y * dy + this.from.z * dz) / len2
-        : 0;
-      tt = Math.max(0, Math.min(1, tt));
-      const nx = this.from.x + dx * tt;
-      const ny = this.from.y + dy * tt;
-      const nz = this.from.z + dz * tt;
-      const near = Math.max(1, Math.hypot(nx, ny, nz));
-      const pxPerUnit = VIEW.focalPx / near;
-      const outerPx = this.width * pxPerUnit;
-      boost = Math.max(1, Math.min(MAX_BOOST, MIN_OUTER_PX / Math.max(outerPx, 1e-4)));
-      const boostedPx = outerPx * boost;
-      lod = Math.max(0, Math.min(1, (boostedPx - MIN_OUTER_PX) / LOD_FULL_PX));
-    }
-    this._boost = boost;
-    this._lod = lod;
-    this._viewFocal = VIEW.focalPx;
-
-    const curve = new LineCurve3(this.from, this.to);
-    for (const l of this._layers) {
-      l.mesh.geometry.dispose();
-      l.mesh.geometry = new TubeGeometry(curve, l.L.seg, this.width * l.L.k * boost, l.L.radial, false);
-      l.mesh.visible = true;
-    }
-  }
-
-  update(dt) {
-    this.time += dt;
-    // 视口分辨率 / fov 变化后按最新焦距重建几何与保底（不依赖端点是否每帧刷新）
-    if (VIEW.focalPx > 0 && VIEW.focalPx !== this._viewFocal && this.visible) this._rebuild();
-
-    const t = this.time - this.fireTime;
-    const grow = 0.08;
-    const fade = 0.32;
-    let head = 0, env = 0;
-
-    if (t >= 0 && t < grow) {
-      head = t / grow;
-      env = t / grow;
-    } else if (t >= grow && t < this.duration) {
-      head = 1; env = 1;
-    } else if (t >= this.duration && t < this.duration + fade) {
-      head = 1;
-      env = 1 - (t - this.duration) / fade;
-    }
-
-    this.active = Math.max(0, env);
-    this.visible = env > 0.002;
-
-    const lod = this._lod;
-    // 亮度不再做逐帧随机抖动（那会让光束看起来来回闪），只保留噪声条纹自身的流动
-    const flicker = 0;
-    // 几何被放大后单像素亮度略降，避免远处反而更刺眼
-    const boostGain = Math.pow(this._boost, -0.3);
-
-    for (const l of this._layers) {
-      l.u.uTime.value = this.time;
-      l.u.uIntensity.value = l.L.intensity * env * boostGain;
-      l.u.uHead.value = head;
-      l.u.uFlicker.value = flicker;
-      l.u.uLod.value = lod;
-      l.u.uWobble.value = l.L.wobble * this._scale * lod;
-    }
-
-    // 结束后自动隐藏并释放几何
-    if (t > this.duration + fade + 0.25) {
-      this.visible = false;
-      this._disposeGeometry();
-    }
-  }
-
-  /** 立即停火（不等淡出） */
   stopNow() {
     this.fireTime = -1e9;
     this.active = 0;
     this.visible = false;
-    this._disposeGeometry();
+    this._u.uIntensity.value = 0;
   }
 
-  _disposeGeometry() {
-    for (const l of this._layers) {
-      l.mesh.geometry.dispose();
-      l.mesh.geometry = new BufferGeometry();
-      l.mesh.visible = false;
+  /** 把端点/宽度/视口状态同步到 uniform（无几何重建、无对象分配） */
+  _sync() {
+    const f = this.from, t = this.to;
+    const dx = t.x - f.x, dy = t.y - f.y, dz = t.z - f.z;
+    const len2 = dx * dx + dy * dy + dz * dz;
+    const len = Math.sqrt(len2);
+    const U = this._u;
+    U.uFrom.value.copy(f);
+    U.uTo.value.copy(t);
+    U.uLen.value = Math.max(len, 1e-3);
+    U.uGrain.value = Math.max(0.05, this.width * 0.30);
+
+    // 相机位于场景原点：取原点到线段的最近点作为视线参考，构造与相机朝向垂直的侧向量
+    let sx = 0, sy = 0, sz = 0, near = 1;
+    if (len2 > 1e-10) {
+      let tt = -(f.x * dx + f.y * dy + f.z * dz) / len2;
+      tt = tt < 0 ? 0 : tt > 1 ? 1 : tt;
+      const nx = f.x + dx * tt, ny = f.y + dy * tt, nz = f.z + dz * tt;
+      near = Math.max(1, Math.sqrt(nx * nx + ny * ny + nz * nz));
+      const ix = dx / len, iy = dy / len, iz = dz / len;
+      const vx = nx / near, vy = ny / near, vz = nz / near;
+      sx = iy * vz - iz * vy;
+      sy = iz * vx - ix * vz;
+      sz = ix * vy - iy * vx;
+      let sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
+      if (sl < 1e-3) {
+        // 光束几乎沿视线方向：改用与 X 轴的叉积（仍退化则用与 Y 轴的叉积）
+        sx = 0; sy = iz; sz = -iy;
+        sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
+        if (sl < 1e-3) {
+          sx = -iz; sy = 0; sz = ix;
+          sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
+        }
+      }
+      if (sl > 1e-6) { sx /= sl; sy /= sl; sz /= sl; }
+    }
+    U.uSide.value.set(sx, sy, sz);
+
+    // 屏幕空间保底：光晕半径太小时按距离加宽；颗粒按屏幕像素做 LOD
+    let boost = 1, lod = 1;
+    if (VIEW.focalPx > 0) {
+      const pxPerUnit = VIEW.focalPx / near;
+      const outerPx = this.width * pxPerUnit;
+      boost = Math.min(MAX_BOOST, Math.max(1, MIN_OUTER_PX / Math.max(outerPx, 1e-4)));
+      lod = Math.min(1, Math.max(0, (outerPx * boost - MIN_OUTER_PX) / LOD_FULL_PX));
+    }
+    this._boost = boost;
+    U.uHalfW.value = this.width * boost;
+    U.uLod.value = lod;
+  }
+
+  update(dt) {
+    this.time += dt;
+    if (!this.visible) return;
+    this._sync();
+    const t = this.time - this.fireTime;
+    if (t < 0) return;
+
+    const grow = 0.08;                     // 从炮口向外生长到目标
+    const fade = 0.32;                     // 末端淡出
+    const head = grow > 0 ? Math.min(1, t / grow) : 1;
+    const fadeOut = Math.max(0, (t - this.duration) / fade);
+
+    let env;
+    if (fadeOut < 0.3) env = 1;
+    else if (fadeOut < 0.7) env = 1 - (fadeOut - 0.3) / 0.4;
+    else env = 0;
+    env *= 1 - 0.12 * Math.min(1, fadeOut / 0.3);   // 淡出前段轻微衰减
+
+    const U = this._u;
+    U.uTime.value = this.time;
+    U.uHead.value = head;
+    U.uIntensity.value = env * Math.pow(1 / Math.max(1, this._boost), 0.30);
+    this.active = Math.max(0, env);
+
+    if (t > this.duration + fade + 0.2) {
+      this.visible = false;
+      this.active = 0;
+      U.uIntensity.value = 0;
     }
   }
 }

@@ -192,14 +192,14 @@ export function normalizeShipDef(raw = {}) {
       emitters: (Array.isArray(phaser.emitters) ? phaser.emitters : [])
         .map((p) => vec3(p, [0, 0, 0])),
       // 武器颜色（光束 / 汇聚球），默认黄色
-      color: String(phaser.color ?? phaser.ring?.color ?? '#ffd66b'),
+      color: String(phaser.color ?? phaser.ring?.color ?? '#ffb43c'),
       // 发射阵列：一个完整的环面网格，躺在自己的本地 XY 平面，法线是本地 Z 轴
       ring: {
         center: vec3(phaser.ring?.center, [0, 0, 0]),
         rotation_deg: vec3(phaser.ring?.rotation_deg, [-90, 0, 0]),
         radius_m: ringRadii(phaser.ring?.radius_m),
         tube_m: Math.max(0.2, num(phaser.ring?.tube_m, 2.4)),
-        color: String(phaser.ring?.color ?? phaser.color ?? '#ffd66b'),
+        color: String(phaser.ring?.color ?? phaser.color ?? '#ffb43c'),
       },
       reload_s: Math.max(0.05, num(phaser.reload_s, 2.0)),
       // 相位炮每次脉冲命中的固定伤害（绝对值 HP，与最大血量无关）
