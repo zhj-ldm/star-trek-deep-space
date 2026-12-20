@@ -9,7 +9,6 @@ import {
   Fn, uniform, uv, positionLocal, normalLocal, positionView, normalView,
   vec2, vec3, vec4, float, sin, cos, dot, mix, smoothstep, clamp, pow, fract, floor,
 } from 'three/tsl';
-import { SparkSwarm, radialTexture } from './effects.js';
 
 const hash3 = Fn(([p]) => fract(sin(dot(p, vec3(127.1, 311.7, 74.7))).mul(43758.5453123)));
 
@@ -138,8 +137,6 @@ const LAYERS = [
     wobble: 0.034, edge: 2.40, bandMix: 0.88, radial: 14, seg: 110 },
 ];
 
-const _tan = new Vector3();
-
 // 视觉光束延伸用的临时量（避开逐帧分配）
 const _extDir = new Vector3();
 const _extInvQ = new Quaternion();
@@ -183,8 +180,6 @@ export class PhaserBeam extends Group {
     this.active = 0;
     this.from = new Vector3();
     this.to = new Vector3();
-    // 命中点（护盾表面瞄点）：闪光/火花落在这里，不随视觉光柱的延伸终点走
-    this.hitAt = new Vector3();
     this._scale = width / 0.24;
     this._boost = 1;
     this._lod = 1;
@@ -199,20 +194,6 @@ export class PhaserBeam extends Group {
     };
     this._layers = LAYERS.map((L) => ({ ...mk(L), L }));
     this._viewFocal = -1;
-
-    const glow = radialTexture([
-      [0.0, '#ffffff'],
-      [0.28, '#ffd08a'],
-      [1.0, 'rgba(255,120,20,0)'],
-    ]);
-    // ---- 命中：火花 ----
-    this.sparks = new SparkSwarm({
-      count: 64, size: 0.26 * this._scale, texture: glow, color: new Color(1.6, 0.8, 0.35),
-    });
-    // 火花落在舰体落点上：不能被舰体深度代理遮掉
-    this.sparks.material.depthTest = false;
-    this.sparks.material.needsUpdate = true;
-    this.add(this.sparks);
 
     this.visible = false;
     this._tint = new Color(1, 1, 1);
@@ -231,42 +212,23 @@ export class PhaserBeam extends Group {
 
   /**
    * 发射。from / to 为场景坐标（to 可延伸进舰体，由模型深度遮挡截断）。
-   * hitAt 为真实命中点（护盾瞄点），闪光/火花落在这里；不传则等于 to。
    */
-  fire(from, to, duration = this.defaultDuration, hitAt = null) {
+  fire(from, to, duration = this.defaultDuration) {
     this.from.copy(from);
     this.to.copy(to);
-    if (hitAt?.isVector3) this.hitAt.copy(hitAt);
-    else this.hitAt.copy(to);
     this.duration = duration;
     this._scale = this.width / 0.24;
     for (const l of this._layers) l.u.uWobble.value = l.L.wobble * this._scale;
-    this.sparks.size = 0.26 * this._scale;
-    for (const s of this.sparks.sprites) s.scale.setScalar(this.sparks.size);
     this._rebuild();
-
-    // 命中特效归位（火花）
-    const back = _tan.subVectors(this.from, this.hitAt).normalize();
-    this.sparks.spawn(this.hitAt, () => new Vector3()
-      .copy(back)
-      .add(new Vector3(
-        (Math.random() - 0.5) * 1.6,
-        (Math.random() - 0.5) * 1.6,
-        (Math.random() - 0.5) * 1.6,
-      ))
-      .normalize()
-      .multiplyScalar((0.6 + Math.random() * 2.6) * this._scale), 0.06);
 
     this.fireTime = this.time;
     this.visible = true;
   }
 
-  /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标），不重置火花与计时 */
-  setEndpoints(from, to, hitAt = null) {
+  /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标） */
+  setEndpoints(from, to) {
     this.from.copy(from);
     this.to.copy(to);
-    if (hitAt?.isVector3) this.hitAt.copy(hitAt);
-    else this.hitAt.copy(to);
     this._rebuild();
   }
 
@@ -343,10 +305,6 @@ export class PhaserBeam extends Group {
       l.u.uLod.value = lod;
       l.u.uWobble.value = l.L.wobble * this._scale * lod;
     }
-
-    // 火花
-    this.sparks.material.opacity = env > 0 ? 1 : 0;
-    if (env > 0) this.sparks.update(dt, 0.55, 0.93);
 
     // 结束后自动隐藏并释放几何
     if (t > this.duration + fade + 0.25) {

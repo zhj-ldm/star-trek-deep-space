@@ -1996,7 +1996,7 @@ export class FleetAI {
       st.beamDir.copy(phAim).sub(fromPhaser);
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
-      // 视觉光柱从护盾瞄点继续延伸进舰体，由舰体模型深度遮挡截断；命中特效仍落在 phAim
+      // 视觉光柱从护盾瞄点继续延伸进舰体，由舰体模型深度遮挡截断
       extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
       const pd = this._weaponDamage(s, 'phaser');
@@ -2572,7 +2572,7 @@ export class FleetAI {
         else sst.beamDir.lerp(_slewDes, maxRad / ang).normalize();
         _bt.copy(_bf).addScaledVector(sst.beamDir, dist);
       }
-      // 视觉光柱沿射线从护盾瞄点继续延伸进舰体（深度遮挡截断），闪光/命中点仍在护盾表面
+      // 视觉光柱沿射线从护盾瞄点继续延伸进舰体（深度遮挡截断），实际命中点仍在护盾表面
       _btHit.copy(_bt);
       extendBeamEnd(_bf, _btHit, eShield, _bt);
       sst.beam.setEndpoints(_bf, _bt, _btHit);
