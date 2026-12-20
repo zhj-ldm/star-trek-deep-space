@@ -8,7 +8,9 @@
  *  - 一条朝相机的条带（billboard ribbon）由顶点着色器按端点/侧向量展开，单次 draw call、零逐帧几何重建。
  *  - 深度测试开启：光柱伸进舰体的部分会被 FxLayer 的舰体深度代理在模型表面遮挡截断。
  *
- * 颜色：默认是银河级等“黄色光束”的金色（DEFAULT_COLOR），其他舰船通过 setColor 按比例染色，行为与以前一致。
+ * 颜色：默认是银河级等“黄色光束”的金琥珀色（DEFAULT_BEAM_COLOR）；
+ *       其他舰船通过 setColor 传入自己的颜色，由基色直接派生同色相三档（亮芯/中段/外晕），
+ *       不再用金色底乘比例染色，所以紫/红/绿等自定义颜色不会被带成金色。
  */
 import {
   Group, Mesh, BufferGeometry, BufferAttribute, Vector3, Quaternion, Color,
@@ -20,9 +22,8 @@ import {
   fract, floor, dot, sin,
 } from 'three/tsl';
 
-/** 默认光束色（原黄色 #ffd66b 改为截图里的纯正金琥珀色；各舰仍可用 ship.json 的 phaser.color 覆盖） */
-export const DEFAULT_BEAM_COLOR = '#ffb43c';
-const _DEFAULT_TINT = new Color(DEFAULT_BEAM_COLOR);
+/** 默认光束色：按参考截屏采样的金琥珀（色相≈40°、饱和≈0.60，sRGB R:G:B≈1:0.80:0.40）；各舰仍可用 ship.json 的 phaser.color 覆盖 */
+export const DEFAULT_BEAM_COLOR = '#ffcb66';
 
 // 屏幕空间保底 / LOD 常量
 const MIN_OUTER_PX = 3.0;     // 光晕可见最小半径（像素），远处按住这个下限
@@ -65,12 +66,10 @@ export function extendBeamEnd(from, hitAt, e, out) {
 }
 
 // ---------- 噪声（片元里做纵向颗粒） ----------
+// 注意：必须返回标量；若返回 vec2，能量会变成 vec2，乘到 vec3 颜色上会逐通道错位（蓝紫光被染成橙色）
 const hash21 = Fn(([p]) => {
-  const q = vec2(
-    dot(p, vec2(127.1, 311.7)),
-    dot(p, vec2(269.5, 183.3)),
-  );
-  return fract(sin(q).mul(43758.5453123));
+  const x = dot(p, vec2(127.1, 311.7));
+  return fract(sin(x).mul(43758.5453123));
 });
 
 /** 2D 值噪声，返回 0..1 */
@@ -112,11 +111,10 @@ function createBeamMaterial() {
   const uHalfW = uniform(1);
   const uLen = uniform(1);
   const uGrain = uniform(1);
-  // 金色系三档：白热芯 / 金黄中段 / 琥珀外晕（叠加混合 + 泛光后呈现截屏的质感）
-  const uColorCore = uniform(new Color('#fff2cc'));
-  const uColorMid = uniform(new Color('#ffc95e'));
-  const uColorOuter = uniform(new Color('#e28c1f'));
-  const uTint = uniform(new Color(1, 1, 1));
+  // 三档同色相颜色（亮芯 / 中段 / 外晕），线性 RGB 向量，由 setColor 的基色直接派生
+  const uColorCore = uniform(new Vector3(1, 1, 1));
+  const uColorMid = uniform(new Vector3(1, 1, 1));
+  const uColorOuter = uniform(new Vector3(1, 1, 1));
 
   const material = new NodeMaterial();
   material.transparent = true;
@@ -139,28 +137,34 @@ function createBeamMaterial() {
     const fine = vnoise(vec2(gx.mul(2.6), v.mul(4.6).add(uTime.mul(0.6))));
     const coarse = fbm(vec2(gx.mul(0.55), v.mul(1.5).sub(uTime.mul(0.35))));
 
-    // 径向剖面：细亮芯 + 柔和内晕 + 宽光晕；光晕在 r=1 前平滑归零，无硬边
-    const core = exp(r2.mul(-170.0));
-    const inner = exp(r2.mul(-20.0));
-    const halo = exp(r2.mul(-4.4)).mul(float(1.0).sub(smoothstep(0.55, 1.0, r)));
+    // 外晕雾状流动：第二层低频噪声沿垂直方向漂移，与 coarse 叠加成缓慢起伏的雾团，
+    // 同时让光晕边界随噪声轻微外扩/内收，避免一根“死”的固定光柱
+    const drift = vnoise(vec2(gx.mul(0.30).add(uTime.mul(1.1)), v.mul(2.6).add(uTime.mul(0.45))));
+    const wisp = coarse.mul(0.55).add(drift.mul(0.45));
+    const haloR = r.add(wisp.sub(0.5).mul(0.18));
 
-    // 远处（uLod→0）高频颗粒退化为常量，避免亚像素闪烁
-    const grainCore = mix(float(1.0), fine.mul(1.75).add(0.18), uLod);
-    const grainInner = mix(float(1.0), coarse.mul(0.62).add(0.69), uLod);
-    const grainHalo = mix(float(1.0), coarse.mul(0.5).add(0.75), uLod.mul(0.7));
+    // 径向剖面：细亮芯 + 柔和内晕 + 宽光晕；光晕边界被雾噪声扰动，仍平滑归零，无硬边
+    const core = exp(r2.mul(-190.0));
+    const inner = exp(r2.mul(-18.0));
+    const halo = exp(r2.mul(-3.2)).mul(float(1.0).sub(smoothstep(0.34, 1.0, haloR)));
+
+    // 远处（uLod→0）高频颗粒退化为常量，避免亚像素闪烁；近处颗粒起伏明显、但均值压低避免过曝截断成柠檬白
+    const grainCore = mix(float(1.0), fine.mul(1.25).add(0.10), uLod);
+    const grainInner = mix(float(1.0), coarse.mul(0.70).add(0.60), uLod);
+    const grainHalo = mix(float(1.0), wisp.mul(0.95).add(0.52), uLod.mul(0.9));
 
     // 前端生长遮罩
     const headMask = float(1.0).sub(smoothstep(uHead.sub(0.06), uHead, u));
 
-    const energy = core.mul(grainCore).mul(1.9)
-      .add(inner.mul(grainInner).mul(0.55))
-      .add(halo.mul(grainHalo).mul(0.28))
+    const energy = core.mul(grainCore).mul(0.55)
+      .add(inner.mul(grainInner).mul(0.16))
+      .add(halo.mul(grainHalo).mul(0.13))
       .mul(headMask)
       .mul(uIntensity);
 
-    // 颜色随半径过渡：白热芯 → 金黄 → 琥珀外晕
+    // 颜色随半径过渡：亮芯 → 中段 → 外晕（同色相，仅亮度递减）
     const warm = mix(uColorOuter, uColorMid, float(1.0).sub(smoothstep(0.08, 0.48, r)));
-    const col = mix(warm, uColorCore, float(1.0).sub(smoothstep(0.02, 0.16, r))).mul(uTint);
+    const col = mix(warm, uColorCore, float(1.0).sub(smoothstep(0.02, 0.16, r)));
     return vec4(col.mul(energy), 1.0);
   })();
 
@@ -168,7 +172,7 @@ function createBeamMaterial() {
     material,
     u: {
       uTime, uIntensity, uHead, uLod, uFrom, uTo, uSide, uHalfW, uLen, uGrain,
-      uColorCore, uColorMid, uColorOuter, uTint,
+      uColorCore, uColorMid, uColorOuter,
     },
   };
 }
@@ -193,7 +197,7 @@ export class PhaserBeam extends Group {
     this.duration = 0;
     this.active = 0;
     this._boost = 1;
-    this._tintColor = new Color(DEFAULT_BEAM_COLOR);
+    this._baseColor = new Color(DEFAULT_BEAM_COLOR);
 
     const { material, u } = createBeamMaterial();
     this._u = u;
@@ -206,19 +210,20 @@ export class PhaserBeam extends Group {
     this.visible = false;
   }
 
-  /** 设置光束颜色（如 '#ffb43c'、'#25cc0f'）；未传则用默认金色 */
+  /** 设置光束颜色（如 '#ffcb66'、'#8b3ffd'）；未传则用默认金色 */
   setColor(hex) {
-    this._tintColor.set(hex || DEFAULT_BEAM_COLOR);
+    this._baseColor.set(hex || DEFAULT_BEAM_COLOR);
     this._applyColor();
   }
 
+  /** 由基色派生同色相三档：亮芯略提亮（最大通道封顶 1 保色相）/ 中段 = 基色 / 外晕更暗 */
   _applyColor() {
-    const c = this._tintColor;
-    this._u.uTint.value.setRGB(
-      Math.min(4, c.r / Math.max(1e-4, _DEFAULT_TINT.r)),
-      Math.min(4, c.g / Math.max(1e-4, _DEFAULT_TINT.g)),
-      Math.min(4, c.b / Math.max(1e-4, _DEFAULT_TINT.b)),
-    );
+    const c = this._baseColor;
+    const mx = Math.max(c.r, c.g, c.b, 1e-4);
+    const kCore = Math.min(1.16, 1 / mx);
+    this._u.uColorCore.value.set(c.r * kCore, c.g * kCore, c.b * kCore);
+    this._u.uColorMid.value.set(c.r * 0.94, c.g * 0.94, c.b * 0.94);
+    this._u.uColorOuter.value.set(c.r * 0.62, c.g * 0.62, c.b * 0.62);
   }
 
   /** 发射。from / to 为场景坐标（相机相对，to 可延伸进舰体，由模型深度遮挡截断）。 */
@@ -234,10 +239,12 @@ export class PhaserBeam extends Group {
     this._u.uIntensity.value = 0;
   }
 
-  /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标 / 转向限速） */
+  /** 每帧跟随移动的起点 / 终点（光束根部沿环面滑动追目标 / 转向限速）
+   *  调用方在 update() 之后才 setEndpoints，这里必须立即 _sync()，否则 uniform 落后一帧，拖视角时发射点会飘 */
   setEndpoints(from, to) {
     this.from.copy(from);
     this.to.copy(to);
+    this._sync();
   }
 
   stopNow() {

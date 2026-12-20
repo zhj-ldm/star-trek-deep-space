@@ -1631,7 +1631,7 @@ function syncEmitterFields() {
   if ($('phaser-mode')) $('phaser-mode').value = mode;
   $('emitter-tools')?.classList.toggle('hidden', mode !== 'points');
   for (const id of ['phaser-color', 'phaser-color2']) {
-    if ($(id)) $(id).value = state.def.phaser.color || '#ffb43c';
+    if ($(id)) $(id).value = state.def.phaser.color || '#ffcb66';
   }
   if ($('phaser-max-concurrent')) {
     $('phaser-max-concurrent').value = String(state.def.phaser.maxConcurrent ?? 1);
@@ -1800,7 +1800,7 @@ function bindClassFields() {
   });
   for (const id of ['phaser-color', 'phaser-color2']) {
     $(id)?.addEventListener('change', () => {
-      const v = $(id).value || '#ffb43c';
+      const v = $(id).value || '#ffcb66';
       state.def.phaser.color = v;
       state.def.phaser.ring.color = v;
       syncEmitterFields();
@@ -2294,7 +2294,7 @@ function bindNewClass() {
       model: 'model.glb', length_m,
       orientation: { nose: '+Z', up: '+Y' },
       warp: { nacelles: [] },
-      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: '#ffb43c' }, reload_s: 2 },
+      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: '#ffcb66' }, reload_s: 2 },
       torpedo: { launchers: [], reload_s: 8, magazine: 5, burstInterval_s: 1, reserve: 100, speed_mps: 6000 },
       shield: { center: [0, 0, 0], radius: [255, 105, 348], color: '#4d8dff' },
       audio: {}, colliders: [],

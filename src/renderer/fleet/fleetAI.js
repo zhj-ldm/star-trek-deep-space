@@ -1029,7 +1029,7 @@ export class FleetAI {
     const ph = s.def?.phaser ?? {};
     const balls = new PhaserBalls({
       diameter: Math.max(6, len * 0.03),
-      color: ph.color ?? ph.ring?.color ?? '#ffb43c',
+      color: ph.color ?? ph.ring?.color ?? '#ffcb66',
     });
     balls.visible = false;
     this.scene.add(balls);
@@ -2686,7 +2686,7 @@ export class FleetAI {
     if (st) return st;
     const len = s.def?.length_m ?? 300;
     const beam = new PhaserBeam({ width: 8, duration: 1.15 });
-    beam.setColor(s.def?.phaser?.color ?? (s.def?.role === 'enemy' ? '#ff6b6b' : '#ffb43c'));
+    beam.setColor(s.def?.phaser?.color ?? (s.def?.role === 'enemy' ? '#ff6b6b' : '#ffcb66'));
     this.fx?.scene?.add(beam);
     st = {
       beam,
