@@ -382,13 +382,19 @@ export class PlanetSystem {
     this.init(workerCount).catch((e) => console.warn('PLANET_INIT_FAIL ' + this.key + ' :: ' + (e?.message || e)));
   }
 
+  /** 移除并释放一个区块网格。注意必须调 mesh.dispose()（Object3D 的 dispose 事件）：
+   *  three 的 RenderObjects._renderObjects 会强引用每个渲染过的 RenderObject，
+   *  只 dispose geometry 不会释放它，绕飞反复建块/淘汰会越积越多。 */
+  _releaseChunk(mesh) {
+    this.root.remove(mesh);
+    mesh.dispose();
+    mesh.geometry.dispose();
+  }
+
   /** 远离时挂起：释放区块几何、隐藏根节点（贴图保留，便于再次靠近；worker 是全局池，不动） */
   suspend() {
     if (!this.started) return;
-    for (const mesh of this.cache.values()) {
-      mesh.geometry.dispose();
-      this.root.remove(mesh);
-    }
+    for (const mesh of this.cache.values()) this._releaseChunk(mesh);
     this.cache.clear();
     this.pending.clear();
     this.pendingAt.clear();
@@ -597,6 +603,13 @@ export class PlanetSystem {
   }
 
   _onChunk(data) {
+    // 响应回来时区块可能已不在当前选择里（快速绕飞/转向）：直接丢弃并清占位，
+    // 避免队列积压、建出无用隐藏网格；后续若再需要会重新请求
+    if (!this.baseKeys.has(data.key) && !this.selection.has(data.key)) {
+      this.pending.delete(data.key);
+      this.pendingAt.delete(data.key);
+      return;
+    }
     this.inQueue.push(data);
   }
 
@@ -606,6 +619,8 @@ export class PlanetSystem {
     this.pendingAt.delete(data.key);
     // 重发请求后旧响应可能姗姗来迟：同一 key 只保留第一个网格，否则会重叠 z-fighting
     if (this.cache.has(data.key)) return;
+    // 排队期间选择已变化：不再需要的块不建网格，避免缓存膨胀与反复驱逐
+    if (!this.baseKeys.has(data.key) && !this.selection.has(data.key)) return;
     const geo = new BufferGeometry();
     geo.setAttribute('position', new BufferAttribute(data.positions, 3));
     geo.setAttribute('normal', new BufferAttribute(data.normals, 3));
@@ -668,8 +683,7 @@ export class PlanetSystem {
   _evict(selected) {
     for (const [key, mesh] of this.cache) {
       if (selected.has(key) || this.baseKeys.has(key)) continue;
-      mesh.geometry.dispose();
-      this.root.remove(mesh);
+      this._releaseChunk(mesh);
       this.cache.delete(key);
       this.stats.evicted++;
     }
@@ -895,8 +909,7 @@ export class PlanetSystem {
         if (remove <= 0) break;
         if (this.selection.has(key) || this.baseKeys.has(key)) continue;
         if (mesh.visible && (mesh.userData.keepUntil ?? 0) > now) continue;
-        mesh.geometry.dispose();
-        this.root.remove(mesh);
+        this._releaseChunk(mesh);
         this.cache.delete(key);
         this.stats.evicted++;
         remove--;
