@@ -18,12 +18,12 @@ import {
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
-  Fn, uniform, uv, vec2, vec3, vec4, float, mix, exp, abs, smoothstep,
-  fract, floor, dot, sin,
+  Fn, uniform, uv, vec2, vec3, vec4, float, mix, exp, smoothstep,
+  fract, floor, dot, sin, cos, sqrt, max, abs, normalize, cross, length, varying,
 } from 'three/tsl';
 
-/** 默认光束色：取自用户给定色块的 #f1c163（rgb 241,193,99，色相≈40°）；各舰仍可用 ship.json 的 phaser.color 覆盖 */
-export const DEFAULT_BEAM_COLOR = '#f1c163';
+/** 默认光束色：与环上两颗汇聚光点一致的高亮暖黄；各舰仍可用 ship.json 的 phaser.color 覆盖 */
+export const DEFAULT_BEAM_COLOR = '#ffd147';
 
 // 屏幕空间保底 / LOD 常量
 const MIN_OUTER_PX = 3.0;     // 光晕可见最小半径（像素），远处按住这个下限
@@ -107,7 +107,9 @@ function createBeamMaterial() {
   const uLod = uniform(1);
   const uFrom = uniform(new Vector3());
   const uTo = uniform(new Vector3());
-  const uSide = uniform(new Vector3(1, 0, 0));
+  const uDir = uniform(new Vector3(0, 0, 1));    // 光束轴向（单位向量）
+  const uAxisA = uniform(new Vector3(1, 0, 0));  // 圆柱横截面两条正交轴
+  const uAxisB = uniform(new Vector3(0, 1, 0));
   const uHalfW = uniform(1);
   const uLen = uniform(1);
   const uGrain = uniform(1);
@@ -123,42 +125,56 @@ function createBeamMaterial() {
   material.depthTest = true;
   material.side = DoubleSide;
 
-  // 顶点：展成一条从 from 到 to、沿 side 展开 ±halfW 的相机朝向条带（世界即相机相对坐标）
-  material.positionNode = mix(uFrom, uTo, uv().x).add(uSide.mul(uv().y.mul(uHalfW)));
+  // 顶点：真正的圆柱面——沿轴从 from 到 to，横截面绕轴展开半径 halfW 的圆（世界即相机相对坐标）
+  const ang = uv().y.mul(Math.PI * 2);
+  const radial = uAxisA.mul(cos(ang)).add(uAxisB.mul(sin(ang))).mul(uHalfW);
+  const worldPos = mix(uFrom, uTo, uv().x).add(radial);
+  const vWorld = varying(worldPos);           // 传给片元，插值后得到圆柱表面每点的真实位置
+  material.positionNode = worldPos;
 
   material.colorNode = Fn(() => {
-    const u = uv().x;
-    const v = uv().y;
-    const r = abs(v);          // 0（轴心）.. 1（光晕外缘）
+    const t = uv().x;
+
+    // 视线（相机在原点，指向片元）到光束轴线的最近距离 → 半径 0（轴心）.. 1（圆柱轮廓边缘）：
+    // 用视线-轴线异面距离着色，任意视角下截面都是正圆，真正的圆柱体积感（不是平面条带）
+    const viewDir = normalize(vWorld);
+    const cr = cross(viewDir, uDir);
+    const cl = length(cr);
+    const wRaw = cr.div(max(cl, 1e-4));
+    const wFallback = normalize(cross(viewDir, uAxisA));   // 视线几乎与光轴平行时的兜底
+    const w = mix(wFallback, wRaw, smoothstep(0.0, 1e-4, cl));
+    const r = abs(dot(uFrom, w)).div(uHalfW);
     const r2 = r.mul(r);
 
     // 颗粒噪声：沿世界长度取样（颗粒大小不随光束长度变化），纵向缓慢流动
-    const gx = u.mul(uLen).div(uGrain).sub(uTime.mul(2.4));
-    const fine = vnoise(vec2(gx.mul(2.6), v.mul(4.6).add(uTime.mul(0.6))));
-    const coarse = fbm(vec2(gx.mul(0.55), v.mul(1.5).sub(uTime.mul(0.35))));
+    const s = t.mul(uLen);                     // 沿轴距离（世界单位）
+    const gx = s.div(uGrain).sub(uTime.mul(2.4));
+    const angC = uv().y.mul(4.0);              // 绕圆周相位：让雾团有环向变化
+    const fine = vnoise(vec2(gx.mul(3.6), angC.mul(4.0).add(uTime.mul(0.6))));
+    const coarse = fbm(vec2(gx.mul(0.55), angC.mul(1.8).sub(uTime.mul(0.35))));
 
-    // 外晕雾状流动：第二层低频噪声沿垂直方向漂移，与 coarse 叠加成缓慢起伏的雾团，
-    // 同时让光晕边界随噪声轻微外扩/内收，避免一根“死”的固定光柱
-    const drift = vnoise(vec2(gx.mul(0.30).add(uTime.mul(1.1)), v.mul(2.6).add(uTime.mul(0.45))));
+    // 外晕雾状流动：第二层低频噪声漂移，与 coarse 叠加成缓慢起伏的雾团，光晕明暗轻微流动
+    const drift = vnoise(vec2(gx.mul(0.30).add(uTime.mul(1.1)), angC.mul(2.4).add(uTime.mul(0.45))));
     const wisp = coarse.mul(0.55).add(drift.mul(0.45));
-    const haloR = r.add(wisp.sub(0.5).mul(0.18));
 
-    // 径向剖面：细亮芯 + 柔和内晕 + 宽光晕；光晕边界被雾噪声扰动，仍平滑归零，无硬边
+    // 径向剖面：细亮芯 + 柔和内晕 + 宽光晕；外缘按 sqrt(1-r²) 平滑收束到 0（圆柱体积感，无硬边）
     const core = exp(r2.mul(-190.0));
     const inner = exp(r2.mul(-18.0));
-    const halo = exp(r2.mul(-3.2)).mul(float(1.0).sub(smoothstep(0.34, 1.0, haloR)));
+    const edge = sqrt(max(float(1.0).sub(r2), 0.0));
+    const halo = exp(r2.mul(-2.4)).mul(edge);
 
-    // 远处（uLod→0）高频颗粒退化为常量，避免亚像素闪烁；近处颗粒起伏明显、但均值压低避免过曝截断成柠檬白
-    const grainCore = mix(float(1.0), fine.mul(1.25).add(0.10), uLod);
+    // 远处（uLod→0）高频颗粒退化为常量，避免亚像素闪烁；亮芯颗粒加密（更高频率与基底），中间看着密实
+    const grainCore = mix(float(1.0), fine.mul(1.0).add(0.34), uLod);
     const grainInner = mix(float(1.0), coarse.mul(0.70).add(0.60), uLod);
     const grainHalo = mix(float(1.0), wisp.mul(0.95).add(0.52), uLod.mul(0.9));
 
     // 前端生长遮罩
-    const headMask = float(1.0).sub(smoothstep(uHead.sub(0.06), uHead, u));
+    const headMask = float(1.0).sub(smoothstep(uHead.sub(0.06), uHead, t));
 
-    const energy = core.mul(grainCore).mul(0.55)
-      .add(inner.mul(grainInner).mul(0.16))
-      .add(halo.mul(grainHalo).mul(0.13))
+    // 双面圆柱前后面都会叠加（加色混合），系数按双层折半
+    const energy = core.mul(grainCore).mul(0.34)
+      .add(inner.mul(grainInner).mul(0.14))
+      .add(halo.mul(grainHalo).mul(0.10))
       .mul(headMask)
       .mul(uIntensity);
 
@@ -171,19 +187,32 @@ function createBeamMaterial() {
   return {
     material,
     u: {
-      uTime, uIntensity, uHead, uLod, uFrom, uTo, uSide, uHalfW, uLen, uGrain,
+      uTime, uIntensity, uHead, uLod, uFrom, uTo, uDir, uAxisA, uAxisB, uHalfW, uLen, uGrain,
       uColorCore, uColorMid, uColorOuter,
     },
   };
 }
 
-// 单条带几何：4 个顶点（沿 uv.x 0..1，横跨 uv.y -1..1），位置在顶点着色器里算
+// 圆柱光束几何：uv.x 为轴向 0..1，uv.y 为绕圆周 0..1；真正的顶点位置在顶点着色器里算
+const BEAM_SEG = 28;
 const BEAM_GEO = new BufferGeometry();
-BEAM_GEO.setAttribute('position', new BufferAttribute(new Float32Array(12), 3));
-BEAM_GEO.setAttribute('uv', new BufferAttribute(new Float32Array([
-  0, -1, 1, -1, 1, 1, 0, 1,
-]), 2));
-BEAM_GEO.setIndex([0, 1, 2, 0, 2, 3]);
+{
+  const pos = new Float32Array((BEAM_SEG + 1) * 2 * 3);
+  const uvs = new Float32Array((BEAM_SEG + 1) * 2 * 2);
+  const idx = [];
+  for (let i = 0; i <= BEAM_SEG; i++) {
+    const o = i * 2;
+    uvs[o * 2] = 0; uvs[o * 2 + 1] = i / BEAM_SEG;
+    uvs[(o + 1) * 2] = 1; uvs[(o + 1) * 2 + 1] = i / BEAM_SEG;
+    if (i < BEAM_SEG) {
+      const a = o, b = o + 1, c = o + 2, d = o + 3;
+      idx.push(a, c, d, a, d, b);
+    }
+  }
+  BEAM_GEO.setAttribute('position', new BufferAttribute(pos, 3));
+  BEAM_GEO.setAttribute('uv', new BufferAttribute(uvs, 2));
+  BEAM_GEO.setIndex(idx);
+}
 
 export class PhaserBeam extends Group {
   constructor({ width = 0.24, duration = 1.15 } = {}) {
@@ -210,7 +239,7 @@ export class PhaserBeam extends Group {
     this.visible = false;
   }
 
-  /** 设置光束颜色（如 '#f1c163'、'#8b3ffd'）；未传则用默认金色 */
+  /** 设置光束颜色（如 '#ffd147'、'#8b3ffd'）；未传则用默认金色 */
   setColor(hex) {
     this._baseColor.set(hex || DEFAULT_BEAM_COLOR);
     this._applyColor();
@@ -264,33 +293,32 @@ export class PhaserBeam extends Group {
     U.uFrom.value.copy(f);
     U.uTo.value.copy(t);
     U.uLen.value = Math.max(len, 1e-3);
-    U.uGrain.value = Math.max(0.05, this.width * 0.30);
+    U.uGrain.value = Math.max(0.05, this.width * 0.16);
 
-    // 相机位于场景原点：取原点到线段的最近点作为视线参考，构造与相机朝向垂直的侧向量
-    let sx = 0, sy = 0, sz = 0, near = 1;
+    // 圆柱轴向 + 横截面两正交轴（圆柱旋转对称，两轴朝向任取）
+    let ix = 0, iy = 0, iz = 1;
+    if (len2 > 1e-10) { ix = dx / len; iy = dy / len; iz = dz / len; }
+    let ax, ay, az;
+    if (Math.abs(iy) < 0.9) { ax = -iz; ay = 0; az = ix; }
+    else { ax = 0; ay = -iz; az = iy; }
+    let al = Math.sqrt(ax * ax + ay * ay + az * az);
+    if (al < 1e-6) { ax = 1; ay = 0; az = 0; al = 1; }
+    ax /= al; ay /= al; az /= al;
+    const bx = iy * az - iz * ay;
+    const by = iz * ax - ix * az;
+    const bz = ix * ay - iy * ax;
+    U.uDir.value.set(ix, iy, iz);
+    U.uAxisA.value.set(ax, ay, az);
+    U.uAxisB.value.set(bx, by, bz);
+
+    // 视距：取原点到线段的最近点，仅用于屏幕空间保底与颗粒 LOD
+    let near = 1;
     if (len2 > 1e-10) {
       let tt = -(f.x * dx + f.y * dy + f.z * dz) / len2;
       tt = tt < 0 ? 0 : tt > 1 ? 1 : tt;
       const nx = f.x + dx * tt, ny = f.y + dy * tt, nz = f.z + dz * tt;
       near = Math.max(1, Math.sqrt(nx * nx + ny * ny + nz * nz));
-      const ix = dx / len, iy = dy / len, iz = dz / len;
-      const vx = nx / near, vy = ny / near, vz = nz / near;
-      sx = iy * vz - iz * vy;
-      sy = iz * vx - ix * vz;
-      sz = ix * vy - iy * vx;
-      let sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
-      if (sl < 1e-3) {
-        // 光束几乎沿视线方向：改用与 X 轴的叉积（仍退化则用与 Y 轴的叉积）
-        sx = 0; sy = iz; sz = -iy;
-        sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
-        if (sl < 1e-3) {
-          sx = -iz; sy = 0; sz = ix;
-          sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
-        }
-      }
-      if (sl > 1e-6) { sx /= sl; sy /= sl; sz /= sl; }
     }
-    U.uSide.value.set(sx, sy, sz);
 
     // 屏幕空间保底：光晕半径太小时按距离加宽；颗粒按屏幕像素做 LOD
     let boost = 1, lod = 1;
