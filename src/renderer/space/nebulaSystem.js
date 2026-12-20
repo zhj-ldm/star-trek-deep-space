@@ -21,21 +21,21 @@ import {
   Loop, If, Break, max, min, exp, sin, dot, fract, screenCoordinate,
 } from 'three/tsl';
 
-// 体积盒：X 方向拉得很长（贯穿多股长气带与多团云），Y/Z 为云团截面
-const BOX_X = 3.2, BOX_Y = 1.0, BOX_Z = 1.0;
-// 消光系数（越小越透明）：3.4
-const SIGMA = 3.4;
-// 体积分辨率
-const NX = 240, NY = 104, NZ = 104;
+// 体积盒：近似立方，容纳一个巨大的不规则圆形/球状复合云团（不再是细长气带）
+const BOX_X = 2.1, BOX_Y = 2.0, BOX_Z = 2.0;
+// 消光系数（越小越透明）：内部更通透，从 3.4 降到 2.75
+const SIGMA = 2.75;
+// 体积分辨率（图集高度 NY×NZ = 15376 < 16384，宽度 176；三轴体素尺寸接近）
+const NX = 176, NY = 124, NZ = 124;
 
 // 世界尺寸：p 空间 1 单位 = SCALE_M 米
-// 主云团直径约 3.1 AU（约 30 个地球直径），整条复合体长 2×3.2×SCALE ≈ 9.4 AU（约 11 亿公里，
-// 约 110 个地球直径），宽约 2.9 AU —— 柯伊伯带里一个真正的巨型星云系统。
-export const NEBULA_SCALE_M = 2.2e11;
+// 圆团直径约 2×1.55×SCALE ≈ 13.6 AU，体积约为原长条星云的十几倍，
+// 由数十个互相缠绕的团簇与多组 3D 螺旋气带组成，整体呈不规则圆形/球状。
+export const NEBULA_SCALE_M = 4.4e11;
 export const NEBULA_HALF_LENGTH_M = BOX_X * NEBULA_SCALE_M;
-export const NEBULA_HALF_WIDTH_M = NEBULA_SCALE_M;
-// 导航到达球半径：停在云体边缘（星云就在眼前、四周被云气包住）
-export const NEBULA_ARRIVE_RADIUS_M = NEBULA_SCALE_M * 1.05;
+export const NEBULA_HALF_WIDTH_M = BOX_Y * NEBULA_SCALE_M;
+// 导航到达球半径：停在云体边缘外侧（星云就在眼前、四周被云气包住）
+export const NEBULA_ARRIVE_RADIUS_M = NEBULA_SCALE_M * 1.72;
 // 柯伊伯带位置：日心 40 AU、方向与地球日心方向一致（地球在 1 AU），
 // 即游戏坐标（地球为原点）里距地球 39 AU、正对背日方向。
 const NEBULA_AU = 1.495978707e11;
@@ -150,30 +150,54 @@ vec3 nebulaPalette(float x, float tone) {
   return (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4 + c5 * w5 + c6 * w6 + c7 * w7) / sw;
 }
 
-// 主团 + 左右团 + 过渡桥团 + 两端卫星团 + 偏离主带的孤云：共 8 团沿 X 连成一大片
-float clusters(vec3 x) {
-  float r0 = 1.0 - length(x * vec3(0.62, 0.95, 0.93));
-  float r1 = 1.0 - length((x - vec3(-1.72, 0.12, -0.06)) * vec3(1.02, 1.28, 1.26));
-  float r2 = 1.0 - length((x - vec3( 1.75,-0.10, 0.08)) * vec3(1.02, 1.28, 1.26));
-  float r3 = (1.0 - length((x - vec3(-0.90, 0.40, 0.28)) * vec3(1.62, 1.82, 1.82))) * 0.92;
-  float r4 = (1.0 - length((x - vec3( 0.92,-0.34,-0.26)) * vec3(1.62, 1.82, 1.82))) * 0.92;
-  float r5 = (1.0 - length((x - vec3(-2.66, 0.34, 0.22)) * vec3(2.05, 2.25, 2.25))) * 0.86;
-  float r6 = (1.0 - length((x - vec3( 2.68,-0.30, 0.26)) * vec3(2.05, 2.25, 2.25))) * 0.86;
-  float r7 = (1.0 - length((x - vec3( 0.18, 0.56,-0.40)) * vec3(2.35, 2.45, 2.45))) * 0.78;
-  return max(max(max(r0, max(r1, r2)), max(r3, r4)), max(max(r5, r6), r7));
+float lobe(vec3 x, vec3 c, float inv, float w) {
+  return (1.0 - length((x - c) * inv)) * w;
 }
 
-// 几处恒星形成热核（亮结）：让长带和团块交汇处出现更亮的核心
+// 大圆团：1 个近圆形主体 + 18 个互相重叠/缠绕的团簇 + 边缘不规则卫星团，整体呈不规则圆形/球状
+float clusters(vec3 x) {
+  float r = length(x);
+  float m = (1.0 - r / 1.58) * 0.95;
+  // 中心与中层团簇（彼此重叠成一大片）
+  m = max(m, lobe(x, vec3( 0.00, 0.00, 0.00), 0.78, 1.00));
+  m = max(m, lobe(x, vec3( 0.55, 0.40, 0.18), 1.35, 0.88));
+  m = max(m, lobe(x, vec3(-0.52, 0.44,-0.25), 1.40, 0.86));
+  m = max(m, lobe(x, vec3( 0.28,-0.58, 0.42), 1.32, 0.88));
+  m = max(m, lobe(x, vec3(-0.38,-0.50,-0.52), 1.40, 0.84));
+  m = max(m, lobe(x, vec3( 0.42, 0.52,-0.48), 1.38, 0.86));
+  m = max(m, lobe(x, vec3(-0.60,-0.18, 0.52), 1.36, 0.86));
+  m = max(m, lobe(x, vec3( 0.15, 0.25, 0.66), 1.42, 0.82));
+  m = max(m, lobe(x, vec3(-0.18, 0.68, 0.30), 1.45, 0.82));
+  m = max(m, lobe(x, vec3( 0.62,-0.10,-0.30), 1.35, 0.86));
+  m = max(m, lobe(x, vec3(-0.15,-0.30, 0.62), 1.45, 0.80));
+  m = max(m, lobe(x, vec3( 0.20,-0.66,-0.22), 1.42, 0.82));
+  // 外圈团簇（把轮廓撑成不规则圆）
+  m = max(m, lobe(x, vec3( 0.95, 0.25, 0.18), 1.85, 0.74));
+  m = max(m, lobe(x, vec3(-0.92, 0.30,-0.22), 1.90, 0.72));
+  m = max(m, lobe(x, vec3( 0.22, 0.96,-0.30), 1.85, 0.72));
+  m = max(m, lobe(x, vec3(-0.28,-0.92, 0.22), 1.90, 0.72));
+  m = max(m, lobe(x, vec3( 0.18,-0.25, 0.96), 1.85, 0.72));
+  m = max(m, lobe(x, vec3(-0.22, 0.25,-0.92), 1.90, 0.70));
+  m = max(m, lobe(x, vec3( 0.62, 0.62, 0.42), 1.70, 0.68));
+  m = max(m, lobe(x, vec3(-0.64,-0.55,-0.38), 1.70, 0.68));
+  return m;
+}
+
+// 多处恒星形成热核（亮结）：分布在圆团各处，交汇处出现更亮的核心
 float knots(vec3 p) {
   float k = 0.0;
   vec3 d;
-  d = p - vec3(-1.62, 0.16,-0.04); k += 0.60 * exp(-dot(d, d) / 0.17);
-  d = p - vec3(-0.10, 0.34, 0.26); k += 0.78 * exp(-dot(d, d) / 0.14);
-  d = p - vec3( 0.95,-0.32,-0.24); k += 0.62 * exp(-dot(d, d) / 0.16);
-  d = p - vec3( 1.72,-0.08, 0.08); k += 0.68 * exp(-dot(d, d) / 0.17);
-  d = p - vec3( 2.66,-0.30, 0.26); k += 0.52 * exp(-dot(d, d) / 0.12);
-  d = p - vec3(-2.64, 0.32, 0.22); k += 0.50 * exp(-dot(d, d) / 0.12);
-  d = p - vec3( 0.18, 0.56,-0.40); k += 0.54 * exp(-dot(d, d) / 0.13);
+  d = p - vec3(-0.55, 0.18, 0.12); k += 0.58 * exp(-dot(d, d) / 0.075);
+  d = p - vec3( 0.15, 0.42, 0.22); k += 0.74 * exp(-dot(d, d) / 0.060);
+  d = p - vec3( 0.62,-0.25,-0.20); k += 0.60 * exp(-dot(d, d) / 0.070);
+  d = p - vec3(-0.15,-0.35, 0.52); k += 0.56 * exp(-dot(d, d) / 0.060);
+  d = p - vec3( 0.52, 0.48,-0.35); k += 0.52 * exp(-dot(d, d) / 0.072);
+  d = p - vec3(-0.68,-0.42, 0.10); k += 0.50 * exp(-dot(d, d) / 0.055);
+  d = p - vec3( 0.05,-0.62,-0.42); k += 0.48 * exp(-dot(d, d) / 0.058);
+  d = p - vec3( 0.35,-0.05, 0.72); k += 0.50 * exp(-dot(d, d) / 0.052);
+  d = p - vec3(-0.42, 0.62,-0.42); k += 0.44 * exp(-dot(d, d) / 0.050);
+  d = p - vec3( 0.82, 0.18, 0.42); k += 0.42 * exp(-dot(d, d) / 0.048);
+  d = p - vec3(-0.20, 0.10,-0.75); k += 0.42 * exp(-dot(d, d) / 0.048);
   return k;
 }
 
@@ -184,125 +208,138 @@ void main() {
   vec3 p = (uv * 2.0 - 1.0) * vec3(` + BOX_X + `, ` + BOX_Y + `, ` + BOX_Z + `);
 
   // 1) 大尺度域扭曲
-  vec3 pw = p * vec3(0.82, 1.05, 1.05);
+  vec3 pw = p * vec3(1.10, 1.15, 1.15);
   vec3 w = vec3(
     fbm3(pw + vec3(0.0, 1.7, 3.2), 2),
     fbm3(pw + vec3(4.3, 8.1, 2.5), 2),
     fbm3(pw + vec3(7.7, 3.9, 6.1), 2)
   ) - 0.5;
-  vec3 q = p + 0.62 * w;
+  vec3 q = p + 0.40 * w;
 
-  // 2) 九个 3D 涡旋（沿长带分布，大小不一）
-  q = vortex(q, vec3(-0.08, 0.06, 0.00), normalize(vec3(0.35, 1.00, 0.22)), 0.85, 2.6);
-  q = vortex(q, vec3( 0.98,-0.12, 0.10), normalize(vec3(1.00, 0.25, 0.30)), 0.30, 3.2);
-  q = vortex(q, vec3(-1.05, 0.30,-0.15), normalize(vec3(0.20, 0.90, 1.00)), 0.34, 2.6);
-  q = vortex(q, vec3( 1.88, 0.24,-0.26), normalize(vec3(0.80, 0.10, 1.00)), 0.38, 2.5);
-  q = vortex(q, vec3(-1.92,-0.26, 0.20), normalize(vec3(0.30, 0.95,-0.40)), 0.34, 2.7);
-  q = vortex(q, vec3( 2.58, 0.10, 0.02), normalize(vec3(0.70, 0.45, 0.80)), 0.28, 2.4);
-  q = vortex(q, vec3(-2.56,-0.05,-0.04), normalize(vec3(0.55, 0.60,-0.85)), 0.28, 2.4);
-  q = vortex(q, vec3( 2.32, 0.38,-0.18), normalize(vec3(0.60, 0.70, 0.40)), 0.30, 2.6);
-  q = vortex(q, vec3(-2.30,-0.30, 0.22), normalize(vec3(0.70, 0.50, 0.50)), 0.30, 2.6);
+  // 2) 十二个 3D 涡旋（分布在圆团各处，方向各异）
+  q = vortex(q, vec3( 0.02, 0.04, 0.00), normalize(vec3( 0.35, 1.00,  0.22)), 0.52, 2.5);
+  q = vortex(q, vec3( 0.58, 0.30, 0.18), normalize(vec3( 1.00, 0.35,  0.45)), 0.22, 3.0);
+  q = vortex(q, vec3(-0.55, 0.34,-0.18), normalize(vec3(-0.30, 0.95,  0.70)), 0.23, 2.7);
+  q = vortex(q, vec3( 0.32,-0.52, 0.38), normalize(vec3( 0.75, 0.20,  0.95)), 0.21, 2.6);
+  q = vortex(q, vec3(-0.42,-0.46,-0.42), normalize(vec3(-0.20, 0.85, -0.65)), 0.22, 2.8);
+  q = vortex(q, vec3( 0.44, 0.50,-0.32), normalize(vec3( 0.85, 0.55, -0.50)), 0.20, 2.6);
+  q = vortex(q, vec3(-0.58,-0.16, 0.46), normalize(vec3(-0.70, 0.45,  0.75)), 0.20, 2.6);
+  q = vortex(q, vec3( 0.18, 0.56, 0.52), normalize(vec3( 0.45, 0.80,  0.65)), 0.19, 2.5);
+  q = vortex(q, vec3(-0.20, 0.60,-0.48), normalize(vec3(-0.50, 0.90, -0.35)), 0.20, 2.6);
+  q = vortex(q, vec3( 0.88, 0.20, 0.14), normalize(vec3( 0.85, 0.30,  0.60)), 0.17, 2.4);
+  q = vortex(q, vec3(-0.88,-0.22, 0.16), normalize(vec3(-0.70, 0.40,  0.80)), 0.17, 2.4);
+  q = vortex(q, vec3( 0.08,-0.84, 0.22), normalize(vec3( 0.25, 0.90, -0.45)), 0.18, 2.4);
 
-  // 3) 多团块连成一片 + 沿长带延展的云脊
-  float lump = fbm3(p * 0.55 + vec3(11.3, 2.1, 5.7), 2) - 0.5;
+  // 3) 多团块连成一大片（整体近圆形，边界不规则）
+  float lump = fbm3(p * 1.12 + vec3(11.3, 2.1, 5.7), 3) - 0.5;
   float radial = clusters(p);
   float big = smoothstep(0.06, 0.46, radial + 1.0 * lump + 0.10);
   float limbs = smoothstep(0.00, 0.34, radial + 1.15 * lump);
 
-  // 4) 云体结构
-  float cloud = fbm3(q * 2.05 + vec3(1.3, 5.1, 9.7), 4);
-  float fil = ridge3(q * 2.45 + vec3(6.1, 2.7, 4.4), 3);
-  float fine = fbm3(q * 5.40 + vec3(3.3, 8.8, 1.1), 2);
+  // 4) 云体结构（高频细节保持甚至更密）
+  float cloud = fbm3(q * 3.35 + vec3(1.3, 5.1, 9.7), 4);
+  float fil = ridge3(q * 3.95 + vec3(6.1, 2.7, 4.4), 3);
+  float fine = fbm3(q * 8.40 + vec3(3.3, 8.8, 1.1), 2);
   float body = smoothstep(0.35, 0.82, cloud + 0.17 * (fil - 0.40) + 0.07 * (fine - 0.5));
   float wisp = pow(fil, 2.0) * (0.30 + 0.70 * cloud);
-  float cav = fbm3(q * vec3(0.72, 0.95, 0.95) + vec3(9.1, 4.3, 2.2), 2);
-  float region = big * smoothstep(0.28, 0.55, cav);
-  float dMain = region * body * 0.88 + limbs * wisp * 0.62 * smoothstep(0.22, 0.58, cav);
+  float cav = fbm3(q * vec3(1.15, 1.25, 1.25) + vec3(9.1, 4.3, 2.2), 2);
+  float region = big * smoothstep(0.22, 0.50, cav);
+  float dMain = region * body * 0.88 + limbs * wisp * 0.68 * smoothstep(0.20, 0.56, cav);
 
-  // 弥漫薄雾：把各团块/气带之间连成更延绵的一片
-  float hazeField = fbm3(q * vec3(0.52, 0.80, 0.80) + vec3(2.7, 6.1, 3.3), 3);
+  // 弥漫薄雾：把各团块/气带之间连成更延绵的一片（降低浓度，内部更通透）
+  float hazeField = fbm3(q * vec3(0.92, 1.08, 1.08) + vec3(2.7, 6.1, 3.3), 3);
   float haze = smoothstep(0.30, 0.72, hazeField) * smoothstep(-0.05, 0.45, radial + 0.8 * lump + 0.12);
-  dMain += haze * 0.26 * (0.6 + 0.4 * fil);
+  dMain += haze * 0.18 * (0.6 + 0.4 * fil);
 
   // 尘埃暗带
-  float dust = smoothstep(0.52, 0.76, fbm3(q * 1.35 + vec3(4.0, 1.0, 7.2), 2)) * smoothstep(0.2, 0.6, cloud);
+  float dust = smoothstep(0.52, 0.76, fbm3(q * 2.20 + vec3(4.0, 1.0, 7.2), 2)) * smoothstep(0.2, 0.6, cloud);
   dMain *= 1.0 - 0.55 * dust;
 
-  // 5) 沿 X 贯穿的多股绞缠气带：9 股（八色区沿途渐变）
-  vec3 qs = p + 0.34 * w;
-  qs = vortex(qs, vec3(-0.08, 0.06, 0.00), normalize(vec3(0.35, 1.00, 0.22)), 0.85, 1.5);
-  qs = vortex(qs, vec3( 1.98,-0.14, 0.12), normalize(vec3(1.00, 0.25, 0.30)), 0.32, 2.0);
-  qs = vortex(qs, vec3(-1.98, 0.22,-0.12), normalize(vec3(0.30, 0.90, 0.90)), 0.30, 1.8);
-  float sx = qs.x;
-  float envX = 1.0 - smoothstep(` + (BOX_X - 0.30) + `, ` + (BOX_X - 0.02) + `, abs(p.x));
-  float along = fbm3(vec3(sx * 0.95 + 2.7, 5.3, 1.9), 2) - 0.5;
-  float cy = 0.24 * sin(0.92 * sx + 0.6) + 0.34 * along;
-  float cz = 0.22 * cos(0.78 * sx + 0.1) + 0.34 * along;
-  // 气带粗细沿途起伏：团块之间收成细丝，靠近团块处变粗
-  float swell = 0.55 + 0.75 * (0.5 + 0.5 * sin(sx * 0.85 + 0.4)) * (0.5 + 0.5 * cos(sx * 1.55 - 0.3));
-  vec2 q2 = vec2(qs.y - cy, qs.z - cz);
-
+  // 5) 多股 3D 缠绕气带：三组不同轴向的螺旋气带，在圆团里互相穿插缠绕
+  vec3 qs = p + 0.26 * w;
+  qs = vortex(qs, vec3(0.02, 0.04, 0.00), normalize(vec3(0.35, 1.00, 0.22)), 0.52, 1.3);
+  float envX = 1.0 - smoothstep(1.16, 1.62, length(p));
   float dStr = 0.0, regStr = 0.0, litStr = 0.0, glowStr = 0.0;
-  const vec2 L2 = vec2(-0.35, 0.60);
-  for (int k = 0; k < 9; k++) {
-    float fk = float(k);
-    float tw = 0.94 * sx + fk * 2.39996;
-    float rr = (0.082 + 0.032 * sin(sx * 1.3 + fk * 1.7)) * (0.70 + 0.48 * swell);
-    vec2 c2 = vec2(cos(tw), sin(tw)) * rr;
-    vec2 d2 = q2 - c2;
-    float ww = (0.037 + 0.018 * sin(sx * 2.45 + fk * 2.3)) * (0.80 + 0.32 * swell);
-    float g = exp(-dot(d2, d2) / (ww * ww));
-    float clump = 0.55 + 0.30 * sin(sx * 2.1 + fk * 2.1 + along * 8.0) + 0.15 * sin(sx * 5.0 + fk * 4.3);
-    clump = max(clump, 0.0);
-    float st = g * (0.42 + 0.58 * clump) * (0.58 + 0.72 * (fine - 0.30));
-    st = max(st, 0.0);
-    float colK = 0.055 + fk * 0.105;
-    // 沿长带缓慢换色：同一股气流飞一段就渐变成另一个色区，交汇处更丰富
-    float seg = 0.30 * (0.5 + 0.5 * sin(sx * 0.34 + fk * 1.3 + 0.7));
-    regStr += st * fract(colK + seg);
-    dStr += st;
-    glowStr += st * clamp(0.34 + 0.58 * clump, 0.0, 1.0);
-    vec2 sd = normalize(d2 + vec2(1e-5));
-    litStr += st * (0.60 + 0.40 * dot(sd, normalize(L2)));
+  vec3 axArr[3];
+  axArr[0] = normalize(vec3(0.16, 1.00, 0.24));
+  axArr[1] = normalize(vec3(0.92, 0.22, 0.34));
+  axArr[2] = normalize(vec3(0.28, 0.34, 0.90));
+  for (int fam = 0; fam < 3; fam++) {
+    vec3 A = axArr[fam];
+    vec3 e1 = normalize(cross(A, vec3(0.31, 0.12, 0.94)));
+    vec3 e2 = cross(A, e1);
+    float t = dot(qs, A);
+    float uu = dot(qs, e1);
+    float vv = dot(qs, e2);
+    int strands = fam == 2 ? 3 : 4;
+    for (int k = 0; k < 4; k++) {
+      if (k >= strands) break;
+      float fk = float(k) + float(fam) * 1.7;
+      float twist = fam == 0 ? 1.9 : (fam == 1 ? 2.2 : 1.6);
+      float phase = fk * 2.39996 + float(fam) * 1.3;
+      // 气带中心绕轴螺旋，粗细半径沿途起伏
+      float swell = 0.60 + 0.55 * (0.5 + 0.5 * sin(t * 1.35 + fk * 1.7)) * (0.5 + 0.5 * cos(t * 2.1 - fk * 0.9));
+      float rr = (0.26 + 0.05 * sin(t * 1.6 + fk * 2.1)) * (0.72 + 0.42 * swell);
+      vec2 c2 = vec2(cos(t * twist + phase), sin(t * twist + phase)) * rr;
+      vec2 d2 = vec2(uu, vv) - c2;
+      float ww = (0.050 + 0.022 * sin(t * 2.35 + fk * 2.3)) * (0.80 + 0.30 * swell);
+      float g = exp(-dot(d2, d2) / (ww * ww));
+      float clump = 0.55 + 0.30 * sin(t * 2.2 + fk * 2.3) + 0.15 * sin(t * 5.0 + fk * 4.1);
+      clump = max(clump, 0.0);
+      float st = g * (0.42 + 0.58 * clump) * (0.58 + 0.72 * (fine - 0.30));
+      st = max(st, 0.0);
+      float colK = 0.055 + fk * 0.105 + float(fam) * 0.17;
+      float seg = 0.30 * (0.5 + 0.5 * sin(t * 0.45 + fk * 1.3 + 0.7));
+      regStr += st * fract(colK + seg);
+      dStr += st;
+      glowStr += st * clamp(0.34 + 0.58 * clump, 0.0, 1.0);
+      vec2 sd = normalize(d2 + vec2(1e-5));
+      litStr += st * (0.60 + 0.40 * dot(sd, normalize(vec2(-0.35, 0.60))));
+    }
   }
   dStr *= envX; regStr *= envX; litStr *= envX; glowStr *= envX;
 
   // 6) 主体云受光 + 热度 + 亮结
   vec3 L = normalize(vec3(-0.45, 0.62, 0.55));
-  vec3 pl = p + L * 0.14;
+  vec3 pl = p + L * 0.10;
   float radialL = clusters(pl);
-  float lumpL = fbm3(pl * 0.55 + vec3(11.3, 2.1, 5.7), 2) - 0.5;
+  float lumpL = fbm3(pl * 1.12 + vec3(11.3, 2.1, 5.7), 3) - 0.5;
   float bigL = smoothstep(0.06, 0.46, radialL + 1.0 * lumpL + 0.10);
   float shade = clamp(0.5 + 2.4 * (big - bigL) + 1.6 * (cloud - 0.5), 0.0, 1.0);
   float knot = knots(p) * smoothstep(0.20, 0.60, cloud);
   float litC = clamp(0.22 + 0.95 * shade + 0.35 * knot, 0.0, 1.0);
   float glowC = clamp(pow(fil, 1.8) * 0.62 + smoothstep(0.52, 0.94, cloud) * 0.48 + 0.10 * smoothstep(0.55, 0.9, big) + 0.55 * knot, 0.0, 1.0);
-  // 主体云颜色也沿 X 缓慢偏移：同一大片云里分出不同色调的区域
-  float regC = clamp(1.75 * fbm3(q * vec3(0.30, 0.36, 0.36) + vec3(13.1, 4.7, 8.3), 2) - 0.38 + 0.14 * p.x, 0.0, 1.0);
+  // 主体云颜色在圆团内部形成多个渐变色调区域
+  float regC = clamp(1.75 * fbm3(q * vec3(0.52, 0.58, 0.58) + vec3(13.1, 4.7, 8.3), 2) - 0.38
+    + 0.22 * (fbm3(p * 0.72 + vec3(2.3, 8.1, 4.9), 2) - 0.5), 0.0, 1.0);
   dMain *= 1.0 + 0.35 * knot;
 
+  // 内部更通透：中心区域云体密度进一步衰减，外缘保留厚度
+  float rCore = length(p) / 1.58;
+  dMain *= mix(0.50, 1.0, smoothstep(0.05, 0.80, rCore));
+
   // 盒子六面淡出：避免贴到包围盒边界出现平切面
-  float edgeX = 1.0 - smoothstep(` + (BOX_X - 0.16) + `, ` + (BOX_X - 0.005) + `, abs(p.x));
-  float edgeY = 1.0 - smoothstep(0.88, 0.995, abs(p.y));
-  float edgeZ = 1.0 - smoothstep(0.88, 0.995, abs(p.z));
+  float edgeX = 1.0 - smoothstep(` + (BOX_X * 0.88) + `, ` + (BOX_X * 0.995) + `, abs(p.x));
+  float edgeY = 1.0 - smoothstep(` + (BOX_Y * 0.88) + `, ` + (BOX_Y * 0.995) + `, abs(p.y));
+  float edgeZ = 1.0 - smoothstep(` + (BOX_Z * 0.88) + `, ` + (BOX_Z * 0.995) + `, abs(p.z));
   float edge = edgeX * edgeY * edgeZ;
   dMain *= edge;
   dStr *= edge;
 
-  // 7) 合并 → 线性发光色（更透明、更暗的系数：0.08 + 0.80*glow）
+  // 7) 合并 → 线性发光色（整体密度略降、内部更透明；发光适当补偿保持亮度）
   float wMain = dMain;
-  float wStr = dStr * 1.05;
+  float wStr = dStr * 1.10;
   float wsum = wMain + wStr + 1e-5;
-  float dens = clamp(wMain + wStr, 0.0, 1.0);
-  float reg = (regC * wMain + regStr * 1.05) / wsum;
-  float lit = (litC * wMain + litStr * 1.05) / wsum;
-  float glow = (glowC * wMain + glowStr * 1.05) / wsum;
+  float dens = clamp((wMain + wStr) * 0.82, 0.0, 1.0);
+  float reg = (regC * wMain + regStr * 1.10) / wsum;
+  float lit = (litC * wMain + litStr * 1.10) / wsum;
+  float glow = (glowC * wMain + glowStr * 1.10) / wsum;
 
   float tone = clamp(0.04 + 0.50 * glow + 0.28 * dens, 0.0, 1.0);
   vec3 pal = nebulaPalette(reg, tone);
-  float g2 = 0.08 + 0.80 * glow;
-  vec3 emis = pal * g2 * (0.30 + 0.80 * lit);
-  emis += mix(pal, vec3(1.0, 0.92, 0.82), 0.35) * pow(glow, 3.0) * lit * 0.10;
+  float g2 = 0.10 + 0.92 * glow;
+  vec3 emis = pal * g2 * (0.34 + 0.92 * lit) * 1.20;
+  emis += mix(pal, vec3(1.0, 0.92, 0.82), 0.35) * pow(glow, 3.0) * lit * 0.12;
 
   fragColor = vec4(clamp(emis * uColorScale, 0.0, 4.0), dens);
 }`;
