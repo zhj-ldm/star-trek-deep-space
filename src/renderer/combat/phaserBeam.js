@@ -2,7 +2,7 @@
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
   Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3,
-  Vector3, Quaternion, Color, Sprite, SpriteMaterial, AdditiveBlending,
+  Vector3, Quaternion, Color, AdditiveBlending,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
@@ -205,15 +205,6 @@ export class PhaserBeam extends Group {
       [0.28, '#ffd08a'],
       [1.0, 'rgba(255,120,20,0)'],
     ]);
-    // ---- 命中：核心闪光 ----
-    this._flash = new Sprite(new SpriteMaterial({
-      map: glow, color: new Color(1.4, 1.05, 0.7),
-      blending: AdditiveBlending, transparent: true,
-      depthWrite: false, depthTest: false, opacity: 0,
-    }));
-    this._flash.visible = false;
-    this.add(this._flash);
-
     // ---- 命中：火花 ----
     this.sparks = new SparkSwarm({
       count: 64, size: 0.26 * this._scale, texture: glow, color: new Color(1.6, 0.8, 0.35),
@@ -254,8 +245,7 @@ export class PhaserBeam extends Group {
     for (const s of this.sparks.sprites) s.scale.setScalar(this.sparks.size);
     this._rebuild();
 
-    // 命中特效归位
-    this._flash.position.copy(this.hitAt);
+    // 命中特效归位（火花）
     const back = _tan.subVectors(this.from, this.hitAt).normalize();
     this.sparks.spawn(this.hitAt, () => new Vector3()
       .copy(back)
@@ -278,7 +268,6 @@ export class PhaserBeam extends Group {
     if (hitAt?.isVector3) this.hitAt.copy(hitAt);
     else this.hitAt.copy(to);
     this._rebuild();
-    this._flash.position.copy(this.hitAt);
   }
 
   _rebuild() {
@@ -354,18 +343,6 @@ export class PhaserBeam extends Group {
       l.u.uLod.value = lod;
       l.u.uWobble.value = l.L.wobble * this._scale * lod;
     }
-
-    // 命中闪光：亮度只做很慢的微弱呼吸，去掉高频脉动
-    const pulse = env * (0.92 + 0.08 * Math.sin(this.time * 9));
-    this._flash.visible = env > 0.02;
-    this._flash.material.opacity = pulse;
-    let flashScale = (0.50 + 0.50 * pulse) * this._scale;
-    if (VIEW.focalPx > 0) {
-      const pxU = VIEW.focalPx / Math.max(1, this.hitAt.length());
-      const minScale = 14 / Math.max(pxU, 1e-6);
-      flashScale = Math.min(Math.max(flashScale, minScale), flashScale * 3.5);
-    }
-    this._flash.scale.setScalar(flashScale);
 
     // 火花
     this.sparks.material.opacity = env > 0 ? 1 : 0;

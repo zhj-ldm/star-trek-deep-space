@@ -205,7 +205,7 @@ function makeShieldBubble() {
     for (let i = 0; i < SHIELD_MAX_SPOTS; i++) {
       const h = uH[i];
       const d = distance(positionGeometry, h.xyz);
-      bulge.addAssign(exp(d.mul(d).mul(-2.2)).mul(h.w));
+      bulge.addAssign(exp(d.mul(d).mul(-2.0)).mul(h.w));
     }
     return positionGeometry.add(normalize(positionGeometry).mul(bulge.mul(0.035)));
   })();
@@ -238,13 +238,13 @@ function makeShieldBubble() {
       const twinkle = float(0.75).add(
         float(0.40).mul(shieldHash13(vec3(fq, float(3.7), float(1.1)))),
       );
-      // 受击区：角半径固定且更小，保证是"一小片圆斑"而不是大半个护盾；
-      // 整体亮度调低，避免护盾命中时过曝刺眼
-      const cap = exp(dn.mul(dn).mul(-13.0));
-      const edge = float(1.0).sub(smoothstep(float(0.04), float(0.30), dn));
+      // 受击区：角半径固定，保证是"一片圆斑"而不是大半个护盾；
+      // 整体亮度调低，避免护盾命中时过曝刺眼（比原来略大一点点）
+      const cap = exp(dn.mul(dn).mul(-11.5));
+      const edge = float(1.0).sub(smoothstep(float(0.05), float(0.33), dn));
       const fall = cap.mul(edge).mul(float(0.34).add(clouds.mul(0.72)));
       a.addAssign(fl.mul(g).mul(fall).mul(0.68).mul(twinkle));
-      a.addAssign(fl.mul(pow(cap, float(2.6))).mul(0.16).mul(twinkle));
+      a.addAssign(fl.mul(pow(cap, float(2.4))).mul(0.16).mul(twinkle));
       hot.addAssign(fl.mul(clamp(cap.mul(1.0).sub(0.30), float(0.0), float(1.0))));
     }
     a.addAssign(uBase.mul(fres.mul(0.75).add(0.25)).mul(0.5));
