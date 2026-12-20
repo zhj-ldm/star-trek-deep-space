@@ -92,7 +92,7 @@ export class NpcCombat {
     this.states = new Map();          // enemy ship -> { beam, target, phaserCd, torpCd }
     this.chargeFx = new Map();        // 敌舰 -> 相位炮汇聚球（逐舰独立，惰性创建）
     // 敌舰鱼雷共用一个池（场景坐标 = 相机相对坐标）
-    this.torpedoes = new TorpedoPool(12, 20, '#ff5a3c');
+    this.torpedoes = new TorpedoPool(12, 40, '#ff5a3c');
     this.fx.scene.add(this.torpedoes);
     // 与玩家同一套爆炸特效：任何一方鱼雷命中都有火花
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 8 });

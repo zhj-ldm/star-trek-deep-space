@@ -119,7 +119,8 @@ function rayMaterial(tint) {
     // 整体红，只有最中心偏一点橙白
     const white = clamp(core.mul(0.55).add(petals.mul(0.06)), 0, 1);
     const col = mix(vec3(1.0, 0.10, 0.03), vec3(1.0, 0.48, 0.30), white).mul(uTint);
-    return vec4(col.mul(a).mul(uIntensity), 1);
+    // 整体亮度提升（更亮、更容易触发 bloom）
+    return vec4(col.mul(a).mul(uIntensity).mul(1.75), 1);
   })();
   material.transparent = true;
   material.blending = AdditiveBlending;
@@ -168,7 +169,7 @@ export class PhotonTorpedo extends Group {
     // 白热核心
     this.core = new Mesh(
       new SphereGeometry(0.055 * size, 16, 12),
-      new MeshBasicMaterial({ color: new Color(3.2, 1.55, 1.05).multiply(tint) }),
+      new MeshBasicMaterial({ color: new Color(4.8, 2.35, 1.6).multiply(tint) }),
     );
     this.head.add(this.core);
 
@@ -176,8 +177,8 @@ export class PhotonTorpedo extends Group {
     this.shell = new Mesh(
       new SphereGeometry(0.115 * size, 18, 14),
       new MeshBasicMaterial({
-        color: new Color(2.6, 0.28, 0.12).multiply(tint),
-        transparent: true, opacity: 0.55,
+        color: new Color(3.8, 0.42, 0.18).multiply(tint),
+        transparent: true, opacity: 0.68,
         blending: AdditiveBlending, depthWrite: false,
       }),
     );
@@ -200,7 +201,7 @@ export class PhotonTorpedo extends Group {
         [0.55, 'rgba(255,90,60,0.20)'],
         [1.0, 'rgba(255,90,60,0)'],
       ]),
-      color: new Color(1.7, 1.7, 1.7),
+      color: new Color(2.8, 2.8, 2.8),
       blending: AdditiveBlending,
       transparent: true, depthWrite: false, depthTest: true,
     }));
@@ -223,8 +224,8 @@ export class PhotonTorpedo extends Group {
       (c.g / denom) * gain,
       (c.b / denom) * gain,
     );
-    this.core.material.color.setRGB(3.2, 1.55, 1.05).multiply(this.tint);
-    this.shell.material.color.setRGB(2.6, 0.28, 0.12).multiply(this.tint);
+    this.core.material.color.setRGB(4.8, 2.35, 1.6).multiply(this.tint);
+    this.shell.material.color.setRGB(3.8, 0.42, 0.18).multiply(this.tint);
     this.rayU.uTint.value.copy(this.tint);
     const rgb = [
       Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255),
@@ -330,7 +331,7 @@ export class PhotonTorpedo extends Group {
         this._explode(reached ? this.to : this.head.position);
       } else {
 
-        const speedPulse = 0.9 + 0.12 * Math.sin(this.time * 55);
+        const speedPulse = 1.35 + 0.16 * Math.sin(this.time * 55);
 
         // 每 40~90ms 换一次 seed —— 光刺方向突变，形成"不断闪"
         this.seedTimer += dt;
@@ -346,7 +347,7 @@ export class PhotonTorpedo extends Group {
 
         const flick = 0.85 + 0.3 * Math.random();
         this.rays.scale.setScalar((0.58 + 0.09 * flick) * this.size);
-        this.glow.material.opacity = 0.75 + 0.25 * flick;
+        this.glow.material.opacity = 0.88 + 0.12 * flick;
         this.glow.scale.setScalar((0.22 + 0.05 * flick) * this.size);
 
         // billboard：始终正对相机；并按镜头距离放大弹体，保证远处也看得见

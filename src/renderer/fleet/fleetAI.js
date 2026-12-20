@@ -41,6 +41,9 @@ const _bt = new Vector3();
 const _base = new Vector3();   // 原地待命成员的基准位置（相机相对，小量全精度）
 const _sep = new Vector3();    // 同阵营软分离期望速度
 const _sepCands = [];          // 空间网格邻居查询缓冲
+const _orbExtra = new Vector3();  // 环绕模式：天体避让等附加期望速度
+const _orbGoalArr = [0, 0, 0];    // 环绕模式：伺服参考点（绝对坐标，仅用于偏移对齐/瞬移判定）
+const _orbVel = new Vector3();    // 环绕模式：轨道速度场（期望速度）
 
 // 「同一行星系统」判定（与 npcCombat 同一套逻辑）：远系舰不参与交战、不绘制光束。
 // 否则远系舰会用当前锚点渲染，产生几亿公里长、既无来源也无命中点的残留光束。
@@ -69,25 +72,88 @@ const LOSE_RANGE = 65000;      // 放弃目标距离
 const FIRE_RANGE = 9000;
 const AIM_DOT = 0.955;
 const PASS_DIST = 220;
-// 编队「攻击范围」（滑块量程）：进入范围自动攻击，出范围停火并放弃目标。
-// 默认值 = 量程的 1/4（= 18 km），还能再扩大 4 倍。
-const FLEET_ATTACK_RANGE_MAX = 72e3;
-const FLEET_ATTACK_RANGE_DEFAULT = FLEET_ATTACK_RANGE_MAX / 4;
+// 编队「攻击范围」（滑块量程）：也是索敌/环绕的作用范围；进入范围自动攻击，出范围停火并放弃目标。
+// 量程上限 288 km（在 72 km 基础上再扩大 4 倍），默认仍为 18 km。
+const FLEET_ATTACK_RANGE_MAX = 288e3;
+const FLEET_ATTACK_RANGE_DEFAULT = 18e3;
 // 集结（rally）基准时长（秒）与随机漂移：按舰队数量叠加
 const RALLY_BASE_S = 30;
 const RALLY_PER_SHIP_S = 1.2;
 const RALLY_JITTER_S = 9;
 // 环绕攻击（ORBIT）参数
-const ORBIT_RADIUS_MIN = 700;    // 绕飞最小半径（米）
+const ORBIT_RADIUS_MIN = 700;    // 绕飞最小半径（米，仍会按目标/本舰尺寸抬高）
 const ORBIT_RADIUS_MAX = 5200;   // 绕飞最大半径（米）
 const ORBIT_SWEEP = 0.55;        // 基础环速（rad/s ≈ 1 rad/s 以内）
-const ORBIT_BAND = 1200;         // 俯仰/横滚起伏幅度
+const ORBIT_BAND = 1100;         // 每舰上下环带（沿轨道面法向的固定区域）幅度上限
+const ORBIT_RING_WAVE = 150;     // 半径呼吸幅度上限（米）
+const ORBIT_MARGIN = 380;        // 与目标 / 他舰 / 天体保持的最小安全余量（米）
+const ORBIT_OMEGA_ACCEL = 0.4;   // 环速建立/改变时的角加速度上限（rad/s²）：切入不甩尾
+const ORBIT_JINK_GAP_MIN = 4.5;  // 周期规避机动间隔下限（秒）
+const ORBIT_JINK_GAP_MAX = 10.0; // 周期规避机动间隔上限（秒）
+const ORBIT_HIT_WINDOW = 0.55;   // 受击后多久内触发受击规避（秒）
+const ORBIT_HIT_EVADE_CD = 3.0;  // 单舰受击规避冷却（秒），防止连续命中时抖个不停
 const TARGET_FIRE_MAX_PER_S = 6; // 同一目标每秒最多被放行开火次数（防秒杀）
 const SEP_GAIN = 300;            // 同阵营软分离最大排斥速度（m/s）
 const FORM_TURN = 0.5;           // 编队参考姿态低通角速度上限（rad/s，约 28°/s）
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+/** 稳定哈希（[0,1)）：同一艘舰每次进入环绕都落到同一条「车道」，不随帧/重选目标乱跳 */
+function hash01(key, salt = 0) {
+  const str = String(key ?? '');
+  let h = (2166136261 ^ Math.imul(salt + 1, 0x9e3779b1)) >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  h ^= h >>> 15;
+  h = Math.imul(h, 2246822519);
+  h ^= h >>> 13;
+  h = Math.imul(h, 3266489917);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+/** 舰体外廓半径（米）：取护盾椭球最大半轴；缺省按舰长估算。用于环绕最小半径与避障安全距离 */
+function outerRadius(def) {
+  const r = def?.shield?.radius;
+  if (Array.isArray(r)) {
+    let m = 0;
+    for (let i = 0; i < r.length; i++) {
+      const v = Math.abs(r[i] ?? 0);
+      if (v > m) m = v;
+    }
+    if (m > 1) return m;
+  } else if (typeof r === 'number' && r > 1) {
+    return r;
+  }
+  return Math.max(60, (def?.length_m ?? 300) * 0.55);
+}
+
+/** 环绕轨道面法向（连续变化：初始倾角 + 缓慢摇摆，三轴都有分量 → 俯仰/偏航连续变化，但不转到竖直） */
+function orbNormal(o, out) {
+  // 倾角做慢速往复摇摆（不是一直累加进动）：平面朝向缓慢变化像陀螺，倾角始终适中
+  const wob = Math.sin(o.prec * o.t * 3 + o.bankPh);
+  const pt = o.tilt + wob * 0.30;
+  out.set(
+    Math.sin(pt) * 0.58 + Math.sin(o.prec * o.t * 0.6 + 1.1 + o.bankPh * 0.2) * 0.10,
+    Math.cos(pt) * 0.84,
+    Math.cos(pt * 0.63 + o.bankPh * 0.3) * 0.30 + Math.sin(o.prec * o.t * 0.8 + o.bankPh) * 0.10,
+  ).normalize();
+  return out;
+}
+
+/** 轨道面内正交基：e1 = 世界「上」(0,1,0) 在轨道面上的投影，e2 = n × e1 */
+function orbBasis(n, e1, e2) {
+  let x = -n.y * n.x, y = 1 - n.y * n.y, z = -n.y * n.z;
+  let l = Math.hypot(x, y, z);
+  if (l < 0.08) { x = 1 - n.x * n.x; y = -n.x * n.y; z = -n.x * n.z; l = Math.hypot(x, y, z) || 1; }
+  x /= l; y /= l; z /= l;
+  e1.set(x, y, z);
+  e2.set(n.y * z - n.z * y, n.z * x - n.x * z, n.x * y - n.y * x);
+  return e1;
+}
 const norm3 = (v) => {
   const l = Math.hypot(v[0], v[1], v[2]) || 1;
   return [v[0] / l, v[1] / l, v[2] / l];
@@ -114,7 +180,7 @@ function attitude(forward, upHint, bank = 0) {
 export class FleetAI {
   constructor({
     scene, camera, fx, audio, aiShips, getPlayer, getPlayerRel, getPlayerLock, getCamRender, getSystemKey, getWarpState,
-    damageShip, damagePlayer, hitShield, onBanner, getEnvTime, spatialGrid,
+    damageShip, damagePlayer, hitShield, onBanner, getEnvTime, spatialGrid, getBodies,
   }) {
     this.scene = scene;
     this.camera = camera;
@@ -122,6 +188,8 @@ export class FleetAI {
     this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
     this.spatialGrid = spatialGrid ?? null;   // 共享空间网格（同阵营软分离用，可缺省）
+    // 环境天体列表（[{ center:[x,y,z], R }]）：环绕模式避让星球/天体用，可缺省
+    this.getBodies = getBodies || (() => []);
     this.getPlayer = getPlayer || (() => null);
     // 玩家相对渲染锚点（天体中心）的高精度偏移：远星系绝对坐标 ULP 数十米，
     // 直接拿 s.pos − cam.ax 会让编队跟随/攻击时一跳一跳。env.rel 是全程在相对空间积分的精确值。
@@ -160,6 +228,7 @@ export class FleetAI {
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
     this.time = 0;
+    this.renderAlpha = 1;            // 渲染插值系数（main 每帧写 aiAcc/AI_DT；1 = 不插值直接用当前状态）
     // 战役覆盖：舰队 HUD 面板内容（null = 默认面板）与舰队默认档
     this.fleetHudCfg = null;
     this.fleetHudAction = null;
@@ -182,8 +251,8 @@ export class FleetAI {
     this._slotRandSeed = 0;
     this.selecting = false;
     this.selected = new Set();
-    this.torpEnemy = new TorpedoPool(16, 20, '#ff5a3c');
-    this.torpFriendly = new TorpedoPool(16, 20, '#ffd66b');
+    this.torpEnemy = new TorpedoPool(16, 40, '#ff5a3c');
+    this.torpFriendly = new TorpedoPool(16, 40, '#ffd66b');
     scene.add(this.torpEnemy, this.torpFriendly);
     // 编队鱼雷命中也要有爆炸（与玩家/敌舰同一套特效）
     this.boomFx = new ExplosionPool({ parent: (fx?.scene ?? scene), count: 8 });
@@ -339,6 +408,7 @@ export class FleetAI {
       s.rallyJustArrived = false;
       s.renderRel = null;
       s.renderCamRel = null;
+      s.renderQuat = null;
       const st = this.states.get(s);
       if (st) {
         this._setTarget(st, null); st.charge = null; st.off = null; st.wantFire = false;
@@ -429,6 +499,17 @@ export class FleetAI {
       const sh = st.target?.kind === 'ship' ? st.target.ship : null;
       if (sh && !sh.dead) this.targetQuota.set(sh.id, (this.targetQuota.get(sh.id) ?? 0) + 1);
     }
+    // 渲染插值快照：本 tick 更新前的偏移/姿态记为 prev，updateRenderRel 在 prev→cur 间按
+    // renderAlpha（main 每帧传入 aiAcc/AI_DT）插值，消除 AI 30 Hz 固定步在 60 Hz 下的跳步。
+    for (const [s, st] of this.states) {
+      if (!st.prevOff) st.prevOff = new Vector3();
+      if (!st.prevQuat) st.prevQuat = new Quaternion();
+      if (s.quat) st.prevQuat.copy(s.quat);
+      if (st.off && s.quat) {
+        st.prevOff.copy(st.off);
+        st.prevOk = true;
+      } else st.prevOk = false;
+    }
 
     const now = new Set();
     for (const fleet of this.fleets) {
@@ -510,6 +591,7 @@ export class FleetAI {
           s.vel = [0, 0, 0];
           s.aiVel = [0, 0, 0];
           s.quat.copy(formQuat);
+          st.prevOk = false;   // 瞬移不插值（否则两帧间会拉出一条横跨全图的残影）
         }
         if (s.rallying) continue;
         this._updateShip(s, this._state(s), dt, fleet, slotIdx, lead, camRender, player);
@@ -532,6 +614,7 @@ export class FleetAI {
       s.aiVel = [0, 0, 0];
       s.renderRel = null;
       s.renderCamRel = null;
+      s.renderQuat = null;
     }
     for (const s of now) {
       s.fleetCtl = true;
@@ -695,6 +778,8 @@ export class FleetAI {
     const isPlayerFleet = fleet.id === 'player';
     const drive = isPlayerFleet ? this.playerFleet.driveMode : (fleet.cfg.driveMode ?? DRIVE_MODE.FOLLOW);
     const attack = isPlayerFleet ? this.playerFleet.attackMode : (fleet.cfg.attackMode ?? ATTACK_MODE.GUARD);
+    if (attack !== ATTACK_MODE.ORBIT) st.orbit = null;   // 切出环绕：清空车道状态
+    st.attackMode = attack;                              // 供开火闸门判断（环绕模式放宽船头对准要求）
     const range = isPlayerFleet ? this.playerFleet.range_m : (fleet.cfg.range_m ?? 0);
     const maxSpeed = this._maxSpeed();
 
@@ -735,6 +820,7 @@ export class FleetAI {
       s.aiVel = [0, 0, 0];
       st.vel.set(0, 0, 0);
       st.off = null;
+      st.prevOk = false;
       st.wantFire = false;
       return;
     }
@@ -752,6 +838,7 @@ export class FleetAI {
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
       s.quat.copy(formQuat);
+      st.prevOk = false;                 // 曲速刚性贴槽：不插值（否则进曲速瞬间拉出长条残影）
       st.wantFire = false;               // 曲速中不开火
       return;
     }
@@ -760,8 +847,9 @@ export class FleetAI {
     if (attack !== ATTACK_MODE.HOLD && st.target) {
       const tp = this._targetPos(st.target, player);
       const rangeR = this._attackRangeOf(fleet.id);
+      const detectR = rangeR != null ? Math.max(DETECT_RANGE, rangeR) : DETECT_RANGE;
       const inRange = tp && (rangeR == null || dist3(lead.pos, tp) <= rangeR);
-      if (tp && inRange && dist3(s.pos, tp) <= DETECT_RANGE) {
+      if (tp && inRange && dist3(s.pos, tp) <= detectR) {
         st.lastTargetPos = tp;
         // 固守开火：位置不动，姿态全力指向目标（像炮塔）
         // 随队瞄准：只允许小幅调整姿态，保持编队姿态
@@ -864,9 +952,12 @@ export class FleetAI {
         const lead = fl ? this._leaderPose(fl, player) : null;
         if (lead && dist3(lead.pos, tp) > rng) continue;
       }
-      _f.set(0, 0, 1).applyQuaternion(s.quat);
-      _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]).normalize();
-      if (_v.dot(_f) < AIM_DOT) continue;                 // 还没对准
+      if (st.attackMode !== ATTACK_MODE.ORBIT) {
+        // 环绕铁律：船头始终沿航向（侧对目标），不要求机头对准，直接允许开火
+        _f.set(0, 0, 1).applyQuaternion(s.quat);
+        _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]).normalize();
+        if (_v.dot(_f) < AIM_DOT) continue;               // 还没对准
+      }
       ready.push({ s, st });
     }
     if (!ready.length) return;
@@ -1022,7 +1113,7 @@ export class FleetAI {
    *   船头统一朝编队前方、上方统一，不跟随各自速度、不压坡度；
    *   只有自由飞行/脱离追击才按航向自行调整。
    */
-  _servo(s, st, dt, targetAbs, lead, maxSpeed, aimPos, fullAim = false, lockQuat = null, targetOff = null) {
+  _servo(s, st, dt, targetAbs, lead, maxSpeed, aimPos, fullAim = false, lockQuat = null, targetOff = null, opts = null) {
     // 指挥舰本帧位移：曲速时单帧可达数万公里，此时绝不能把"偏差"当成外部瞬移，
     // 否则成员会被钉在原地、永远追不上曲速中的指挥舰。
     const lx = lead.pos[0], ly = lead.pos[1], lz = lead.pos[2];
@@ -1066,29 +1157,39 @@ export class FleetAI {
         if (ulp > 1) st.off.set(toX, toY, toZ);
         else st.off.set(s.pos[0] - lx, s.pos[1] - ly, s.pos[2] - lz);
         st.vel.set(0, 0, 0);   // 顺带清掉瞬移带来的旧速度，避免冲过头
+        st.prevOk = false;     // 外部瞬移对齐：不做插值，避免跨屏拉丝
       }
     }
-    _v.set(toX - st.off.x, toY - st.off.y, toZ - st.off.z);
-    const err = _v.length();
-    // T5.4 掉队截击：偏差 > 3×正常编队间距时，目标点加上领航速度提前量（追上后自动回落）
-    const normSpacing = Math.max(300, lead.def?.length_m ?? s.def?.length_m ?? 300) * 1.7;
-    if (err > normSpacing * 3 && lead.vel) {
-      const k = Math.min(2, err / Math.max(1, maxSpeed));
-      _v.x += (lead.vel[0] ?? 0) * k;
-      _v.y += (lead.vel[1] ?? 0) * k;
-      _v.z += (lead.vel[2] ?? 0) * k;
-    }
-    const cap = Math.min(maxSpeed, Math.max(12, err * 1.4));
-    if (err > 1e-6) _v.multiplyScalar(Math.min(1.4, cap / err));
-    else _v.set(0, 0, 0);
+    // 环绕模式：期望速度由轨道速度场（切向 + 径向/法向纠偏）直接给出。
+    // 不能走「朝目标点追」的比例项：追一个绕圈的动点会持续向内切、绕成更小的圈并冲进目标。
+    if (opts?.orbitVel) {
+      _v.copy(opts.orbitVel);
+    } else {
+      _v.set(toX - st.off.x, toY - st.off.y, toZ - st.off.z);
+      const err = _v.length();
+      // T5.4 掉队截击：偏差 > 3×正常编队间距时，目标点加上领航速度提前量（追上后自动回落）
+      const normSpacing = Math.max(300, lead.def?.length_m ?? s.def?.length_m ?? 300) * 1.7;
+      if (err > normSpacing * 3 && lead.vel) {
+        const k = Math.min(2, err / Math.max(1, maxSpeed));
+        _v.x += (lead.vel[0] ?? 0) * k;
+        _v.y += (lead.vel[1] ?? 0) * k;
+        _v.z += (lead.vel[2] ?? 0) * k;
+      }
+      const cap = Math.min(maxSpeed, Math.max(12, err * 1.4));
+      if (err > 1e-6) _v.multiplyScalar(Math.min(1.4, cap / err));
+      else _v.set(0, 0, 0);
 
-    if (!lockQuat && st.jitter.lengthSq() > 1e-4) {
-      _v.add(st.jitter);
-      st.jitter.multiplyScalar(Math.max(0, 1 - dt * 1.5));
+      if (!lockQuat && st.jitter.lengthSq() > 1e-4) {
+        _v.add(st.jitter);
+        st.jitter.multiplyScalar(Math.max(0, 1 - dt * 1.5));
+      }
     }
 
     // T3 同阵营软分离：邻近友舰产生排斥期望速度，叠加在伺服期望速度上（走既有 ACCEL/maxSpeed 钳制）
-    if (this.spatialGrid) {
+    if (opts?.orbit) {
+      // 环绕：天体避让等附加期望速度（由 _orbit 传入）
+      if (opts.extraVel && opts.extraVel.lengthSq() > 1e-6) _v.add(opts.extraVel);
+    } else if (this.spatialGrid) {
       this._separationVel(s, _sep);
       if (_sep.lengthSq() > 1e-6) _v.add(_sep);
     }
@@ -1118,6 +1219,16 @@ export class FleetAI {
 
     const upRef = lockQuat ? this._upOf(lockQuat) : lead.up;
     const fwdRef = _v2.set(0, 0, 1).applyQuaternion(lockQuat ?? lead.quat).clone();
+
+    // 环绕：铁律「头朝前飞」——机头始终沿航向（速度方向）做六自由度平滑转向，
+    // 不追目标方向；横滚角由 opts.bank 给出（限速跟随，不会自转）
+    if (opts?.orbit) {
+      _f.copy(st.vel);
+      if (_f.lengthSq() < 400) _f.copy(fwdRef);
+      _f.normalize();
+      s.quat.rotateTowards(attitude(_f, upRef, opts.bank ?? 0), TURN_RATE * dt);
+      return;
+    }
 
     // 固守 / 随队瞄准：船头指向目标，但上方向仍用编队上方向（不歪、不翻滚）
     if (aimPos) {
@@ -1180,6 +1291,38 @@ export class FleetAI {
       out.x += (dx / d) * w;
       out.y += (dy / d) * w;
       out.z += (dz / d) * w;
+    }
+    return out;
+  }
+
+  /**
+   * 环绕模式天体避让：本舰距天体（星球/太阳等）表面太近时沿径向外推，期望速度写入 out。
+   * 远星系（绝对坐标 ULP 过大）跳过，避免误判。
+   */
+  _orbitBodyAvoid(s, out) {
+    out.set(0, 0, 0);
+    const bodies = this.getBodies?.();
+    if (!bodies || !bodies.length || !s?.pos || !s.def) return out;
+    if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
+    const myR = outerRadius(s.def);
+    const sv = s.vel || s.aiVel;
+    const vx = sv?.[0] || 0, vy = sv?.[1] || 0, vz = sv?.[2] || 0;
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const c = b?.center;
+      const R = b?.R ?? 0;
+      if (!c || !(R > 0)) continue;
+      const keep = R + 1200 + myR;
+      // 未来 3 秒的外推位置：若会擦进天体外层安全壳，就沿径向外推
+      const px = s.pos[0] + vx * 3 - c[0];
+      const py = s.pos[1] + vy * 3 - c[1];
+      const pz = s.pos[2] + vz * 3 - c[2];
+      const d = Math.hypot(px, py, pz);
+      if (d >= keep || d < 1e-3) continue;
+      const w = Math.min(950, (keep - d) * 1.6 + 60);
+      out.x += (px / d) * w;
+      out.y += (py / d) * w;
+      out.z += (pz / d) * w;
     }
     return out;
   }
@@ -1263,88 +1406,309 @@ export class FleetAI {
    *   5. 位置积分：目标点每帧重算后，仍由 _servo 做加速度/速度受限的平滑伺服，
    *      不瞬移、不抖。半径按「槽位序」错开，避免全队挤在同一条轨道。
    */
-  /** 环绕攻击半径上限 = 编队攻击范围（0 → null 表示不限） */
-  _orbitMaxR(fleetId) {
+  /** 环绕攻击半径上限：取编队攻击范围（0 → null 表示不限），大目标自动外扩但不超过开火距离 */
+  _orbitMaxR(fleetId, targetRad = 0) {
     const r = this._attackRangeOf(fleetId);
-    return r == null ? ORBIT_RADIUS_MAX : Math.max(ORBIT_RADIUS_MIN + 200, Math.min(ORBIT_RADIUS_MAX, r * 0.6));
+    let maxR = r == null ? ORBIT_RADIUS_MAX : Math.max(ORBIT_RADIUS_MIN + 200, Math.min(ORBIT_RADIUS_MAX, r * 0.6));
+    // 目标外廓很大（如博格方块 ~3 km）时，环半径必须扩到目标外面去，不能穿进目标内部
+    if (targetRad > 0) maxR = Math.max(maxR, targetRad * 2.4);
+    // 但环的远端仍应留在武器射程内（保证绕行全程能开火）。
+    // 开火判定是「本舰到目标中心的 3D 距离 ≤ FIRE_RANGE」：不再按 targetRad 扣面内半径
+    // （那样博格方块这种大目标只剩一条窄环，十几艘舰根本排不开），只预留高度偏移余量。
+    const fire3 = FIRE_RANGE * 0.94;
+    const hCut = ORBIT_BAND * 1.2;
+    const fireMax = Math.sqrt(Math.max(1, fire3 * fire3 - hCut * hCut));
+    return Math.max(ORBIT_RADIUS_MIN + 100, Math.min(maxR, fireMax));
   }
 
+  /**
+   * 环绕攻击（ORBIT）：每艘舰按自己的 id 哈希落到一条固定车道（半径 / 高度 / 方向 / 倾角 /
+   * 环速系数各不相同），沿倾斜且缓慢进动的轨道面平滑绕目标飞行，边绕边瞄准开火；
+   * 同一目标上的多舰初始化时错开（半径、高度），全程避让他舰/天体，并做周期机动与受击规避。
+   */
   _orbit(s, st, dt, fleet, slotIdx, lead, player) {
     const tp = this._targetPos(st.target, player);
     if (!tp) return;
-    const maxR = this._orbitMaxR(fleet.id);
-    if (!st.orbit) {
-      // 轨道参数按「槽位号 + 随机」初始化：各舰半径/相位/周期都不同
-      const slot = fleet.slots[slotIdx] ?? { x: 0, y: 0, z: 0 };
-      const phase0 = Math.atan2(slot.z, slot.x) + Math.random() * 0.9;
-      const rad = clamp(ORBIT_RADIUS_MIN + Math.abs(slot.x) * 0.9
-        + Math.abs(slot.z) * 0.7 + Math.random() * 600, ORBIT_RADIUS_MIN, maxR);
-      st.orbit = {
-        R: rad,
+    const tk = this._targetFireKey(st.target);
+    const tDef = st.target.kind === 'player' ? player?.def : st.target.ship?.def;
+    const tOuter = outerRadius(tDef);
+    const myOuter = outerRadius(s.def);
+    // 最小环绕半径：目标外廓 + 本舰外廓 + 安全余量（绝不穿进目标）
+    const minR = Math.max(ORBIT_RADIUS_MIN, tOuter * 1.05 + myOuter + ORBIT_MARGIN);
+    const maxR = Math.max(minR + 300, this._orbitMaxR(fleet.id, tOuter));
+
+    let o = st.orbit;
+    if (!o || o.tk !== tk || Math.abs((o.tOuter ?? 0) - tOuter) > 1) {
+      // ---- 生成（或换目标/目标尺寸变化后重建）专属车道 ----
+      const H = (salt) => hash01(s.id, salt);
+      const band = ORBIT_BAND * (0.35 + 0.55 * H(3));
+      const ringWave = Math.min(ORBIT_RING_WAVE, Math.max(60, (maxR - minR) * 0.06));
+      const laneMin = minR + ringWave;
+      const laneMax = Math.max(laneMin + 1, maxR - ringWave);
+      let R0 = laneMin + (laneMax - laneMin) * (0.12 + 0.76 * H(1));
+      let h0 = (H(2) * 2 - 1) * band * 0.85;
+      // 同一目标上已占用的车道（不分敌我）：在候选里挑「离最近占用者最远」的一条，不重叠
+      const taken = [];
+      for (const ost of this.states.values()) {
+        const oo = ost?.orbit;
+        if (oo && oo !== o && oo.tk === tk) taken.push(oo);
+      }
+      if (taken.length) {
+        // 候选网格：径向细采样 × 5 个高度层，取「离最近占用车道最远」的一格。
+        // 旧实现只有 3 高度 × 9 径向（步长 ~1 km），博格目标环带窄时只排得开两三艘；
+        // 现在径向按 ~myOuter*0.8 连续采样、高度铺满 ±0.9·ORBIT_BAND，十几二十艘也能摊开。
+        const hLim = ORBIT_BAND * 0.9;
+        const rStep = Math.max(140, Math.min(320, myOuter * 0.8));
+        const spanR = Math.max(1, laneMax - laneMin);
+        const nR = Math.max(1, Math.round(spanR / rStep));
+        const hLv = [-hLim, -hLim * 0.5, 0, hLim * 0.5, hLim];
+        let bestR = clamp(R0, laneMin, laneMax), bestH = clamp(h0, -hLim, hLim), bestScore = -Infinity;
+        for (let hi = 0; hi < hLv.length; hi++) {
+          const hc = hLv[hi];
+          for (let ri = 0; ri <= nR; ri++) {
+            const rc = laneMin + (spanR * ri) / nR;
+            let worst = Infinity;
+            for (let i = 0; i < taken.length; i++) {
+              const t = taken[i];
+              const need = t.outer + myOuter + ORBIT_MARGIN + 140 + (t.band + band) * 0.28;
+              const clr = Math.hypot(rc - t.R, hc - t.h0) - need;
+              if (clr < worst) worst = clr;
+              if (worst <= bestScore) break;
+            }
+            if (worst <= bestScore) continue;
+            // 轻微偏好自己的哈希初值位置，保留车道的随机分布感
+            const score = worst - (40 * Math.abs(rc - R0)) / spanR;
+            if (score > bestScore) { bestScore = score; bestR = rc; bestH = hc; }
+          }
+        }
+        R0 = bestR;
+        h0 = bestH;
+      }
+      const tilt = (H(5) * 2 - 1) * 0.5;
+      // 进动必须非常慢：轨道面转动时环上的点要跟着上下移动（R·|dn/dt|），过快会追不上而漂出平面
+      const prec = (H(6) < 0.5 ? -1 : 1) * (0.004 + 0.008 * H(6));
+      const bankPh = H(11) * Math.PI * 2;
+      const dir = H(4) < 0.72 ? 1 : -1;          // 大多同向，少数逆向，增加层次
+      // 起始相位 = 本舰当前相对目标在轨道面内的方位角：从当前位置顺着切进车道，不横穿目标
+      const oTmp = { tilt, prec, bankPh, t: 0 };
+      orbNormal(oTmp, _v2);
+      orbBasis(_v2, _v3, _f);
+      const dx = s.pos[0] - tp[0], dy = s.pos[1] - tp[1], dz = s.pos[2] - tp[2];
+      const a = dx * _v3.x + dy * _v3.y + dz * _v3.z;
+      const b = dx * _f.x + dy * _f.y + dz * _f.z;
+      const phase0 = Math.hypot(a, b) > R0 * 0.08 ? Math.atan2(b, a) : H(12) * Math.PI * 2;
+      // 每舰固定一个自己的方位角槽位（哈希派生），并与其他同目标舰的槽位错开：
+      // 同目标多舰从一开始就分散在圆周各处，不挤在同一个方位上
+      let azOff = H(13) * Math.PI * 2;
+      if (taken.length) {
+        const base = azOff;
+        let bestAz = base, bestAzScore = -Infinity;
+        for (let k = 0; k < 16; k++) {
+          const cand = base + (k / 16) * Math.PI * 2;
+          let worstAz = Infinity;
+          for (let i = 0; i < taken.length; i++) {
+            const t = taken[i];
+            let d = (t.phase + t.azOff) - (phase0 + cand);
+            d = Math.atan2(Math.sin(d), Math.cos(d));
+            const absD = Math.abs(d);
+            if (absD < worstAz) worstAz = absD;
+          }
+          if (worstAz > bestAzScore) { bestAzScore = worstAz; bestAz = cand; }
+        }
+        azOff = bestAz;
+      }
+      o = st.orbit = {
+        tk, tOuter, outer: myOuter,
+        R: R0, h0, band, ringWave,
+        ringPh: H(8) * Math.PI * 2,
+        bandPh: H(7) * Math.PI * 2,
+        dir,
+        speedK: 0.85 + 0.3 * H(9),
+        azOff,
         phase: phase0,
-        dir: Math.random() < 0.75 ? 1 : -1,      // 大多数同向环绕（队形不来回对撞），少数逆向增层次
-        band: ORBIT_BAND * (0.5 + Math.random() * 0.8),
-        bandPh: Math.random() * Math.PI * 2,
-        prec: (Math.random() * 0.25 + 0.08),      // 轨道面进动角速度 (rad/s)
-        tilt: (Math.random() - 0.5) * 1.1,        // 轨道面初始倾角
+        omega: 0,
         t: 0,
-        n: new Vector3(0, 1, 0).cross(new Vector3(1, 0, 0)),
+        tilt, prec, bankPh,
+        n: new Vector3(),
         q: new Quaternion(),
+        minR, maxR,
+        jink: null,
+        jinkNext: ORBIT_JINK_GAP_MIN + (ORBIT_JINK_GAP_MAX - ORBIT_JINK_GAP_MIN) * H(10),
+        jinkSeq: 0,
+        hitEv: null,
+        hitCd: 0,
+        hitSeq: 0,
       };
-      // 轨道法向：三轴都有分量（既不与赤道面重合、也不与极轴重合）→ 绕飞带俯仰变化
-      const n0 = _v2.set(0.32 + Math.random() * 0.3, 0.8 + Math.random() * 0.3, 0.22 + Math.random() * 0.3);
-      st.orbit.n.copy(n0.normalize());
     }
-    const o = st.orbit;
-    o.R = Math.min(o.R, maxR);
+
+    o.minR = minR;
+    o.maxR = maxR;
+    o.tOuter = tOuter;
+    o.outer = myOuter;
+    // 夹回当前半径带（目标尺寸/射程变化后自动收拢）
+    const loR = minR + o.ringWave;
+    const hiR = Math.max(loR, maxR - o.ringWave);
+    if (o.R < loR) o.R = loR;
+    else if (o.R > hiR) o.R = hiR;
     o.t += dt;
-    // 轨道角速度：线速度不超巡航上限（ω = v/R），再叠加一点加速
-    const vOrb = Math.min(this._cruiseSpeed(), this._maxSpeed()) * 0.75;
-    const omega = clamp(vOrb / o.R, 0.12, ORBIT_SWEEP) * o.dir;
-    o.phase += omega * dt;
-    // 轨道面随进动角缓慢旋转（俯仰 / 偏航变化，连续可导）
-    const pt = o.tilt + o.prec * o.t;
-    o.n.set(
-      Math.sin(pt) * 0.62 + Math.sin(o.prec * o.t * 0.37 + 1.1) * 0.16,
-      Math.cos(pt) * 0.86,
-      Math.cos(pt * 0.63) * 0.32 + Math.sin(o.prec * o.t * 0.5) * 0.14,
-    ).normalize();
+
+    // 环速平滑：线速度受巡航档限制，角速度有角加速度上限（切入不甩尾、换向不骤停）
+    const vOrb = Math.min(this._cruiseSpeed(), this._maxSpeed()) * 0.72 * o.speedK;
+    const omegaTarget = clamp(vOrb / Math.max(200, o.R), 0.05, ORBIT_SWEEP) * o.dir;
+    const dOm = ORBIT_OMEGA_ACCEL * dt;
+    if (o.omega < omegaTarget) o.omega = Math.min(omegaTarget, o.omega + dOm);
+    else if (o.omega > omegaTarget) o.omega = Math.max(omegaTarget, o.omega - dOm);
+    o.phase += o.omega * dt;
+
+    // 轨道面法向（缓慢进动）+ 面内正交基
     const n = o.n;
-    // 轨道面内正交基：u 取「目标→本舰」在该平面上的投影（每帧微调，自然跟随）
-    let ux = s.pos[0] - tp[0], uy = s.pos[1] - tp[1], uz = s.pos[2] - tp[2];
-    const nd = ux * n.x + uy * n.y + uz * n.z;
-    ux -= nd * n.x; uy -= nd * n.y; uz -= nd * n.z;
-    const ul = Math.hypot(ux, uy, uz);
-    if (ul < 1e-3) { ux = 1; uy = 0; uz = 0; }
-    else { ux /= ul; uy /= ul; uz /= ul; }
-    // v = n × u
-    const vx = n.y * uz - n.z * uy;
-    const vy = n.z * ux - n.x * uz;
-    const vz = n.x * uy - n.y * ux;
-    // 高度起伏（沿轨道法向的波浪），半径核心 R
-    const bandY = Math.sin(o.phase * 2 + o.bandPh) * o.band;
-    const cx = Math.cos(o.phase) * o.R;
-    const sx = Math.sin(o.phase) * o.R;
-    const gx = tp[0] + cx * ux + sx * vx + n.x * bandY;
-    const gy = tp[1] + cx * uy + sx * vy + n.y * bandY;
-    const gz = tp[2] + cx * uz + sx * vz + n.z * bandY;
+    orbNormal(o, n);
+    orbBasis(n, _v2, _v3);
 
-    // 姿态：由 _servo 让船头指向目标（aimPos=tp），再叠加连续平滑的横滚
-    this._servo(s, st, dt, [gx, gy, gz], lead, this._maxSpeed(), tp, true);
+    // ---- 周期规避机动（自己会「激动」）：按舰 id 哈希派生，4 种机动，sin² 包络平滑起停 ----
+    const nowS = performance.now() * 0.001;
+    o.jinkNext -= dt;
+    if (!o.jink && o.jinkNext <= 0) {
+      const seq = o.jinkSeq++;
+      const kind = Math.floor(hash01(s.id, 600 + seq) * 4) % 4;
+      const sgn = hash01(s.id, 700 + seq) < 0.5 ? -1 : 1;
+      const amp = 420 + 520 * hash01(s.id, 800 + seq);
+      const dur = 1.5 + 1.1 * hash01(s.id, 900 + seq);
+      o.jink = { el: 0, dur, kind, sgn, amp };
+      o.jinkNext = ORBIT_JINK_GAP_MIN + (ORBIT_JINK_GAP_MAX - ORBIT_JINK_GAP_MIN) * hash01(s.id, 1000 + seq);
+    }
 
-    // 横滚（bank）：半径/高度/速度的耦合连续值叠加在瞄准姿态上 → 绕飞时俯仰/横滚圆滑
-    const bank = clamp(
-      Math.sin(o.phase + o.bandPh) * 0.55 + Math.cos(o.phase * 0.7 + o.bandPh) * 0.25,
-      -BANK_MAX, BANK_MAX,
-    );
-    if (Math.abs(bank) > 1e-4) {
-      _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]);
-      if (_v.lengthSq() > 1e-6) {
-        _v.normalize();
-        o.q.setFromAxisAngle(_v, bank * dt * 2.6);
-        s.quat.premultiply(o.q);
+    // ---- 受击规避：被命中后短时间内往受击反侧闪一下（带冷却防抖） ----
+    o.hitCd -= dt;
+    if (s._lastHitAt !== undefined) {
+      const hitAge = nowS - s._lastHitAt;
+      if (!o.hitEv && hitAge >= 0 && hitAge < ORBIT_HIT_WINDOW && o.hitCd <= 0) {
+        const seq = o.hitSeq++;
+        let hx = 0, hy = 0, hz = 0, has = false;
+        const hl = s._lastHitLocal;
+        if (Array.isArray(hl) && s.quat) {
+          _v.set(hl[0], hl[1], hl[2]).applyQuaternion(s.quat);
+          hx = _v.x; hy = _v.y; hz = _v.z;
+          has = true;
+        }
+        // 沿轨道法向往受击反侧躲
+        const dotN = hx * n.x + hy * n.y + hz * n.z;
+        const hs = has && Math.abs(dotN) > 0.05
+          ? (-dotN >= 0 ? 1 : -1)
+          : (hash01(s.id, 1500 + seq) < 0.5 ? -1 : 1);
+        // 相位方向：沿/逆当前切向让开
+        const cp = Math.cos(o.phase), sp = Math.sin(o.phase);
+        const tx = (-sp * _v2.x + cp * _v3.x) * o.dir;
+        const ty = (-sp * _v2.y + cp * _v3.y) * o.dir;
+        const tz = (-sp * _v2.z + cp * _v3.z) * o.dir;
+        const dotT = hx * tx + hy * ty + hz * tz;
+        const ls = has && Math.abs(dotT) > 0.05
+          ? (dotT >= 0 ? 1 : -1)
+          : (hash01(s.id, 1600 + seq) < 0.5 ? -1 : 1);
+        o.hitEv = {
+          t: 0,
+          dur: 1.0 + 0.5 * hash01(s.id, 1700 + seq),
+          hs, ls,
+          amp: 380 + 420 * hash01(s.id, 1800 + seq),
+        };
+        o.hitCd = ORBIT_HIT_EVADE_CD;
       }
     }
+
+    let evR = 0, evH = 0, evPh = 0, evBank = 0;
+    if (o.jink) {
+      const j = o.jink;
+      j.el += dt;
+      const u = clamp(j.el / j.dur, 0, 1);
+      const env = Math.sin(Math.PI * u);
+      const env2 = env * env;
+      if (j.kind === 0) {            // 上下摇摆 + 小幅外撑
+        evH += j.sgn * j.amp * env2;
+        evR += j.amp * 0.18 * env2;
+        evBank += -j.sgn * 0.42 * env2;
+      } else if (j.kind === 1) {     // 急升 / 急降
+        evH += j.sgn * j.amp * 1.35 * env2;
+        evPh += j.sgn * 0.14 * env2;
+      } else if (j.kind === 2) {     // 切向加速甩尾 + 外拉
+        evR += j.amp * 0.55 * env2;
+        evPh += j.sgn * 0.22 * env2;
+        evBank += j.sgn * 0.55 * env2;
+      } else {                       // 桶滚式组合
+        evH += j.sgn * j.amp * 0.75 * env2;
+        evR += j.amp * 0.30 * env2;
+        evPh += -j.sgn * 0.18 * env2;
+        evBank += j.sgn * 0.70 * env2;
+      }
+      if (u >= 1) o.jink = null;
+    }
+    if (o.hitEv) {
+      const ev = o.hitEv;
+      ev.t += dt;
+      const u = clamp(ev.t / ev.dur, 0, 1);
+      const env = Math.sin(Math.PI * u);
+      const env2 = env * env;
+      evH += ev.hs * ev.amp * env2;
+      evPh += ev.ls * 0.26 * env2;
+      evR += ev.amp * 0.42 * env2;
+      evBank += ev.ls * 0.40 * env2;
+      if (u >= 1) o.hitEv = null;
+    }
+
+    // 当前相对目标在轨道系内的坐标：方位角 az、面内半径 rho、法向高度 rh
+    const dx = s.pos[0] - tp[0], dy = s.pos[1] - tp[1], dz = s.pos[2] - tp[2];
+    const rx = dx * _v2.x + dy * _v2.y + dz * _v2.z;
+    const ry = dx * _v3.x + dy * _v3.y + dz * _v3.z;
+    const rh = dx * n.x + dy * n.y + dz * n.z;
+    const rho = Math.max(1, Math.hypot(rx, ry));
+    const az = Math.atan2(ry, rx);
+    const ca = rx / rho, sa = ry / rho;
+    // 环带目标：半径缓慢呼吸 + 法向高度波浪 + 机动偏移
+    const ph = o.phase + evPh;
+    const Rr = o.R + o.ringWave * Math.sin(ph * 0.7 + o.ringPh) + evR;
+    const hh = o.h0 + o.band * Math.sin(ph * 1.5 + o.bandPh) + evH;
+
+    // 方位槽位纠偏：目标方位 = 相位 + 本舰槽位偏移；误差大时加速绕过去，到位后只按环速转
+    let dAz = (o.phase + o.azOff) - az;
+    dAz = Math.atan2(Math.sin(dAz), Math.cos(dAz));
+    const vLimT = Math.min(this._maxSpeed() * 0.85, Math.max(vOrb * 2.4, 300));
+    // 面内切向单位向量 et（逆时针，az 增大方向）
+    const etx = -sa * _v2.x + ca * _v3.x, ety = -sa * _v2.y + ca * _v3.y, etz = -sa * _v2.z + ca * _v3.z;
+    const vT = clamp((o.omega + dAz * 1.0) * rho, -vLimT, vLimT);
+    // 轨道速度场：切向（环速 + 方位纠偏） + 径向纠偏（向 Rr 平滑收敛，越界强推） + 法向纠偏（向 hh 收敛）
+    const vLimR = Math.min(this._maxSpeed() * 0.7, vOrb * 1.35);
+    let vR = clamp((Rr - rho) * 1.1, -vLimR, vLimR);
+    if (rho < minR) {
+      // 安全下限：任何时候都不允许切入「目标外廓 + 本舰外廓 + 安全余量」之内
+      vR = Math.max(vR, (minR - rho) * 2.4 + 80);
+    }
+    const vLimH = Math.min(340, vOrb * 0.8);
+    const vH = clamp((hh - rh) * 1.25, -vLimH, vLimH);
+    // er = 面内径向单位向量；et = 面内切向单位向量（逆时针）
+    _orbVel.set(
+      vR * (ca * _v2.x + sa * _v3.x) + vT * etx + vH * n.x,
+      vR * (ca * _v2.y + sa * _v3.y) + vT * ety + vH * n.y,
+      vR * (ca * _v2.z + sa * _v3.z) + vT * etz + vH * n.z,
+    );
+
+    // 天体避让（叠加在轨道速度场上）
+    this._orbitBodyAvoid(s, _orbExtra);
+
+    // 参考点（仅用于 _servo 内部的偏移对齐/瞬移判定）
+    const cph = Math.cos(ph), sph = Math.sin(ph);
+    _orbGoalArr[0] = tp[0] + cph * Rr * _v2.x + sph * Rr * _v3.x + hh * n.x;
+    _orbGoalArr[1] = tp[1] + cph * Rr * _v2.y + sph * Rr * _v3.y + hh * n.y;
+    _orbGoalArr[2] = tp[2] + cph * Rr * _v2.z + sph * Rr * _v3.z + hh * n.z;
+
+    // 坡度（bank）：相位耦合 + 机动坡度，作为目标横滚角交给 _servo 限速跟随（不会自转）
+    const bank = clamp(
+      Math.sin(o.phase + o.bandPh) * 0.55 + Math.cos(o.phase * 0.7 + o.bandPh) * 0.25 + evBank,
+      -BANK_MAX, BANK_MAX,
+    );
+
+    // 位置/姿态伺服：铁律「头朝前飞」——机头始终沿航向（st.vel），不指向目标；
+    // 天体避让叠加；opts.orbit 内部按航向平滑转向并压坡度
+    this._servo(s, st, dt, _orbGoalArr, lead, this._maxSpeed(), null, false, null, null,
+      { orbit: true, extraVel: _orbExtra, orbitVel: _orbVel, bank });
   }
 
   // ---------------- 目标选择 / 防卡死
@@ -1409,9 +1773,11 @@ export class FleetAI {
     return closestPointOnEllipsoid(fromCam, center, quat, radii, new Vector3());
   }
 
-  _pickTarget(s, rangeR = null, lead = null) {
+  _pickTarget(s, rangeR = null, lead = null, ignoreQuota = false) {
     const enemySide = s.def?.role === 'enemy';
     const ref = lead?.pos ?? s.pos;
+    // 索敌/环绕范围跟随攻击范围滑块：滑块拉大时按滑块距离索敌
+    const detectR = rangeR != null ? Math.max(DETECT_RANGE, rangeR) : DETECT_RANGE;
     const myCls = this._shipClassOf(s.def);
     let best = null;
     let bestScore = Infinity;
@@ -1420,7 +1786,7 @@ export class FleetAI {
       if (p?.pos && p.alive !== false && !p.stealth) {
         const d = dist3(s.pos, p.pos);
         // 玩家目标不限配额（独占一个目标，没有别的可挑时会全员对其施压）
-        if (d <= DETECT_RANGE && (rangeR == null || dist3(ref, p.pos) <= rangeR)) {
+        if (d <= detectR && (rangeR == null || dist3(ref, p.pos) <= rangeR)) {
           best = { kind: 'player' };
           bestScore = d;
         }
@@ -1431,10 +1797,11 @@ export class FleetAI {
       const isEnemy = o.def?.role === 'enemy';
       if (isEnemy === enemySide) continue;
       const d = dist3(s.pos, o.pos);
-      if (d > DETECT_RANGE) continue;
+      if (d > detectR) continue;
       if (rangeR != null && dist3(ref, o.pos) > rangeR) continue;
       // T4: 配额满的候选直接跳过（索敌阶段过滤）；舰级匹配加分（同 1.0 / 跨 1.4）
-      if ((this.targetQuota.get(o.id) ?? 0) >= this.quotaLimitOf(o)) continue;
+      // 环绕模式（ignoreQuota）不设上限：全队都该围上去打，不能在后面干等
+      if (!ignoreQuota && (this.targetQuota.get(o.id) ?? 0) >= this.quotaLimitOf(o)) continue;
       const score = d * (this._shipClassOf(o.def) === myCls ? 1.0 : 1.4);
       if (score < bestScore) { best = { kind: 'ship', ship: o }; bestScore = score; }
     }
@@ -1484,6 +1851,10 @@ export class FleetAI {
       }
       if (newId != null) this.targetQuota.set(newId, (this.targetQuota.get(newId) ?? 0) + 1);
     }
+    // 换目标 / 清目标：环绕车道状态作废（按目标 key 比较，同目标重复写入不重置）
+    const oldKey = old ? this._targetFireKey(old) : '';
+    const newKey = next ? this._targetFireKey(next) : '';
+    if (oldKey !== newKey && st.orbit) st.orbit = null;
     st.target = next;
   }
 
@@ -1504,7 +1875,8 @@ export class FleetAI {
     if (st.target && !this._validTarget(st.target, s)) this._setTarget(st, null);
     if (st.target) {
       const tp = this._targetPos(st.target, p);
-      if (!tp || dist3(s.pos, tp) > LOSE_RANGE) { this._setTarget(st, null); st.stallT = 0; }
+      const loseR = Math.max(LOSE_RANGE, rangeR ?? 0);
+      if (!tp || dist3(s.pos, tp) > loseR) { this._setTarget(st, null); st.stallT = 0; }
       else if (rangeR != null && dist3(lead?.pos ?? s.pos, tp) > rangeR) {
         // 目标已离开攻击范围：放弃目标，不出范围就不攻击；重选冷却至少 3s（防来回摆头）
         this._setTarget(st, null); st.stallT = 0;
@@ -1512,7 +1884,8 @@ export class FleetAI {
       }
     }
     if (!st.target && st.targetCd <= 0) {
-      this._setTarget(st, this._pickTarget(s, rangeR, lead));
+      // 环绕模式全队围殴同一目标（绕配额）；其余模式沿用 T4 配额避免全员扎堆一个目标
+      this._setTarget(st, this._pickTarget(s, rangeR, lead, attack === ATTACK_MODE.ORBIT));
       st.targetCd = 1.5 + Math.random() * 2;
       st.stallT = 0;
       st.lastDist = Infinity;
@@ -1562,7 +1935,7 @@ export class FleetAI {
       (s.pos[2] - camRender.az) - camRender.z,
     );
     const aimDot = _v.copy(worldTo).sub(worldFrom).normalize().dot(fwd);
-    if (aimDot < AIM_DOT) return false;
+    if (st.attackMode !== ATTACK_MODE.ORBIT && aimDot < AIM_DOT) return false;
 
     const len = s.def?.length_m ?? 300;
     const ph = s.def?.phaser ?? {};
@@ -1723,6 +2096,7 @@ export class FleetAI {
       s.rallyJustArrived = false;
       s.renderRel = null;
       s.renderCamRel = null;
+      s.renderQuat = null;
       s.aiVel = [0, 0, 0];
       const st = this._state(s);
       st.vel.set(0, 0, 0);
@@ -1910,6 +2284,7 @@ export class FleetAI {
       }
       s.renderRel = null;
       s.renderCamRel = null;
+      s.renderQuat = null;
     }
     this.warpQueue.length = 0;
   }
@@ -1998,12 +2373,31 @@ export class FleetAI {
     // 玩家相对锚点的高精度偏移（env.rel）；玩家舰队一律用它当基准，
     // 避免 (player.pos − cam.ax) 在 1e17 m 处被量化成 64 m 的台阶 → 跟随/攻击抖动。
     const pRel = this.getPlayerRel?.();
+    // 渲染插值系数：main 每帧传入 aiAcc/AI_DT（[0,1)）；缺省 1 = 直接使用当前状态。
+    const alpha = clamp(this.renderAlpha ?? 1, 0, 1);
+    const interp = alpha < 0.999;
     for (const fleet of this.fleets) {
       const lp = fleet.leadPos;
       if (!lp) continue;
       const isPlayer = fleet.id === 'player';
       const leaderShip = fleet.leaderShip;
       const lst = leaderShip ? this.states.get(leaderShip) : null;
+      // 渲染插值（T6.1）：AI 固定步 30 Hz、渲染 60 Hz。按 alpha 在本 tick 的 prev→cur
+      // 之间插值（位置写 st.roff、姿态写 s.renderQuat），编队/环绕移动不再一跳一跳。
+      for (const s of fleet.ships) {
+        const st0 = this.states.get(s);
+        if (!st0) { s.renderQuat = null; continue; }
+        if (!st0.roff) st0.roff = new Vector3();
+        if (st0.off) {
+          if (interp && st0.prevOk) st0.roff.lerpVectors(st0.prevOff, st0.off, alpha);
+          else st0.roff.copy(st0.off);
+        }
+        if (s.quat) {
+          if (!s.renderQuat) s.renderQuat = new Quaternion();
+          if (interp && st0.prevOk) s.renderQuat.copy(st0.prevQuat).slerp(s.quat, alpha);
+          else s.renderQuat.copy(s.quat);
+        } else s.renderQuat = null;
+      }
       // 指挥舰「相对相机锚点」的高精度偏移：
       // 玩家 → env.rel；AI 舰队 → 指挥舰 homeRel + 自身 off（两者都是小量，全精度）
       let leadRel = null;
@@ -2013,7 +2407,8 @@ export class FleetAI {
       } else if (isPlayer && pRel) {
         leadRel = pRel;
       } else if (!isPlayer && lst?.homeRel && lst.off) {
-        leadRel = [lst.homeRel.x + lst.off.x, lst.homeRel.y + lst.off.y, lst.homeRel.z + lst.off.z];
+        const lo = lst.roff ?? lst.off;
+        leadRel = [lst.homeRel.x + lo.x, lst.homeRel.y + lo.y, lst.homeRel.z + lo.z];
       }
       for (const s of fleet.ships) {
         const st = this.states.get(s);
@@ -2030,7 +2425,8 @@ export class FleetAI {
           s.group.visible = false;
           continue;
         }
-        if (!st?.off) { s.renderRel = null; s.renderCamRel = null; continue; }
+        if (!st?.off) { s.renderRel = null; s.renderCamRel = null; s.renderQuat = null; continue; }
+        const ro = st.roff ?? st.off;
         // 曲速中：编队舰相对玩家的槽位偏移（st.off）是小量、全精度；玩家相对相机
         // （cam.px/py/pz = −ox，小量、全精度）也精确。直接 sum 得到「相对相机」的位置，
         // 完全绕开 env.rel —— 曲速飞一段后 rel 会增长到 1e14~1e17（ULP 米~十米级台阶），
@@ -2039,7 +2435,7 @@ export class FleetAI {
         const playerWarp = isPlayer && !!ws && (ws.active === true || ws.pending === true)
           && this.playerFleet.driveMode === DRIVE_MODE.FOLLOW;
         if (playerWarp) {
-          s.renderCamRel = [cam.px + st.off.x, cam.py + st.off.y, cam.pz + st.off.z];
+          s.renderCamRel = [cam.px + ro.x, cam.py + ro.y, cam.pz + ro.z];
           s.renderRel = null;
           continue;
         }
@@ -2053,18 +2449,18 @@ export class FleetAI {
         const cy = bc ? bc[1] - cam.ay : 0;
         const cz = bc ? bc[2] - cam.az : 0;
         if (!isPlayer && s === leaderShip && st.homeRel) {
-          brx = cx + st.homeRel.x + st.off.x;
-          bry = cy + st.homeRel.y + st.off.y;
-          brz = cz + st.homeRel.z + st.off.z;
+          brx = cx + st.homeRel.x + ro.x;
+          bry = cy + st.homeRel.y + ro.y;
+          brz = cz + st.homeRel.z + ro.z;
         } else if (leadRel) {
-          brx = cx + leadRel[0] + st.off.x;
-          bry = cy + leadRel[1] + st.off.y;
-          brz = cz + leadRel[2] + st.off.z;
+          brx = cx + leadRel[0] + ro.x;
+          bry = cy + leadRel[1] + ro.y;
+          brz = cz + leadRel[2] + ro.z;
         } else {
           // 兜底：绝对坐标相减（远星系会有台阶，但正常情况下不会走到这里）
-          brx = (lp[0] - cam.ax) + st.off.x;
-          bry = (lp[1] - cam.ay) + st.off.y;
-          brz = (lp[2] - cam.az) + st.off.z;
+          brx = (lp[0] - cam.ax) + ro.x;
+          bry = (lp[1] - cam.ay) + ro.y;
+          brz = (lp[2] - cam.az) + ro.z;
         }
         s.renderRel = [brx, bry, brz];
       }
@@ -2275,6 +2671,9 @@ export class FleetAI {
       wander: null,
       wanderT: 0,
       off: null,
+      prevOff: new Vector3(),
+      prevQuat: new Quaternion(),
+      prevOk: false,
       home: null,
       stallT: 0,
       lastDist: Infinity,
@@ -2315,7 +2714,7 @@ export class FleetAI {
           <span id="fh-order-label">居中</span>
         </div>
         <div class="fh-slider">
-          <input type="range" id="fh-atkrange" min="0" max="100" step="1" value="25" title="编队攻击范围：范围内自动攻击，出范围不攻击" />
+          <input type="range" id="fh-atkrange" min="0" max="100" step="1" value="6" title="编队攻击范围（最大 288 km）：范围内自动索敌/攻击/环绕，出范围不攻击" />
           <span id="fh-atkrange-label">18 km</span>
         </div>
         <button type="button" id="fh-range">无限制</button>
@@ -2362,7 +2761,7 @@ export class FleetAI {
       driveParts.push(`<div class="fh-slider"><input type="range" id="fh-order" min="0" max="100" step="1" value="50" title="我在编队中的前后位置" /><span id="fh-order-label">居中</span></div>`);
     }
     if (show.has('attackRange')) {
-      driveParts.push(`<div class="fh-slider"><input type="range" id="fh-atkrange" min="0" max="100" step="1" value="25" title="编队攻击范围：范围内自动攻击，出范围不攻击" /><span id="fh-atkrange-label">18 km</span></div>`);
+      driveParts.push(`<div class="fh-slider"><input type="range" id="fh-atkrange" min="0" max="100" step="1" value="6" title="编队攻击范围（最大 288 km）：范围内自动索敌/攻击/环绕，出范围不攻击" /><span id="fh-atkrange-label">18 km</span></div>`);
     }
     if (show.has('range')) {
       driveParts.push(`<button type="button" id="fh-range">${lbl('range', '无限制')}</button>`);

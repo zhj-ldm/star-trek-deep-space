@@ -1160,7 +1160,8 @@ function updateAiShips(cam) {
     // 若在这里提前 continue，远方的舰会保留"上一站"的小坐标残影，
     // 武器命中判定就会打在看不见的残影上（穿虫洞后 Q 打空、凭空爆炸都是它）。
     s.group.position.set(dx, dy, dz);
-    s.group.quaternion.copy(s.quat);
+    // 编队舰用 AI 固定步之间插值后的姿态（renderQuat），消除 30 Hz 转向跳步；其余舰直接用 s.quat
+    s.group.quaternion.copy(s.renderQuat || s.quat);
     s.group.visible = Math.hypot(dx, dy, dz) <= 1e13;
     // 编队舰的曲速拉伸/飞走是"视觉位移"，不改物理；每帧重置后由 updateWarpFx 重新计算
     s.group.scale.set(1, 1, 1);
@@ -4891,6 +4892,8 @@ function frame(now) {
   while (aiAcc >= AI_DT - 1e-4 && aiSteps < 3) { aiAcc -= AI_DT; aiSteps++; }
   if (aiAcc < 0) aiAcc = 0;
   if (aiAcc >= AI_DT) aiAcc = AI_DT - 1e-4;
+  // 编队舰渲染插值系数（0..1）：fleetAI.updateRenderRel 在本 tick prev→cur 之间插值，抹平 30 Hz 跳步
+  if (fleetAI) fleetAI.renderAlpha = aiAcc / AI_DT;
 
   // 共享舰船网格（T3：AI 软分离查询用；碰撞阶段会按当前位姿再重建）
   rebuildShipGrid();
@@ -5323,6 +5326,8 @@ async function boot() {
     getEnvTime: () => env.time,
     // 玩家曲速状态：编队舰跟着一起进出曲速（特效与玩家完全同款）
     getWarpState: () => ({ pending: warpPending, active: env.warpActive, factor: env.warpFactor }),
+    // 环境天体列表（{ center, R }）：环绕模式避让星球/太阳用
+    getBodies: () => env.bodies,
     damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),

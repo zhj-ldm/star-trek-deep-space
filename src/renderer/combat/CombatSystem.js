@@ -46,6 +46,9 @@ const _sCenter = new Vector3();
 const _sInvQ = new Quaternion();
 const _sO = new Vector3();
 const _sD = new Vector3();
+// AI 舰受击方位记录（环绕规避用）：受击点相对舰体的方向（舰体局部系）
+const _hitLocal = new Vector3();
+const _hitQ = new Quaternion();
 
 // ---------------- 舰体烧焦痕（鱼雷破盾/命中舰体时贴到模型表面）
 let _scorchTex = null;
@@ -222,7 +225,7 @@ export class CombatSystem {
     this.beam.setColor(this.def.phaser.color);
     this.fx.scene.add(this.beam);
     // 鱼雷光效固定尺寸：不随距离或舰体尺寸放大
-    this.torpedoes = new TorpedoPool(10, 20, this.def.torpedo.color);
+    this.torpedoes = new TorpedoPool(10, 40, this.def.torpedo.color);
     this.fx.scene.add(this.torpedoes);
     // 鱼雷/舰船共用的爆炸特效池（8 层粒子，尺寸/数量随倍率自适应，不用 group.scale）
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 10 });
@@ -1543,6 +1546,20 @@ export class CombatSystem {
     }
     const h = this.aiHealth.get(target);
     if (!h || h.hull <= 0) return;
+    // 记录最近受击时间与受击方位（舰体局部系）：AI 舰在环绕途中据此做一次受击规避机动
+    if (target.def) {
+      target._lastHitAt = performance.now() * 0.001;
+      if (hitPoint && target.group && target.quat) {
+        const gx = hitPoint.x - target.group.position.x;
+        const gy = hitPoint.y - target.group.position.y;
+        const gz = hitPoint.z - target.group.position.z;
+        if (Number.isFinite(gx) && Number.isFinite(gy) && Number.isFinite(gz) && (gx * gx + gy * gy + gz * gz) > 1e-4) {
+          _hitQ.copy(target.quat).invert();
+          _hitLocal.set(gx, gy, gz).applyQuaternion(_hitQ).normalize();
+          target._lastHitLocal = [_hitLocal.x, _hitLocal.y, _hitLocal.z];
+        }
+      }
+    }
     const beforeShield = h.shield;
     const sd = Math.min(h.shield, shieldDmg);
     h.shield -= sd;
