@@ -1076,13 +1076,14 @@ function renderInspector() {
     ${(inst.role === 'enemy' && kindOf(inst) !== 'station') ? `
     <div class="field"><label>${L('AI 模式', 'AI mode')}</label>
       <select id="f-ai-mode">
-        <option value="fixed" ${(inst.aiMode ?? 'fixed') !== 'fighter' ? 'selected' : ''}>${L('定点（发现后接近并停下开火）', 'Fixed (close in, then hold and fire)')}</option>
+        <option value="fixed" ${(inst.aiMode ?? 'fixed') === 'fixed' ? 'selected' : ''}>${L('定点（发现后接近并停下开火）', 'Fixed (close in, then hold and fire)')}</option>
         <option value="fighter" ${inst.aiMode === 'fighter' ? 'selected' : ''}>${L('战斗机（50 km 自主搜索 · 对冲持续开火 · 脱离）', 'Fighter (50 km search · sustained head-on fire · egress)')}</option>
+        <option value="dogfight" ${inst.aiMode === 'dogfight' ? 'selected' : ''}>${L('缠斗（小范围慢速 6DOF 机动 · 慢转向）', 'Dogfight (slow close-range 6-DOF maneuvering · slow turns)')}</option>
       </select>
     </div>
     <div class="note">${L(
-      '战斗机模式：自动搜索 50 km 内的敌舰，随机挑目标，船头对准后冲过去并持续开火，直到距离小于 200 m 才转弯飞远，再换下一个目标；速度限制在低速脉冲 1–5 档。',
-      'Fighter mode: searches 50 km for hostiles, picks one at random, aligns and charges in while firing continuously; it only breaks away after closing inside 200 m, then picks the next target. Speed stays within low-speed impulse gears 1–5.',
+      '战斗机模式：自动搜索 50 km 内的敌舰，随机挑目标，船头对准后冲过去并持续开火，直到距离小于 200 m 才转弯飞远，再换下一个目标；速度限制在低速脉冲 1–5 档。缠斗模式：与玩家小范围慢速周旋，平移与船头朝向解耦（可侧移/上下漂移），绕目标缓慢盘旋、慢转向慢滚转。',
+      'Fighter mode: searches 50 km for hostiles, picks one at random, aligns and charges in while firing continuously; it only breaks away after closing inside 200 m, then picks the next target. Speed stays within low-speed impulse gears 1–5. Dogfight mode: slow close-range circling around the player with decoupled 6-DOF translation (strafing/drifting), slow turning and slow rolling.',
     )}</div>` : ''}
 
     ${kindOf(inst) !== 'station' ? (() => {
@@ -1241,7 +1242,8 @@ function renderInspector() {
     markDirty();
   });
   $('f-ai-mode')?.addEventListener('change', (e) => {
-    inst.aiMode = e.target.value === 'fighter' ? 'fighter' : 'fixed';
+    const v = e.target.value;
+    inst.aiMode = (v === 'fighter' || v === 'dogfight') ? v : 'fixed';
     markDirty();
   });
 

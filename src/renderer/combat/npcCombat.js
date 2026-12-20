@@ -109,8 +109,10 @@ export class NpcCombat {
   _aiParams(s) {
     const base = CONFIG.aiCombat;
     const F = base.fighter ?? {};
+    const D = base.dogfight ?? {};
     const P = s?.campaignAi?.params;
-    const defMode = s?.def?.aiMode === 'fighter' ? 'fighter' : 'fixed';
+    const dm = s?.def?.aiMode;
+    const defMode = dm === 'fighter' ? 'fighter' : (dm === 'dogfight' ? 'dogfight' : 'fixed');
     // T7 伤害取值链：战役 aiProfiles 覆盖（P，下面展开在最后）> ship.json 武器伤害 > CONFIG.aiCombat 默认
     const ph = s?.def?.phaser ?? {};
     const tp = s?.def?.torpedo ?? {};
@@ -131,13 +133,24 @@ export class NpcCombat {
       torpedoShieldDamage: defense.torpedoDamage ?? base.torpedoShieldDamage,
       torpedoHullDamage: defense.torpedoDamage ?? base.torpedoHullDamage,
     } : {};
-    if (!P || !Object.keys(P).length) return { ...base, ...shipDmg, ...stationDmg, fighter: { ...F }, mode: defMode };
+    if (!P || !Object.keys(P).length) {
+      return { ...base, ...shipDmg, ...stationDmg, fighter: { ...F }, dogfight: { ...D }, mode: defMode };
+    }
     const f = { ...F };
     for (const k of ['detectRange_m', 'fireRange_m', 'aimDot', 'passDistance_m', 'egressTime_s', 'egressDist_m',
       'turnRate_rad_s', 'accel_mps2', 'gearIndex', 'slowGearIndex']) {
       if (P[k] != null) f[k] = P[k];
     }
-    return { ...base, ...shipDmg, ...stationDmg, ...P, fighter: f, mode: (P.mode === 'fighter' || P.mode === 'fixed') ? P.mode : defMode };
+    const d = { ...D };
+    for (const k of ['detectRange_m', 'loseRange_m', 'fireRange_m', 'aimDot', 'orbitRadius_m', 'maxSpeed_mps',
+      'accel_mps2', 'turnRate_rad_s', 'rollRate_rad_s', 'radialGain', 'weaveAmp_mps', 'weavePeriod_s',
+      'retargetCd_s']) {
+      if (P[k] != null) d[k] = P[k];
+    }
+    return {
+      ...base, ...shipDmg, ...stationDmg, ...P, fighter: f, dogfight: d,
+      mode: (P.mode === 'fighter' || P.mode === 'fixed' || P.mode === 'dogfight') ? P.mode : defMode,
+    };
   }
 
   _initState(s) {
@@ -163,6 +176,15 @@ export class NpcCombat {
       speed: 0,           // 当前沿船头速度（限制在低速脉冲 1–5 档以内）/ 定点模式接近速度标量
       prevTargetKey: null, // 上一轮打过的目标，用于"优先换目标"
       retargetCd: 0,      // 战斗机重选目标冷却（0.8~1.5s）：避免丢目标后每帧随机重选抖动
+      // 六自由度缠斗模式状态（aiMode === 'dogfight'）
+      vel: [0, 0, 0],     // 缠斗主动速度（场景系，与船头朝向解耦）
+      orbitSign: null,    // 绕目标方向（±1，选目标时随机）
+      weavePhase: 0,      // 缓慢起伏相位
+      // 30 Hz 固定步 → 渲染帧位姿插值数据
+      prevPos: null,
+      prevQuat: null,
+      prevOk: false,
+      moved: false,
     };
     this.states.set(s, st);
     return st;
@@ -174,7 +196,22 @@ export class NpcCombat {
     if (!st) return;
     this._setFighterTarget(st, null);
     this.fx.scene.remove(st.beam);
+    // 清掉渲染插值位姿：否则舰被销毁后 updateAiShips 仍会读到残留的 renderQuat/renderRelBody
+    s.renderRelBody = null;
+    s.renderQuat = null;
     this.states.delete(s);
+  }
+
+  /** 本 AI 步将改写舰的位姿：记录步前位姿，供 updateWeapons 逐渲染帧插值 */
+  _markMoveStart(s, st) {
+    if (!st.prevPos) st.prevPos = [0, 0, 0];
+    if (!st.prevQuat) st.prevQuat = new Quaternion();
+    st.prevPos[0] = s.pos[0];
+    st.prevPos[1] = s.pos[1];
+    st.prevPos[2] = s.pos[2];
+    st.prevQuat.copy(s.quat);
+    st.prevOk = true;
+    st.moved = true;
   }
 
   /** T4: 战斗机目标配额上限（按目标舰级）：≥500→5 / ≥250→3 / 其余→2 */
@@ -311,6 +348,7 @@ export class NpcCombat {
   }
 
   _updateFighter(s, st, dt, camWorld, player) {
+    this._markMoveStart(s, st);
     const F = this._aiParams(s).fighter ?? {};
     const range = F.detectRange_m ?? 50000;
     st.phaseT = (st.phaseT ?? 0) + dt;
@@ -405,6 +443,172 @@ export class NpcCombat {
     if (dist <= passDist) {
       st.phase = 'egress';
       st.phaseT = 0;
+    }
+  }
+
+  // ---------------- 六自由度慢速缠斗模式（aiMode = 'dogfight'）
+  // 小范围、慢速移动、慢转向：平移速度由独立速度向量驱动（不锁死在船头方向），
+  // 绕目标缓慢盘旋并上下/侧向漂移（6DOF 灵活感），机头缓慢追踪目标，
+  // 船体绕自身船头轴缓慢滚转；进入射程且机头大致对准后开火，无目标时缓慢减速悬停。
+
+  /** 缠斗目标：优先玩家（在搜索距离内），否则最近的敌对舰 */
+  _pickDogfightTarget(s, player) {
+    const D = this._aiParams(s).dogfight ?? {};
+    const range = D.detectRange_m ?? 14000;
+    if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth) {
+      if (dist3(s.pos, player.pos) <= range) return { type: 'player' };
+    }
+    let best = null, bestD = Infinity;
+    for (const o of this.aiShips) {
+      if (o === s || !this._validShipTarget(o, s)) continue;
+      // 配额已满的目标不进候选（与战斗机/fleetAI 共享同一张配额表）
+      if (this._quotaUsed(o.id) >= this._quotaLimitOf(o)) continue;
+      const d = dist3(s.pos, o.pos);
+      if (d <= range && d < bestD) { best = { type: 'ship', ship: o }; bestD = d; }
+    }
+    return best;
+  }
+
+  /** 缠斗模式姿态：机头缓慢追踪目标方向 + 绕自身船头轴缓慢滚转（不强行消除滚转，保留 6DOF 观感） */
+  _aimDogfight(s, st, targetPos, D, dt) {
+    const turn = Math.max(0, D.turnRate_rad_s ?? 0.32) * dt;
+    const roll = Math.max(0, D.rollRate_rad_s ?? 0.45) * dt * (st.orbitSign ?? 1);
+    // 1) 只修正前进轴（船头）朝向：绕世界系旋转轴把船头缓慢转向目标
+    _u.set(0, 0, 1).applyQuaternion(s.quat).normalize();
+    _f.set(targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2]);
+    if (_f.lengthSq() > 1e-9 && turn > 0) {
+      _f.normalize();
+      const dot = Math.max(-1, Math.min(1, _u.dot(_f)));
+      const ang = Math.acos(dot);
+      if (ang > 1e-5) {
+        _r.crossVectors(_u, _f);
+        if (_r.lengthSq() < 1e-9) {
+          // 目标在正后方（反平行）：选一个与船头垂直的轴慢慢掉头
+          _r.set(1, 0, 0).applyQuaternion(s.quat);
+          if (Math.abs(_r.dot(_u)) > 0.9) _r.set(0, 1, 0).applyQuaternion(s.quat);
+        }
+        _r.normalize();
+        _q.setFromAxisAngle(_r, Math.min(ang, turn));
+        s.quat.premultiply(_q).normalize();
+      }
+    }
+    // 2) 绕自身船头轴缓慢滚转：不改变机头指向，平移与朝向解耦
+    if (roll !== 0) {
+      _q.setFromAxisAngle(_vv.set(0, 0, 1), roll);
+      s.quat.multiply(_q).normalize();
+    }
+  }
+
+  _updateDogfight(s, st, dt, camWorld, player) {
+    const D = this._aiParams(s).dogfight ?? {};
+    const range = D.detectRange_m ?? 14000;
+    st.phaseT = (st.phaseT ?? 0) + dt;
+    st.phaserCd -= dt;
+    st.torpCd -= dt;
+    st.retargetCd = Math.max(0, (st.retargetCd ?? 0) - dt);
+    if (!st.vel) st.vel = [0, 0, 0];
+
+    // 目标保持/重选（冷却避免每帧随机换目标）
+    if (!this._validTarget(st, player)) this._setFighterTarget(st, null);
+    if (st.target) {
+      const tp0 = this._targetPos(st, player);
+      if (!tp0 || dist3(s.pos, tp0) > (D.loseRange_m ?? range)) this._setFighterTarget(st, null);
+    }
+    if (!st.target && st.retargetCd <= 0) {
+      const picked = this._pickDogfightTarget(s, player);
+      this._setFighterTarget(st, picked);
+      if (picked) {
+        // 换目标时随机换一个环绕方向与起伏相位，避免每次都走同一条轨迹
+        st.orbitSign = Math.random() < 0.5 ? -1 : 1;
+        st.weavePhase = Math.random() * Math.PI * 2;
+      }
+      st.retargetCd = D.retargetCd_s ?? 1.0;
+    }
+    if (st.orbitSign == null) st.orbitSign = Math.random() < 0.5 ? -1 : 1;
+
+    const targetPos = this._targetPos(st, player);
+    // 尚未接战且没有目标：不接管，继续原有轨道/巡逻逻辑在远处待机
+    if (!targetPos && !s.engaged) return;
+    this._markMoveStart(s, st);
+    const maxSpeed = Math.max(0, D.maxSpeed_mps ?? 150);
+    const accel = Math.max(0, D.accel_mps2 ?? 55);
+    const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+    const upHint = near
+      ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
+      : [0, 1, 0];
+
+    // 期望速度（场景系）：径向保持盘旋半径 + 切向绕飞 + 缓慢上下起伏
+    let wx = 0, wy = 0, wz = 0;
+    let dist = 0;
+    if (targetPos) {
+      const dx = targetPos[0] - s.pos[0];
+      const dy = targetPos[1] - s.pos[1];
+      const dz = targetPos[2] - s.pos[2];
+      dist = Math.hypot(dx, dy, dz) || 1;
+      const to = [dx / dist, dy / dist, dz / dist];
+
+      // 目标球面局部基：t1 = 朝上方向（行星径向在垂直于 to 平面上的投影），t2 = 侧向
+      let t1x = upHint[0] - to[0] * (upHint[0] * to[0] + upHint[1] * to[1] + upHint[2] * to[2]);
+      let t1y = upHint[1] - to[1] * (upHint[0] * to[0] + upHint[1] * to[1] + upHint[2] * to[2]);
+      let t1z = upHint[2] - to[2] * (upHint[0] * to[0] + upHint[1] * to[1] + upHint[2] * to[2]);
+      let t1l = Math.hypot(t1x, t1y, t1z);
+      if (t1l < 1e-3) { t1x = 0; t1y = 1; t1z = 0; t1l = 1; }
+      t1x /= t1l; t1y /= t1l; t1z /= t1l;
+      const t2x = to[1] * t1z - to[2] * t1y;
+      const t2y = to[2] * t1x - to[0] * t1z;
+      const t2z = to[0] * t1y - to[1] * t1x;
+
+      const R = Math.max(1, D.orbitRadius_m ?? 900);
+      const radialGain = D.radialGain ?? 0.35;
+      const radial = Math.max(-maxSpeed * 0.6, Math.min(maxSpeed * 0.6, (dist - R) * radialGain));
+
+      const phase = st.weavePhase + st.phaseT * (Math.PI * 2 / Math.max(1, D.weavePeriod_s ?? 9));
+      const orbitSpeed = maxSpeed * 0.62;
+      const weave = Math.max(-maxSpeed * 0.4, Math.min(maxSpeed * 0.4,
+        (D.weaveAmp_mps ?? 38) * Math.sin(phase)));
+      const tang = orbitSpeed * (st.orbitSign ?? 1);
+
+      wx = to[0] * radial + t2x * tang + t1x * weave;
+      wy = to[1] * radial + t2y * tang + t1y * weave;
+      wz = to[2] * radial + t2z * tang + t1z * weave;
+      // 同阵营软分离：避免和友机叠在一起
+      if (this.spatialGrid) {
+        this._separationVel(s, _sep);
+        if (_sep.lengthSq() > 1) { wx += _sep.x * 0.5; wy += _sep.y * 0.5; wz += _sep.z * 0.5; }
+      }
+      const wl = Math.hypot(wx, wy, wz);
+      if (wl > maxSpeed) { const k = maxSpeed / wl; wx *= k; wy *= k; wz *= k; }
+    }
+
+    // 速度向量平滑收敛（加速度上限），平移不再受船头朝向约束 → 6DOF 侧移/漂移
+    const cur = st.vel;
+    const ax = wx - cur[0], ay = wy - cur[1], az = wz - cur[2];
+    const al = Math.hypot(ax, ay, az);
+    const maxDv = accel * dt;
+    if (al > 1e-6) {
+      const k = al <= maxDv ? 1 : maxDv / al;
+      cur[0] += ax * k; cur[1] += ay * k; cur[2] += az * k;
+    }
+    s.pos = [s.pos[0] + cur[0] * dt, s.pos[1] + cur[1] * dt, s.pos[2] + cur[2] * dt];
+    s.vel = [cur[0], cur[1], cur[2]];
+    s.aiVel = [cur[0], cur[1], cur[2]];
+    s.engaged = true;
+
+    if (!targetPos) return;   // 无目标：缓慢减速悬停
+
+    // 机头缓慢追踪目标（慢转向）+ 缓慢滚转
+    this._aimDogfight(s, st, targetPos, D, dt);
+
+    // 开火判定：射程内且机头大致对准（真正开火由 updateWeapons 统一错开调度）
+    _u.set(0, 0, 1).applyQuaternion(s.quat);
+    const toT = norm3([
+      targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
+    ]);
+    const aimDot = _u.x * toT[0] + _u.y * toT[1] + _u.z * toT[2];
+    st.lastDist = dist;
+    if (!st.charge && dist <= (D.fireRange_m ?? 5500) && aimDot >= (D.aimDot ?? 0.94)
+      && (st.phaserCd <= 0 || st.torpCd <= 0)) {
+      st.pendingFirePos = targetPos;
     }
   }
 
@@ -723,6 +927,8 @@ export class NpcCombat {
     for (const s of [...this.states.keys()]) {
       if (!this.aiShips.includes(s) || s.dead) this._disposeState(s);
     }
+    // 本步是否改写了位姿由各分支重新标记（未标记的舰在 updateWeapons 里清掉渲染插值）
+    for (const st of this.states.values()) st.moved = false;
 
     for (const s of [...this.aiShips]) {
       if (s.dead) continue;
@@ -743,6 +949,16 @@ export class NpcCombat {
       // 战斗机模式：独立状态机（搜索 → 冲锋齐射 → 脱离 → 再搜索）
       if (st.mode === 'fighter' && !s.static && s.def?.kind !== 'station') {
         this._updateFighter(s, st, dt, camWorld, playerRef);
+        if (st.pendingFirePos) {
+          pendingFires.push({ s, st, pos: st.pendingFirePos });
+          st.pendingFirePos = null;
+        }
+        continue;
+      }
+
+      // 六自由度慢速缠斗模式：小范围慢速漂移 + 慢转向 + 平移/朝向解耦
+      if (st.mode === 'dogfight' && !s.static && !s.dockedTo && s.def?.kind !== 'station') {
+        this._updateDogfight(s, st, dt, camWorld, playerRef);
         if (st.pendingFirePos) {
           pendingFires.push({ s, st, pos: st.pendingFirePos });
           st.pendingFirePos = null;
@@ -776,6 +992,7 @@ export class NpcCombat {
       // 空间站不移动也不转向（保持场景姿态），只有可移动的舰船才转向
       st.fixedFace = !canMove && !isStation;
       if (canMove) {
+        this._markMoveStart(s, st);
         // T1: 速度标量平滑加减速（不再 0 ↔ approachSpeed 瞬变、到位急停）
         const want = dist > P.holdDistance_m ? P.approachSpeed_mps : 0;
         const acc = (P.accel_mps2 ?? 150) * dt;
@@ -867,6 +1084,35 @@ export class NpcCombat {
         s.quat.copy(faceQuat(s.pos, tp, upHint));
       }
     }
+    // 30 Hz → 渲染帧位姿插值：npcCombat 驱动的舰只在 AI 固定步改 pos/quat，直接渲染会
+    // 一卡一卡/抖动；这里按 renderAlpha 在上一 AI 步与本步之间插值，写入
+    // s.renderRelBody / s.renderQuat，由 main.updateAiShips 优先使用。
+    {
+      const rawA = this.renderAlpha ?? 1;
+      const alpha = rawA < 0 ? 0 : (rawA > 1 ? 1 : rawA);
+      for (const [s, st] of this.states) {
+        if (s.dead || !st.moved || !st.prevOk) {
+          if (s.renderRelBody || s.renderQuat) { s.renderRelBody = null; s.renderQuat = null; }
+          continue;
+        }
+        const c = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+        if (!s.renderRelBody) s.renderRelBody = [0, 0, 0];
+        const p = st.prevPos;
+        if (c) {
+          const px = p[0] - c[0], py = p[1] - c[1], pz = p[2] - c[2];
+          const cx = s.pos[0] - c[0], cy = s.pos[1] - c[1], cz = s.pos[2] - c[2];
+          s.renderRelBody[0] = px + (cx - px) * alpha;
+          s.renderRelBody[1] = py + (cy - py) * alpha;
+          s.renderRelBody[2] = pz + (cz - pz) * alpha;
+        } else {
+          s.renderRelBody[0] = p[0] + (s.pos[0] - p[0]) * alpha;
+          s.renderRelBody[1] = p[1] + (s.pos[1] - p[1]) * alpha;
+          s.renderRelBody[2] = p[2] + (s.pos[2] - p[2]) * alpha;
+        }
+        if (!s.renderQuat) s.renderQuat = new Quaternion();
+        s.renderQuat.copy(st.prevQuat).slerp(s.quat, alpha);
+      }
+    }
     // 充能推进：到点亮光束
     for (const [s, st] of this.states) {
       if (st.charge && sameAnchor(s.pos, camWorld)) this._updateCharge(s, st, dt, camWorld);
@@ -897,17 +1143,28 @@ export class NpcCombat {
         st.aim = null;
         continue;
       }
-      _bp.set(
-        (s.pos[0] - camWorld.ax) - camWorld.x,
-        (s.pos[1] - camWorld.ay) - camWorld.y,
-        (s.pos[2] - camWorld.az) - camWorld.z,
-      );
+      // 起点跟随渲染插值后的位姿（贴合实际看到的船体，不在 30 Hz 步间跳）
+      const rq = s.renderQuat ?? s.quat;
+      if (s.renderRelBody && s.bodyKey) {
+        const c = bodyGamePos(s.bodyKey);
+        _bp.set(
+          (c[0] - camWorld.ax) + s.renderRelBody[0] - camWorld.x,
+          (c[1] - camWorld.ay) + s.renderRelBody[1] - camWorld.y,
+          (c[2] - camWorld.az) + s.renderRelBody[2] - camWorld.z,
+        );
+      } else {
+        _bp.set(
+          (s.pos[0] - camWorld.ax) - camWorld.x,
+          (s.pos[1] - camWorld.ay) - camWorld.y,
+          (s.pos[2] - camWorld.az) - camWorld.z,
+        );
+      }
       if (st.beamLocal) {
         _bf.set(st.beamLocal[0], st.beamLocal[1], st.beamLocal[2])
-          .applyQuaternion(s.quat)
+          .applyQuaternion(rq)
           .add(_bp);
       } else {
-        _bf.set(0, 0, 1).applyQuaternion(s.quat)
+        _bf.set(0, 0, 1).applyQuaternion(rq)
           .multiplyScalar((st.beamLen ?? 300) * 0.45)
           .add(_bp);
       }

@@ -227,6 +227,23 @@ export const CONFIG = {
       gearIndex: 4,               // 巡航用低速脉冲第 5 档（460 m/s，处于 1–5 档范围）
       slowGearIndex: 2,           // 大角度转向时降到第 3 档（180 m/s）
     },
+    // 六自由度慢速缠斗模式（aiMode = 'dogfight'）：小范围、慢速平移、慢转向，
+    // 平移方向与船头朝向解耦（可侧移/上下漂移），绕目标缓慢盘旋并与玩家周旋。
+    dogfight: {
+      detectRange_m: 14000,       // 发现目标的距离
+      loseRange_m: 18000,         // 超出该距离放弃目标
+      fireRange_m: 5500,          // 进入该距离且船头大致对准后开火
+      aimDot: 0.94,               // 船头与目标方向的最小余弦（约 20°）
+      orbitRadius_m: 900,         // 期望绕目标盘旋半径（小范围）
+      maxSpeed_mps: 150,          // 最大平移速度（明显慢于战斗机）
+      accel_mps2: 55,             // 推进建立/收敛加速度（慢起慢停）
+      turnRate_rad_s: 0.32,       // 机头转向角速度上限（约 18°/s，明显慢于战斗机 1.9）
+      rollRate_rad_s: 0.45,       // 绕船头轴的缓慢滚转速度（6DOF 观感）
+      radialGain: 0.35,           // 与盘旋半径偏差 → 径向速度的增益（1/s）
+      weaveAmp_mps: 38,           // 上下/侧向缓慢起伏速度幅度（6DOF 灵活感）
+      weavePeriod_s: 9,           // 起伏周期
+      retargetCd_s: 1.0,          // 重选目标冷却
+    },
   },
 
   // ---------------- 曲速（Warp）

@@ -1138,6 +1138,13 @@ function updateAiShips(cam) {
       dx = s.renderCamRel[0]; dy = s.renderCamRel[1]; dz = s.renderCamRel[2];
     } else if (rel) {
       dx = rel[0] - cam.x; dy = rel[1] - cam.y; dz = rel[2] - cam.z;
+    } else if (s.renderRelBody) {
+      // 交战中的 AI 舰（npcCombat 驱动）：用 30 Hz AI 步之间插值后的相对天体中心偏移，
+      // 消除固定步跳步造成的一卡一卡/飞行抖动
+      const c = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+      dx = (c ? (c[0] - cam.ax) : 0) + s.renderRelBody[0] - cam.x;
+      dy = (c ? (c[1] - cam.ay) : 0) + s.renderRelBody[1] - cam.y;
+      dz = (c ? (c[2] - cam.az) : 0) + s.renderRelBody[2] - cam.z;
     } else if (s.engaged && s.bodyKey) {
       // 交战中的 AI 舰由 npcCombat 直接改 s.pos（会被碰撞推开）：渲染位置按当前 s.pos
       // 相对所在天体中心现算，避免用到开战前的旧 relBody 残影
@@ -1160,7 +1167,7 @@ function updateAiShips(cam) {
     // 若在这里提前 continue，远方的舰会保留"上一站"的小坐标残影，
     // 武器命中判定就会打在看不见的残影上（穿虫洞后 Q 打空、凭空爆炸都是它）。
     s.group.position.set(dx, dy, dz);
-    // 编队舰用 AI 固定步之间插值后的姿态（renderQuat），消除 30 Hz 转向跳步；其余舰直接用 s.quat
+    // 编队舰 / 交战敌舰用 AI 固定步之间插值后的姿态（renderQuat），消除 30 Hz 转向跳步；其余舰直接用 s.quat
     s.group.quaternion.copy(s.renderQuat || s.quat);
     s.group.visible = Math.hypot(dx, dy, dz) <= 1e13;
     // 编队舰的曲速拉伸/飞走是"视觉位移"，不改物理；每帧重置后由 updateWarpFx 重新计算
@@ -4894,6 +4901,8 @@ function frame(now) {
   if (aiAcc >= AI_DT) aiAcc = AI_DT - 1e-4;
   // 编队舰渲染插值系数（0..1）：fleetAI.updateRenderRel 在本 tick prev→cur 之间插值，抹平 30 Hz 跳步
   if (fleetAI) fleetAI.renderAlpha = aiAcc / AI_DT;
+  // 单舰敌舰/空间站 AI 的渲染插值系数（npcCombat.updateWeapons 用它在上一 AI 步与本步间插值）
+  if (npcCombat) npcCombat.renderAlpha = aiAcc / AI_DT;
 
   // 共享舰船网格（T3：AI 软分离查询用；碰撞阶段会按当前位姿再重建）
   rebuildShipGrid();
