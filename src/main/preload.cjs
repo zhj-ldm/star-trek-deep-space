@@ -32,3 +32,10 @@ contextBridge.exposeInMainWorld('shipAPI', {
 contextBridge.exposeInMainWorld('galaxyAPI', {
   registrySync: () => ipcRenderer.sendSync('galaxy:registry'),
 });
+
+// 背景音乐文件夹：扫描曲目 / 打开文件夹 / 获取路径
+contextBridge.exposeInMainWorld('musicAPI', {
+  list: () => ipcRenderer.invoke('music:list'),
+  openFolder: () => ipcRenderer.invoke('music:open-folder'),
+  dir: () => ipcRenderer.invoke('music:dir'),
+});

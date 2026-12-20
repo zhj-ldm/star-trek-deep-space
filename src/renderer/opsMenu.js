@@ -109,7 +109,7 @@ export class OpsMenu {
 
     for (const it of page.items) {
       const row = document.createElement('div');
-      row.className = 'ops-item' + (it.on ? ' on' : '') + (it.dot ? ' dot' : '');
+      row.className = 'ops-item' + (it.on ? ' on' : '') + (it.dot ? ' dot' : '') + (it.cls ? ' ' + it.cls : '');
       if (it.title) row.title = it.title;
       const k = document.createElement('b');
       k.textContent = it.k;
@@ -311,6 +311,7 @@ export class OpsMenu {
               confirm: L('保存', 'Save'), commit: (v) => this.actions.salvoLimit(v),
             },
           },
+          { k: '7', label: L(`强制友军交火（测试）${s.allowFriendlyFire ? ' · 开' : ' · 关'}`, `Forced friendly fire (test) ${s.allowFriendlyFire ? '· on' : '· off'}`), on: !!s.allowFriendlyFire, run: () => this.actions.allowFriendlyFire?.() },
         ],
       },
       nav: {
@@ -365,7 +366,61 @@ export class OpsMenu {
             run: () => this.actions.interiorView?.(),
           },
           { k: '8', label: L(`锁定友舰 ${s.allowLockFriendly ? '开' : '关'}（永久保存）`, `Lock friendly ${s.allowLockFriendly ? 'on' : 'off'} (saved)`), on: !!s.allowLockFriendly, run: () => this.actions.allowLockFriendly?.() },
-          { k: '9', label: L(`强制友军交火（测试）${s.allowFriendlyFire ? ' · 开' : ' · 关'}`, `Forced friendly fire (test) ${s.allowFriendlyFire ? '· on' : '· off'}`), on: !!s.allowFriendlyFire, run: () => this.actions.allowFriendlyFire?.() },
+          {
+            k: '9',
+            cls: 'ops-trunc',
+            label: s.bgm?.count
+              ? L(`背景音乐 · ${s.bgm.current}`, `Music · ${s.bgm.current}`)
+              : L('背景音乐 · 无曲目', 'Music · no tracks'),
+            title: s.bgm?.current ? L(`当前背景音乐：${s.bgm.current}`, `Current BGM: ${s.bgm.current}`) : '',
+            on: !!s.bgm?.playing,
+            to: () => { this.actions.bgmRefresh?.(); return 'music'; },
+          },
+        ],
+      },
+      music: {
+        title: L('背景音乐', 'Music'),
+        note: (() => {
+          const b = s.bgm ?? {};
+          const pct = Math.round((b.volume ?? 0) * 100);
+          if (b.error) return L(`♪ ${b.error}`, `♪ ${b.error}`);
+          if (!b.count) {
+            return L(`♪ music 文件夹为空 · 放入音频文件后按 4 刷新 · ${b.dir || 'music'}`,
+              `♪ music folder is empty · drop audio files then press 4 to rescan · ${b.dir || 'music'}`);
+          }
+          return L(
+            `♪ 正在播放：${b.current}${b.loading ? '（加载中…）' : ''} · 共 ${b.count} 首 · 音量 ${pct}%`,
+            `♪ Now playing: ${b.current}${b.loading ? ' (loading…)' : ''} · ${b.count} tracks · Volume ${pct}%`,
+          );
+        })(),
+        items: [
+          {
+            k: '1',
+            cls: 'ops-trunc',
+            label: s.bgm?.next
+              ? L(`下一首 · ${s.bgm.next}`, `Next · ${s.bgm.next}`)
+              : L('下一首（无可切换曲目）', 'Next (no track)'),
+            title: s.bgm?.next ? L(`切到下一首：${s.bgm.next}`, `Play next: ${s.bgm.next}`) : '',
+            run: () => this.actions.bgmNext?.(),
+          },
+          {
+            k: '2',
+            label: L(`音量 ${Math.round((s.bgm?.volume ?? 0) * 100)}%`, `Volume ${Math.round((s.bgm?.volume ?? 0) * 100)}%`),
+            title: L('弹出滑动条调节背景音乐音量', 'Open slider to adjust BGM volume'),
+            run: () => this.actions.bgmVolumeOpen?.(),
+          },
+          {
+            k: '3',
+            label: L('打开音乐文件夹', 'Open music folder'),
+            title: s.bgm?.dir || '',
+            run: () => this.actions.bgmOpenFolder?.(),
+          },
+          {
+            k: '4',
+            label: L('重新扫描', 'Rescan'),
+            title: L('重新扫描 music 文件夹（新放入的音频会直接识别）', 'Rescan music folder (picks up newly added files)'),
+            run: () => this.actions.bgmRefresh?.(),
+          },
         ],
       },
       dock: {

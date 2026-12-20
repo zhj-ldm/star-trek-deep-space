@@ -25,6 +25,7 @@ import {
   NEBULA_ARRIVE_RADIUS_M, NEBULA_HALF_LENGTH_M, NEBULA_HALF_WIDTH_M,
 } from './space/nebulaSystem.js';
 import { ShipAudio } from './audio/shipAudio.js';
+import { BgmPlayer } from './audio/bgmPlayer.js';
 import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { prepareCampaign, readCampaign, listCampaigns } from './campaign/campaignRuntime.js';
@@ -363,6 +364,11 @@ scene.add(cameraFill);
 // 曲速表现层：视觉（不接管任何玩法状态，只读 env.warpActive）+ 音效
 const shipAudio = new ShipAudio(CONFIG.audio);
 shipAudio.init();
+// 背景音乐：循环播放 music/ 文件夹（独立音量与曲目持久化）；顶栏菜单 4 → 9 可切换/调音量
+const bgmPlayer = new BgmPlayer({ onChange: () => opsMenu?.render() });
+void bgmPlayer.init();
+window.addEventListener('pointerdown', () => bgmPlayer.resume(), { passive: true });
+window.__bgmPlayer = bgmPlayer;
 const warpFx = new WarpFx({ scene, camera, shipRoot, cfg: CONFIG.warpFx });
 window.__warpFx = warpFx;
 // 调试/演示用：按 key 查询太阳系天体（真实游戏坐标 + 半径）
@@ -3751,6 +3757,11 @@ opsMenu = new OpsMenu({
     },
     // 游戏内并发光束上限（永久保存）
     salvoLimit: (v) => { combat?.setSalvoLimit(v); opsMenu.render(); },
+    // 背景音乐：下一首 / 弹出音量滑块 / 打开 music 文件夹 / 重新扫描
+    bgmNext: () => { void bgmPlayer.next(); opsMenu.render(); },
+    bgmVolumeOpen: () => openBgmVolumePopup(),
+    bgmOpenFolder: () => { window.musicAPI?.openFolder?.(); },
+    bgmRefresh: () => { void bgmPlayer.refresh().then(() => opsMenu.render()); },
   },
   state: () => {
     const t = combat?.lock;
@@ -3791,6 +3802,16 @@ opsMenu = new OpsMenu({
       dock: docking.menuState(),
       switchOptions: docking.switchOptions(playerDef?.id),
       soundOn: opsSoundOn,
+      bgm: {
+        count: bgmPlayer.tracks.length,
+        current: bgmPlayer.currentName,
+        next: bgmPlayer.nextTrack?.name ?? '',
+        volume: bgmPlayer.volume,
+        playing: bgmPlayer.playing,
+        loading: bgmPlayer.loading,
+        error: bgmPlayer.error,
+        dir: bgmPlayer.dir,
+      },
       allowLockFriendly: !!combat?.allowLockFriendly,
       allowFriendlyFire: !!combat?.allowFriendlyFire,
       emitterMode: !!combat?.emitterMode,
@@ -3811,6 +3832,58 @@ opsMenu = new OpsMenu({
 });
 
 window.__opsMenu = opsMenu;
+
+// ---------------- 背景音乐音量滑块弹层（数字键 2 弹出；拖动实时试听，保存后持久化并消失）
+const bgmVolPop = document.getElementById('bgm-vol-pop');
+const bgmVolRange = document.getElementById('bgm-vol-range');
+const bgmVolVal = document.getElementById('bgm-vol-val');
+const bgmVolSave = document.getElementById('bgm-vol-save');
+const bgmVolCancel = document.getElementById('bgm-vol-cancel');
+let bgmVolPrev = null;
+
+function openBgmVolumePopup() {
+  if (!bgmVolPop) return;
+  bgmVolPrev = bgmPlayer.volume;
+  const pct = Math.round(bgmPlayer.volume * 100);
+  bgmVolRange.value = String(pct);
+  bgmVolVal.textContent = `${pct}%`;
+  bgmVolPop.hidden = false;
+  bgmVolRange.focus();
+  opsMenu?.render();
+}
+
+function closeBgmVolumePopup() {
+  if (!bgmVolPop || bgmVolPop.hidden) return;
+  bgmVolPop.hidden = true;
+  bgmVolPrev = null;
+  bgmVolRange.blur();
+  opsMenu?.render();
+}
+
+function saveBgmVolumePopup() {
+  const pct = Math.max(0, Math.min(100, Number(bgmVolRange.value) || 0));
+  bgmPlayer.setVolume(pct / 100, true);   // 永久保存
+  closeBgmVolumePopup();
+}
+
+function cancelBgmVolumePopup() {
+  if (bgmVolPrev != null) bgmPlayer.setVolume(bgmVolPrev, false);
+  closeBgmVolumePopup();
+}
+
+bgmVolRange?.addEventListener('input', () => {
+  const pct = Math.max(0, Math.min(100, Number(bgmVolRange.value) || 0));
+  bgmVolVal.textContent = `${pct}%`;
+  bgmPlayer.setVolume(pct / 100, false);  // 拖动实时试听，保存前不写入存储
+});
+bgmVolRange?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); saveBgmVolumePopup(); }
+  else if (e.key === 'Escape') { e.preventDefault(); cancelBgmVolumePopup(); }
+  e.stopPropagation();
+});
+bgmVolSave?.addEventListener('click', saveBgmVolumePopup);
+bgmVolCancel?.addEventListener('click', cancelBgmVolumePopup);
+
 const NO_INPUT = location.search.includes('noinput');
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Shift') shiftHeld = true;
@@ -3823,7 +3896,14 @@ window.addEventListener('keydown', (e) => {
   // 否则 ⌘C 会被当成“按了 C 键”切到室内视角
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   shipAudio.resume();                 // 浏览器自动播放策略：首次按键后才允许出声
+  bgmPlayer.resume();
   const k = e.key.toLowerCase();
+  // 背景音乐音量滑块弹层打开时：Esc 取消 / Enter 保存，其余按键不传给游戏（滑块自身方向键仍生效）
+  if (bgmVolPop && !bgmVolPop.hidden) {
+    if (k === 'escape') cancelBgmVolumePopup();
+    else if (k === 'enter') saveBgmVolumePopup();
+    return;
+  }
   // 驾驶舱内自由移动：U 解锁/锁定（再按一次锁定），解锁后方向键前后左右、N/M 上下；连按 3 次 U 复位。
   // 这些键在室内视角下不再触发飞船 RCS / 速度同步 / 手动瞄准。
   if (interiorOn && interiorAvailable()) {
@@ -4038,6 +4118,7 @@ let lastMouse = { x: 0, y: 0 };
 window.addEventListener('mousedown', (e) => {
   if (NO_INPUT || playerDead || e.button !== 0 || isUiEvent(e)) return;
   shipAudio.resume();
+  bgmPlayer.resume();
   dragging = true;
   pressAt = { x: e.clientX, y: e.clientY };
   sawPressed = (e.buttons & 1) === 1;

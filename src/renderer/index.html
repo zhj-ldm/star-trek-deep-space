@@ -36,6 +36,38 @@
   .ops-item.dot span { color: #ff8a72; }
   .ops-item em { color: var(--warn); font-style: normal; }
   .ops-note { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 40px; min-width: 0; }
+  /* 背景音乐页：曲名太长时截断，顶栏只横向显示当前/下一首 */
+  .ops-item.ops-trunc span { display: inline-block; max-width: clamp(160px, 32vw, 520px); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+  /* 背景音乐音量滑块弹层：点数字键弹出，拖动试听，保存后消失 */
+  #bgm-vol-pop {
+    position: absolute; top: 100%; right: 8px; margin-top: 4px; z-index: 5;
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    font: 10.5px/1 ui-monospace, Menlo, monospace; color: var(--fg);
+    letter-spacing: .04em; box-shadow: 0 6px 22px rgba(0, 0, 0, .45);
+  }
+  #bgm-vol-pop[hidden] { display: none; }
+  #bgm-vol-pop .bgm-vol-label { color: var(--accent); }
+  #bgm-vol-pop input[type="range"] {
+    -webkit-appearance: none; appearance: none; width: 190px; height: 16px;
+    background: transparent; outline: none; cursor: pointer; margin: 0;
+  }
+  #bgm-vol-pop input[type="range"]::-webkit-slider-runnable-track {
+    height: 3px; border-radius: 2px; background: rgba(120, 170, 220, 0.28);
+  }
+  #bgm-vol-pop input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4.5px; border-radius: 50%;
+    background: var(--accent); box-shadow: 0 0 6px rgba(127, 196, 255, .6); cursor: pointer;
+  }
+  #bgm-vol-pop .bgm-vol-val { min-width: 34px; text-align: right; color: var(--warn); font-variant-numeric: tabular-nums; }
+  #bgm-vol-pop button {
+    cursor: pointer; padding: 4px 9px; border-radius: 6px;
+    background: rgba(8, 18, 32, 0.85); border: 1px solid var(--line); color: var(--fg);
+    font: 10.5px ui-monospace, Menlo, monospace;
+  }
+  #bgm-vol-pop button:hover { border-color: var(--accent); color: var(--accent); }
+  #bgm-vol-pop button.save { border-color: rgba(255, 184, 107, .55); color: var(--warn); }
   .ops-hint { color: var(--accent); white-space: nowrap; flex: none; }
   #ops-foot { margin-left: auto; color: rgba(124, 147, 170, 0.7); font-size: 9.5px; padding-left: 12px; flex: none; }
   /* 出舱步行：顶栏下方显示附近可登舰的飞船（数字键 / 点击登舰） */
@@ -544,6 +576,13 @@
     <div id="ops-items"></div>
     <span id="ops-foot"></span>
     <div id="hud-msg"></div>
+    <div id="bgm-vol-pop" hidden>
+      <span class="bgm-vol-label">♪ 背景音乐音量</span>
+      <input id="bgm-vol-range" type="range" min="0" max="100" step="1" />
+      <span id="bgm-vol-val" class="bgm-vol-val">50%</span>
+      <button id="bgm-vol-save" class="save" type="button">保存</button>
+      <button id="bgm-vol-cancel" type="button">取消</button>
+    </div>
     <button id="starmap-btn" title="星图" data-en-title="Stellar map" aria-label="星图">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
         <circle cx="8" cy="8" r="6" />

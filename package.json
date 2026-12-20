@@ -44,6 +44,7 @@
     "files": [
       "src/**/*",
       "assets/**/*",
+      "music/**/*",
       "package.json",
       "!ships/**/*",
       "!docs/**/*",

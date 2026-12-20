@@ -47,6 +47,9 @@ const PLANETFLICKERTEST = process.argv.includes('--planetflicker-test');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 背景音乐需要在无用户手势时也能自动开始循环播放
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
 ]);
@@ -68,10 +71,13 @@ function serveAppProtocol() {
       });
     }
     const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
-    // 打包版：ships/ 指向用户数据目录，安装包本身不带飞船文件
+    // 打包版：ships/ 与 music/ 指向用户数据目录，安装包本身不带这些文件
     const isShips = rel === 'ships' || rel.startsWith('ships/');
-    const base = path.resolve(isShips ? SHIPS_DIR : ROOT);
-    const tail = rel.startsWith('ships/') ? rel.slice('ships/'.length) : rel;
+    const isMusic = rel === 'music' || rel.startsWith('music/');
+    const base = path.resolve(isShips ? SHIPS_DIR : (isMusic ? MUSIC_DIR : ROOT));
+    const tail = rel.startsWith('ships/')
+      ? rel.slice('ships/'.length)
+      : (rel.startsWith('music/') ? rel.slice('music/'.length) : rel);
     const filePath = path.resolve(base, tail);
     if (filePath !== base && !filePath.startsWith(base + path.sep)) {
       return new Response('Forbidden', { status: 403 });
@@ -105,6 +111,45 @@ const SAFE_ID = /^[a-z0-9][a-z0-9-_]{0,63}$/i;
 
 function ensureShipsDir() {
   fs.mkdirSync(SHIPS_DIR, { recursive: true });
+}
+
+// ---------------- 背景音乐文件夹（与 ships/ 同级）
+// 直接往 music/ 里放音频文件即可在游戏内识别；支持常见格式（mp3/ogg/wav/flac/m4a/aac/opus/wma）。
+// 开发时读项目里的 music/；打包后读用户数据目录（首次为空时复制随包的默认曲目）。
+const DEV_MUSIC_DIR = path.join(ROOT, 'music');
+const USER_MUSIC_DIR = path.join(app.getPath('userData'), 'music');
+const MUSIC_DIR = process.env.ENTERPRISE_MUSIC_DIR
+  ? path.resolve(process.env.ENTERPRISE_MUSIC_DIR)
+  : (process.defaultApp ? DEV_MUSIC_DIR : USER_MUSIC_DIR);
+const AUDIO_EXT = new Set(['.mp3', '.ogg', '.wav', '.flac', '.m4a', '.aac', '.opus', '.wma', '.webm']);
+
+function ensureMusicDir() {
+  fs.mkdirSync(MUSIC_DIR, { recursive: true });
+  if (MUSIC_DIR === USER_MUSIC_DIR) {
+    try {
+      const hasAudio = fs.readdirSync(MUSIC_DIR).some((n) => AUDIO_EXT.has(path.extname(n).toLowerCase()));
+      if (!hasAudio && fs.existsSync(DEV_MUSIC_DIR)) {
+        for (const n of fs.readdirSync(DEV_MUSIC_DIR)) {
+          if (AUDIO_EXT.has(path.extname(n).toLowerCase())) {
+            fs.copyFileSync(path.join(DEV_MUSIC_DIR, n), path.join(MUSIC_DIR, n));
+          }
+        }
+      }
+    } catch { /* 复制失败不影响启动 */ }
+  }
+}
+
+function listMusicTracks() {
+  ensureMusicDir();
+  const tracks = [];
+  for (const d of fs.readdirSync(MUSIC_DIR, { withFileTypes: true })) {
+    if (!d.isFile()) continue;
+    const ext = path.extname(d.name);
+    if (!AUDIO_EXT.has(ext.toLowerCase())) continue;
+    tracks.push({ file: d.name, name: path.basename(d.name, ext), ext: ext.slice(1).toLowerCase() });
+  }
+  tracks.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }));
+  return tracks;
 }
 
 // ---------------- 世界（一个世界 = 一整套完整场景部署）
@@ -562,6 +607,14 @@ ipcMain.handle('dialog:pick-file', async (e, options = {}) => {
 
 ipcMain.handle('ships:open-folder', () => { ensureShipsDir(); shell.openPath(SHIPS_DIR); return { ok: true }; });
 ipcMain.handle('ships:dir', () => ({ ok: true, dir: SHIPS_DIR }));
+
+// 背景音乐：每次读取都重新扫描 music/，新放入的音频文件直接出现在列表里
+ipcMain.handle('music:list', () => {
+  try { return { ok: true, tracks: listMusicTracks(), dir: MUSIC_DIR }; }
+  catch (e) { return { ok: false, error: String(e?.message || e), dir: MUSIC_DIR }; }
+});
+ipcMain.handle('music:open-folder', () => { ensureMusicDir(); shell.openPath(MUSIC_DIR); return { ok: true }; });
+ipcMain.handle('music:dir', () => { ensureMusicDir(); return { ok: true, dir: MUSIC_DIR }; });
 
 let editorWin = null;
 async function createEditorWindow(classId = null) {
@@ -3566,6 +3619,7 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   ensureShipsDir();
+  ensureMusicDir();
   serveAppProtocol();
   if (SCENE_EDITOR_TEST) {
     const win = await createSceneEditorWindow();

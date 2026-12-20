@@ -15,3 +15,8 @@ backups/
 
 # 示例船目录里未被 ship.json 引用的旧模型也不入库（本地保留）
 /ships/Defiant/Defiant_class.glb
+
+# 背景音乐：默认两首入库，用户自己添加的曲目不入库
+/music/*
+!/music/未知歌手 - Solar Serenity.ogg
+!/music/tng_bridge.mp3
