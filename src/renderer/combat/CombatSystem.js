@@ -9,7 +9,9 @@ import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
-import { addHullBurn, clearHullBurns, updateHullBurns } from './hullBurn.js';
+import {
+  addHullBurn, clearHullBurns, updateHullBurns, setHullBurnDim,
+} from './hullBurn.js';
 import {
   uniform, vec4, sin, positionLocal, positionWorld, modelWorldMatrixInverse,
 } from 'three/tsl';
@@ -169,6 +171,10 @@ export class CombatSystem {
     this.onTargetDestroyed = opts.onTargetDestroyed || (() => {});
     this.onBeforeExplode = opts.onBeforeExplode || (() => {});
     this.onPlayerDestroyed = opts.onPlayerDestroyed || (() => {});
+    // AI 舰着火前回调（把实例化渲染的舰从批次摘出，火斑画在舰体材质上才会被渲染）
+    this.onHullBurn = opts.onHullBurn || (() => {});
+    // AI 舰火斑自然熄灭后回调（放回实例批次）
+    this.onHullBurnExpire = opts.onHullBurnExpire || (() => {});
     this.playerDead = false;                       // 本舰已被摧毁
 
     this.lock = null;                              // 已锁定目标
@@ -462,6 +468,9 @@ export class CombatSystem {
           const nodes = this._makeCloakNodes();
           c.positionNode = nodes.position;
           c.opacityNode = nodes.opacity;
+          // 舰体已经着火的话，保留燃烧节点的 colorNode/emissiveNode（clone 不会自动带过去）
+          if (m.colorNode) c.colorNode = m.colorNode;
+          if (m.emissiveNode) c.emissiveNode = m.emissiveNode;
           clones.set(m, c);
           out.push({ mat: c, opacity: c.opacity, transparent: c.transparent });
         }
@@ -564,6 +573,8 @@ export class CombatSystem {
       u.shipInv.value.copy(this.shipRoot.matrixWorld).invert();
       // 完全隐形保留 5% 残影，玩家自己还能看到舰体位置；室内视角恒为 1
       u.opacity.value = interior ? 1 : 1 - 0.95 * c.level;
+      // 火斑画在舰体材质里：跟着舰体一起压暗，避免隐形舰上只剩一团火
+      setHullBurnDim(this.shipRoot, u.opacity.value);
       // 火斑/焦痕等贴片：开始隐形就整体藏掉，避免只剩一团火浮在空中（室内视角不藏）
       const hide = !interior && c.level > 0.02;
       if (hide !== this._cloakHidesOn) {
@@ -1495,7 +1506,7 @@ export class CombatSystem {
 
   /**
    * 舰体燃烧斑：护盾被击破时加一枚；之后舰体每掉 10% 再加一枚（最多到 10 枚）。
-   * 火斑直接贴在模型表面，位置按舰型缓存，新增时只有一次表面采样。
+   * 火直接画在舰体材质上，位置按舰型缓存，新增时只有一次表面采样。
    */
   _maybeBurnShip(target, beforeShield, hitPoint = null) {
     const h = this.aiHealth.get(target);
@@ -1505,13 +1516,19 @@ export class CombatSystem {
       key: target.def?.classId,
       length_m: target.def?.length_m ?? 300,
       near: hitPoint,   // 打哪烧哪：命中点附近
+      // 火斑自然熄灭完 → 通知外部（把仍属于 AI 的舰放回实例批次）
+      onExpire: () => this.onHullBurnExpire(target),
     };
-    if (beforeShield > 0 && h.shield <= 0) addHullBurn(target.group, opts);
+    if (beforeShield > 0 && h.shield <= 0) {
+      this.onHullBurn(target);
+      addHullBurn(target.group, opts);
+    }
     if (!(max.hull > 0)) return;
     const steps = Math.min(9, Math.floor((1 - h.hull / max.hull) * 10 + 1e-6));
     if (target._hullBurn == null) target._hullBurn = 0;
     while (target._hullBurn < steps) {
       target._hullBurn += 1;
+      this.onHullBurn(target);
       addHullBurn(target.group, opts);
     }
   }

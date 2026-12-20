@@ -46,6 +46,8 @@ export class ShipInstancer {
     scene.add(this.root);
     this.batches = [];
     this.byShip = new Map();
+    // 被摘出的舰（着火/切玩家舰等）：记下原批次、槽位和隐藏的原始网格，熄灭后可 reattach 放回
+    this.detached = new Map();
   }
 
   /** 按舰级分组；同类 ≥2 艘才实例化 */
@@ -124,9 +126,10 @@ export class ShipInstancer {
     }
   }
 
-  /** 把一艘舰从实例批次里摘出（切成玩家舰 / 被摧毁），并恢复它的原始网格 */
+  /** 把一艘舰从实例批次里摘出（着火 / 切成玩家舰 / 被摧毁），并恢复它的原始网格 */
   _detach(ship) {
     const info = this.byShip.get(ship);
+    // 已经摘出过（如燃烧中的舰再次受击、被接管）就保持现状：放回记录留着，重复调用安全
     if (!info) return;
     const { batch, hidden } = info;
     const i = batch.ships.indexOf(ship);
@@ -136,13 +139,39 @@ export class ShipInstancer {
         e.inst.setMatrixAt(i, _zero);
         e.inst.instanceMatrix.needsUpdate = true;
       }
+      // 记下槽位，火斑熄灭后可以原样放回（reattach）
+      this.detached.set(ship, { batch, index: i, hidden });
     }
     for (const m of hidden) m.visible = true;
     this.byShip.delete(ship);
   }
 
   detach(ship) { this._detach(ship); }
-  destroyed(ship) { this._detach(ship); }
+  destroyed(ship) {
+    this._detach(ship);
+    // 被摧毁的舰不能再放回批次
+    this.detached.delete(ship);
+  }
+
+  /**
+   * 把先前摘出的舰放回实例批次（着火熄灭后恢复实例化渲染）。
+   * 原槽位被别的舰占了就找空槽；找不到返回 false（保持普通渲染）。
+   */
+  reattach(ship) {
+    if (this.byShip.has(ship)) return true;
+    const info = this.detached.get(ship);
+    if (!info) return false;
+    const { batch, hidden } = info;
+    let index = info.index;
+    if (batch.ships[index] != null) index = batch.ships.indexOf(null);
+    if (index < 0) return false;
+    batch.ships[index] = ship;
+    for (const m of hidden) m.visible = false;
+    this.byShip.set(ship, { batch, hidden });
+    this.detached.delete(ship);
+    this.update();
+    return true;
+  }
 
   clear() {
     for (const b of this.batches) {
@@ -151,7 +180,11 @@ export class ShipInstancer {
     for (const [, info] of this.byShip) {
       for (const m of info.hidden) m.visible = true;
     }
+    for (const [, info] of this.detached) {
+      for (const m of info.hidden) m.visible = true;
+    }
     this.byShip.clear();
+    this.detached.clear();
     this.batches.length = 0;
   }
 }

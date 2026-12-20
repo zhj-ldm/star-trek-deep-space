@@ -1,86 +1,98 @@
-// 舰体燃烧斑：移植自 new-chat-6/HullBurning.js（WebGPU + TSL 节点材质）。
+// 舰体燃烧斑（材质着色器版）：不额外挂平面贴片，火直接画在舰体材质上。
 // 设计要点：
-//  - 燃烧斑直接挂在舰体组（或玩家 shipRoot）下，坐标即舰体局部坐标，永久贴合模型，
-//    不用每帧同步矩阵；
-//  - 每艘舰只有 1 个 InstancedMesh（最多 10 个火斑，1 次 draw call），材质共享，
-//    逐帧开销为 0（动画由 TSL 的 time 节点驱动）；不额外挂余烬粒子，保持"贴在装甲上的烧斑"；
-//  - 火斑位置通过对舰体外壳三角形做面积加权采样得到（内部舱室/小零件被排除，法线一律朝外，
-//    避免火斑贴在内部结构上从外面看像"斜插进舰体"），采样结果按舰型缓存（一次几十 ms）；
-//  - 挂在主场景（和焦痕一致），深度测试保留，背面的火斑会被舰体自身遮挡。
+//  - 火斑用舰体局部坐标定义（片元世界坐标经 frame 的逆矩阵换算回舰体局部），
+//    只在真实舰体片元上出火：曲面/缝隙自动贴合，没有模型的地方不会冒出亮片；
+//  - 同时压暗烧焦底色（colorNode）并把火焰加进自发光（emissiveNode），
+//    保留原材质的贴图/颜色/自发光，也保留隐形系统的 positionNode/opacityNode；
+//  - 每艘舰首次着火时把舰壳材质克隆一份并注入节点，之后永久保留这份克隆
+//    （反复替换材质会在 three 的渲染对象表里累积旧 RenderObject），熄灭只把火斑半径清零；
+//  - 火斑位置按舰体外壳三角形面积加权采样（按舰型缓存），命中点附近优先、
+//    同一处重复命中原地放大，最多 10 处；寿命 5 分钟，末尾 4 秒缩掉淡出。
+import { Matrix4, Vector4, Vector3 } from 'three';
 import {
-  PlaneGeometry, InstancedMesh, Matrix4, Vector3, Quaternion,
-  AdditiveBlending, DynamicDrawUsage, DoubleSide,
-} from 'three';
-import { MeshBasicNodeMaterial } from 'three/webgpu';
-import {
-  uv, vec3, color, float, mix, smoothstep, mx_noise_float, time, range,
+  uniform, uniformArray, vec3, vec4, float, mix, smoothstep, mx_noise_float,
+  time, positionWorld, materialColor, materialEmissive, color,
 } from 'three/tsl';
 
 const MAX_PATCHES = 10;
 const SAMPLE_COUNT = 192;
-const Z_AXIS = new Vector3(0, 0, 1);
 
-let _geo = null;
-function patchGeometry() {
-  if (!_geo) _geo = new PlaneGeometry(1, 1);
-  return _geo;
+/* ---------------- 舰体材质上的燃烧节点 ---------------- */
+
+/**
+ * 为一艘舰建一套燃烧着色节点（所有舰壳材质克隆共享这一套节点与 uniforms）。
+ * 返回的对象里：shipInv/spots/active/dim 是每帧可改的 uniform，
+ * emissiveNode/colorNode 直接挂到材质克隆上。
+ */
+function buildBurnNodes(length_m) {
+  const L = Math.max(1, length_m);
+  const spots = [];
+  for (let i = 0; i < MAX_PATCHES; i++) spots.push(new Vector4(0, 0, 0, 0));
+  const spotsNode = uniformArray(spots, 'vec4');
+  const shipInv = uniform(new Matrix4());
+  const active = uniform(0);   // 0 = 当前没有火斑（全部熄灭后不再出火）
+  const dim = uniform(1);      // 玩家隐形时把火一起压暗
+
+  // 片元 → 舰体局部坐标（与表面采样同一坐标系，火斑随舰体变换自动贴死在表面）
+  const pShip = shipInv.mul(vec4(positionWorld, 1.0)).xyz;
+
+  // 两道随舰长缩放、随时间流动的噪声：大团火势 + 细碎火舌/闪烁
+  const t = time;
+  const n1 = mx_noise_float(vec3(pShip.mul(10 / L)).add(vec3(0.0, t.mul(0.8), t.mul(-0.35))));
+  const n2 = mx_noise_float(vec3(pShip.mul(30 / L)).add(vec3(t.mul(1.6), t.mul(0.25), 0.0)));
+  const heatN = n1.mul(0.5).add(0.5).mul(0.62).add(n2.mul(0.5).add(0.5).mul(0.38));
+
+  let glow = vec3(0.0);
+  let charMask = float(0.0);
+  for (let i = 0; i < MAX_PATCHES; i++) {
+    const s = spotsNode.element(i);         // xyz = 火斑中心，w = 有效半径（0 = 空槽）
+    const r = s.w;
+    // 半径归零时整枚火斑关闭；淡出末端也靠它平滑收掉
+    const on = smoothstep(0.0, 0.05, r);
+    // 归一化到火斑半径的距离（0 = 中心，1 = 边缘），再用噪声把边缘撕成参差的火舌
+    const d = pShip.sub(s.xyz).length().div(r.add(1e-3));
+    const edge = d.add(heatN.sub(0.5).mul(0.7));
+    const rim = float(1.0).sub(smoothstep(0.18, 1.0, edge)).mul(on);
+    const hot = float(1.0).sub(smoothstep(0.0, 0.68, edge)).mul(on);
+    const hotMix = hot.mul(float(0.55).add(heatN.mul(0.85)));
+    // 暗红边缘 → 橙 → 黄白核心
+    let c = mix(color(0x5a1104), color(0xff5a10), smoothstep(0.10, 0.46, hotMix));
+    c = mix(c, color(0xffd88a), smoothstep(0.50, 0.92, hotMix));
+    const flicker = float(0.65).add(heatN.mul(0.65));
+    glow = glow.add(c.mul(rim).mul(flicker));
+    // 烧焦底色比火焰略大一圈
+    const ce = d.add(heatN.sub(0.5).mul(0.45));
+    const ch = float(1.0).sub(smoothstep(0.35, 1.25, ce)).mul(on);
+    charMask = charMask.max(ch);
+  }
+
+  // 主场景走 ACES tonemap、没有 bloom，火焰发光提亮一些保持“烧穿装甲”的高亮感
+  const glowOut = glow.mul(active).mul(dim).mul(2.3);
+  const charOut = charMask.mul(active).mul(dim).clamp(0.0, 1.0);
+  return {
+    spots,
+    shipInv,
+    activeNode: active,
+    dimNode: dim,
+    emissiveNode: materialEmissive.add(glowOut),
+    colorNode: materialColor.mul(mix(float(1.0), float(0.2), charOut)),
+  };
 }
 
-let _glowMat = null;
-function glowMaterial() {
-  if (_glowMat) return _glowMat;
-  const mat = new MeshBasicNodeMaterial({
-    transparent: true,
-    depthWrite: false,
-    side: DoubleSide,
-    blending: AdditiveBlending,
-  });
-  // 贴面：法线方向已留了偏移，这里再用 polygonOffset 兜底，避免和舰体 z-fighting
-  mat.polygonOffset = true;
-  mat.polygonOffsetFactor = -4;
-  mat.polygonOffsetUnits = -4;
+/* ---------------- 舰壳网格收集 / 表面采样（按舰型缓存） ---------------- */
 
-  // 每个实例一个随机噪声偏移，避免所有火斑长得一样
-  const seed = range(0, 32);
-  const heat = mx_noise_float(vec3(uv().mul(3.2).add(seed), time.mul(1.9).add(seed)))
-    .mul(0.5).add(0.5);
-  const detail = mx_noise_float(vec3(uv().mul(9).add(seed.mul(0.5)), time.mul(4.6)))
-    .mul(0.5).add(0.5);
-  const h = heat.mul(0.68).add(detail.mul(0.32));
-
-  // 核心白黄 → 边缘暗红；径向 + 噪声撕边
-  let col = mix(color(0x5a1a08), color(0xff7a1e), smoothstep(0.28, 0.62, h));
-  col = mix(col, color(0xffe6b0), smoothstep(0.66, 0.94, h));
-  const flicker = float(0.7).add(detail.mul(0.5));
-  const radial = float(1).sub(smoothstep(0.26, 0.5, uv().sub(0.5).length()));
-  const burn = smoothstep(0.2, 0.55, h).mul(radial);
-
-  // 主场景走 ACES tonemap、没有 bloom，颜色提亮一些保持“烧穿装甲”的高亮感
-  mat.colorNode = col.mul(flicker).mul(2.6);
-  mat.opacityNode = burn.mul(flicker);
-  _glowMat = mat;
-  return mat;
-}
-
-/* ---------------- 表面采样（按舰型缓存） ---------------- */
-
-const sampleCache = new Map();
-
-function buildSamples(frame, count) {
+/**
+ * 收集舰壳网格（排除特效环/光晕/护盾/碰撞代理/透明贴片/内部小件不在这里排除，由采样再按尺寸筛）。
+ * 返回 [{ o, size, rel }]，size 是网格包围盒对角线在舰体局部空间的长度，rel 是 mesh→舰体局部矩阵。
+ */
+function collectHullMeshes(frame) {
   frame.updateWorldMatrix(true, true);
   const inv = new Matrix4().copy(frame.matrixWorld).invert();
-  const rel = new Matrix4();
-  const a = new Vector3();
-  const b = new Vector3();
-  const c = new Vector3();
-
-  // 第一遍：按网格统计三角形面积，只挑真正的外壳（面积占比大的网格）参与采样。
-  // 舱室/隔板/内部甲板这类小面积网格不采，否则火斑会贴在舰体内部，从外面看就是"斜插进去"。
   const meshes = [];
   frame.traverse((o) => {
     if (!o.isMesh || !o.geometry || o.isInstancedMesh) return;
     if (o.userData && o.userData.noFragment) return;
-    // 特效环/光晕/护盾/碰撞代理之类不是舰壳，不能拿来采点
+    // 特效环/光晕/护盾/碰撞代理之类不是舰壳，不能拿来采点或画火
     if (/ring|glow|halo|aura|beam|trail|warp|light|shield|collider|proxy|helper/i.test(o.name || '')) return;
     let p = o;
     while (p && p !== frame) {
@@ -91,7 +103,7 @@ function buildSamples(frame, count) {
     if (!mats.length) return;
     for (const m of mats) {
       // cloakHull = 隐形系统克隆出来的舰体材质（transparent 只是为了做透明度渐变，
-      // 仍然写深度、仍然是舰壳），照常参与火斑采样
+      // 仍然写深度、仍然是舰壳），照常参与火斑采样与画火
       if (!m || (m.transparent && m.userData?.cloakHull !== true) || m.depthWrite === false) return;
     }
     if (!o.geometry.getAttribute('position')) return;
@@ -104,12 +116,23 @@ function buildSamples(frame, count) {
       : 1;
     meshes.push({ o, size, rel });
   });
+  return meshes;
+}
+
+const sampleCache = new Map();
+
+function buildSamples(frame, count) {
+  const meshes = collectHullMeshes(frame);
   if (!meshes.length) return fallbackSamples(count);
   const maxSize = Math.max(...meshes.map((m) => m.size));
   // 只保留尺寸不小于最大网格 35% 的网格（主体船壳、机翼等），小零件/内部件全部排除
   const usable = meshes.filter((m) => m.size >= maxSize * 0.35);
   const pool = usable.length ? usable : meshes.slice(0, 1);
 
+  const a = new Vector3();
+  const b = new Vector3();
+  const c = new Vector3();
+  const rel = new Matrix4();
   const verts = [];
   const cum = [];
   let total = 0;
@@ -141,20 +164,7 @@ function buildSamples(frame, count) {
   }
   if (!(total > 0)) return fallbackSamples(count);
 
-  // 舰体包围盒中心：用来把法线掰向外侧（模型里偶有反向绕序的三角形）
-  let minx = Infinity, miny = Infinity, minz = Infinity;
-  let maxx = -Infinity, maxy = -Infinity, maxz = -Infinity;
-  for (let i = 0; i < verts.length; i += 3) {
-    const x = verts[i], y = verts[i + 1], z = verts[i + 2];
-    if (x < minx) minx = x; if (x > maxx) maxx = x;
-    if (y < miny) miny = y; if (y > maxy) maxy = y;
-    if (z < minz) minz = z; if (z > maxz) maxz = z;
-  }
-  const cx = (minx + maxx) / 2;
-  const cy = (miny + maxy) / 2;
-  const cz = (minz + maxz) / 2;
-
-  const out = new Float32Array(count * 6);
+  const out = new Float32Array(count * 3);
   for (let s = 0; s < count; s++) {
     // 按面积加权抽三角形
     const target = Math.random() * total;
@@ -169,33 +179,19 @@ function buildSamples(frame, count) {
     const cx2 = verts[v + 6], cy2 = verts[v + 7], cz2 = verts[v + 8];
     let u = Math.random(), w = Math.random();
     if (u + w > 1) { u = 1 - u; w = 1 - w; }
-    const px = ax + (bx - ax) * u + (cx2 - ax) * w;
-    const py = ay + (by - ay) * u + (cy2 - ay) * w;
-    const pz = az + (bz - az) * u + (cz2 - az) * w;
-    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-    const e2x = cx2 - ax, e2y = cy2 - ay, e2z = cz2 - az;
-    let nx = e1y * e2z - e1z * e2y;
-    let ny = e1z * e2x - e1x * e2z;
-    let nz = e1x * e2y - e1y * e2x;
-    const len = Math.hypot(nx, ny, nz) || 1;
-    nx /= len; ny /= len; nz /= len;
-    // 法线一律朝舰体外侧，保证火斑是"浮在表面"而不是扎进舰体里
-    if (nx * (px - cx) + ny * (py - cy) + nz * (pz - cz) < 0) {
-      nx = -nx; ny = -ny; nz = -nz;
-    }
-    out[s * 6] = px; out[s * 6 + 1] = py; out[s * 6 + 2] = pz;
-    out[s * 6 + 3] = nx; out[s * 6 + 4] = ny; out[s * 6 + 5] = nz;
+    out[s * 3] = ax + (bx - ax) * u + (cx2 - ax) * w;
+    out[s * 3 + 1] = ay + (by - ay) * u + (cy2 - ay) * w;
+    out[s * 3 + 2] = az + (bz - az) * u + (cz2 - az) * w;
   }
   return out;
 }
 
 function fallbackSamples(count) {
-  const out = new Float32Array(count * 6);
+  const out = new Float32Array(count * 3);
   for (let s = 0; s < count; s++) {
-    out[s * 6] = (Math.random() - 0.5) * 10;
-    out[s * 6 + 1] = (Math.random() - 0.5) * 10;
-    out[s * 6 + 2] = (Math.random() - 0.5) * 10;
-    out[s * 6 + 4] = 1;
+    out[s * 3] = (Math.random() - 0.5) * 10;
+    out[s * 3 + 1] = (Math.random() - 0.5) * 10;
+    out[s * 3 + 2] = (Math.random() - 0.5) * 10;
   }
   return out;
 }
@@ -217,28 +213,49 @@ const PATCH_FADE = 4;      // 熄灭前用 4 秒慢慢缩掉，不是"啪"一下
 
 const states = new WeakMap();
 const activeFrames = new Set();
-const _m = new Matrix4();
 const _inv = new Matrix4();
-const _q = new Quaternion();
-const _q2 = new Quaternion();
-const _p = new Vector3();
-const _n = new Vector3();
-const _s = new Vector3();
 const _near = new Vector3();
+const _p = new Vector3();
 
-function stateFor(frame) {
+function stateFor(frame, length_m = 300) {
   let st = states.get(frame);
   if (st) return st;
-  const inst = new InstancedMesh(patchGeometry(), glowMaterial(), MAX_PATCHES);
-  inst.count = 0;
-  inst.instanceMatrix.setUsage(DynamicDrawUsage);
-  inst.frustumCulled = false;
-  inst.renderOrder = 4;
-  inst.userData.noFragment = true;
-  frame.add(inst);
-  st = { inst, patches: [], used: new Set(), n: 0, samples: null };
+  const nodes = buildBurnNodes(length_m);
+
+  // 克隆舰壳材质并注入燃烧节点：只克隆一次，之后永久保留（熄灭只把半径清零），
+  // 避免在“原材质 ↔ 燃烧材质”之间反复替换导致渲染对象表累积
+  const clones = new Map();
+  for (const { o } of collectHullMeshes(frame)) {
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const next = mats.map((m) => {
+      if (!m || !m.isMeshStandardMaterial) return m;
+      let c = clones.get(m);
+      if (!c) {
+        c = m.clone();
+        // m.clone() 不会复制自定义节点属性：隐形系统的 positionNode/opacityNode 要手动带上
+        if (m.positionNode) c.positionNode = m.positionNode;
+        if (m.opacityNode) c.opacityNode = m.opacityNode;
+        c.emissiveNode = nodes.emissiveNode;
+        c.colorNode = nodes.colorNode;
+        c.needsUpdate = true;
+        clones.set(m, c);
+      }
+      return c;
+    });
+    if (Array.isArray(o.material)) o.material = next;
+    else o.material = next[0];
+  }
+
+  st = {
+    nodes,
+    spots: nodes.spots,
+    patches: [],
+    used: new Set(),
+    n: 0,
+    samples: null,
+    onExpire: null,
+  };
   states.set(frame, st);
-  activeFrames.add(frame);
   return st;
 }
 
@@ -252,32 +269,46 @@ function nearLocal(frame, near) {
     .applyMatrix4(_inv);
 }
 
-/** 火斑离表面的偏移量（跟着半径走，贴面但不和舰体 z-fighting） */
-const patchOffset = (r) => Math.max(0.45, r * 0.06);
+/** 把舰体当前的世界矩阵逆写进着色器 uniform（火斑坐标 → 世界坐标的唯一桥梁） */
+function syncShipInv(frame, st) {
+  frame.updateWorldMatrix(true, false);
+  st.nodes.shipInv.value.copy(frame.matrixWorld).invert();
+}
 
-/** 把火斑记录写进实例矩阵（放大 / 熄灭缩小时都走这里） */
+/** 把火斑记录写进 uniform 槽位（放大 / 熄灭缩小时都走这里） */
 function writePatch(st, p) {
-  const rr = p.r * (p.fade ?? 1);
-  const off = patchOffset(rr);
-  _s.set(2 * rr, 2 * rr, 1);
-  _m.compose(_p.copy(p.pos).addScaledVector(p.n, off), p.q, _s);
-  st.inst.setMatrixAt(p.idx, _m);
-  st.inst.instanceMatrix.needsUpdate = true;
+  st.spots[p.idx].set(p.pos.x, p.pos.y, p.pos.z, p.r * (p.fade ?? 1));
+}
+
+/** 全部熄灭：关掉出火开关并清空槽位，通知外部（用于把实例化 AI 舰放回批次） */
+function deactivate(frame, st, notify) {
+  st.nodes.activeNode.value = 0;
+  for (const s of st.spots) s.set(0, 0, 0, 0);
+  activeFrames.delete(frame);
+  if (notify) {
+    const cb = st.onExpire;
+    st.onExpire = null;
+    cb?.();
+  }
 }
 
 /**
  * 在舰体表面加一个燃烧斑。
  * @param {Object3D} frame 舰体局部坐标系的根（AI 为 ship.group，玩家为 shipRoot）
- * @param {{ key?: string, length_m?: number, near?: object }} opts
+ * @param {{ key?: string, length_m?: number, near?: object, onExpire?: Function }} opts
  *        near = 命中点（场景坐标，鱼雷/光束打到的位置）；给了就优先烧在它附近
+ *        onExpire = 火斑全部自然熄灭后的回调（舰体被击毁走 clearHullBurns 时不触发）
  * @returns {boolean} 是否真的新增/放大了火斑
  */
-export function addHullBurn(frame, { key, length_m = 300, near = null } = {}) {
+export function addHullBurn(frame, {
+  key, length_m = 300, near = null, onExpire = null,
+} = {}) {
   if (!frame) return false;
-  const st = stateFor(frame);
+  const st = stateFor(frame, length_m);
+  if (onExpire) st.onExpire = onExpire;
   if (!st.samples) st.samples = samplesFor(frame, key);
   const pts = st.samples;
-  const total = pts.length / 6;
+  const total = pts.length / 3;
 
   // 半径严格按舰体等比：舰长的 7%~13%（再小也有 4 m，免得小艇上出现针尖）
   const r = Math.max(4, length_m * 0.1 * (0.7 + Math.random() * 0.6));
@@ -291,9 +322,9 @@ export function addHullBurn(frame, { key, length_m = 300, near = null } = {}) {
     if (st.used.has(j)) continue;
     let w = 0.5 + Math.random();
     if (lp) {
-      const dx = pts[j * 6] - lp.x;
-      const dy = pts[j * 6 + 1] - lp.y;
-      const dz = pts[j * 6 + 2] - lp.z;
+      const dx = pts[j * 3] - lp.x;
+      const dy = pts[j * 3 + 1] - lp.y;
+      const dz = pts[j * 3 + 2] - lp.z;
       // 与命中点的距离越近权重越高（平方反比太尖，用 1/(0.03+d) 就够集中）
       w /= 0.03 + Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
@@ -301,8 +332,11 @@ export function addHullBurn(frame, { key, length_m = 300, near = null } = {}) {
   }
   if (best < 0) best = (Math.random() * total) | 0;
 
-  _p.set(pts[best * 6], pts[best * 6 + 1], pts[best * 6 + 2]);
-  _n.set(pts[best * 6 + 3], pts[best * 6 + 4], pts[best * 6 + 5]).normalize();
+  _p.set(pts[best * 3], pts[best * 3 + 1], pts[best * 3 + 2]);
+
+  st.nodes.activeNode.value = 1;
+  activeFrames.add(frame);
+  syncShipInv(frame, st);
 
   // 这一处已经有火斑：原地放大（同一块装甲继续烧，而不是旁边再贴一枚），并重新计时
   for (const p of st.patches) {
@@ -326,15 +360,9 @@ export function addHullBurn(frame, { key, length_m = 300, near = null } = {}) {
   }
 
   st.used.add(best);
-  _q.setFromUnitVectors(Z_AXIS, _n);
-  _q2.setFromAxisAngle(Z_AXIS, Math.random() * Math.PI * 2);
-  _q.multiply(_q2);
-
   const patch = {
     idx: st.n,
     pos: _p.clone(),
-    n: _n.clone(),
-    q: _q.clone(),
     r,
     sample: best,
     t: 0,
@@ -342,13 +370,13 @@ export function addHullBurn(frame, { key, length_m = 300, near = null } = {}) {
   };
   st.patches.push(patch);
   st.n += 1;
-  st.inst.count = st.n;
   writePatch(st, patch);
   return true;
 }
 
 /**
  * 每帧推进火斑寿命：5 分钟后开始缩小并在 4 秒内熄灭，腾出的槽位可以再被新命中使用。
+ * 同时刷新每艘着火舰的 shipInv（舰体移动/旋转后火斑仍贴死在表面）。
  * 舰体被击毁时走 clearHullBurns，不在这里处理。
  */
 export function updateHullBurns(dt) {
@@ -356,7 +384,9 @@ export function updateHullBurns(dt) {
   for (const frame of activeFrames) {
     const st = states.get(frame);
     if (!st) { activeFrames.delete(frame); continue; }
-    if (!st.patches.length) continue;
+    if (!st.patches.length) { deactivate(frame, st, false); continue; }
+    syncShipInv(frame, st);
+
     let removed = false;
     for (let i = st.patches.length - 1; i >= 0; i--) {
       const p = st.patches[i];
@@ -372,22 +402,33 @@ export function updateHullBurns(dt) {
       }
     }
     if (removed) {
-      // 有火斑熄灭了：重排实例下标（最多 10 个，重建一次很便宜）
+      // 有火斑熄灭了：重排下标（最多 10 个，重建一次很便宜）
       st.n = st.patches.length;
-      st.inst.count = st.n;
       for (let i = 0; i < st.patches.length; i++) {
         st.patches[i].idx = i;
         writePatch(st, st.patches[i]);
       }
+      for (let i = st.patches.length; i < MAX_PATCHES; i++) st.spots[i].set(0, 0, 0, 0);
+      if (!st.patches.length) deactivate(frame, st, true);
     }
   }
 }
 
-/** 舰体被拆解时清掉燃烧斑（舰体组本身会离场，这里只回收引用） */
+/** 玩家隐形程度（0~1）：火斑跟着舰体一起压暗，不剩一团火悬在隐形舰上 */
+export function setHullBurnDim(frame, dim) {
+  const st = frame && states.get(frame);
+  if (st) st.nodes.dimNode.value = Math.max(0, Math.min(1, dim));
+}
+
+/** 舰体被拆解/玩家换舰时清掉燃烧斑（舰壳材质上的节点保留但已归零，不再出火） */
 export function clearHullBurns(frame) {
   const st = frame && states.get(frame);
   if (!st) return;
-  frame.remove(st.inst);
+  for (const p of st.patches) st.used.delete(p.sample);
+  st.patches.length = 0;
+  st.n = 0;
+  st.onExpire = null;
+  st.nodes.dimNode.value = 1;
+  deactivate(frame, st, false);
   states.delete(frame);
-  activeFrames.delete(frame);
 }

@@ -1412,6 +1412,11 @@ function rebuildCombat() {
     canFire: () => !playerDead && !warpPending,
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
+    // 着火前把实例化 AI 舰摘出批次（火画在它自己的舰体材质上才看得到）；火熄灭后放回
+    onHullBurn: (t) => shipInstancer.detach(t),
+    onHullBurnExpire: (t) => {
+      if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
+    },
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
     onTargetDestroyed: (t) => {
       if (autopilot.ic?.target === t || autopilot.mv?.target === t || autopilot.wi?.target === t) autopilot.cancel();
@@ -5478,6 +5483,11 @@ async function boot() {
     canFire: () => !playerDead && !warpPending,
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
+    // 着火前把实例化 AI 舰摘出批次（火画在它自己的舰体材质上才看得到）；火熄灭后放回
+    onHullBurn: (t) => shipInstancer.detach(t),
+    onHullBurnExpire: (t) => {
+      if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
+    },
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
     onTargetDestroyed: (t) => {
       if (autopilot.ic?.target === t || autopilot.mv?.target === t || autopilot.wi?.target === t) autopilot.cancel();
