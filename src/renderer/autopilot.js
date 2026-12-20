@@ -605,6 +605,7 @@ export class Autopilot {
       S.offset[1] + (ac[1] - base[1]),
       S.offset[2] + (ac[2] - base[2]),
     ];
+    const n = S.normal;
     const toHole = sub(holeRel, env.rel);
     const dist = mag(toHole) || 1;
     wh.dist = dist;
