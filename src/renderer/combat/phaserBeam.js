@@ -50,12 +50,26 @@ const fbm = Fn(([p]) => {
 
 const DEFAULT_TINT = new Color('#ffd66b');
 
+// 屏幕空间视口参数：焦距（设备像素）= 绘制缓冲高度 / (2·tan(fov/2))。
+// 用于把远处亚像素的光柱/命中点保底到最小像素宽度，消除「远看像一串珠子 + 来回闪」。
+const VIEW = { focalPx: 0 };
+const MIN_OUTER_PX = 2.2;   // 外层光晕半径保底像素
+const MAX_BOOST = 6;        // 最大放大倍数
+const LOD_FULL_PX = 3.5;    // 从保底像素到完整细节的过渡宽度
+
+/** 由 FxLayer 每帧调用：同步当前绘制缓冲高度与相机垂直 fov */
+export function setBeamView(heightPx, fovDeg) {
+  const h = +heightPx, f = +fovDeg;
+  if (h > 0 && f > 0) VIEW.focalPx = h / (2 * Math.tan(f * Math.PI / 360));
+}
+
 /** 一层光柱的材质（顶点扰动 + 噪声条带），返回材质与可写 uniform */
 function beamMaterial(cfg) {
   const uTime = uniform(0);
   const uIntensity = uniform(0);
   const uHead = uniform(0);
   const uFlicker = uniform(0);
+  const uLod = uniform(1);
   const uNoiseScale = uniform(cfg.noise);
   const uSpeed = uniform(cfg.speed);
   const uWobble = uniform(cfg.wobble);
@@ -86,7 +100,8 @@ function beamMaterial(cfg) {
     fbm(q.mul(1.7).add(vec3(0, 9, 0))),
     fbm(q.mul(1.7).add(vec3(0, 0, 13))),
   );
-  const n = fbm(q.add(warp.mul(1.6)).sub(vec3(t.mul(0.35), 0, 0)));
+  // 远处（uLod→0）噪声混到常量，避免亚像素采样混叠成闪烁颗粒
+  const n = mix(float(0.5), fbm(q.add(warp.mul(1.6)).sub(vec3(t.mul(0.35), 0, 0))), uLod);
 
   // 前端推进遮罩（0 -> 1）
   const headMask = float(1).sub(smoothstep(uHead.sub(0.05), uHead, uv().x));
@@ -94,7 +109,11 @@ function beamMaterial(cfg) {
   const body = pow(clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1), uEdgePow);
   // 丝带状亮纹：核心层几乎不断，外层越碎
   const band = mix(float(1), smoothstep(0.30, 0.78, n), uBandMix);
-  const flow = float(0.72).add(sin(uv().x.mul(13).sub(uTime.mul(9)).add(n.mul(3))).mul(0.28));
+  const flow = mix(
+    float(0.72),
+    float(0.72).add(sin(uv().x.mul(13).sub(uTime.mul(9)).add(n.mul(3))).mul(0.28)),
+    uLod,
+  );
   const a = body.mul(headMask).mul(float(0.34).add(band.mul(0.95))).mul(float(0.62).add(flow.mul(0.38)));
 
   const col = mix(uColorB, uColorA, smoothstep(0.30, 0.95, n))
@@ -106,7 +125,7 @@ function beamMaterial(cfg) {
   material.blending = AdditiveBlending;
   material.depthWrite = false;
 
-  return { material, u: { uTime, uIntensity, uHead, uFlicker, uWobble, uTint } };
+  return { material, u: { uTime, uIntensity, uHead, uFlicker, uWobble, uLod, uTint } };
 }
 
 // 每层半径 = width * k；强度刻意压低，靠 bloom 出光，而不是自己糊成一片白
@@ -151,6 +170,8 @@ export class PhaserBeam extends Group {
     this.from = new Vector3();
     this.to = new Vector3();
     this._scale = width / 0.24;
+    this._boost = 1;
+    this._lod = 1;
 
     const mk = (cfg) => {
       const { material, u } = beamMaterial(cfg);
@@ -179,8 +200,11 @@ export class PhaserBeam extends Group {
 
     // ---- 命中：火花 ----
     this.sparks = new SparkSwarm({
-      count: 64, size: 0.11 * this._scale, texture: glow, color: new Color(1.6, 0.8, 0.35),
+      count: 64, size: 0.26 * this._scale, texture: glow, color: new Color(1.6, 0.8, 0.35),
     });
+    // 火花落在舰体落点上：不能被舰体深度代理遮掉
+    this.sparks.material.depthTest = false;
+    this.sparks.material.needsUpdate = true;
     this.add(this.sparks);
 
     this.visible = false;
@@ -206,7 +230,7 @@ export class PhaserBeam extends Group {
     this.duration = duration;
     this._scale = this.width / 0.24;
     for (const l of this._layers) l.u.uWobble.value = l.L.wobble * this._scale;
-    this.sparks.size = 0.11 * this._scale;
+    this.sparks.size = 0.26 * this._scale;
     for (const s of this.sparks.sprites) s.scale.setScalar(this.sparks.size);
     this._rebuild();
 
@@ -221,7 +245,7 @@ export class PhaserBeam extends Group {
         (Math.random() - 0.5) * 1.6,
       ))
       .normalize()
-      .multiplyScalar((0.5 + Math.random() * 2.2) * this._scale), 0.06);
+      .multiplyScalar((0.6 + Math.random() * 2.6) * this._scale), 0.06);
 
     this.fireTime = this.time;
     this.visible = true;
@@ -236,10 +260,36 @@ export class PhaserBeam extends Group {
   }
 
   _rebuild() {
+    // 屏幕空间保底：远处光柱半径只有亚像素时按比例放大几何半径，并用 lod 淡化高频细节
+    let boost = 1;
+    let lod = 1;
+    if (VIEW.focalPx > 0) {
+      const dx = this.to.x - this.from.x;
+      const dy = this.to.y - this.from.y;
+      const dz = this.to.z - this.from.z;
+      const len2 = dx * dx + dy * dy + dz * dz;
+      // 相机位于场景原点：求原点到线段 from→to 的最近距离
+      let tt = len2 > 1e-9
+        ? -(this.from.x * dx + this.from.y * dy + this.from.z * dz) / len2
+        : 0;
+      tt = Math.max(0, Math.min(1, tt));
+      const nx = this.from.x + dx * tt;
+      const ny = this.from.y + dy * tt;
+      const nz = this.from.z + dz * tt;
+      const near = Math.max(1, Math.hypot(nx, ny, nz));
+      const pxPerUnit = VIEW.focalPx / near;
+      const outerPx = this.width * pxPerUnit;
+      boost = Math.max(1, Math.min(MAX_BOOST, MIN_OUTER_PX / Math.max(outerPx, 1e-4)));
+      const boostedPx = outerPx * boost;
+      lod = Math.max(0, Math.min(1, (boostedPx - MIN_OUTER_PX) / LOD_FULL_PX));
+    }
+    this._boost = boost;
+    this._lod = lod;
+
     const curve = new LineCurve3(this.from, this.to);
     for (const l of this._layers) {
       l.mesh.geometry.dispose();
-      l.mesh.geometry = new TubeGeometry(curve, l.L.seg, this.width * l.L.k, l.L.radial, false);
+      l.mesh.geometry = new TubeGeometry(curve, l.L.seg, this.width * l.L.k * boost, l.L.radial, false);
       l.mesh.visible = true;
     }
 
@@ -256,11 +306,13 @@ export class PhaserBeam extends Group {
         const p = new Vector3().copy(this.from).lerp(this.to, t);
         const a = t * Math.PI * 2 * f.F.turns + f.F.phase;
         pts.push(p
-          .addScaledVector(_bin, Math.cos(a) * this.width * f.F.radius)
-          .addScaledVector(_nor, Math.sin(a) * this.width * f.F.radius));
+          .addScaledVector(_bin, Math.cos(a) * this.width * f.F.radius * boost)
+          .addScaledVector(_nor, Math.sin(a) * this.width * f.F.radius * boost));
       }
       f.mesh.geometry.dispose();
-      f.mesh.geometry = new TubeGeometry(new CatmullRomCurve3(pts), 180, this.width * 0.025, 5, false);
+      f.mesh.geometry = new TubeGeometry(
+        new CatmullRomCurve3(pts), 180, this.width * 0.025 * boost, 5, false,
+      );
       f.mesh.visible = true;
     }
   }
@@ -286,28 +338,40 @@ export class PhaserBeam extends Group {
     this.active = Math.max(0, env);
     this.visible = env > 0.002;
 
+    const lod = this._lod;
     const flicker = env > 0
-      ? (Math.random() - 0.5) * 0.5 + 0.18 * Math.sin(this.time * 37) + 0.12 * Math.sin(this.time * 71)
+      ? ((Math.random() - 0.5) * 0.5 + 0.18 * Math.sin(this.time * 37) + 0.12 * Math.sin(this.time * 71)) * lod
       : 0;
+    // 几何被放大后单像素亮度略降，避免远处反而更刺眼
+    const boostGain = Math.pow(this._boost, -0.3);
 
     for (const l of this._layers) {
       l.u.uTime.value = this.time;
-      l.u.uIntensity.value = l.L.intensity * env * (1 + flicker * 0.2);
+      l.u.uIntensity.value = l.L.intensity * env * (1 + flicker * 0.2) * boostGain;
       l.u.uHead.value = head;
       l.u.uFlicker.value = flicker;
+      l.u.uLod.value = lod;
+      l.u.uWobble.value = l.L.wobble * this._scale * lod;
     }
     for (const f of this._filaments) {
       f.u.uTime.value = this.time;
-      f.u.uIntensity.value = f.F.intensity * env * (1 + flicker * 0.25);
+      f.u.uIntensity.value = f.F.intensity * env * (1 + flicker * 0.25) * lod * boostGain;
       f.u.uHead.value = head;
       f.u.uFlicker.value = flicker;
+      f.u.uLod.value = lod;
     }
 
-    // 命中闪光（克制，不再糊成一个亮盘）
+    // 命中闪光：比旧版更饱满，远处保底到可见像素
     const pulse = env * (0.85 + 0.15 * Math.sin(this.time * 47));
     this._flash.visible = env > 0.02;
     this._flash.material.opacity = pulse;
-    this._flash.scale.setScalar((0.18 + 0.20 * pulse) * this._scale);
+    let flashScale = (0.50 + 0.50 * pulse) * this._scale;
+    if (VIEW.focalPx > 0) {
+      const pxU = VIEW.focalPx / Math.max(1, this.to.length());
+      const minScale = 14 / Math.max(pxU, 1e-6);
+      flashScale = Math.min(Math.max(flashScale, minScale), flashScale * 3.5);
+    }
+    this._flash.scale.setScalar(flashScale);
 
     // 火花
     this.sparks.material.opacity = env > 0 ? 1 : 0;

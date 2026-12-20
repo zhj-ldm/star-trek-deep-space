@@ -9,6 +9,7 @@ import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG, warpSpeed } from '../../shared/config.js';
 import { L } from '../../shared/i18n.js';
 import { PhaserBeam } from '../combat/phaserBeam.js';
+import { hullPointAlongRay } from '../combat/hullAim.js';
 import { TorpedoPool, closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
 import { WarpFx } from '../effects/warpFx.js';
@@ -38,6 +39,8 @@ const _up = new Vector3();
 const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
+const _hullTo = new Vector3();   // 视觉终点：光束落到舰体上的点
+const _slewDes = new Vector3();  // 期望方向（用于限速转向）
 const _base = new Vector3();   // 原地待命成员的基准位置（相机相对，小量全精度）
 const _sep = new Vector3();    // 同阵营软分离期望速度
 const _sepCands = [];          // 空间网格邻居查询缓冲
@@ -1742,7 +1745,8 @@ export class FleetAI {
    * 与鱼雷瞄点同一套（closestPointOnEllipsoid），只是起点换成相位炮发射口。
    * 用高精度相对位置构造护盾中心，远星系不会抖。
    */
-  _shieldAimCamRel(fromCam, target, cam, player) {
+  /** 目标护盾椭球（相机相对坐标）：{ center, q, r }；无护盾/姿态时返回 null */
+  _targetShieldEllipsoidCamRel(target, cam, player) {
     const isPlayer = target.kind === 'player';
     const def = isPlayer ? player?.def : target.ship?.def;
     const quat = isPlayer ? player?.quat : target.ship?.quat;
@@ -1770,7 +1774,13 @@ export class FleetAI {
         base[2] + sc.z - cam.z,
       );
     const radii = def.shield?.radius ?? [1, 1, 1];
-    return closestPointOnEllipsoid(fromCam, center, quat, radii, new Vector3());
+    return { center, q: quat, r: radii };
+  }
+
+  _shieldAimCamRel(fromCam, target, cam, player) {
+    const e = this._targetShieldEllipsoidCamRel(target, cam, player);
+    if (!e) return null;
+    return closestPointOnEllipsoid(fromCam, e.center, e.q, e.r, new Vector3());
   }
 
   _pickTarget(s, rangeR = null, lead = null, ignoreQuota = false) {
@@ -1979,8 +1989,17 @@ export class FleetAI {
       st.beamLocal = phaserLocal;
       st.beamLen = len;
       // 瞄点：目标护盾椭球面上离发射口最近的点（与鱼雷一致，不打中心）
-      const phAim = this._shieldAimCamRel(fromPhaser, fireTarget, camRender, player) ?? worldTo.clone();
-      st.beam.fire(fromPhaser.clone(), phAim.clone(), 1.15, camRender);
+      const eShield = this._targetShieldEllipsoidCamRel(fireTarget, camRender, player);
+      const phAim = eShield
+        ? closestPointOnEllipsoid(fromPhaser, eShield.center, eShield.q, eShield.r, new Vector3())
+        : worldTo.clone();
+      // 初始方向：从固定发射点指向护盾瞄点；之后只按角速度上限转向，不再整体平移发射点
+      st.beamDir.copy(phAim).sub(fromPhaser);
+      if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
+      else st.beamDir.normalize();
+      // 视觉终点穿过护盾落到舰体（伤害仍用护盾表面瞄点 phAim）
+      const visEnd = eShield && hullPointAlongRay(fromPhaser, phAim, eShield, _hullTo) ? _hullTo : phAim;
+      st.beam.fire(fromPhaser.clone(), visEnd.clone(), 1.15, camRender);
       const pd = this._weaponDamage(s, 'phaser');
       applyDamage(pd.shield, pd.hull, phAim.clone());
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
@@ -2522,9 +2541,9 @@ export class FleetAI {
           .multiplyScalar((sst.beamLen ?? 300) * 0.45).add(_bp);
       }
       // 终点：瞄「目标护盾椭球面上离光束起点最近的点」，与鱼雷一致（不再打中心）。
-      const shieldPt = this._shieldAimCamRel(_bf, sst.aim, cam, player0);
-      if (shieldPt) {
-        _bt.copy(shieldPt);
+      const eShield = this._targetShieldEllipsoidCamRel(sst.aim, cam, player0);
+      if (eShield) {
+        closestPointOnEllipsoid(_bf, eShield.center, eShield.q, eShield.r, _bt);
       } else {
         const aimShip = sst.aim.ship;
         const aimRel = sst.aim.kind === 'player'
@@ -2541,6 +2560,20 @@ export class FleetAI {
             (aimPos[2] - cam.az) - cam.z,
           );
         }
+      }
+      // 方向按有限角速度从固定发射点转向跟随（目标/自身转向都从同一点跟上）
+      _slewDes.subVectors(_bt, _bf);
+      const dist = _slewDes.length();
+      if (dist > 1e-6) {
+        _slewDes.multiplyScalar(1 / dist);
+        const maxRad = Math.max(1, s.def?.phaser?.aimSlewDeg_s ?? 90) * Math.PI / 180 * dt;
+        const dot = Math.max(-1, Math.min(1, sst.beamDir.dot(_slewDes)));
+        const ang = Math.acos(dot);
+        if (ang <= maxRad || ang < 1e-6) sst.beamDir.copy(_slewDes);
+        else sst.beamDir.lerp(_slewDes, maxRad / ang).normalize();
+        _bt.copy(_bf).addScaledVector(sst.beamDir, dist);
+        // 视觉终点穿过护盾落到舰体
+        if (eShield && hullPointAlongRay(_bf, _bt, eShield, _hullTo)) _bt.copy(_hullTo);
       }
       sst.beam.setEndpoints(_bf, _bt, cam);
     }
@@ -2668,6 +2701,7 @@ export class FleetAI {
       aim: null,
       beamLocal: null,
       beamLen: len,
+      beamDir: new Vector3(),   // 光束当前射出方向：从固定发射点按限速转向跟随目标
       wander: null,
       wanderT: 0,
       off: null,

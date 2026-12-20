@@ -4,6 +4,7 @@ import {
   CanvasTexture, DoubleSide, Raycaster, SRGBColorSpace,
 } from 'three';
 import { PhaserBeam } from './phaserBeam.js';
+import { hullPointAlongRay } from './hullAim.js';
 import { TorpedoPool, torpedoDistanceAt, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
@@ -38,6 +39,10 @@ const _mat = new Matrix4();
 const _origin = new Vector3();  // 保留：部分共享路径使用
 const _aimDir = new Vector3();
 const _anchor = new Vector3();
+// 视觉落点（光束穿过护盾打到舰体）用的临时量：不改动命中判定用的 _beamHitPoint / _aimDir
+const _visDir = new Vector3();
+const _visHit = new Vector3();
+const _hullTo = new Vector3();
 // 鱼雷射界（船头/船尾锥形）判定用的临时量
 const _torpQ = new Quaternion();
 const _torpLocal = new Vector3();
@@ -811,6 +816,36 @@ export class CombatSystem {
     return out.applyMatrix4(this.shipRoot.matrixWorld);
   }
 
+  /** 某束光束的当前发射点（场景坐标）：点亮后按锁定的舰体局部点随舰体刚体运动 */
+  _beamOriginOf(shot, out) {
+    if (shot?.localOrigin) return out.copy(shot.localOrigin).applyMatrix4(this.shipRoot.matrixWorld);
+    return out.copy(shot?.origin ?? this.beamOrigin);
+  }
+
+  /**
+   * 视觉光束终点：伤害/命中判定仍用护盾表面瞄点（fireTarget / _beamHitPoint），
+   * 但视觉光束穿过护盾继续延伸到舰体（内缩椭球近交点）；求不到时回退当前瞄点。
+   */
+  _visualBeamEnd(origin, out) {
+    if (this.manualAim) {
+      _visDir.subVectors(this.fireTarget, origin);
+      const len = _visDir.length();
+      if (len < 1e-6) return this.fireTarget;
+      _visDir.multiplyScalar(1 / len);
+      const ship = this._firstShieldHit(origin, _visDir, len, _visHit);
+      if (ship) {
+        const e = this._shieldEllipsoid(ship);
+        if (hullPointAlongRay(origin, _visHit, e, out)) return out;
+      }
+      return this.fireTarget;
+    }
+    const ship = this.lock;
+    if (!ship?.group) return this.fireTarget;
+    const e = this._shieldEllipsoid(ship);
+    if (hullPointAlongRay(origin, this.fireTarget, e, out)) return out;
+    return this.fireTarget;
+  }
+
   /** 护盾血量是否还在：只用于是否显示护盾闪光；命中判定始终用护盾椭球 */
   _shieldAlive(ship) {
     const h = this.aiHealth.get(ship);
@@ -1012,6 +1047,7 @@ export class CombatSystem {
         i,
         startT,
         origin,
+        localOrigin: new Vector3(), // 点亮瞬间锁定的舰体局部发射点
         lit: false,
         aim0,                       // 开火时刻该束角度（固定）
         chargeStart: [aim0 + halfSpread0, aim0 - halfSpread0],
@@ -1085,7 +1121,13 @@ export class CombatSystem {
       if (shot.lit && shot.beam?.active > 0) { anyFiring = true; break; }
     }
     if (anyFiring && (this.lock || this.manualAim)) {
-      this.beamOrigin.copy(this.shots.find((s) => s.lit && s.beam?.active > 0)?.origin ?? this.beamOrigin);
+      // 发射点已锁定在舰体局部坐标：这里按舰体当前姿态恢复场景坐标，再按转向限速追目标
+      const live = this.shots.find((s) => s.lit && s.beam?.active > 0);
+      if (live) {
+        this._beamOriginOf(live, _origin);
+        live.origin.copy(_origin);
+        this.beamOrigin.copy(_origin);
+      }
       this._slewBeamAim(dt);
     }
     let allDone = true;
@@ -1112,13 +1154,12 @@ export class CombatSystem {
       if (!beam) continue;
       const bt = t - chargeT;          // 本束已点亮的时间
       if (beam.active > 0) {
-        // 端点每帧重算（发射点贴在舰体上 / 环上），直到光束完全消失。
+        // 端点每帧重算（发射点按锁定局部点随舰体运动 / 终点落在舰体），直到光束完全消失。
         // 关键：淡出尾巴（bt >= beamDur）期间也要继续更新，否则舰体在动、相机在转时
         // 光束的 from/to 冻在旧坐标上——看着就是你拖视角时「光束留在原地没对上发射点」。
-        if (this.emitterMode) this._emitterScenePoint(shot.emitterPick, _origin);
-        else this._ringPointOn(this.chargeSide, this._salvoAngle(shot.i, this.salvoK), _origin);
+        this._beamOriginOf(shot, _origin);
         shot.origin.copy(_origin);
-        beam.setEndpoints(_origin, this.fireTarget);
+        beam.setEndpoints(_origin, this._visualBeamEnd(_origin, _hullTo));
       }
       if (bt < beamDur && beam.active > 0) {
         // 持续阶段：与原版 firing 分支逐字一致
@@ -1161,16 +1202,22 @@ export class CombatSystem {
     }
   }
 
-  /** 点亮一束：固定该束的发射位置（环上角度 / 发射点索引），起一束独立光束 */
+  /** 点亮一束：把发射点锁定在舰体局部坐标（环上角度 / 发射点索引在此刻定格），起一束独立光束 */
   _lightSalvoBeam(shot) {
     shot.emitterPick = this.emitterMode ? this._pickEmitter(shot.i) : -1;
-    if (this.emitterMode) this._emitterScenePoint(shot.emitterPick, shot.origin);
-    else this._ringPointOn(this.chargeSide, this._salvoAngle(shot.i, this.salvoK), shot.origin);
+    if (this.emitterMode) {
+      const p = this.phaserEmitters[shot.emitterPick] ?? [0, 0, 0];
+      shot.localOrigin.set(p[0], p[1], p[2]);
+    } else {
+      // 汇聚完成瞬间定格环上角度对应的舰体表面点：之后只随舰体刚体运动，不再沿环滑动
+      ringHullPoint(this.ring.matrix, this.hullSurface, this.chargeSide, this._salvoAngle(shot.i, this.salvoK), shot.localOrigin);
+    }
+    this._beamOriginOf(shot, shot.origin);
     this._prepareBeamAim();
     const beam = this._getSalvoBeam(shot.i);
     beam.width = Math.max(this.def.length_m * 0.014, 2.5);
     beam.setColor(this.def.phaser.color);
-    beam.fire(shot.origin, this.fireTarget, BEAM_DURATION_S);
+    beam.fire(shot.origin, this._visualBeamEnd(shot.origin, _hullTo), BEAM_DURATION_S);
     shot.beam = beam;
     shot.pulseT = 0;
     // 注意：不把 this.beam 指向 salvo beam——this.beam 是独立主光束实例，

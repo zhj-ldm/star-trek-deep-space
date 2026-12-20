@@ -9,6 +9,7 @@ import {
 import { QuadMesh, NodeMaterial } from 'three/webgpu';
 import { texture, vec4, workingToColorSpace } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+import { setBeamView } from './phaserBeam.js';
 
 const _size = new Vector2();
 
@@ -189,6 +190,8 @@ export class FxLayer {
     const r = this.renderer;
     const size = r.getDrawingBufferSize(_size);
     if (size.x !== this.rt.width || size.y !== this.rt.height) this.rt.setSize(size.x, size.y);
+    // 光束屏幕空间保底：始终与实际绘制缓冲 / 相机 fov 同步
+    setBeamView(size.y, this.camera.fov);
     this._syncProxies();
 
     r.setRenderTarget(this.rt);

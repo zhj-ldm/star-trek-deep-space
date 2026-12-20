@@ -8,6 +8,7 @@
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { PhaserBeam } from './phaserBeam.js';
+import { hullPointAlongRay } from './hullAim.js';
 import { TorpedoPool, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
@@ -25,6 +26,8 @@ const _m = new Matrix4();
 const _bp = new Vector3();
 const _bf = new Vector3();
 const _bt = new Vector3();
+const _hullTo = new Vector3();   // 视觉终点：光束落到舰体上的点
+const _slewDes = new Vector3();  // 期望方向（用于限速转向）
 
 const _q = new Quaternion();
 const _vv = new Vector3();
@@ -142,6 +145,7 @@ export class NpcCombat {
       aim: null,          // 本次光束锁定的目标（视觉跟随用）
       beamLocal: null,    // 本次使用的本地发射点；null = 船头近似
       beamLen: len,
+      beamDir: new Vector3(), // 光束当前射出方向：从固定发射点按限速转向跟随目标
       // 战斗机模式状态（aiMode === 'fighter' 时才使用；其余舰仍走原来的定点接近逻辑）
       mode: this._aiParams(s).mode,
       phase: 'approach',  // approach：冲向目标 → attack 触发一轮齐射 → egress：飞远脱离
@@ -633,7 +637,13 @@ export class NpcCombat {
       const phAim = eShield
         ? closestPointOnEllipsoid(fromPhaser, eShield.center, eShield.q, eShield.r, new Vector3())
         : to.clone();
-      st.beam.fire(fromPhaser.clone(), phAim.clone(), 1.15, camWorld);
+      // 初始方向：从固定发射点指向护盾瞄点；之后只按角速度上限转向，不再整体平移发射点
+      st.beamDir.copy(phAim).sub(fromPhaser);
+      if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
+      else st.beamDir.normalize();
+      // 视觉终点穿过护盾落到舰体（伤害仍用护盾表面瞄点 phAim）
+      const visEnd = eShield && hullPointAlongRay(fromPhaser, phAim, eShield, _hullTo) ? _hullTo : phAim;
+      st.beam.fire(fromPhaser.clone(), visEnd.clone(), 1.15, camWorld);
       applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
       fired = true;
@@ -883,6 +893,20 @@ export class NpcCombat {
           (aimPos[1] - camWorld.ay) - camWorld.y,
           (aimPos[2] - camWorld.az) - camWorld.z,
         );
+      }
+      // 方向按有限角速度从固定发射点转向跟随（目标/自身转向都从同一点跟上）
+      _slewDes.subVectors(_bt, _bf);
+      const dist = _slewDes.length();
+      if (dist > 1e-6) {
+        _slewDes.multiplyScalar(1 / dist);
+        const maxRad = Math.max(1, s.def?.phaser?.aimSlewDeg_s ?? 90) * Math.PI / 180 * dt;
+        const dot = Math.max(-1, Math.min(1, st.beamDir.dot(_slewDes)));
+        const ang = Math.acos(dot);
+        if (ang <= maxRad || ang < 1e-6) st.beamDir.copy(_slewDes);
+        else st.beamDir.lerp(_slewDes, maxRad / ang).normalize();
+        _bt.copy(_bf).addScaledVector(st.beamDir, dist);
+        // 视觉终点穿过护盾落到舰体
+        if (eShield && hullPointAlongRay(_bf, _bt, eShield, _hullTo)) _bt.copy(_hullTo);
       }
       st.beam.setEndpoints(_bf, _bt, camWorld);
     }
