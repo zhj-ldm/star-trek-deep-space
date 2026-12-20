@@ -3102,8 +3102,14 @@ if (smPcIntercept) {
   smPcIntercept.addEventListener('click', () => {
     const s = aiShips[smShipSel];
     if (!s) return;
+    nav.target = null;
+    nav.minDist = Infinity;
+    nav.state = 'idle';
+    updateStarStatus();
     autopilot.startIntercept(s);
-    flashBanner(L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
+    flashBanner(autopilot.mode === 'warp-intercept'
+      ? L(`拦截 ${s.name} · 目标曲速巡航，转入曲速追击`, `Intercept ${s.name} · target at warp, switching to warp pursuit`)
+      : L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
     smPanel.classList.add('hidden');
     refreshSmPlanetCard();
   });
@@ -3524,8 +3530,14 @@ document.getElementById('sm-focus-warp').addEventListener('click', () => {
 document.getElementById('sm-focus-intercept').addEventListener('click', () => {
   const s = aiShips[smShipSel];
   if (!s) return;
+  nav.target = null;
+  nav.minDist = Infinity;
+  nav.state = 'idle';
+  updateStarStatus();
   autopilot.startIntercept(s);
-  flashBanner(L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
+  flashBanner(autopilot.mode === 'warp-intercept'
+    ? L(`拦截 ${s.name} · 目标曲速巡航，转入曲速追击`, `Intercept ${s.name} · target at warp, switching to warp pursuit`)
+    : L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
   smPanel.classList.add('hidden');
   refreshSmFocusUi();
 });
@@ -3547,6 +3559,11 @@ document.getElementById('sm-focus-warp-intercept').addEventListener('click', () 
 document.getElementById('sm-ship-intercept')?.addEventListener('click', () => {
   const s = aiShips[smShipSel];
   if (!s) return;
+  // 清掉星图曲速导航，避免 updateNav 与拦截的曲速追击互相覆盖限速/目标
+  nav.target = null;
+  nav.minDist = Infinity;
+  nav.state = 'idle';
+  updateStarStatus();
   autopilot.startIntercept(s);
   // 目标在曲速巡航时 startIntercept 会自动切入曲速追击，提示同步改为曲速追击
   flashBanner(autopilot.mode === 'warp-intercept'
@@ -5004,7 +5021,7 @@ function frame(now) {
   // 战役脚本必须在碰撞之前更新：否则脚本舰（博格方块）的 s.pos 比玩家慢一帧，
   // 267 km/s 下一帧就是 4.4 km（大于方块护盾尺寸），碰撞检测会永远对不上/直接穿过。
   campaignRuntime?.update(simDt, camRender);
-  autopilot.postUpdate();
+  autopilot.postUpdate(simDt);
   docking.syncDocked();
   resolveDockedPoses();
   // 舰船碰撞（同阵营对 + 敌我对，护盾椭球碰撞；在相机定位前处理，玩家位移本帧即生效）

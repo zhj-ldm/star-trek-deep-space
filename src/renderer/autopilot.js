@@ -1,6 +1,6 @@
 // 自动驾驶：地球圆轨道进入/保持 + 拦截航线（高速脉冲平滑接近 → 速度匹配，不用曲速）
 // 只通过 env.autoVel / env.startOrbitHold 接管推进，不改动飞行物理本身。
-import { CONFIG } from '../shared/config.js';
+import { CONFIG, warpSpeed } from '../shared/config.js';
 import { L } from '../shared/i18n.js';
 
 const EARTH_MU = 3.986004418e14;
@@ -90,6 +90,7 @@ export class Autopilot {
     if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
     if (this.mode === 'warp-intercept') {
       this.wi = null;
+      this._clearWarpTargetRef();
       this.onWarpStop?.();
     }
     this.env.autoVel = null;
@@ -100,11 +101,19 @@ export class Autopilot {
     this.land = null;
   }
 
+  /** 清掉交给 physics 的曲速导航目标引用（避免拦截结束后仍朝旧目标位移，或残留 navReached） */
+  _clearWarpTargetRef() {
+    this.env.navTargetPos = null;
+    this.env.navArrive = Infinity;
+    this.env.navReached = false;
+  }
+
   /** 立刻放弃自动驾驶，但不触发任何曲速开关（用于切换推进方式） */
   abort() {
     if (this.mode.startsWith('intercept') && this.env.orbitHold) this.env.stopOrbitHold();
     if (this.mode === 'warp-intercept') {
       this.wi = null;
+      this._clearWarpTargetRef();
       this.onWarpStop?.();
     }
     this.env.autoVel = null;
@@ -283,6 +292,7 @@ export class Autopilot {
       hold,
       waitT: 0,
       formationOffset: null,
+      lastP: null,
     };
     this.mode = 'warp-intercept';
     this.onStatus?.(L(`曲速拦截 · ${target.name}`, `Warp intercept · ${target.name}`));
@@ -291,14 +301,86 @@ export class Autopilot {
   }
 
   /** 主循环在 AI 位姿更新之后调用：曲速伴飞阶段把玩家钉在目标的相对位置上 */
-  postUpdate() {
+  postUpdate(simDt = 0) {
     const wi = this.wi;
-    if (this.mode !== 'warp-intercept' || wi?.phase !== 'formation') return;
+    if (this.mode !== 'warp-intercept' || !wi) return;
     const T = wi.target;
     if (!T?.pos) return;
-    this.env.p = add(T.pos, wi.formationOffset);
-    this.env.v = (T.vel ?? [0, 0, 0]).slice();
-    this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
+    const tvel = T.vel ?? [0, 0, 0];
+
+    if (wi.phase === 'formation') {
+      this.env.p = add(T.pos, wi.formationOffset);
+      this.env.v = tvel.slice();
+      this.env.warpSpeedNow = mag(tvel);
+      this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
+      return;
+    }
+
+    // 曲速还在蓄力/拉长（或本帧没有推进物理时间）：只记录起点，等进入曲速再追
+    if (!this.env.warpActive || !(simDt > 0)) {
+      wi.lastP = this.env.p.slice();
+      return;
+    }
+
+    // 曲速追击：直接朝目标**当前帧**位置按指数收敛（时间常数 0.22 s），并受当前曲速上限约束。
+    // 不用 physics 的导航位移（navTargetPos）：它每个子步最多只能走"到目标剩余距离的一半"，
+    // 而巡逻敌舰以 39c 巡航时每帧就会跳走 ~2e8 m —— 1× 下每帧只有 1 个子步，
+    // 玩家永远只能追到目标上一帧的影子上（伴随船头转向持续左右摆、永远进不了停靠圈）。
+    // 这里每帧按目标最新位置直接落位，轨迹是直线收拢，不会振荡。
+    const p0 = wi.lastP ?? this.env.p;
+    const rel = sub(T.pos, p0);
+    const dist = mag(rel);
+    if (!(dist > 1e-6)) { wi.lastP = p0.slice(); return; }
+    const dir = scale(rel, 1 / dist);
+    const rem = Math.max(0, dist - wi.hold);
+    const maxSpeed = warpSpeed(this.env.warpFactor);
+    // 速度 = 目标沿接近方向的退行分量 + 剩余距离的指数收拢项，再封顶当前曲速上限。
+    // 不能只用纯比例收拢（rem/τ）：那样收敛速率 rem/τ 低于目标速度时会被永远拖在后方
+    // （平衡距离 = 目标速度 × τ，39c 下高达数亿米）。叠加退行分量后，相对距离按 τ 收敛。
+    const tau = 0.35;
+    const vAlong = Math.max(0, dot(tvel, dir));
+    const want = (vAlong + rem / tau) * simDt;
+    const step = Math.min(want, maxSpeed * simDt, rem);
+    const np = add(p0, scale(dir, step));
+    const speedNow = step / simDt;
+    this.env.p = np;
+    this.env.v = scale(dir, speedNow);
+    this.env.warpSpeedNow = speedNow;
+    this.env.warpSpeedLimit = Math.max(1, speedNow);
+    wi.lastP = np.slice();
+    this.controller.position.set(np[0], np[1], np[2]);
+
+    const newDist = dist - step;
+    wi.minDist = Math.min(wi.minDist, newDist);
+    if (newDist > wi.hold + 1000) return;
+
+    const targetSpeed = mag(tvel);
+    // 普通轨道速度约 6–8 km/s；只有真正的高速曲速巡航目标才进入伴飞
+    // 巡逻敌舰在曲速中不会被交战逻辑减速，需保持伴飞贴近（停手由 update 里的减速分支接管）
+    if (targetSpeed < 50e3 || (T.def?.role === 'enemy' && !T.patrol)) {
+      this._finishWarpIntercept(T);
+    } else {
+      // 目标仍在曲速：保持曲速伴飞，玩家可按 Z/手动输入脱离
+      wi.phase = 'formation';
+      wi.formationOffset = sub(np, T.pos);
+      wi.lastP = null;
+      this.env.warpSpeedLimit = 0;
+      this.env.v = tvel.slice();
+      this.env.warpSpeedNow = targetSpeed;
+      this.onStatus?.(L('曲速伴飞 · 已追上目标（按 Z 脱离）', 'Warp formation · target caught (press Z to disengage)'));
+    }
+  }
+
+  /** 曲速拦截收尾：退曲速、补上目标速度并转入速度匹配（目标低速或被敌舰接管减速时调用） */
+  _finishWarpIntercept(T) {
+    this._clearWarpTargetRef();
+    this.onWarpStop?.();
+    this.env.v = (T?.vel ?? [0, 0, 0]).slice();
+    this.env.warpSpeedNow = 0;
+    this.mode = 'none';
+    this.wi = null;
+    this.startVelocityMatch(T, true);
+    this.onFinish?.(L('曲速拦截完成 · 已与目标同速', 'Warp intercept complete · matched target velocity'));
   }
 
   _updateWarpIntercept(dt) {
@@ -308,61 +390,32 @@ export class Autopilot {
     const rel = sub(T.pos, this.env.p);
     const dist = mag(rel) || 1;
     const los = scale(rel, 1 / dist);
-    const tvel = T.vel ?? [0, 0, 0];
-    const targetSpeed = mag(tvel);
-    this.controller.aimAt(los, (60 * DEG) * dt);
+    // 曲速机动可以快速把船头对准目标（镜头在船后，机头不对着目标就看不见它）
+    this.controller.aimAt(los, (540 * DEG) * dt);
 
     // 曲速伴飞中目标已减速（如巡逻敌舰被 npcCombat 接管交战）：退出曲速并转入速度匹配
-    if (wi.phase === 'formation' && targetSpeed < 50e3) {
-      this.onWarpStop?.();
-      this.env.v = (T.vel ?? [0, 0, 0]).slice();
-      this.mode = 'none';
-      this.wi = null;
-      this.startVelocityMatch(T, true);
-      this.onFinish?.(L('曲速拦截完成 · 已与目标同速', 'Warp intercept complete · matched target velocity'));
+    if (wi.phase === 'formation') {
+      if (mag(T.vel ?? [0, 0, 0]) < 50e3) { this._finishWarpIntercept(T); return; }
+      // 位置由 postUpdate 钉住，physics 本帧不自行位移
+      this.env.warpSpeedLimit = 0;
+      this._clearWarpTargetRef();
       return;
     }
 
+    this._clearWarpTargetRef();
     if (!this.env.warpActive) {
       wi.waitT += dt;
-      // 曲速启动有 2 s 演出；超过 3 s 仍未进入曲速则放弃
+      wi.lastP = this.env.p.slice();
+      // 曲速启动有 2 s 演出；超过 3.5 s 仍未进入曲速则放弃
       if (wi.waitT > 3.5) {
         this.onStatus?.(L('曲速启动失败', 'Warp start failed'));
         this.cancel();
       }
       return;
     }
-
-    // 与星图曲速导航相同的接近减速：剩余距离越短，允许速度越低。
-    // 目标在高速移动（如冲刺中的敌舰/战役舰）时，必须叠加目标沿视线的退行速度，
-    // 否则限速在还没追上时就掉到目标速度以下，永远被拖在身后。
-    const closing = Math.max(1, (dist - wi.hold) / 0.6);
-    const tvLos = dot(tvel, los);
-    this.env.warpSpeedLimit = Math.max(1, closing + Math.max(0, tvLos));
-    wi.minDist = Math.min(wi.minDist, dist);
-
-    const caught = dist <= wi.hold + 1000
-      || (dist > wi.minDist && wi.minDist < wi.hold * 1.6);
-    if (!caught || wi.phase === 'formation') return;
-
-    // 普通轨道速度约 6–8 km/s；只有真正的高速曲速巡航目标才进入伴飞
-    // 巡逻敌舰在曲速中不会被交战逻辑减速，需保持伴飞贴近（停手由上面的减速分支接管）
-    if (targetSpeed < 50e3 || (T.def?.role === 'enemy' && !T.patrol)) {
-      // 目标低速（或敌舰会主动停船交战）：退出曲速 → 速度匹配。
-      // 退出曲速会清零玩家速度，这里立刻补回目标速度，避免被高速目标瞬间甩开一大截
-      this.onWarpStop?.();
-      this.env.v = (T.vel ?? [0, 0, 0]).slice();
-      this.mode = 'none';
-      this.wi = null;
-      this.startVelocityMatch(T, true);
-      this.onFinish?.(L('曲速拦截完成 · 已与目标同速', 'Warp intercept complete · matched target velocity'));
-    } else {
-      // 目标仍在曲速：保持曲速伴飞，玩家可按 Z/手动输入脱离
-      wi.phase = 'formation';
-      wi.formationOffset = sub(this.env.p, T.pos);
-      this.env.warpSpeedLimit = 0;
-      this.onStatus?.(L('曲速伴飞 · 已追上目标（按 Z 脱离）', 'Warp formation · target caught (press Z to disengage)'));
-    }
+    // 追击位移由 postUpdate 直接驱动；这里把 physics 自身的曲速位移清零，
+    // 避免沿船头叠加位移或触发导航到达保护
+    this.env.warpSpeedLimit = 0;
   }
 
   // ---------------------------------------------------------------- 速度同步（锁定后按 E）
