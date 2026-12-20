@@ -5287,6 +5287,7 @@ async function boot() {
       pos: env.p,
       vel: env.v,
       quat: controller.quaternion,
+      root: playerGroup,     // 玩家舰体模型根：敌方光束落点对真实模型求交用
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
@@ -5309,6 +5310,7 @@ async function boot() {
       pos: env.p,
       vel: env.v,
       quat: controller.quaternion,
+      root: playerGroup,     // 玩家舰体模型根：敌方光束落点对真实模型求交用
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
       alive: (combat?.playerHealth?.hull ?? 1) > 0,

@@ -1,7 +1,7 @@
 // 相位光束：照 phaser-demo/PhaserBeam.js 移植到 WebGPU（TSL）。
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
-  Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3, CatmullRomCurve3,
+  Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3,
   Vector3, Color, Sprite, SpriteMaterial, AdditiveBlending,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
@@ -10,8 +10,6 @@ import {
   vec2, vec3, vec4, float, sin, cos, dot, mix, smoothstep, clamp, pow, fract, floor,
 } from 'three/tsl';
 import { SparkSwarm, radialTexture } from './effects.js';
-
-const UP = new Vector3(0, 1, 0);
 
 const hash3 = Fn(([p]) => fract(sin(dot(p, vec3(127.1, 311.7, 74.7))).mul(43758.5453123)));
 
@@ -53,9 +51,9 @@ const DEFAULT_TINT = new Color('#ffd66b');
 // 屏幕空间视口参数：焦距（设备像素）= 绘制缓冲高度 / (2·tan(fov/2))。
 // 用于把远处亚像素的光柱/命中点保底到最小像素宽度，消除「远看像一串珠子 + 来回闪」。
 const VIEW = { focalPx: 0 };
-const MIN_OUTER_PX = 2.2;   // 外层光晕半径保底像素
-const MAX_BOOST = 6;        // 最大放大倍数
-const LOD_FULL_PX = 3.5;    // 从保底像素到完整细节的过渡宽度
+const MIN_OUTER_PX = 3.0;   // 外层光晕半径保底像素（保证远处光柱整条连续可见）
+const MAX_BOOST = 80;       // 上限只作极端数值保护，正常距离不再截断（截断会残留亚像素串珠）
+const LOD_FULL_PX = 5.0;    // 从保底像素到完整细节的过渡宽度（远处直接归 0：均匀光柱）
 
 /** 由 FxLayer 每帧调用：同步当前绘制缓冲高度与相机垂直 fov */
 export function setBeamView(heightPx, fovDeg) {
@@ -140,18 +138,7 @@ const LAYERS = [
     wobble: 0.034, edge: 2.40, bandMix: 0.88, radial: 14, seg: 110 },
 ];
 
-const FILAMENTS = [
-  { radius: 0.30, turns: 2.4, phase: 0.0, intensity: 0.85 },
-  { radius: 0.62, turns: 1.6, phase: Math.PI, intensity: 0.55 },
-];
-
-const FILAMENT_SHADER = {
-  noise: 32, speed: 2.6, wobble: 0, edge: 0.7, bandMix: 0.3, a: '#ffdc9e', b: '#ffa23a',
-};
-
 const _tan = new Vector3();
-const _bin = new Vector3();
-const _nor = new Vector3();
 
 export class PhaserBeam extends Group {
   /**
@@ -182,7 +169,7 @@ export class PhaserBeam extends Group {
       return { mesh, u, cfg };
     };
     this._layers = LAYERS.map((L) => ({ ...mk(L), L }));
-    this._filaments = FILAMENTS.map((F) => ({ ...mk(FILAMENT_SHADER), F }));
+    this._viewFocal = -1;
 
     const glow = radialTexture([
       [0.0, '#ffffff'],
@@ -220,7 +207,6 @@ export class PhaserBeam extends Group {
       c.b / Math.max(1e-4, DEFAULT_TINT.b),
     );
     for (const l of this._layers) l.u.uTint.value.copy(this._tint);
-    for (const f of this._filaments) f.u.uTint.value.copy(this._tint);
   }
 
   /** 发射。from / to 为场景坐标。 */
@@ -285,6 +271,7 @@ export class PhaserBeam extends Group {
     }
     this._boost = boost;
     this._lod = lod;
+    this._viewFocal = VIEW.focalPx;
 
     const curve = new LineCurve3(this.from, this.to);
     for (const l of this._layers) {
@@ -292,33 +279,12 @@ export class PhaserBeam extends Group {
       l.mesh.geometry = new TubeGeometry(curve, l.L.seg, this.width * l.L.k * boost, l.L.radial, false);
       l.mesh.visible = true;
     }
-
-    _tan.subVectors(this.to, this.from).normalize();
-    _bin.crossVectors(_tan, UP).normalize();
-    if (_bin.lengthSq() < 1e-5) _bin.set(1, 0, 0);
-    _nor.crossVectors(_bin, _tan).normalize();
-
-    for (const f of this._filaments) {
-      const pts = [];
-      const N = 120;
-      for (let i = 0; i <= N; i++) {
-        const t = i / N;
-        const p = new Vector3().copy(this.from).lerp(this.to, t);
-        const a = t * Math.PI * 2 * f.F.turns + f.F.phase;
-        pts.push(p
-          .addScaledVector(_bin, Math.cos(a) * this.width * f.F.radius * boost)
-          .addScaledVector(_nor, Math.sin(a) * this.width * f.F.radius * boost));
-      }
-      f.mesh.geometry.dispose();
-      f.mesh.geometry = new TubeGeometry(
-        new CatmullRomCurve3(pts), 180, this.width * 0.025 * boost, 5, false,
-      );
-      f.mesh.visible = true;
-    }
   }
 
   update(dt) {
     this.time += dt;
+    // 视口分辨率 / fov 变化后按最新焦距重建几何与保底（不依赖端点是否每帧刷新）
+    if (VIEW.focalPx > 0 && VIEW.focalPx !== this._viewFocal && this.visible) this._rebuild();
 
     const t = this.time - this.fireTime;
     const grow = 0.08;
@@ -339,30 +305,22 @@ export class PhaserBeam extends Group {
     this.visible = env > 0.002;
 
     const lod = this._lod;
-    const flicker = env > 0
-      ? ((Math.random() - 0.5) * 0.5 + 0.18 * Math.sin(this.time * 37) + 0.12 * Math.sin(this.time * 71)) * lod
-      : 0;
+    // 亮度不再做逐帧随机抖动（那会让光束看起来来回闪），只保留噪声条纹自身的流动
+    const flicker = 0;
     // 几何被放大后单像素亮度略降，避免远处反而更刺眼
     const boostGain = Math.pow(this._boost, -0.3);
 
     for (const l of this._layers) {
       l.u.uTime.value = this.time;
-      l.u.uIntensity.value = l.L.intensity * env * (1 + flicker * 0.2) * boostGain;
+      l.u.uIntensity.value = l.L.intensity * env * boostGain;
       l.u.uHead.value = head;
       l.u.uFlicker.value = flicker;
       l.u.uLod.value = lod;
       l.u.uWobble.value = l.L.wobble * this._scale * lod;
     }
-    for (const f of this._filaments) {
-      f.u.uTime.value = this.time;
-      f.u.uIntensity.value = f.F.intensity * env * (1 + flicker * 0.25) * lod * boostGain;
-      f.u.uHead.value = head;
-      f.u.uFlicker.value = flicker;
-      f.u.uLod.value = lod;
-    }
 
-    // 命中闪光：比旧版更饱满，远处保底到可见像素
-    const pulse = env * (0.85 + 0.15 * Math.sin(this.time * 47));
+    // 命中闪光：亮度只做很慢的微弱呼吸，去掉高频脉动
+    const pulse = env * (0.92 + 0.08 * Math.sin(this.time * 9));
     this._flash.visible = env > 0.02;
     this._flash.material.opacity = pulse;
     let flashScale = (0.50 + 0.50 * pulse) * this._scale;
@@ -397,11 +355,6 @@ export class PhaserBeam extends Group {
       l.mesh.geometry.dispose();
       l.mesh.geometry = new BufferGeometry();
       l.mesh.visible = false;
-    }
-    for (const f of this._filaments) {
-      f.mesh.geometry.dispose();
-      f.mesh.geometry = new BufferGeometry();
-      f.mesh.visible = false;
     }
   }
 }

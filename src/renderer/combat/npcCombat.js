@@ -8,7 +8,7 @@
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { PhaserBeam } from './phaserBeam.js';
-import { hullPointAlongRay } from './hullAim.js';
+import { hullPointAlongRay, createHullHitCache, hullSurfacePoint } from './hullAim.js';
 import { TorpedoPool, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
@@ -146,6 +146,7 @@ export class NpcCombat {
       beamLocal: null,    // 本次使用的本地发射点；null = 船头近似
       beamLen: len,
       beamDir: new Vector3(), // 光束当前射出方向：从固定发射点按限速转向跟随目标
+      hullHit: createHullHitCache(), // 光束视觉终点：目标舰体真实模型表面的落点缓存
       // 战斗机模式状态（aiMode === 'fighter' 时才使用；其余舰仍走原来的定点接近逻辑）
       mode: this._aiParams(s).mode,
       phase: 'approach',  // approach：冲向目标 → attack 触发一轮齐射 → egress：飞远脱离
@@ -641,8 +642,13 @@ export class NpcCombat {
       st.beamDir.copy(phAim).sub(fromPhaser);
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
-      // 视觉终点穿过护盾落到舰体（伤害仍用护盾表面瞄点 phAim）
-      const visEnd = eShield && hullPointAlongRay(fromPhaser, phAim, eShield, _hullTo) ? _hullTo : phAim;
+      // 视觉终点穿过护盾落到舰体真实模型表面（伤害仍用护盾表面瞄点 phAim）
+      const tRoot = fireTarget.type === 'player' ? player?.root : fireTarget.ship?.group;
+      st.hullHit.root = null;
+      st.hullHit.valid = false;
+      let visEnd = phAim;
+      if (tRoot && hullSurfacePoint(tRoot, fromPhaser, phAim, st.hullHit, _hullTo)) visEnd = _hullTo;
+      else if (eShield && hullPointAlongRay(fromPhaser, phAim, eShield, _hullTo)) visEnd = _hullTo;
       st.beam.fire(fromPhaser.clone(), visEnd.clone(), 1.15, camWorld);
       applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
@@ -905,8 +911,12 @@ export class NpcCombat {
         if (ang <= maxRad || ang < 1e-6) st.beamDir.copy(_slewDes);
         else st.beamDir.lerp(_slewDes, maxRad / ang).normalize();
         _bt.copy(_bf).addScaledVector(st.beamDir, dist);
-        // 视觉终点穿过护盾落到舰体
-        if (eShield && hullPointAlongRay(_bf, _bt, eShield, _hullTo)) _bt.copy(_hullTo);
+        // 视觉终点穿过护盾落到舰体：优先真实模型表面，其次内缩椭球
+        const tRoot = st.aim?.type === 'player' ? this.getPlayer()?.root : st.aim?.ship?.group;
+        let endHit = false;
+        if (tRoot && hullSurfacePoint(tRoot, _bf, _bt, st.hullHit, _hullTo)) endHit = true;
+        else if (eShield && hullPointAlongRay(_bf, _bt, eShield, _hullTo)) endHit = true;
+        if (endHit) _bt.copy(_hullTo);
       }
       st.beam.setEndpoints(_bf, _bt, camWorld);
     }
