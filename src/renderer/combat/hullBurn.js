@@ -440,6 +440,8 @@ const SCORCH_FADE = 6;
 const SCORCH_GROW = 0.3;     // 新生焦痕 0.3 秒内长开
 
 const states = new WeakMap();
+// 临时统计用：所有创建过损伤状态的舰（clearHullBurns 时移除）
+const live = new Set();
 const activeFrames = new Set();
 const _p = new Vector3();
 
@@ -486,6 +488,7 @@ function stateFor(frame, length_m = 300) {
     onExpire: null,
   };
   states.set(frame, st);
+  live.add(st);
   return st;
 }
 
@@ -797,4 +800,15 @@ export function clearHullBurns(frame) {
   st.nodes.dimNode.value = 1;
   deactivate(frame, st, false);
   states.delete(frame);
+  live.delete(st);
+}
+
+/** 临时统计：当前带火斑/焦痕的舰数与斑块总数 */
+export function getHullBurnStats() {
+  let burningShips = 0, scorchShips = 0, patches = 0, scorches = 0;
+  for (const st of live) {
+    if (st.patches.length) { burningShips++; patches += st.patches.length; }
+    if (st.scorches.length) { scorchShips++; scorches += st.scorches.length; }
+  }
+  return { burningShips, scorchShips, patches, scorches };
 }

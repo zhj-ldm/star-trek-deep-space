@@ -30,6 +30,7 @@ import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { prepareCampaign, readCampaign, listCampaigns } from './campaign/campaignRuntime.js';
 import { CombatSystem } from './combat/CombatSystem.js';
+import { getHullBurnStats } from './combat/hullBurn.js';
 import { NpcCombat } from './combat/npcCombat.js';
 import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
@@ -4954,6 +4955,17 @@ function setText(node, text) {
   node._t = text;
   node.textContent = text;
 }
+// 临时：屏幕角落显示当前焦糊（带火斑/焦痕）的舰数
+let burnStatEl = null;
+function updateBurnStat() {
+  if (!burnStatEl) {
+    burnStatEl = document.createElement('div');
+    burnStatEl.style.cssText = 'position:fixed;left:12px;bottom:120px;z-index:9999;padding:4px 8px;background:rgba(0,0,0,.55);color:#ffb347;font:12px/1.4 monospace;border-radius:4px;pointer-events:none;white-space:pre';
+    document.body.appendChild(burnStatEl);
+  }
+  const s = getHullBurnStats();
+  setText(burnStatEl, `焦糊舰统计（临时）\n着火舰 ${s.burningShips} · 火斑 ${s.patches}\n焦痕舰 ${s.scorchShips} · 焦痕 ${s.scorches}`);
+}
 function updateHud() {
   const rcsOn = env.rcsInput && env.rcsInput[0] !== 0;
   setText(el.throttle, rcsOn
@@ -4983,6 +4995,7 @@ function updateHud() {
     setText(el.eta, text);
   }
   if (hudTick++ % 15 === 0) {
+    updateBurnStat(); // 临时
     opsMenu?.render();
     updateFootBar();
     refreshSmFocusUi();
