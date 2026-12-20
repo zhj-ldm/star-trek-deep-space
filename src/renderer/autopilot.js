@@ -184,6 +184,21 @@ export class Autopilot {
     // 它们并不沿自己的 e1/e2 轨道绕飞，再走"插入圆轨道 → 相位追赶"永远追不上。
     // 直接按视线直线接近并停住（曲速巡逻目标请用曲速拦截）。
     if (target.static || target.dockedTo || target.patrol || target.campaignScripted) {
+      // 曲速巡逻目标速度远超脉冲上限：直线拦截永远追不上，自动转入曲速追击
+      if (target.patrol) {
+        const tv = target.vel ?? [0, 0, 0];
+        const tspd = Math.hypot(tv[0], tv[1], tv[2]);
+        if (tspd > (CONFIG.impulse?.Vmax_mps ?? 400e3)) {
+          const ok = this.startWarpIntercept(target);
+          if (ok) {
+            this.onStatus?.(L(
+              `拦截 ${target.name} · 目标曲速巡航，转入曲速追击`,
+              `Intercept ${target.name} · target at warp, switching to warp pursuit`,
+            ));
+          }
+          return ok;
+        }
+      }
       const tlen = Number(target.def?.length_m) || 0;
       // 保持距离必须大于双方护盾椭球半径之和（再留安全余量）：
       // 否则停稳后两舰护盾重叠，碰撞每帧把玩家推开、伺服又把玩家拉回，表现为目标/画面来回抖。
@@ -254,11 +269,18 @@ export class Autopilot {
     if (this.env.orbitHold) this.env.stopOrbitHold();
     if (this.env.impulseActive || this.env.impulseBraking) this.env.setImpulse(false, 0);
     if (this.env.warpActive) this.onWarpStop?.();
+    // 巡逻敌舰：追进其交战探测范围（默认 6000 m）内，npcCombat 接管后它会减速交战，
+    // 随后自动退出曲速转入速度匹配，直接进入战斗；其余目标保持安全伴飞距离
+    const lenHold = Math.max(12000, (Number(target.def?.length_m) || 300) * 8);
+    const detect = CONFIG.aiCombat?.detectRange_m ?? 6000;
+    const hold = target.patrol && target.def?.role === 'enemy'
+      ? Math.max(2800, Math.min(lenHold, detect - 1500))
+      : lenHold;
     this.wi = {
       target,
       phase: 'chase',
       minDist: Infinity,
-      hold: Math.max(12000, (Number(target.def?.length_m) || 300) * 8),
+      hold,
       waitT: 0,
       formationOffset: null,
     };
@@ -290,6 +312,17 @@ export class Autopilot {
     const targetSpeed = mag(tvel);
     this.controller.aimAt(los, (60 * DEG) * dt);
 
+    // 曲速伴飞中目标已减速（如巡逻敌舰被 npcCombat 接管交战）：退出曲速并转入速度匹配
+    if (wi.phase === 'formation' && targetSpeed < 50e3) {
+      this.onWarpStop?.();
+      this.env.v = (T.vel ?? [0, 0, 0]).slice();
+      this.mode = 'none';
+      this.wi = null;
+      this.startVelocityMatch(T, true);
+      this.onFinish?.(L('曲速拦截完成 · 已与目标同速', 'Warp intercept complete · matched target velocity'));
+      return;
+    }
+
     if (!this.env.warpActive) {
       wi.waitT += dt;
       // 曲速启动有 2 s 演出；超过 3 s 仍未进入曲速则放弃
@@ -313,7 +346,8 @@ export class Autopilot {
     if (!caught || wi.phase === 'formation') return;
 
     // 普通轨道速度约 6–8 km/s；只有真正的高速曲速巡航目标才进入伴飞
-    if (targetSpeed < 50e3 || T.def?.role === 'enemy') {
+    // 巡逻敌舰在曲速中不会被交战逻辑减速，需保持伴飞贴近（停手由上面的减速分支接管）
+    if (targetSpeed < 50e3 || (T.def?.role === 'enemy' && !T.patrol)) {
       // 目标低速（或敌舰会主动停船交战）：退出曲速 → 速度匹配。
       // 退出曲速会清零玩家速度，这里立刻补回目标速度，避免被高速目标瞬间甩开一大截
       this.onWarpStop?.();

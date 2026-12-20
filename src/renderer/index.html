@@ -273,6 +273,8 @@
   .sm-focus button:disabled { opacity: .35; cursor: default; }
   .sm-focus-sub { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; }
   .sm-focus-sub b { color: var(--accent); font-weight: 600; }
+  /* 星系视图选中的舰船（深空/巡逻）：拦截操作卡 */
+  .sm-ship-info { margin-top: 6px; color: var(--dim); font: 10.5px ui-monospace, Menlo, monospace; }
   .sm-ships-toggle i { font-style: normal; display: inline-block; transition: transform .15s; }
   .sm-ships-toggle.open i { transform: rotate(180deg); }
   .sm-ships { margin-top: 6px; max-height: 128px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
@@ -729,6 +731,17 @@
         </div>
         <div id="sm-fleet-list"></div>
       </div>
+    </div>
+    <div id="sm-ship-card" class="sm-focus hidden">
+      <div class="sm-focus-head">
+        <span id="sm-ship-name">—</span>
+        <span class="sm-focus-actions">
+          <button id="sm-ship-intercept" type="button" class="primary" data-en="Intercept">拦截</button>
+          <button id="sm-ship-warp-intercept" type="button" class="primary" data-en="Warp Intercept">曲速拦截</button>
+          <button id="sm-ship-close" type="button" title="取消选择" data-en-title="Deselect" data-en="×">×</button>
+        </span>
+      </div>
+      <div id="sm-ship-info" class="sm-ship-info">—</div>
     </div>
     <div id="sm-planet-card" class="sm-planet hidden">
       <div class="sm-pc-head">

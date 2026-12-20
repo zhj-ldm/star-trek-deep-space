@@ -2459,18 +2459,22 @@ function drawSmScaleBar(ctx, W, H) {
   ctx.fillText(label, 16, H - 22);
 }
 
-/** 命中测试：标记点优先，文字标签其次（点名字也能选中/展开） */
+/** 命中测试：标记点优先，文字标签其次（点名字也能选中/展开）；舰船标记优先于天体命中圈 */
 function smHitTest(x, y) {
   let labelHit = null;
+  let shipHit = null;
+  let bodyHit = null;
   for (const h of smHits) {
     const inside = h.rx != null
       ? Math.abs(x - h.x) <= h.rx && Math.abs(y - h.y) <= h.ry
       : Math.hypot(x - h.x, y - h.y) <= h.r;
     if (!inside) continue;
     if (h.label) { if (!labelHit) labelHit = h; continue; }
-    return h;
+    // 星系视图缩小时内行星舰船标记会和太阳/行星命中圈重叠：点到舰船标记应优先选中舰船
+    if (h.kind === 'ship') { if (!shipHit) shipHit = h; continue; }
+    if (!bodyHit) bodyHit = h;
   }
-  return labelHit;
+  return shipHit ?? bodyHit ?? labelHit;
 }
 
 function onStarMapClick(ev) {
@@ -2496,7 +2500,15 @@ function onStarMapClick(ev) {
         return;
       }
       const parent = s ? dockParentOf(s) : null;
-      if (!smFocus) { focusShip(h.idx); return; }   // 星系视图点舰船 → 聚焦其所在区域
+      // 星系视图点舰船：直接单选该舰并弹出舰船操作卡（拦截 / 曲速拦截），不再跳去行星视图
+      if (!smFocus) {
+        smDockExpanded = null;
+        smShipSel = h.idx;
+        refreshSmFocusUi();
+        updateStarStatus();
+        drawStarMap();
+        return;
+      }
       if (s && !parent) {
         // 点母舰/空间站：展开/收起它名下对接的舰船
         const kids = dockDescendants(s.id);
@@ -2521,7 +2533,7 @@ function onStarMapClick(ev) {
     return;
   }
   // 点空白处：取消舰船选择
-  if (smFocus && smShipSel >= 0) { smShipSel = -1; refreshSmFocusUi(); drawStarMap(); }
+  if (smShipSel >= 0) { smShipSel = -1; refreshSmFocusUi(); drawStarMap(); updateStarStatus(); }
 }
 
 /** 搜索匹配：太阳系天体 + 六星系 / 行星 + AI 飞船（名称 / 别名） */
@@ -2636,13 +2648,18 @@ function focusPlanet(key) {
   updateStarStatus();
 }
 
+/** 选中单艘舰船：切到其所在星系视图并直接单选（由舰船操作卡提供拦截 / 曲速拦截） */
 function focusShip(idx) {
   const s = aiShips[idx];
   if (!s) return;
-  if (s.bodyKey) focusPlanet(s.bodyKey);
-  smDockExpanded = dockParentOf(s) ? dockRootOf(s)?.id ?? null : null;
+  if (smFocus || smLevel !== 'system') {
+    const sysId = (s.bodyKey ?? '').startsWith('gx:') ? s.bodyKey.split(':')[1] : 'sol';
+    smGotoSystem(sysId);
+  }
+  smDockExpanded = null;
   smShipSel = idx;
   refreshSmFocusUi();
+  updateStarStatus();
   drawStarMap();
 }
 
@@ -2920,11 +2937,20 @@ function updateStarStatus() {
     return;
   }
   if (!nav.target) {
+    const selShip = smLevel === 'system' && !smFocus ? aiShips[smShipSel] : null;
+    if (selShip) {
+      const dSel = Math.hypot(selShip.pos[0] - env.p[0], selShip.pos[1] - env.p[1], selShip.pos[2] - env.p[2]);
+      smStatus.textContent = L(
+        `已选 ${selShip.name} · ${selShip.def?.role === 'enemy' ? '敌舰' : '友舰'} · 距离 ${fmtDist(dSel)} · 可拦截 / 曲速拦截`,
+        `${selShip.name} selected · ${selShip.def?.role === 'enemy' ? 'hostile' : 'friendly'} · ${fmtDist(dSel)} away · intercept / warp intercept`,
+      );
+      return;
+    }
     smStatus.textContent = smLevel === 'planet' && smFocus
       ? L(`${PROFILES[smFocus]?.name ?? smFocus} · 区域识别 ${shipsAround(smFocus).length} 艘 · 选择舰船可拦截 / 曲速拦截`,
         `${PROFILES[smFocus]?.name ?? smFocus} · Local contacts ${shipsAround(smFocus).length} · select a ship to intercept / warp intercept`)
-      : L('点击星球查看区域舰船 · 放大后显示全舰标注（友绿 / 敌红）',
-        'Click a planet for local ships · zoom in for all ship labels (friendly green / hostile red)');
+      : L('点击星球查看区域舰船 · 点舰船标记可选中拦截 · 放大后显示全舰标注（友绿 / 敌红）',
+        'Click a planet for local ships · click a ship marker to select and intercept · zoom in for all ship labels (friendly green / hostile red)');
     return;
   }
   smStatus.textContent = navStatusText();
@@ -3357,7 +3383,38 @@ function dockDescendants(id) {
   return out;
 }
 
+/** 星系视图选中的单舰操作卡（拦截 / 曲速拦截） */
+function refreshSmShipCard() {
+  const box = document.getElementById('sm-ship-card');
+  if (!box) return;
+  const s = aiShips[smShipSel];
+  // 仅星系视图显示；行星轨道视图由聚焦面板负责，银河视图没有舰船选择
+  if (!s || smFocus || smLevel !== 'system') { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const nameEl = document.getElementById('sm-ship-name');
+  if (nameEl) {
+    nameEl.textContent = s.name;
+    nameEl.style.color = shipRoleColor(s);
+  }
+  const info = document.getElementById('sm-ship-info');
+  if (info) {
+    const d = Math.hypot(s.pos[0] - env.p[0], s.pos[1] - env.p[1], s.pos[2] - env.p[2]);
+    const role = s.def?.role === 'enemy' ? L('敌舰', 'Hostile') : L('友舰', 'Friendly');
+    const kind = s.def?.kind === 'station' ? L('空间站', 'Station')
+      : s.patrol ? L('巡逻', 'Patrol') : L('舰船', 'Ship');
+    let txt = `${role} · ${kind} · ${L('距离', 'Dist')} ${fmtDist(d)}`;
+    if (s.patrol) txt += ` · ${L('曲速', 'Warp')} ${s.patrol.warpFactor}`;
+    if (s.def?.role === 'enemy') txt += ` · ${L('可拦截 / 曲速拦截', 'intercept / warp intercept')}`;
+    info.textContent = txt;
+  }
+  const ic = document.getElementById('sm-ship-intercept');
+  if (ic) { ic.disabled = false; ic.title = ''; }
+  const wic = document.getElementById('sm-ship-warp-intercept');
+  if (wic) wic.disabled = false;
+}
+
 function refreshSmFocusUi() {
+  refreshSmShipCard();
   const box = document.getElementById('starmap-focus');
   if (!box) return;
   if (!smFocus || smLevel !== 'planet') {
@@ -3485,6 +3542,38 @@ document.getElementById('sm-focus-warp-intercept').addEventListener('click', () 
     smPanel.classList.add('hidden');
   }
   refreshSmFocusUi();
+});
+// 星系视图舰船卡：拦截 / 曲速拦截（与行星聚焦面板同一套自动驾驶逻辑）
+document.getElementById('sm-ship-intercept')?.addEventListener('click', () => {
+  const s = aiShips[smShipSel];
+  if (!s) return;
+  autopilot.startIntercept(s);
+  // 目标在曲速巡航时 startIntercept 会自动切入曲速追击，提示同步改为曲速追击
+  flashBanner(autopilot.mode === 'warp-intercept'
+    ? L(`拦截 ${s.name} · 目标曲速巡航，转入曲速追击`, `Intercept ${s.name} · target at warp, switching to warp pursuit`)
+    : L(`拦截航线 · ${s.name}`, `Intercept course · ${s.name}`));
+  smPanel.classList.add('hidden');
+  refreshSmFocusUi();
+});
+document.getElementById('sm-ship-warp-intercept')?.addEventListener('click', () => {
+  const s = aiShips[smShipSel];
+  if (!s) return;
+  nav.target = null;
+  nav.minDist = Infinity;
+  nav.state = 'idle';
+  updateStarStatus();
+  buildStarMap();
+  if (autopilot.startWarpIntercept(s)) {
+    flashBanner(L(`曲速拦截 · ${s.name}`, `Warp intercept · ${s.name}`));
+    smPanel.classList.add('hidden');
+  }
+  refreshSmFocusUi();
+});
+document.getElementById('sm-ship-close')?.addEventListener('click', () => {
+  smShipSel = -1;
+  refreshSmFocusUi();
+  drawStarMap();
+  updateStarStatus();
 });
 document.getElementById('sm-ships-toggle').addEventListener('click', () => {
   const wrap = document.getElementById('sm-ships');
