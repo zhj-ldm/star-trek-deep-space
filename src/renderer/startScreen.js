@@ -553,15 +553,16 @@ export function presentStartScreen(defs, { auto = null, campaign = null } = {}) 
       try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
       updateCampaignInfo();
     });
-    // 帧率上限（60 / 30）：存 localStorage，并通知主循环即时生效（见 main.js 的 fpscap 监听）
+    // 帧率上限（120 / 60 / 30）：存 localStorage，并通知主循环即时生效（见 main.js 的 fpscap 监听）
     const fpsCapSelect = document.getElementById('ss-fps-cap');
     if (fpsCapSelect) {
       try {
         const savedCap = Number(localStorage.getItem('fpsCap'));
-        fpsCapSelect.value = savedCap === 30 ? '30' : '60';
+        fpsCapSelect.value = (savedCap === 120 || savedCap === 30 || savedCap === 60) ? String(savedCap) : '60';
       } catch { /* localStorage 不可用时按默认 60 */ }
       fpsCapSelect.addEventListener('change', () => {
-        const cap = Number(fpsCapSelect.value) === 30 ? 30 : 60;
+        const v = Number(fpsCapSelect.value);
+        const cap = (v === 120 || v === 30 || v === 60) ? v : 60;
         try { localStorage.setItem('fpsCap', String(cap)); } catch { /* 忽略 */ }
         window.dispatchEvent(new CustomEvent('fpscap', { detail: cap }));
       });

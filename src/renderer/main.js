@@ -7,6 +7,7 @@ import {
 import { WebGPURenderer } from 'three/webgpu';
 import { CONFIG, warpSpeed } from '../shared/config.js';
 import { FlightController } from '../shared/flightController.js';
+import { smoothTurnTowards } from '../shared/smoothTurn.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
 import { loadShip, loadShipInterior, buildCarvedHull } from './ship/shipModel.js';
 import { ShipInstancer } from './ship/shipInstancing.js';
@@ -30,7 +31,6 @@ import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { prepareCampaign, readCampaign, listCampaigns } from './campaign/campaignRuntime.js';
 import { CombatSystem } from './combat/CombatSystem.js';
-import { getHullBurnStats } from './combat/hullBurn.js';
 import { NpcCombat } from './combat/npcCombat.js';
 import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
@@ -189,8 +189,12 @@ async function createRenderer() {
   }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
-  // 自适应分辨率：高负载（<约 42 fps）时逐级降 DPR，恢复后再升回，避免长时间拖影卡顿
+  // 自适应分辨率：高负载（<约 42 fps）时逐级降 DPR，恢复后再升回，避免长时间拖影卡顿。
+  // 普通高负载先降到 1.5 档（保住轮廓清晰度）；只有持续低于约 28 fps 才继续落到 1.25 档，
+  // 优先保证操作流畅，同时在帧率恢复后自动升回。
   const BASE_DPR = Math.min(window.devicePixelRatio || 1, 2);
+  const MIN_DPR_SOFT = Math.min(BASE_DPR, 1.5);
+  const MIN_DPR_HARD = Math.min(BASE_DPR, 1.25);
   let dprCur = BASE_DPR;
   let dprT = 0, dprN = 0;
   const applyDpr = () => {
@@ -207,8 +211,9 @@ async function createRenderer() {
     const capMs = fpsCap > 0 ? 1000 / fpsCap : 0;
     const slowT = capMs > 17 ? (capMs * 1.4) / 1000 : 0.0235;
     const fastT = capMs > 17 ? (capMs * 1.08) / 1000 : 0.0125;
-    if (avg > slowT && dprCur > 1.25) {
-      dprCur = Math.max(1.25, +(dprCur - 0.25).toFixed(2));
+    const floor = avg > slowT * 1.5 ? MIN_DPR_HARD : MIN_DPR_SOFT;
+    if (avg > slowT && dprCur > floor + 1e-3) {
+      dprCur = Math.max(floor, +(dprCur - 0.25).toFixed(2));
       applyDpr();
     } else if (avg < fastT && dprCur < BASE_DPR - 1e-3) {
       dprCur = Math.min(BASE_DPR, +(dprCur + 0.25).toFixed(2));
@@ -419,6 +424,7 @@ let shiftHeld = false;          // 全局 Shift 状态（驾驶舱移动加速�
 const interiorCabLight = new PointLight(0xdfe9ff, 0, 45, 2);
 scene.add(interiorCabLight);
 const INTERIOR_CAB_LIGHT_INTENSITY = 20;
+
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
   { alt_m: 2600e3, inc_deg: 57, node_deg: 140, phase: 2.4 },
@@ -505,9 +511,8 @@ function createAiShipEntity(def, g, metrics, aiIdx) {
   });
   for (const o of drop) o.parent?.remove(o);
   scene.add(g);
-  // 深度代理：武器特效在独立 fx 场景里渲染，需要这艘舰/站点的一份只写深度副本，
-  // 否则光束会直接穿透舰体（特效层没有主场景的深度缓冲）
-  fxLayer?.addHullProxy(g, true);
+  // 深度代理延后到 shipInstancer 建批之后：同型舰由合并的批次代理统一遮挡，
+  // 不再给每艘舰各建一份全尺寸深度副本。
 
   const placement = placementOf(def);
   const isStation = def.kind === 'station';
@@ -708,6 +713,7 @@ async function applyCampaignRuntime(id) {
       }
       if (!ent) { skipped.push(def.classId || def.id); continue; }
       ent.campaignSpawned = true;
+      fxLayer?.addHullProxy?.(ent.group, true);
       ent.group.visible = false;
       ent.group.quaternion.copy(ent.quat);
       combat?.registerAiShip?.(ent);
@@ -745,45 +751,52 @@ function updatePatrolPose(s, t) {
   const dt = p.lastT == null ? 0 : Math.max(0, Math.min(600, t - p.lastT));
   p.lastT = t;
   const speed = warpSpeed(p.warpFactor);
-  let remain = speed * dt;
-  let guard = 0;
-  while (remain > 1e-6 && guard++ < 4000) {
-    let ti = p.i + p.dir;
-    if (ti < 0 || ti >= p.pts.length) {
-      p.dir *= -1;
-      ti = p.i + p.dir;
-    }
-    if (ti < 0 || ti >= p.pts.length) break;
-    const a = s.pos;
-    const b = p.pts[ti];
-    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
-    const len = Math.hypot(dx, dy, dz);
-    if (len < 1e-6) {
-      p.i = ti;
-      if (p.i === 0) p.dir = 1;
-      else if (p.i === p.pts.length - 1) p.dir = -1;
-      continue;
-    }
-    const step = Math.min(remain, len);
-    s.pos = [a[0] + (dx / len) * step, a[1] + (dy / len) * step, a[2] + (dz / len) * step];
-    remain -= step;
-    if (step >= len - 1e-6) {
-      p.i = ti;
-      if (p.i === 0) p.dir = 1;
-      else if (p.i === p.pts.length - 1) p.dir = -1;
-    }
+  // 铁律：所有 AI 移动船头朝前、限速平滑转向，禁横向漂移/瞬间掉头/一顿一顿。
+  // 曲速巡逻：到航点先平滑减速停稳，再在原点平滑转向下一段航向，对准后才重新加速；
+  // 位移始终严格沿船头（s.vel = fwd * speed），不再沿直线段瞬移式改向。
+  let ti = p.i + p.dir;
+  if (ti < 0 || ti >= p.pts.length) {
+    p.dir *= -1;
+    ti = p.i + p.dir;
   }
-  const ti = Math.max(0, Math.min(p.pts.length - 1, p.i + p.dir));
+  if (ti < 0 || ti >= p.pts.length) return;
   const aim = p.pts[ti];
   const dx = aim[0] - s.pos[0], dy = aim[1] - s.pos[1], dz = aim[2] - s.pos[2];
   const len = Math.hypot(dx, dy, dz);
-  if (len > 1e-6) {
-    s.vel = [(dx / len) * speed, (dy / len) * speed, (dz / len) * speed];
-    const bodyKey = nearestBodyKeyHelio(gameToHelio(s.pos));
-    s.bodyKey = bodyKey;
-    const c = bodyGamePos(bodyKey);
-    const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
-    s.quat.copy(aiFaceQuat(s.pos, aim, up));
+  const bodyKey = nearestBodyKeyHelio(gameToHelio(s.pos));
+  s.bodyKey = bodyKey;
+  const c = bodyGamePos(bodyKey);
+  const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
+  if (len < 150) {
+    // 到达航点：切到下一段（原路折返/下一航点），停稳后平滑掉头（不瞬移吸附，避免任何跳变）
+    p.i = ti;
+    if (p.i === 0) p.dir = 1;
+    else if (p.i === p.pts.length - 1) p.dir = -1;
+    p.speed = 0;
+    s.vel = [0, 0, 0];
+    let ni = p.i + p.dir;
+    if (ni < 0 || ni >= p.pts.length) { p.dir *= -1; ni = p.i + p.dir; }
+    if (ni >= 0 && ni < p.pts.length) {
+      smoothTurnTowards(p, 'turnVel', s.quat, aiFaceQuat(s.pos, p.pts[ni], up), 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
+    } else {
+      smoothTurnTowards(p, 'turnVel', s.quat, null, 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
+    }
+    return;
+  }
+  // 机头限速转向当前航点方向（带角速度惯性，不再每帧瞬间扭头或急停）
+  smoothTurnTowards(p, 'turnVel', s.quat, aiFaceQuat(s.pos, aim, up), 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
+  _aiZ.set(0, 0, 1).applyQuaternion(s.quat).normalize();
+  // 机头对准航向才允许进入曲速；转弯/折返先降速停下来转；接近航点提前平滑减速
+  const align = Math.max(0, Math.min(1, (_aiZ.x * dx + _aiZ.y * dy + _aiZ.z * dz) / len));
+  let targetV = speed * Math.max(0, Math.min(1, (align - 0.92) / 0.06));
+  if (targetV > len * 4) targetV = len * 4;
+  const cur = p.speed ?? 0;
+  const dvMax = Math.max(speed * 2.0, 300) * dt;
+  p.speed = cur < targetV ? Math.min(targetV, cur + dvMax) : Math.max(targetV, cur - dvMax);
+  const step = Math.min(p.speed * dt, len);
+  if (step > 0) {
+    s.pos = [s.pos[0] + _aiZ.x * step, s.pos[1] + _aiZ.y * step, s.pos[2] + _aiZ.z * step];
+    s.vel = [_aiZ.x * p.speed, _aiZ.y * p.speed, _aiZ.z * p.speed];
   } else {
     s.vel = [0, 0, 0];
   }
@@ -1176,7 +1189,9 @@ function updateAiShips(cam) {
     s.group.position.set(dx, dy, dz);
     // 编队舰 / 交战敌舰用 AI 固定步之间插值后的姿态（renderQuat），消除 30 Hz 转向跳步；其余舰直接用 s.quat
     s.group.quaternion.copy(s.renderQuat || s.quat);
-    s.group.visible = Math.hypot(dx, dy, dz) <= 1e13;
+    // 可见范围收到 5 万公里：再远的舰在 2x DPR 下也不足 0.01 像素，画了只会白占
+    // 实例/顶点带宽；其他行星与星系的舰等玩家飞近（或它们飞近）再出现。
+    s.group.visible = Math.hypot(dx, dy, dz) <= 5e7;
     // 编队舰的曲速拉伸/飞走是"视觉位移"，不改物理；每帧重置后由 updateWarpFx 重新计算
     s.group.scale.set(1, 1, 1);
   }
@@ -4955,17 +4970,6 @@ function setText(node, text) {
   node._t = text;
   node.textContent = text;
 }
-// 临时：屏幕角落显示当前焦糊（带火斑/焦痕）的舰数
-let burnStatEl = null;
-function updateBurnStat() {
-  if (!burnStatEl) {
-    burnStatEl = document.createElement('div');
-    burnStatEl.style.cssText = 'position:fixed;left:12px;bottom:120px;z-index:9999;padding:4px 8px;background:rgba(0,0,0,.55);color:#ffb347;font:12px/1.4 monospace;border-radius:4px;pointer-events:none;white-space:pre';
-    document.body.appendChild(burnStatEl);
-  }
-  const s = getHullBurnStats();
-  setText(burnStatEl, `焦糊舰统计（临时）\n着火舰 ${s.burningShips} · 火斑 ${s.patches}\n焦痕舰 ${s.scorchShips} · 焦痕 ${s.scorches}`);
-}
 function updateHud() {
   const rcsOn = env.rcsInput && env.rcsInput[0] !== 0;
   setText(el.throttle, rcsOn
@@ -4995,7 +4999,6 @@ function updateHud() {
     setText(el.eta, text);
   }
   if (hudTick++ % 15 === 0) {
-    updateBurnStat(); // 临时
     opsMenu?.render();
     updateFootBar();
     refreshSmFocusUi();
@@ -5017,17 +5020,17 @@ let aiAcc = 0;
 let fps = 0;
 let frames = 0;
 let fpsT = 0;
-// 帧率上限（开始界面可切 60 / 30）：到点才渲染一帧，其余 rAF 回调直接跳过。
+// 帧率上限（开始界面可切 120 / 60 / 30）：到点才渲染一帧，其余 rAF 回调直接跳过。
 // 60Hz 屏幕上 30 帧 = 每 2 次 vsync 画一帧，帧间隔固定，不会因帧率在 40~60 间跳变产生顿挫。
 let fpsCap = 60;
 try {
   const savedCap = Number(localStorage.getItem('fpsCap'));
-  if (savedCap === 30 || savedCap === 60) fpsCap = savedCap;
+  if (savedCap === 120 || savedCap === 30 || savedCap === 60) fpsCap = savedCap;
 } catch { /* localStorage 不可用时用默认 60 */ }
 let lastDrawAt = 0;
 window.addEventListener('fpscap', (e) => {
   const v = Number(e.detail);
-  if (v === 30 || v === 60) { fpsCap = v; lastDrawAt = 0; }
+  if (v === 120 || v === 30 || v === 60) { fpsCap = v; lastDrawAt = 0; }
 });
 
 function frame(now) {
@@ -5440,9 +5443,14 @@ async function boot() {
   }
   // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
   shipInstancer.build(aiShips);
-  // 实例化后原始网格被隐藏，逐舰代理随之失效；按实例批次补深度代理
+  // 深度代理：舰级批次合并成一个代理；未实例化的舰/站点各建一份合并代理
+  const instancedGroups = new Set();
   for (const b of shipInstancer.batches) {
-    for (const e of b.entries) fxLayer.addInstancedProxy(e.inst);
+    for (const s of b.ships) instancedGroups.add(s.group);
+    fxLayer.addInstancedBatchProxy(b);
+  }
+  for (const s of aiShips) {
+    if (s?.group && !instancedGroups.has(s.group)) fxLayer.addHullProxy(s.group, true);
   }
 
   // 巴久兰虫洞：Bajor 侧洞口紧贴 DS9（正典 15 km），另一端在 7 万光年外 Idran 星系的 New Bajor
@@ -5574,7 +5582,12 @@ async function boot() {
         const gm = await createAiShipGroup(d, playerGroup);
         if (!gm) continue;
         const ent = createAiShipEntity(d, gm.g, gm.metrics, aiShips.length);
-        if (ent) { ent.campaignSpawned = true; ent.group.visible = false; ent.group.quaternion.copy(ent.quat); }
+        if (ent) {
+          ent.campaignSpawned = true;
+          fxLayer?.addHullProxy?.(ent.group, true);
+          ent.group.visible = false;
+          ent.group.quaternion.copy(ent.quat);
+        }
       } catch (e) { console.warn('CAMPAIGN_SHIP_SKIP ' + d.id + ' :: ' + (e?.message || e)); }
     }
     for (const s of aiShips) {

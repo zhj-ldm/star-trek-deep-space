@@ -4,7 +4,6 @@
 import { Group, InstancedMesh, Matrix4, DynamicDrawUsage } from 'three';
 
 const _m = new Matrix4();
-const _zero = new Matrix4().makeScale(0, 0, 0);
 
 function pathOf(root, obj) {
   const out = [];
@@ -106,23 +105,24 @@ export class ShipInstancer {
   /** 每帧：用舰体组矩阵 × 网格局部矩阵写实例矩阵 */
   update() {
     for (const b of this.batches) {
-      const n = b.ships.length;
-      for (let i = 0; i < n; i++) {
-        const s = b.ships[i];
-        if (!s) continue;
-        // 舰组被隐藏时（尚未定位 / 在别的星系），实例必须一起消失。
-        // 否则矩阵会停在最后写入的位置或原点，等于把整艘舰渲染在镜头里。
-        if (!s.group.visible) {
-          for (const e of b.entries) e.inst.setMatrixAt(i, _zero);
-          continue;
-        }
+      // 只把当前可见的舰紧凑写进实例缓冲，再把 inst.count 收缩到实际数量：
+      // 以前是把隐藏舰写成零矩阵，实例数仍按满编提交，顶点着色器照样跑全量三角形
+      // （太阳系里 100 艘舰 = 每帧约 500 万三角形，白烧 CPU 编码和 GPU 顶点）。
+      let k = 0;
+      for (const s of b.ships) {
+        if (!s || !s.group.visible) continue;
         s.group.updateMatrix();
         for (const e of b.entries) {
           _m.multiplyMatrices(s.group.matrix, e.local);
-          e.inst.setMatrixAt(i, _m);
+          e.inst.setMatrixAt(k, _m);
         }
+        k++;
       }
-      for (const e of b.entries) e.inst.instanceMatrix.needsUpdate = true;
+      for (const e of b.entries) {
+        e.inst.count = k;
+        e.inst.visible = k > 0;
+        if (k > 0) e.inst.instanceMatrix.needsUpdate = true;
+      }
     }
   }
 
@@ -133,15 +133,9 @@ export class ShipInstancer {
     if (!info) return;
     const { batch, hidden } = info;
     const i = batch.ships.indexOf(ship);
-    if (i >= 0) {
-      batch.ships[i] = null;
-      for (const e of batch.entries) {
-        e.inst.setMatrixAt(i, _zero);
-        e.inst.instanceMatrix.needsUpdate = true;
-      }
-      // 记下槽位，火斑熄灭后可以原样放回（reattach）
-      this.detached.set(ship, { batch, index: i, hidden });
-    }
+    if (i >= 0) batch.ships.splice(i, 1);
+    // 记下批次，火斑熄灭后可以放回（reattach）
+    this.detached.set(ship, { batch, hidden });
     for (const m of hidden) m.visible = true;
     this.byShip.delete(ship);
   }
@@ -155,17 +149,15 @@ export class ShipInstancer {
 
   /**
    * 把先前摘出的舰放回实例批次（着火熄灭后恢复实例化渲染）。
-   * 原槽位被别的舰占了就找空槽；找不到返回 false（保持普通渲染）。
+   * 批次容量在创建时按初始舰数确定，摘出/放回不会超过容量。
    */
   reattach(ship) {
     if (this.byShip.has(ship)) return true;
     const info = this.detached.get(ship);
     if (!info) return false;
     const { batch, hidden } = info;
-    let index = info.index;
-    if (batch.ships[index] != null) index = batch.ships.indexOf(null);
-    if (index < 0) return false;
-    batch.ships[index] = ship;
+    if (batch.entries[0] && batch.ships.length >= batch.entries[0].inst.instanceMatrix.count) return false;
+    batch.ships.push(ship);
     for (const m of hidden) m.visible = false;
     this.byShip.set(ship, { batch, hidden });
     this.detached.delete(ship);

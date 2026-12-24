@@ -182,7 +182,15 @@ const SHIELD_BEAM_FADE_S = 0.18; // 光束停止命中后的淡出时间（按�
 const _shieldP = new Vector3();
 const _shieldDir = new Vector3();
 
+// 颗粒护盾材质全舰队共享一个（原先每艘舰第一次挨打时各自 new 一个 NodeMaterial，
+// 节点 cacheKey 含节点实例 id → 每艘新挨打的舰都要同步编译一遍这个大着色器，
+// 战斗中每隔一会儿就出现 30~50ms 卡顿）。每艘舰的 time/base/亮斑状态存在
+// bubble.userData.__shieldBubble 里，渲染前由 onObjectUpdate 写入共享 uniform。
+let _shieldBubbleMat = null;
+
 function makeShieldBubble() {
+  if (_shieldBubbleMat) return _shieldBubbleMat;
+
   const uTime = uniform(0);
   const uBase = uniform(0);
   const uColA = uniform(new Color(0.18, 0.46, 1.0));   // 远处：淡蓝
@@ -253,7 +261,16 @@ function makeShieldBubble() {
     return vec4(mix(uColA, uColB, clamp(hot, float(0.0), float(1.0))).mul(a), float(1.0));
   })();
 
-  return { mat, u: { uH, uTime, uBase, uColA, uColB } };
+  uTime.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__shieldBubble;
+    if (!st) return;
+    uTime.value = st.time;
+    uBase.value = st.base;
+    for (let i = 0; i < SHIELD_MAX_SPOTS; i++) uH[i].value.copy(st.spots[i]);
+  });
+
+  _shieldBubbleMat = { mat, u: { uH, uTime, uBase, uColA, uColB } };
+  return _shieldBubbleMat;
 }
 
 /** 护盾：平时不可见，被击中时只在命中一侧出现原版颗粒圆斑（可同时显示多处弹着点） */
@@ -324,8 +341,12 @@ export class ShieldEffect extends Group {
   _ensureBubble() {
     if (this.bubble) return;
     const b = makeShieldBubble();
+    const spots = [];
+    for (let i = 0; i < SHIELD_MAX_SPOTS; i++) spots.push(new Vector4(0, 1, 0, 0));
+    this.bubbleState = { time: 0, base: this.base, spots };
     this.bubbleU = b.u;
     this.bubble = new Mesh(shieldBubbleGeometry(), b.mat);
+    this.bubble.userData.__shieldBubble = this.bubbleState;
     // 特效就长在这层护盾椭球上：与 ship.json 的护盾同尺寸，包住飞船
     this.bubble.scale.set(this.radius[0], this.radius[1], this.radius[2]);
     this.bubble.renderOrder = 9;
@@ -399,7 +420,8 @@ export class ShieldEffect extends Group {
     this._t += dt;
     if (!this.bubble) return;
     const spots = this.spots;
-    const uH = this.bubbleU.uH;
+    const st = this.bubbleState;
+    const uH = st.spots;
     let maxFlash = 0;
     let any = false;
     for (let i = 0; i < spots.length; i++) {
@@ -426,13 +448,13 @@ export class ShieldEffect extends Group {
         sp.used = false;
       }
       sp.flash = env;
-      uH[i].value.set(sp.dir.x, sp.dir.y, sp.dir.z, env);
+      uH[i].set(sp.dir.x, sp.dir.y, sp.dir.z, env);
       if (env > 0.002) any = true;
       if (env > maxFlash) maxFlash = env;
     }
     this.flash = maxFlash;
-    this.bubbleU.uTime.value = this.time;
-    this.bubbleU.uBase.value = this.base;
+    st.time = this.time;
+    st.base = this.base;
     this.bubble.visible = any || this.base > 0;
   }
 }

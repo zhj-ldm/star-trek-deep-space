@@ -1411,7 +1411,9 @@ export class CombatSystem {
       key: this.def.classId,
       length_m: this.def.length_m ?? 300,
     };
-    if (beforeShield > 0 && h.shield <= 0) addHullBurn(this.shipRoot, opts);
+    if (beforeShield > 0 && h.shield <= 0) {
+      addHullBurn(this.shipRoot, opts);
+    }
     if (!(max.hull > 0)) return;
     const steps = Math.min(9, Math.floor((1 - h.hull / max.hull) * 10 + 1e-6));
     while (this._playerBurn < steps) {

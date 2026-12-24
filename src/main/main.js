@@ -386,6 +386,19 @@ function safeName(name, fallback) {
   return base || fallback;
 }
 
+// 类文件夹只保留当前在用的模型：保存 ship.json 后，删掉文件夹里没被 ship.json 引用的旧模型文件
+const CLASS_MODEL_FILE_RE = /\.(glb|gltf|fbx|obj|stl|bin|dae|3ds)$/i;
+function pruneUnusedClassModels(dir, defJsonText) {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!CLASS_MODEL_FILE_RE.test(name)) continue;
+      const full = path.join(dir, name);
+      try { if (!fs.statSync(full).isFile()) continue; } catch { continue; }
+      if (!defJsonText.includes(name)) fs.rmSync(full, { force: true });
+    }
+  } catch { /* 清理失败不影响保存 */ }
+}
+
 // 星系注册表同步下发（preload 里 sendSync，渲染进程模块初始化时就要用）
 ipcMain.on('galaxy:registry', (e) => {
   e.returnValue = GALAXY_REGISTRY;
@@ -481,7 +494,9 @@ ipcMain.handle('ships:save-class', (_e, payload = {}) => {
     }
 
     const normalized = normalizeShipDef({ ...classDef, id: classId, classId });
-    fs.writeFileSync(existingFile, JSON.stringify({ ...normalized, classId }, null, 2));
+    const defJson = JSON.stringify({ ...normalized, classId }, null, 2);
+    fs.writeFileSync(existingFile, defJson);
+    pruneUnusedClassModels(dir, defJson);
     return { ok: true, classDef: normalized, dir };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
@@ -3922,7 +3937,7 @@ app.whenReady().then(async () => {
         const cls = await api.readClass('galaxy');
         const clsSave = await api.saveClass({ classId: 'galaxy', classDef: cls.classDef });
         // 二进制模型导入（FBX/OBJ/STL 在编辑器里转成 GLB 后走这条通道）
-        const binIn = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'galaxy', 'enterprise.glb'))});
+        const binIn = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'galaxy', 'galaxy_class_fixed.glb'))});
         const binDef = { ...cls.classDef, classId: 'zz-import-test', id: 'zz-import-test', name: 'Import Test', model: 'model.glb' };
         const binSave = await api.saveClass({ classId: 'zz-import-test', classDef: binDef, modelBinary: binIn.data, modelName: 'model.glb' });
         const binOut = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'zz-import-test', 'model.glb'))});

@@ -172,7 +172,7 @@ export class ShipAudio {
    */
   playClip(name, vol = 0.3, cutAt = 0) {
     const buf = this.combat.get(name);
-    if (!this.ctx || !buf || vol <= 0.002) return 0;
+    if (!this.ctx || !buf || vol <= 0.002) return null;
     this.resume();
     const t0 = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
@@ -191,7 +191,17 @@ export class ShipAudio {
     }
     src.connect(g).connect(this.master);
     src.onended = () => { try { g.disconnect(); } catch { /* 已断开 */ } };
-    return buf.duration;
+    // 返回时长与快速淡出句柄（并发预算满时被更高优先级的音效顶掉用）
+    const stop = (fade = 0.05) => {
+      try {
+        const tn = this.ctx.currentTime;
+        g.gain.cancelScheduledValues(tn);
+        g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), tn);
+        g.gain.linearRampToValueAtTime(0, tn + fade);
+        src.stop(tn + fade + 0.01);
+      } catch { /* 已停止 */ }
+    };
+    return { duration: buf.duration, stop };
   }
 
   /**

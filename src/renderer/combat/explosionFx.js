@@ -15,8 +15,18 @@ import {
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
+// 每层爆炸粒子材质按 LAYERS 配置共享：原先每个爆炸池的每个单元都新建 8 个
+// SpriteNodeMaterial（三个池共 26 单元 × 8 层 = 208 个），而节点 cacheKey 含节点实例 id
+// → 每个程序都要单独同步编译（首次爆炸时连环 50~140ms 卡顿）。
+// 现在所有池/单元共用 8 个程序，单元的 age/life/size/speed 存在各自状态里，
+// 渲染每个 Sprite 前由 onObjectUpdate 写进共享 uniform（object 组按对象独立上传）。
+const _burstMatCache = new Map();
+
 /** 参考实现里 scale = 1 的单层粒子（尺寸/速度都是“倍率 1”下的值，运行时再乘 uniform） */
-function makeBurst(ageU, lifeU, sizeU, speedU, cfg) {
+function burstMaterial(cfg) {
+  const cached = _burstMatCache.get(cfg);
+  if (cached) return cached;
+
   const {
     count,
     delay = [0, 0],
@@ -32,6 +42,11 @@ function makeBurst(ageU, lifeU, sizeU, speedU, cfg) {
     noise = 0,
     seed = 0,
   } = cfg;
+
+  const ageU = uniform(1e3);          // 初值放在寿命之外：预热编译时强制可见也不会闪
+  const lifeU = uniform(1);
+  const sizeU = uniform(1);
+  const speedU = uniform(1);
 
   const delayR = range(delay[0], delay[1]);
   const lifeR = range(life[0], life[1]).mul(lifeU);
@@ -80,10 +95,27 @@ function makeBurst(ageU, lifeU, sizeU, speedU, cfg) {
   mat.transparent = true;
   mat.depthWrite = false;
 
+  // 渲染每个 Sprite 前，把所属爆炸单元的状态写进共享 uniform
+  ageU.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__burst;
+    if (!st) return;
+    ageU.value = st.age;
+    lifeU.value = st.life;
+    sizeU.value = st.size;
+    speedU.value = st.speed;
+  });
+
+  const entry = { mat, base: count };
+  _burstMatCache.set(cfg, entry);
+  return entry;
+}
+
+function makeBurst(cfg) {
+  const { mat, base } = burstMaterial(cfg);
   const sprite = new Sprite(mat);
-  sprite.count = count;
+  sprite.count = base;
   sprite.frustumCulled = false;
-  return { sprite, mat, base: count };
+  return { sprite, mat, base };
 }
 
 /* ---------------- 单个爆炸单元 ---------------- */
@@ -142,15 +174,15 @@ export class ExplosionPool {
 
   _createUnit() {
     const group = new Group();
-    const ageU = uniform(1e3);          // 初值放在寿命之外：预热编译时强制可见也不会闪
-    const lifeU = uniform(1);
-    const sizeU = uniform(1);
-    const speedU = uniform(1);
-    const systems = LAYERS.map((cfg) => makeBurst(ageU, lifeU, sizeU, speedU, cfg));
-    for (const s of systems) group.add(s.sprite);
+    const state = { age: 1e3, life: 1, size: 1, speed: 1 };
+    const systems = LAYERS.map((cfg) => makeBurst(cfg));
+    for (const s of systems) {
+      s.sprite.userData.__burst = state;
+      group.add(s.sprite);
+    }
     group.visible = false;
     return {
-      group, ageU, lifeU, sizeU, speedU, systems,
+      group, state, systems,
       age: 1e3, totalLife: 0, alive: false, prevCam: null,
       pos: new Vector3(),
     };
@@ -168,14 +200,14 @@ export class ExplosionPool {
     // 与参考实现一致：尺寸、速度同乘 k（形状按比例放大），寿命不缩放
     const speedK = sizeK;
     const countK = clamp(Math.pow(sizeK / 20, COUNT_EXP), 1, 1.8);
-    unit.sizeU.value = sizeK;
-    unit.speedU.value = speedK;
-    unit.lifeU.value = 1;
+    unit.state.size = sizeK;
+    unit.state.speed = speedK;
+    unit.state.life = 1;
     if (unit.countK !== countK) {
       unit.countK = countK;
       unit.systems.forEach((s) => { s.sprite.count = Math.max(1, Math.round(s.base * countK)); });
     }
-    unit.ageU.value = 0;
+    unit.state.age = 0;
     unit.age = 0;
     unit.totalLife = 3.2;
     unit.alive = true;
@@ -211,10 +243,10 @@ export class ExplosionPool {
       }
       u.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
       u.age += dt;
-      u.ageU.value = u.age;
+      u.state.age = u.age;
       if (u.age > u.totalLife) {
         u.alive = false;
-        u.ageU.value = 1e3;
+        u.state.age = 1e3;
         u.group.visible = false;
       }
     }
@@ -222,10 +254,8 @@ export class ExplosionPool {
   }
 
   dispose() {
-    for (const u of this.units) {
-      for (const s of u.systems) s.mat.dispose();
-      this.parent?.remove(u.group);
-    }
+    // 材质按层共享（可能被其它爆炸池引用），这里只移除对象，不销毁共享材质
+    for (const u of this.units) this.parent?.remove(u.group);
     this.units.length = 0;
   }
 }

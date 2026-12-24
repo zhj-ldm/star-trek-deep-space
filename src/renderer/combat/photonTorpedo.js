@@ -78,12 +78,19 @@ export function closestPointOnEllipsoid(from, center, q, radii, out = new Vector
 
 const hash1 = Fn(([n]) => fract(sin(n).mul(43758.5453)));
 
+// 星芒材质全池共享一个（原先每枚鱼雷 new 一个 NodeMaterial，节点 id 不同导致每枚
+// 首次发射都要单独编译一次着色器 → 战斗里陆续出现 20~50ms 卡顿）。
+// 每枚鱼雷的 time/seed/intensity/tint 存在 mesh.userData.__torpRay 里，渲染前写入 uniform。
+let _rayMat = null;
+
 /** 放射星芒：中心亮核 + 一圈向外散的光刺，全部程序化、逐帧抖动 */
-function rayMaterial(tint) {
+function rayMaterial() {
+  if (_rayMat) return _rayMat;
+
   const uTime = uniform(0);
   const uSeed = uniform(0);
   const uIntensity = uniform(1);
-  const uTint = uniform(tint.clone());
+  const uTint = uniform(new Color(1, 1, 1));
 
   const material = new NodeMaterial();
   material.colorNode = Fn(() => {
@@ -127,7 +134,18 @@ function rayMaterial(tint) {
   material.depthWrite = false;
   // 弹体要参与深度测试：特效层用只写深度的代理写入舰体/天体深度，否则鱼雷会穿过空间站
   material.depthTest = true;
-  return { material, u: { uTime, uSeed, uIntensity, uTint } };
+
+  uTime.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__torpRay;
+    if (!st) return;
+    uTime.value = st.time;
+    uSeed.value = st.seed;
+    uIntensity.value = st.intensity;
+    uTint.value.copy(st.tint);
+  });
+
+  _rayMat = { material, u: { uTime, uSeed, uIntensity, uTint } };
+  return _rayMat;
 }
 
 export class PhotonTorpedo extends Group {
@@ -184,13 +202,14 @@ export class PhotonTorpedo extends Group {
     );
     this.head.add(this.shell);
 
-    // 放射星芒（billboard，始终面向相机）
-    const ray = rayMaterial(tint);
+    // 放射星芒（billboard，始终面向相机）；材质全池共享，逐枚状态挂在 userData 上
+    const ray = rayMaterial();
     this.rayMat = ray.material;
-    this.rayU = ray.u;
+    this.rayState = { time: 0, seed: 0, intensity: 1, tint: new Color(1, 1, 1) };
     this.rays = new Mesh(new PlaneGeometry(2, 2), this.rayMat);
     this.rays.scale.setScalar(0.66 * size);
     this.rays.frustumCulled = false;
+    this.rays.userData.__torpRay = this.rayState;
     this.head.add(this.rays);
 
     // 外层柔和光晕（用配置颜色重新生成渐变，换色才自然）
@@ -226,7 +245,7 @@ export class PhotonTorpedo extends Group {
     );
     this.core.material.color.setRGB(4.8, 2.35, 1.6).multiply(this.tint);
     this.shell.material.color.setRGB(3.8, 0.42, 0.18).multiply(this.tint);
-    this.rayU.uTint.value.copy(this.tint);
+    this.rayState.tint.copy(this.tint);
     const rgb = [
       Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255),
     ].join(',');
@@ -341,9 +360,9 @@ export class PhotonTorpedo extends Group {
           this.seed = Math.random() * 100;
         }
 
-        this.rayU.uTime.value = this.time;
-        this.rayU.uSeed.value = this.seed;
-        this.rayU.uIntensity.value = speedPulse;
+        this.rayState.time = this.time;
+        this.rayState.seed = this.seed;
+        this.rayState.intensity = speedPulse;
 
         const flick = 0.85 + 0.3 * Math.random();
         this.rays.scale.setScalar((0.58 + 0.09 * flick) * this.size);

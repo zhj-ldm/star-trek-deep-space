@@ -7,6 +7,7 @@
 //   - 只接管 enemy 单位；友舰 AI 保持原有轨道/巡逻/停靠逻辑。
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
+import { smoothTurnTowards } from '../../shared/smoothTurn.js';
 import { PhaserBeam, extendBeamEnd } from './phaserBeam.js';
 import { TorpedoPool, closestPointOnEllipsoid } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
@@ -176,10 +177,10 @@ export class NpcCombat {
       speed: 0,           // 当前沿船头速度（限制在低速脉冲 1–5 档以内）/ 定点模式接近速度标量
       prevTargetKey: null, // 上一轮打过的目标，用于"优先换目标"
       retargetCd: 0,      // 战斗机重选目标冷却（0.8~1.5s）：避免丢目标后每帧随机重选抖动
-      // 六自由度缠斗模式状态（aiMode === 'dogfight'）
-      vel: [0, 0, 0],     // 缠斗主动速度（场景系，与船头朝向解耦）
-      orbitSign: null,    // 绕目标方向（±1，选目标时随机）
+      // 慢速缠斗模式状态（aiMode === 'dogfight'）：船头即航向，位移严格沿船头，无侧移漂移
+      orbitSign: null,    // 脱离段绕行方向（±1，选目标时随机）
       weavePhase: 0,      // 缓慢起伏相位
+      dfBreak: false,     // 进击（朝目标）→ 脱离（切向转弯）航段切换
       // 30 Hz 固定步 → 渲染帧位姿插值数据
       prevPos: null,
       prevQuat: null,
@@ -231,6 +232,14 @@ export class NpcCombat {
         if (c > 0) this.fighterQuota.set(oldId, c); else this.fighterQuota.delete(oldId);
       }
       if (newId != null) this.fighterQuota.set(newId, (this.fighterQuota.get(newId) ?? 0) + 1);
+    }
+    // 换目标时取消正在进行的充能：重新瞄准新目标要重新走一遍充能
+    const oldKey = old ? (old.type === 'player' ? 'player' : `ship:${old.ship?.id}`) : '';
+    const newKey = next ? (next.type === 'player' ? 'player' : `ship:${next.ship?.id}`) : '';
+    if (oldKey !== newKey && st.charge) {
+      st.charge = null;
+      const fx = st.owner ? this.chargeFx.get(st.owner) : null;
+      if (fx) fx.balls.visible = false;
     }
     st.target = next;
   }
@@ -325,7 +334,7 @@ export class NpcCombat {
     const F = this._aiParams(s).fighter ?? {};
     const far = [s.pos[0] + dirArr[0] * 1000, s.pos[1] + dirArr[1] * 1000, s.pos[2] + dirArr[2] * 1000];
     const desired = faceQuat(s.pos, far, upHint);
-    s.quat.rotateTowards(desired, (F.turnRate_rad_s ?? 1.9) * dt);
+    smoothTurnTowards(s, '_turnVel', s.quat, desired, F.turnRate_rad_s ?? 1.9, dt, { tauUp: 0.32, tauDown: 0.28 });
   }
 
   /** 沿当前船头前进：速度在低速脉冲档位之间平滑收敛（大角度转向时自动降档） */
@@ -448,10 +457,10 @@ export class NpcCombat {
     }
   }
 
-  // ---------------- 六自由度慢速缠斗模式（aiMode = 'dogfight'）
-  // 小范围、慢速移动、慢转向：平移速度由独立速度向量驱动（不锁死在船头方向），
-  // 绕目标缓慢盘旋并上下/侧向漂移（6DOF 灵活感），机头缓慢追踪目标，
-  // 船体绕自身船头轴缓慢滚转；进入射程且机头大致对准后开火，无目标时缓慢减速悬停。
+  // ---------------- 慢速缠斗模式（aiMode = 'dogfight'）
+  // 铁律：船头即航向——机头限速转向期望运动方向（目标球面速度场：径向 + 切向 + 上下起伏），
+  // 位移严格沿船头前进；大角度转向自动降档慢速转过来，严禁原 6DOF 侧移/漂移。
+  // 船体可绕自身船头轴缓慢滚转（不改变机头指向）；进入射程且机头大致对准后开火。
 
   /** 缠斗目标：优先玩家（在搜索距离内），否则最近的敌对舰 */
   _pickDogfightTarget(s, player) {
@@ -471,36 +480,6 @@ export class NpcCombat {
     return best;
   }
 
-  /** 缠斗模式姿态：机头缓慢追踪目标方向 + 绕自身船头轴缓慢滚转（不强行消除滚转，保留 6DOF 观感） */
-  _aimDogfight(s, st, targetPos, D, dt) {
-    const turn = Math.max(0, D.turnRate_rad_s ?? 0.32) * dt;
-    const roll = Math.max(0, D.rollRate_rad_s ?? 0.45) * dt * (st.orbitSign ?? 1);
-    // 1) 只修正前进轴（船头）朝向：绕世界系旋转轴把船头缓慢转向目标
-    _u.set(0, 0, 1).applyQuaternion(s.quat).normalize();
-    _f.set(targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2]);
-    if (_f.lengthSq() > 1e-9 && turn > 0) {
-      _f.normalize();
-      const dot = Math.max(-1, Math.min(1, _u.dot(_f)));
-      const ang = Math.acos(dot);
-      if (ang > 1e-5) {
-        _r.crossVectors(_u, _f);
-        if (_r.lengthSq() < 1e-9) {
-          // 目标在正后方（反平行）：选一个与船头垂直的轴慢慢掉头
-          _r.set(1, 0, 0).applyQuaternion(s.quat);
-          if (Math.abs(_r.dot(_u)) > 0.9) _r.set(0, 1, 0).applyQuaternion(s.quat);
-        }
-        _r.normalize();
-        _q.setFromAxisAngle(_r, Math.min(ang, turn));
-        s.quat.premultiply(_q).normalize();
-      }
-    }
-    // 2) 绕自身船头轴缓慢滚转：不改变机头指向，平移与朝向解耦
-    if (roll !== 0) {
-      _q.setFromAxisAngle(_vv.set(0, 0, 1), roll);
-      s.quat.multiply(_q).normalize();
-    }
-  }
-
   _updateDogfight(s, st, dt, camWorld, player) {
     const D = this._aiParams(s).dogfight ?? {};
     const range = D.detectRange_m ?? 14000;
@@ -508,7 +487,6 @@ export class NpcCombat {
     st.phaserCd -= dt;
     st.torpCd -= dt;
     st.retargetCd = Math.max(0, (st.retargetCd ?? 0) - dt);
-    if (!st.vel) st.vel = [0, 0, 0];
 
     // 目标保持/重选（冷却避免每帧随机换目标）
     if (!this._validTarget(st, player)) this._setFighterTarget(st, null);
@@ -523,6 +501,7 @@ export class NpcCombat {
         // 换目标时随机换一个环绕方向与起伏相位，避免每次都走同一条轨迹
         st.orbitSign = Math.random() < 0.5 ? -1 : 1;
         st.weavePhase = Math.random() * Math.PI * 2;
+        st.dfBreak = false;
       }
       st.retargetCd = D.retargetCd_s ?? 1.0;
     }
@@ -539,7 +518,9 @@ export class NpcCombat {
       ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
       : [0, 1, 0];
 
-    // 期望速度（场景系）：径向保持盘旋半径 + 切向绕飞 + 缓慢上下起伏
+    // 期望运动方向（场景系）：进击段机头朝目标（+侧向小幅摆动）以便开火；
+    // 进入近距后切脱离段（切向+外拉+上下起伏）平滑转个大弯再回来。
+    // 两段都只给出「机头要朝哪转」的期望方向，位移严格沿机头 → 全程无侧移漂移。
     let wx = 0, wy = 0, wz = 0;
     let dist = 0;
     if (targetPos) {
@@ -561,18 +542,20 @@ export class NpcCombat {
       const t2z = to[0] * t1y - to[1] * t1x;
 
       const R = Math.max(1, D.orbitRadius_m ?? 900);
-      const radialGain = D.radialGain ?? 0.35;
-      const radial = Math.max(-maxSpeed * 0.6, Math.min(maxSpeed * 0.6, (dist - R) * radialGain));
-
-      const phase = st.weavePhase + st.phaseT * (Math.PI * 2 / Math.max(1, D.weavePeriod_s ?? 9));
-      const orbitSpeed = maxSpeed * 0.62;
-      const weave = Math.max(-maxSpeed * 0.4, Math.min(maxSpeed * 0.4,
-        (D.weaveAmp_mps ?? 38) * Math.sin(phase)));
-      const tang = orbitSpeed * (st.orbitSign ?? 1);
-
-      wx = to[0] * radial + t2x * tang + t1x * weave;
-      wy = to[1] * radial + t2y * tang + t1y * weave;
-      wz = to[2] * radial + t2z * tang + t1z * weave;
+      const tang = maxSpeed * 0.62 * (st.orbitSign ?? 1);
+      if (!st.dfBreak && dist <= R * 0.6) st.dfBreak = true;
+      else if (st.dfBreak && dist >= R * 1.25) st.dfBreak = false;
+      if (!st.dfBreak) {
+        // 进击段：机头沿目标连线直线进击（不加左右摆动，避免直线飞行持续轻微摆头）
+        wx = to[0] * maxSpeed;
+        wy = to[1] * maxSpeed;
+        wz = to[2] * maxSpeed;
+      } else {
+        // 脱离段：切向 + 略向外拉，平滑转大弯后再进击
+        wx = to[0] * (-maxSpeed * 0.35) + t2x * tang;
+        wy = to[1] * (-maxSpeed * 0.35) + t2y * tang;
+        wz = to[2] * (-maxSpeed * 0.35) + t2z * tang;
+      }
       // 同阵营软分离：避免和友机叠在一起
       if (this.spatialGrid) {
         this._separationVel(s, _sep);
@@ -582,27 +565,45 @@ export class NpcCombat {
       if (wl > maxSpeed) { const k = maxSpeed / wl; wx *= k; wy *= k; wz *= k; }
     }
 
-    // 速度向量平滑收敛（加速度上限），平移不再受船头朝向约束 → 6DOF 侧移/漂移
-    const cur = st.vel;
-    const ax = wx - cur[0], ay = wy - cur[1], az = wz - cur[2];
-    const al = Math.hypot(ax, ay, az);
-    const maxDv = accel * dt;
-    if (al > 1e-6) {
-      const k = al <= maxDv ? 1 : maxDv / al;
-      cur[0] += ax * k; cur[1] += ay * k; cur[2] += az * k;
+    // 铁律：船头即航向（禁止原 6DOF 平移/朝向解耦造成的侧移漂移）。
+    // ①把机头限速转向期望运动方向 → ②速度标量平滑加减速 → ③位移严格沿船头前进。
+    const rate = D.turnRate_rad_s ?? 0.32;
+    const wantLen = Math.hypot(wx, wy, wz);
+    let wantDir = null;
+    if (wantLen > 0.5) wantDir = [wx / wantLen, wy / wantLen, wz / wantLen];
+    if (wantDir) {
+      const far = [
+        s.pos[0] + wantDir[0] * 1000,
+        s.pos[1] + wantDir[1] * 1000,
+        s.pos[2] + wantDir[2] * 1000,
+      ];
+      smoothTurnTowards(st, 'turnVel', s.quat, faceQuat(s.pos, far, upHint), rate, dt, { tauUp: 0.34, tauDown: 0.3 });
+    } else {
+      smoothTurnTowards(st, 'turnVel', s.quat, null, rate, dt, { tauUp: 0.34, tauDown: 0.3 });
     }
-    s.pos = [s.pos[0] + cur[0] * dt, s.pos[1] + cur[1] * dt, s.pos[2] + cur[2] * dt];
-    s.vel = [cur[0], cur[1], cur[2]];
-    s.aiVel = [cur[0], cur[1], cur[2]];
+    _u.set(0, 0, 1).applyQuaternion(s.quat).normalize();
+    const align = wantDir
+      ? Math.max(0, Math.min(1, _u.x * wantDir[0] + _u.y * wantDir[1] + _u.z * wantDir[2]))
+      : 0;
+    // 机头没对准期望方向时自动降档：先慢速转过来，对准后按场速飞行（全程无侧滑）
+    const targetSpeed = wantDir ? Math.min(maxSpeed, wantLen) * (0.12 + 0.88 * align * align) : 0;
+    const curSpeed = st.speed ?? 0;
+    const maxDv = accel * dt;
+    st.speed = curSpeed < targetSpeed
+      ? Math.min(targetSpeed, curSpeed + maxDv)
+      : Math.max(targetSpeed, curSpeed - maxDv);
+    s.pos = [
+      s.pos[0] + _u.x * st.speed * dt,
+      s.pos[1] + _u.y * st.speed * dt,
+      s.pos[2] + _u.z * st.speed * dt,
+    ];
+    s.vel = [_u.x * st.speed, _u.y * st.speed, _u.z * st.speed];
+    s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
     s.engaged = true;
 
-    if (!targetPos) return;   // 无目标：缓慢减速悬停
-
-    // 机头缓慢追踪目标（慢转向）+ 缓慢滚转
-    this._aimDogfight(s, st, targetPos, D, dt);
+    if (!targetPos) return;   // 无目标：沿当前航向平滑减速悬停（不侧移）
 
     // 开火判定：射程内且机头大致对准（真正开火由 updateWeapons 统一错开调度）
-    _u.set(0, 0, 1).applyQuaternion(s.quat);
     const toT = norm3([
       targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
     ]);
@@ -727,7 +728,7 @@ export class NpcCombat {
     const p = this.getPlayer();
     const camDist = p?.pos ? dist3(s.pos, p.pos) : 0;
     const ring = emitters.length ? null : this._ringOf(s.def);
-    const charge = { t: 0, dur: 1.0, ring: null, tp: targetPos };
+    const charge = { t: 0, dur: 1.0, ring: null, tp: targetPos, tk: this._targetKey(st.target) };
     if (ring && camDist < 25000) {
       const gq = s.group.quaternion;
       _vv.copy(ring.center).applyQuaternion(gq).add(s.group.position);
@@ -747,7 +748,7 @@ export class NpcCombat {
       this._ballPos(s, ring, charge.ring.from1, fx.balls.b.position);
     }
     st.charge = charge;
-    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
+    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16 });
     return true;
   }
 
@@ -768,6 +769,11 @@ export class NpcCombat {
     st.charge = null;
     const fx = this.chargeFx.get(s);
     if (fx) fx.balls.visible = false;
+    // 充能期间目标已被摧毁/换成别的舰：取消这次发射，对新目标重新走充能（不能直接发射过去）
+    if (this._targetKey(st.target) !== c.tk) {
+      st.phaserCd = Math.max(st.phaserCd, 0.5);
+      return;
+    }
     // 充能期间目标已被摧毁 / 玩家已阵亡：取消这次发射，避免继续对着残骸开火（也会崩在空目标上）
     if (!this._validTarget(st, this.getPlayer())) {
       st.phaserCd = Math.max(st.phaserCd, 0.5);   // 给个短冷却，避免下一帧立刻又从头充能出声
@@ -857,6 +863,8 @@ export class NpcCombat {
     if (st.phaserCd <= 0) {
       st.phaserCd = cfg.phaserCooldown_s;
       st.lastPhaserLocal = phaserLocal;    // 本次实际使用的本地发射点（调试/巡检）
+      // 旧光束若还在播（目标刚被击毁 / 冷却极短）：先收掉旧束再重新发射，不能把旧束转向新目标
+      if (st.beam.active > 0.01) st.beam.stopNow();
       // 记录本次光束的目标与发射点，之后每帧跟随双方运动重新锚定
       st.aim = fireTarget;
       st.beamLocal = phaserLocal;
@@ -874,7 +882,7 @@ export class NpcCombat {
       extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
       applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
-      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22 });
+      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16 });
       fired = true;
     }
 
@@ -910,11 +918,11 @@ export class NpcCombat {
         fromTorp.clone(), toTorp, torpSpeed, track,
         (hitPoint) => {
           applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint);
-          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.28 });
+          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2 });
         },
         s.def?.torpedo?.color,
       );
-      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.7 });
+      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.5 });
       fired = true;
     }
     return fired;
@@ -960,7 +968,7 @@ export class NpcCombat {
         continue;
       }
 
-      // 六自由度慢速缠斗模式：小范围慢速漂移 + 慢转向 + 平移/朝向解耦
+      // 慢速缠斗模式：全程船头朝前、限速平滑转向（无侧移漂移）
       if (st.mode === 'dogfight' && !s.static && !s.dockedTo && s.def?.kind !== 'station') {
         this._updateDogfight(s, st, dt, camWorld, playerRef);
         if (st.pendingFirePos) {
@@ -983,36 +991,60 @@ export class NpcCombat {
       st.phaserCd -= dt;
       st.torpCd -= dt;
       if (!targetPos) {
-        s.engaged = false;
-        s.aiVel = [0, 0, 0];
-        st.fixedFace = false;
-        if (s.patrol) s.patrol.lastT = null;   // 脱离交战后从当前位置恢复巡逻，不瞬移
+        if (st.fixedFace && !isStation && !s.dockedTo) {
+          // 定点敌舰刚丢失目标：保持当前朝向（不瞬移弹回静态姿态），继续由 AI 接管姿态
+          s.aiVel = [0, 0, 0];
+          s.engaged = true;
+        } else {
+          s.engaged = false;
+          s.aiVel = [0, 0, 0];
+          st.fixedFace = false;
+          if (s.patrol) s.patrol.lastT = null;   // 脱离交战后从当前位置恢复巡逻，不瞬移
+        }
         continue;
       }
 
       // 缓慢接近并停下开火；空间站/停靠舰保持原位
       const dist = dist3(s.pos, targetPos);
       const canMove = !s.static && !s.dockedTo && s.def?.kind !== 'station';
-      // 空间站不移动也不转向（保持场景姿态），只有可移动的舰船才转向
-      st.fixedFace = !canMove && !isStation;
+      // 空间站不移动也不转向（保持场景姿态）；定点敌舰由 AI 接管朝向（逐渲染帧限速平滑转向），
+      // 停靠舰保持对接口姿态。
+      st.fixedFace = !canMove && !isStation && !s.dockedTo;
+      // 机头指向目标（+Z 船头），机腹尽量朝最近天体
+      const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+      const upHint = near
+        ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
+        : [0, 1, 0];
       if (canMove) {
         this._markMoveStart(s, st);
-        // T1: 速度标量平滑加减速（不再 0 ↔ approachSpeed 瞬变、到位急停）
-        const want = dist > P.holdDistance_m ? P.approachSpeed_mps : 0;
+        // 铁律：船头即航向。①限速把机头平滑转向目标方向（不再直接朝目标平移造成斜移/侧移）
+        _f.set(targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2]);
+        if (_f.lengthSq() > 1e-12) {
+          smoothTurnTowards(st, 'turnVel', s.quat, faceQuat(s.pos, targetPos, upHint), P.turnRate_rad_s ?? 0.8, dt, { tauUp: 0.34, tauDown: 0.3 });
+        }
+        // ②沿船头前进：距离收敛 + 对准度调速（大角度转弯先慢速转，进入停泊距离平滑减速）
+        _u.set(0, 0, 1).applyQuaternion(s.quat).normalize();
+        const tx = targetPos[0] - s.pos[0], ty = targetPos[1] - s.pos[1], tz = targetPos[2] - s.pos[2];
+        const tl = Math.hypot(tx, ty, tz);
+        const aimDot = tl > 1e-6 ? (_u.x * tx + _u.y * ty + _u.z * tz) / tl : 1;
+        const remain = Math.max(0, dist - P.holdDistance_m);
+        let want = dist > P.holdDistance_m
+          ? Math.min(P.approachSpeed_mps, remain * 1.5 + 6)
+          : 0;
+        want *= Math.max(0.08, Math.min(1, (aimDot - 0.35) / 0.6));
         const acc = (P.accel_mps2 ?? 150) * dt;
         const cur = st.speed ?? 0;
         st.speed = cur < want ? Math.min(want, cur + acc) : Math.max(want, cur - acc);
-        const step = Math.min(st.speed * dt, Math.max(0, dist - P.holdDistance_m));
+        let step = st.speed * dt;
+        if (step > remain) step = remain;
+        if (remain <= 1e-6) { step = 0; st.speed = 0; }
         if (step > 0) {
-          const dir = norm3([
-            targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
-          ]);
           s.pos = [
-            s.pos[0] + dir[0] * step,
-            s.pos[1] + dir[1] * step,
-            s.pos[2] + dir[2] * step,
+            s.pos[0] + _u.x * step,
+            s.pos[1] + _u.y * step,
+            s.pos[2] + _u.z * step,
           ];
-          s.vel = [dir[0] * st.speed, dir[1] * st.speed, dir[2] * st.speed];
+          s.vel = [_u.x * st.speed, _u.y * st.speed, _u.z * st.speed];
         } else {
           s.vel = [0, 0, 0];
         }
@@ -1022,32 +1054,8 @@ export class NpcCombat {
       }
       // 定点模式的接近/停船同样是 AI 主动机动：同步只跟它的轨道速度，不跟这部分
       s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
-      // 机头指向目标（+Z 船头），机腹尽量朝最近天体
-      const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
-      const upHint = near
-        ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
-        : [0, 1, 0];
-      if (canMove) {
-        // T1: 朝向走角速度上限（不再每帧瞬间扭头）+ 瞄准死区（到位后不来回微调）
-        _f.set(targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2]);
-        if (_f.lengthSq() > 1e-12) {
-          _f.normalize();
-          _u.set(0, 0, 1).applyQuaternion(s.quat);
-          const aimDot = _f.dot(_u);
-          if (aimDot < 0.999) {
-            _q.copy(faceQuat(s.pos, targetPos, upHint));
-            s.quat.rotateTowards(_q, (P.turnRate_rad_s ?? 0.8) * dt);
-          }
-        }
-      } else if (!isStation) {
-        // 不可移动的定点目标（静态敌舰/停靠舰）：朝向目标。这里每 AI 步也设一次；
-        // 同时 st.fixedFace=true，由逐渲染帧的 updateWeapons 每帧重算，
-        // 避免 updateAiPoses 在非 AI 帧把 s.quat 重置回轨道姿态 → 模型 30Hz 来回翻转“抖/散架”。
-        // 空间站例外：保持场景摆放的固定姿态，不旋转。
-        s.quat.copy(faceQuat(s.pos, targetPos, upHint));
-      }
-      // 只有会移动的舰船才接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
-      s.engaged = canMove;
+      // 会移动的舰船 / 定点敌舰由本 AI 接管位姿；空间站/停靠舰保持原有轨道或对接口姿态
+      s.engaged = canMove || (!isStation && !s.dockedTo);
 
       // 正在充能（尚未点亮光束）的舰不重复排队，避免充能被反复重置
       if (!st.charge && dist <= P.detectRange_m && (st.phaserCd <= 0 || st.torpCd <= 0)) {
@@ -1078,6 +1086,8 @@ export class NpcCombat {
       const pl = this.getPlayer();
       for (const [s, st] of this.states) {
         if (!st.fixedFace || s.dead) continue;
+        // 战斗机/缠斗模式自行限速转向船头，不能再被定点朝向二次叠加（会突破转向角速度上限）
+        if (st.mode === 'dogfight' || st.mode === 'fighter') continue;
         if (!sameAnchor(s.pos, camWorld)) continue;
         const tp = this._targetPos(st, pl);
         if (!tp) continue;
@@ -1085,7 +1095,10 @@ export class NpcCombat {
         const upHint = near
           ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
           : [0, 1, 0];
-        s.quat.copy(faceQuat(s.pos, tp, upHint));
+        // 定点敌舰转向也走限速平滑（逐渲染帧逐步转），不再瞬间扭头
+        const P = this._aiParams(s);
+        _q.copy(faceQuat(s.pos, tp, upHint));
+        smoothTurnTowards(st, 'turnVel', s.quat, _q, P.turnRate_rad_s ?? 0.8, dt, { tauUp: 0.34, tauDown: 0.3 });
       }
     }
     // 30 Hz → 渲染帧位姿插值：npcCombat 驱动的舰只在 AI 固定步改 pos/quat，直接渲染会
@@ -1139,10 +1152,16 @@ export class NpcCombat {
       if (!aimPos) {
         // 目标已丢失：直接收光（原版 PhaserBeam 不做相机重锚，不能停在旧坐标上）
         st.beam.stopNow();
+        st.aim = null;
         continue;
       }
-      // 目标已爆：立刻收光，别让光束打到看不见的残骸上
-      if (st.aim?.ship && st.aim.ship.alive === false) {
+      // 本次光束锁定的目标已毁：立刻停止这道光束（重新索敌后必须重新充能发射，
+      // 绝不能把还亮着的旧光束转向新目标）。AI 舰用 dead 标记，玩家用 alive=false。
+      const aimShip = st.aim.type === 'ship' ? st.aim.ship : null;
+      const aimDead = st.aim.type === 'player'
+        ? (!this.getPlayer() || this.getPlayer().alive === false)
+        : (!aimShip || aimShip.dead || aimShip.alive === false || !this.aiShips.includes(aimShip));
+      if (aimDead) {
         st.beam.stopNow();
         st.aim = null;
         continue;

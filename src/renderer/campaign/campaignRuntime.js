@@ -10,9 +10,12 @@ import { PhaserBeam } from '../combat/phaserBeam.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
 import { L } from '../../shared/i18n.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
+import { smoothTurnTowards } from '../../shared/smoothTurn.js';
 
 const _v = new THREE.Vector3();
 const _q = new THREE.Quaternion();
+const _upVec = new THREE.Vector3();
+const fwdVec = new THREE.Vector3();
 const _beamFrom = new THREE.Vector3();
 const _beamTo = new THREE.Vector3();
 
@@ -364,24 +367,43 @@ export class CampaignRuntime {
       bodyPos: (key) => bodyGamePos(key),
       faceTo: (s, pos, upHint) => {
         if (!s || !pos) return;
-        s.quat.copy(faceQuat(s.pos, pos, upHint ?? [0, 1, 0]));
+        // 转向限速平滑，不再瞬间扭头（脚本可每帧调用，逐步转到目标方向）
+        smoothTurnTowards(s, '_turnVel', s.quat, faceQuat(s.pos, pos, upHint ?? [0, 1, 0]), 1.2, Math.max(0, dt), { tauUp: 0.38, tauDown: 0.32 });
         s.engaged = true;
       },
       moveToward: (s, pos, speed, stopDist = 0) => {
         if (!s || !pos) return 0;
+        s.engaged = true;
+        // 铁律：船头即航向。先限速把机头转向目标方向，再严格沿船头前进（禁止朝目标方向横向漂移）。
         const dx = pos[0] - s.pos[0], dy = pos[1] - s.pos[1], dz = pos[2] - s.pos[2];
         const d = Math.hypot(dx, dy, dz);
         if (d <= stopDist + 1e-6) {
-          s.vel = [0, 0, 0]; s.aiVel = [0, 0, 0]; s.engaged = true; return d;
+          s.vel = [0, 0, 0]; s.aiVel = [0, 0, 0]; s._scriptSpeed = 0; return d;
         }
         const dir = [dx / d, dy / d, dz / d];
-        const step = Math.min(Math.max(0, speed) * dt, d - stopDist);
-        s.pos = [s.pos[0] + dir[0] * step, s.pos[1] + dir[1] * step, s.pos[2] + dir[2] * step];
-        s.vel = [dir[0] * speed, dir[1] * speed, dir[2] * speed];
+        // 保持当前机腹朝向上方向不翻滚
+        const upNow = _upVec.set(0, 1, 0).applyQuaternion(s.quat);
+        smoothTurnTowards(s, '_turnVel', s.quat, faceQuat(s.pos, pos, [upNow.x, upNow.y, upNow.z]), 1.2, Math.max(0, dt), { tauUp: 0.38, tauDown: 0.32 });
+        const fwd = fwdVec.set(0, 0, 1).applyQuaternion(s.quat).normalize();
+        const align = Math.max(0, Math.min(1, fwd.x * dir[0] + fwd.y * dir[1] + fwd.z * dir[2]));
+        // 大角度转向自动降速；接近 stopDist 时平滑减速，避免急停/一顿一顿
+        let targetV = Math.max(0, speed) * (0.1 + 0.9 * align * align);
+        const remain = Math.max(0, d - stopDist);
+        if (targetV > remain * 2 + 5) targetV = remain * 2 + 5;
+        const acc = Math.max(120, Math.abs(speed) * 1.5) * dt;
+        const cur = s._scriptSpeed ?? 0;
+        s._scriptSpeed = cur < targetV ? Math.min(targetV, cur + acc) : Math.max(targetV, cur - acc);
+        let step = s._scriptSpeed * dt;
+        if (step > remain) { step = remain; if (remain <= 1e-6) s._scriptSpeed = 0; }
+        if (step > 0) {
+          s.pos = [s.pos[0] + fwd.x * step, s.pos[1] + fwd.y * step, s.pos[2] + fwd.z * step];
+          s.vel = [fwd.x * s._scriptSpeed, fwd.y * s._scriptSpeed, fwd.z * s._scriptSpeed];
+        } else {
+          s.vel = [0, 0, 0];
+        }
         s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
         s.relBody = null;
         s.renderRel = null;
-        s.engaged = true;
         return d;
       },
       setVelocity: (s, v) => {
@@ -429,7 +451,7 @@ export class CampaignRuntime {
         self.beamInfo.set(beamKey, { ship: s, target });
         const dmg = opts.damage ?? {};
         damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp, s);
-        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.22 });
+        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16 });
         return true;
       },
     };

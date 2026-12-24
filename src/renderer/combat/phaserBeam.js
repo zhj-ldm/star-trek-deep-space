@@ -1,7 +1,7 @@
 // 相位光束：照 phaser-demo/PhaserBeam.js 移植到 WebGPU（TSL）。
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
-  Group, Mesh, BufferGeometry, TubeGeometry, LineCurve3,
+  Group, Mesh, TubeGeometry, LineCurve3,
   Vector3, Quaternion, Color, AdditiveBlending,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
@@ -60,8 +60,18 @@ export function setBeamView(heightPx, fovDeg) {
   if (h > 0 && f > 0) VIEW.focalPx = h / (2 * Math.tan(f * Math.PI / 360));
 }
 
-/** 一层光柱的材质（顶点扰动 + 噪声条带），返回材质与可写 uniform */
+// 每层光柱材质按层配置共享（整个场景只有 4 个光束着色器程序）：
+// 原先每次 new PhaserBeam 都新建 4 个 NodeMaterial，而 Node 的 cacheKey 含节点实例 id，
+// 每艘舰第一次开火都会触发 4 次同步着色器编译（战斗中拖视角的卡顿来源之一）。
+// 光束的逐帧状态（时间/强度/前沿/lod/扰动/染色）仍在 PhaserBeam 里，渲染每个光柱网格前
+// 由 onObjectUpdate 从 mesh.userData.__beamLayer 写进共享 uniform（object 组按对象独立上传）。
+const _matCache = new Map();
+
+/** 一层光柱的材质（顶点扰动 + 噪声条带），按 cfg 缓存复用 */
 function beamMaterial(cfg) {
+  const cached = _matCache.get(cfg);
+  if (cached) return cached;
+
   const uTime = uniform(0);
   const uIntensity = uniform(0);
   const uHead = uniform(0);
@@ -122,7 +132,22 @@ function beamMaterial(cfg) {
   material.blending = AdditiveBlending;
   material.depthWrite = false;
 
-  return { material, u: { uTime, uIntensity, uHead, uFlicker, uWobble, uLod, uTint } };
+  // 渲染每层光柱网格前，把该光束的逐帧状态写进共享 uniform
+  uTime.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__beamLayer;
+    if (!st) return;
+    uTime.value = st.time;
+    uIntensity.value = st.intensity;
+    uHead.value = st.head;
+    uFlicker.value = st.flicker;
+    uLod.value = st.lod;
+    uWobble.value = st.wobble;
+    uTint.value.copy(st.tint);
+  });
+
+  const entry = { material };
+  _matCache.set(cfg, entry);
+  return entry;
 }
 
 // 每层半径 = width * k；强度刻意压低，靠 bloom 出光，而不是自己糊成一片白
@@ -140,6 +165,24 @@ const LAYERS = [
 // 视觉光束延伸用的临时量（避开逐帧分配）
 const _extDir = new Vector3();
 const _extInvQ = new Quaternion();
+
+// 共享单位圆管几何缓存：沿 +Z 长 1、半径 1，按 (seg, radial) 复用。
+// 每束光只改 mesh 的位置/朝向/缩放（半径 = width*k*boost，长度 = |to-from|），
+// 不再每帧为每层光束销毁重建 TubeGeometry（战斗里每束每帧重建 4 个几何是掉帧主因）。
+const _unitTubes = new Map();
+function sharedUnitTube(seg, radial) {
+  const key = `${seg}:${radial}`;
+  let g = _unitTubes.get(key);
+  if (!g) {
+    g = new TubeGeometry(new LineCurve3(new Vector3(0, 0, 0), new Vector3(0, 0, 1)), seg, 1, radial, false);
+    _unitTubes.set(key, g);
+  }
+  return g;
+}
+
+const _zAxis = new Vector3(0, 0, 1);
+const _beamDir = new Vector3();
+const _beamQuat = new Quaternion();
 
 /**
  * 视觉光束终点：实际瞄准/伤害仍落在护盾表面 hitAt 上，只把可见光柱沿射线再往前延伸一段，
@@ -184,15 +227,20 @@ export class PhaserBeam extends Group {
     this._boost = 1;
     this._lod = 1;
 
-    const mk = (cfg) => {
-      const { material, u } = beamMaterial(cfg);
-      const mesh = new Mesh(new BufferGeometry(), material);
+    const mk = (L) => {
+      const { material } = beamMaterial(L);
+      const mesh = new Mesh(sharedUnitTube(L.seg, L.radial), material);
       mesh.frustumCulled = false;
       mesh.visible = false;
+      // 每光束每层的逐帧状态（object 组 uniform 按网格对象取用）
+      const state = {
+        time: 0, intensity: 0, head: 0, flicker: 0, lod: 1, wobble: L.wobble, tint: new Color(1, 1, 1),
+      };
+      mesh.userData.__beamLayer = state;
       this.add(mesh);
-      return { mesh, u, cfg };
+      return { mesh, L, state };
     };
-    this._layers = LAYERS.map((L) => ({ ...mk(L), L }));
+    this._layers = LAYERS.map(mk);
     this._viewFocal = -1;
 
     this.visible = false;
@@ -207,7 +255,7 @@ export class PhaserBeam extends Group {
       c.g / Math.max(1e-4, DEFAULT_TINT.g),
       c.b / Math.max(1e-4, DEFAULT_TINT.b),
     );
-    for (const l of this._layers) l.u.uTint.value.copy(this._tint);
+    for (const l of this._layers) l.state.tint.copy(this._tint);
   }
 
   /**
@@ -218,7 +266,6 @@ export class PhaserBeam extends Group {
     this.to.copy(to);
     this.duration = duration;
     this._scale = this.width / 0.24;
-    for (const l of this._layers) l.u.uWobble.value = l.L.wobble * this._scale;
     this._rebuild();
 
     this.fireTime = this.time;
@@ -260,11 +307,27 @@ export class PhaserBeam extends Group {
     this._lod = lod;
     this._viewFocal = VIEW.focalPx;
 
-    const curve = new LineCurve3(this.from, this.to);
+    // 只更新每层 mesh 的变换（共享单位圆管几何沿 +Z / 半径 1）；材质里的顶点扰动
+    // 按半径归一化，保持与原先「世界单位 wobble」一致的外观
+    const dx = this.to.x - this.from.x;
+    const dy = this.to.y - this.from.y;
+    const dz = this.to.z - this.from.z;
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 1e-6) {
+      _beamDir.set(dx / len, dy / len, dz / len);
+      _beamQuat.setFromUnitVectors(_zAxis, _beamDir);
+    } else {
+      _beamQuat.identity();
+    }
+    const zScale = Math.max(len, 1e-4);
     for (const l of this._layers) {
-      l.mesh.geometry.dispose();
-      l.mesh.geometry = new TubeGeometry(curve, l.L.seg, this.width * l.L.k * boost, l.L.radial, false);
-      l.mesh.visible = true;
+      const r = Math.max(1e-5, this.width * l.L.k * boost);
+      const m = l.mesh;
+      m.position.copy(this.from);
+      m.quaternion.copy(_beamQuat);
+      m.scale.set(r, r, zScale);
+      m.visible = true;
+      l.state.wobble = (l.L.wobble * this._scale * lod) / r;
     }
   }
 
@@ -298,18 +361,20 @@ export class PhaserBeam extends Group {
     const boostGain = Math.pow(this._boost, -0.3);
 
     for (const l of this._layers) {
-      l.u.uTime.value = this.time;
-      l.u.uIntensity.value = l.L.intensity * env * boostGain;
-      l.u.uHead.value = head;
-      l.u.uFlicker.value = flicker;
-      l.u.uLod.value = lod;
-      l.u.uWobble.value = l.L.wobble * this._scale * lod;
+      const r = Math.max(1e-5, this.width * l.L.k * this._boost);
+      const s = l.state;
+      s.time = this.time;
+      s.intensity = l.L.intensity * env * boostGain;
+      s.head = head;
+      s.flicker = flicker;
+      s.lod = lod;
+      s.wobble = (l.L.wobble * this._scale * lod) / r;
     }
 
-    // 结束后自动隐藏并释放几何
+    // 结束后自动隐藏（几何为共享实例，不销毁）
     if (t > this.duration + fade + 0.25) {
       this.visible = false;
-      this._disposeGeometry();
+      this._hideLayers();
     }
   }
 
@@ -318,14 +383,10 @@ export class PhaserBeam extends Group {
     this.fireTime = -1e9;
     this.active = 0;
     this.visible = false;
-    this._disposeGeometry();
+    this._hideLayers();
   }
 
-  _disposeGeometry() {
-    for (const l of this._layers) {
-      l.mesh.geometry.dispose();
-      l.mesh.geometry = new BufferGeometry();
-      l.mesh.visible = false;
-    }
+  _hideLayers() {
+    for (const l of this._layers) l.mesh.visible = false;
   }
 }

@@ -111,8 +111,8 @@ export const CONFIG = {
     yawRateDeg_s: 40,           // K/P（原 60，缩到 2/3）
     // 角速度惯性时间常数（秒）：按下时角速度按 (1-e^(-t/τ)) 建立，
     // 松开后按 e^(-t/τ) 衰减（短暂滑行，不会一直转）
-    attitudeTauUp_s: 0.28,
-    attitudeTauDown_s: 0.16,
+    attitudeTauUp_s: 0.32,
+    attitudeTauDown_s: 0.28,
   },
 
   // ---------------- 高速脉冲（非曲速推进）
