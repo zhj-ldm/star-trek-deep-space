@@ -717,7 +717,7 @@ function aiOrbitPose(body, R, e1, e2, omega, phase) {
 
 // 同型舰模型模板缓存：每个舰级/尺寸只解析一次 GLB，实例全部克隆共享几何与材质
 const shipModelTemplates = new Map();
-const templateKeyOf = (def) => `${resolveShipModelUrl(def)}|${def.length_m ?? ''}`;
+const templateKeyOf = (def) => `${resolveShipModelUrl(def)}|${def.length_m ?? ''}|${JSON.stringify(def.attachments ?? [])}`;
 
 /** 准备一艘 AI 舰的模型组（模板缓存/同级克隆；模型缺失或加载失败返回 null → 跳过该舰） */
 async function createAiShipGroup(def, playerModelGroup) {
@@ -4807,6 +4807,9 @@ function hullModelRoot(group) {
  */
 function applyInteriorScene(on) {
   const modelRot = hullModelRoot(playerGroup);
+  // 附加模型（机库等）挂在舰体根下：进室内视角时一并隐藏，避免挡住舷窗外视线
+  const attachRoot = playerGroup?.children?.find((c) => c.name === 'shipAttachments');
+  if (attachRoot) attachRoot.visible = !on;
   if (interiorGroup) interiorGroup.visible = on;
   if (interiorCarved) interiorCarved.visible = on;
   // 还没算过挖空时，室内也只能先显示原始舰体，至少不会丢模型

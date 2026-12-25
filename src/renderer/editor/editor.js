@@ -11,7 +11,7 @@ import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
-import { loadShip } from '../ship/shipModel.js';
+import { loadShip, loadShipAttachment, parseShipAttachment } from '../ship/shipModel.js';
 import { buildHullSurface, ringHullPoint } from '../ship/hullSurface.js';
 import {
   normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii, shipFileUrl,
@@ -137,6 +137,9 @@ const state = {
   interiorBinary: null,       // 已转好的内饰 GLB 二进制
   hideHull: false,            // 临时隐藏主舰体（只在编辑器里生效）
   carvedHull: null,           // 挖空后的舰体网格（替换原舰体显示）
+  attachGroup: null,          // 附加模型（机库等）根节点：与舰体局部坐标绑定，随整船旋转变换
+  attachList: [],             // 与 def.attachments 一一对应的可拖动手柄对象（加载失败为 null）
+  attachPending: new Map(),   // 尚未保存的附加模型：def.attachments 条目 -> { sourcePath, binary, fileName, buffer, object }
 };
 const URL_PARAMS = new URLSearchParams(location.search);
 const NEW_MODE = URL_PARAMS.get('new') === '1';
@@ -173,13 +176,14 @@ function disposeObject(obj) {
   });
 }
 
-function clearSceneObjects() {
+function clearSceneObjects({ keepAttachments = false } = {}) {
   tc.detach();
   state.selected = null;
   state.wholeShip = false;
   state.pivot?.quaternion.identity();
   state.shipRoot?.quaternion.identity();
   $('btn-whole-ship')?.classList.remove('on');
+  if (!keepAttachments) disposeAttachments();
   if (state.markerGroup) { state.shipRoot?.remove(state.markerGroup); disposeObject(state.markerGroup); state.markerGroup = null; }
   if (state.ringProxy) { state.ringProxy.parent?.remove(state.ringProxy); disposeObject(state.ringProxy); state.ringProxy = null; }
   state.ringPreviewGroup = null;
@@ -291,6 +295,7 @@ async function openClass(classId) {
     state.modelSourcePath = null;
     clearSceneObjects();
     await loadModel();
+    await loadAttachments();
     buildMarkers();
     buildRing();
     buildShield();
@@ -324,7 +329,7 @@ async function loadModel() {
     url,
     (p) => setStatus(`LOADING MODEL… ${(p * 100).toFixed(0)}%`),
     state.def,
-    { debug: false },
+    { debug: false, attachments: false },   // 附加模型由编辑器单独加载成可拖动的对象
   );
   // 编辑器不显示碰撞代理
   if (colliderGroup) colliderGroup.parent?.remove(colliderGroup);
@@ -360,7 +365,8 @@ function reloadModelOnly() {
   const markerState = {
     selected: state.selected,
   };
-  clearSceneObjects();
+  // 附加模型挂在 shipRoot（不在 modelGroup 里），换主舰体模型时保留它们与未保存的导入
+  clearSceneObjects({ keepAttachments: true });
   state.selected = markerState.selected;
   return loadModel().then(() => {
     buildMarkers();
@@ -629,6 +635,15 @@ function rotateShipDef(q) {
     v.fromArray(p.direction).applyQuaternion(q).normalize();
     p.direction = [round(v.x, 3), round(v.y, 3), round(v.z, 3)];
   }
+  // 附加模型（机库等）：位置跟着转，朝向左乘整船旋转（自身缩放轴不变）
+  for (const a of d.attachments ?? []) {
+    rotPos(a.position);
+    const qa = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+      a.rotation_deg[0] * D2R, a.rotation_deg[1] * D2R, a.rotation_deg[2] * D2R, 'XYZ',
+    ));
+    const ea = new THREE.Euler().setFromQuaternion(q.clone().multiply(qa), 'XYZ');
+    a.rotation_deg = [round(ea.x * R2D, 2), round(ea.y * R2D, 2), round(ea.z * R2D, 2)];
+  }
 
   const ring = d.phaser.ring;
   rotPos(ring.center);
@@ -676,6 +691,7 @@ function commitWholeShip(qOverride = null) {
   }
   state.hullField = undefined;   // 舰体已转，表面高度场要重建
   rebuildBBox();
+  refreshAttachTransforms();
   buildMarkers();
   buildRing();
   buildShield();
@@ -953,6 +969,7 @@ function proxyForSel(sel) {
   if (sel.kind === 'ring') return state.ringProxy;
   if (sel.kind === 'shield') return state.shieldProxy;
   if (sel.kind === 'interior') return state.interiorGroup;
+  if (sel.kind === 'attach') return state.attachList[sel.index] ?? null;
   return state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index)?.proxy ?? null;
 }
 
@@ -980,7 +997,7 @@ function configureTC() {
   tc.showY = true;
   tc.showZ = true;
   // 内饰模型是按舰体局部坐标摆放的，手柄用世界轴即可（shipRoot 在编辑时是单位变换）
-  if (kind === 'interior') tc.setSpace('world');
+  if (kind === 'interior' || kind === 'attach') tc.setSpace('world');
   // 环是平面物体：法线方向（本地 Z）缩放没有意义，只留环面内的 X/Y 两个方向
   if (kind === 'ring' && mode === 'scale') tc.showZ = false;
 }
@@ -1038,6 +1055,19 @@ function applyGizmo() {
     it.position = [round(g.position.x, 3), round(g.position.y, 3), round(g.position.z, 3)];
     it.rotation_deg = [round(g.rotation.x * R2D, 3), round(g.rotation.y * R2D, 3), round(g.rotation.z * R2D, 3)];
     it.scale = Math.max(0.001, round(Math.abs(g.scale.x), 4));
+  } else if (sel.kind === 'attach') {
+    const g = state.attachList[sel.index];
+    const a = state.def.attachments?.[sel.index];
+    if (!g || !a) return;
+    a.position = [round(g.position.x, 3), round(g.position.y, 3), round(g.position.z, 3)];
+    a.rotation_deg = [round(g.rotation.x * R2D, 3), round(g.rotation.y * R2D, 3), round(g.rotation.z * R2D, 3)];
+    // 缩放手柄可能把轴拖过零点变成负数：夹到正数并写回，避免模型镜像翻转
+    a.scale = [
+      clamp(Math.abs(g.scale.x), 1e-4, 1e6),
+      clamp(Math.abs(g.scale.y), 1e-4, 1e6),
+      clamp(Math.abs(g.scale.z), 1e-4, 1e6),
+    ];
+    g.scale.set(a.scale[0], a.scale[1], a.scale[2]);
   } else {
     const mp = state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index);
     if (!mp) return;
@@ -1066,6 +1096,12 @@ const PAGES = {
     sub: ['导入第一人称内饰，摆到舰体上并对准相机；游戏里按 I 键切室内。', 'Import a first-person interior, place it on the hull and aim the camera; press I in game for interior view.'],
     mode: 'view',
     kind: 'interior',
+  },
+  attach: {
+    title: ['附加模型（机库等）', 'Attached Models (Hangars…)'],
+    sub: ['导入别的模型绑到这艘船上：拖动手柄摆好相对位置、角度和大小，进游戏后与飞船一起完整显示。', 'Import other models onto this ship: drag the gizmo to set their position, rotation and size relative to the hull; they render together with the ship in game.'],
+    mode: 'view',
+    kind: 'attach',
   },
   warp: {
     title: ['曲速灯', 'Warp Lights'],
@@ -1131,6 +1167,8 @@ function applyPageVisibility() {
   if (state.shieldProxy) state.shieldProxy.visible = show.shield;
   if (state.bowGroup) state.bowGroup.visible = page === 'ship';
   if (state.interiorGroup) state.interiorGroup.visible = page === 'interior';
+  // 附加模型是舰体外观的一部分：船体总览页和附加模型页显示，标点页收起来免得挡视线
+  if (state.attachGroup) state.attachGroup.visible = page === 'ship' || page === 'attach';
   refreshHullVisibility();
 }
 
@@ -1159,12 +1197,21 @@ function setPage(page) {
   // 选中对象只保留本页那一类；环和护盾只有一份，进入页面直接选中
   if (meta.kind === 'ring' || meta.kind === 'shield') selectSel({ kind: meta.kind, index: 0 });
   else if (meta.kind === 'interior') selectSel(state.interiorGroup ? { kind: 'interior', index: 0 } : null);
-  else selectSel(state.selected?.kind === meta.kind ? state.selected : null);
+  else if (meta.kind === 'attach' && state.selected?.kind !== 'attach') {
+    // 进附加模型页：有模型就直接选中第一个，手柄立刻可用
+    selectSel(state.def?.attachments?.length ? { kind: 'attach', index: 0 } : null);
+  } else selectSel(state.selected?.kind === meta.kind ? state.selected : null);
   if (page === 'interior') {
     syncInteriorFields();
     // 进页时按当前配置重新挖一次，直接看到“向前视线是否通”
     if (state.interiorGroup) applyCarve();
     else refreshHullVisibility();
+  }
+  if (page === 'attach') {
+    setStatus(L(
+      '附加模型：点“导入模型…”添加机库等外部模型，用手柄摆好位置 / 角度 / 大小，保存类文件夹后进游戏生效',
+      'Attached models: click "Import Model…" to add a hangar or any other model, place / rotate / scale it with the gizmo, then save the class folder',
+    ));
   }
   renderMarkerLists();
 }
@@ -1175,11 +1222,13 @@ function renderMarkerLists() {
   const dock = state.def?.dockingPorts ?? [];
   const emit = state.def?.phaser.emitters ?? [];
   const pairs = state.def?.pulse?.pairs ?? [];
+  const atts = state.def?.attachments ?? [];
   $('warp-count').textContent = String(warp.length);
   $('torp-count').textContent = String(torp.length);
   if ($('dock-count')) $('dock-count').textContent = String(dock.length);
   if ($('emitter-count-label')) $('emitter-count-label').textContent = String(emit.length);
   if ($('pulse-count')) $('pulse-count').textContent = String(pairs.length);
+  if ($('at-count')) $('at-count').textContent = String(atts.length);
   const fill = (boxId, kind, n, label = (i) => `#${i + 1}`) => {
     const box = $(boxId);
     if (!box) return;
@@ -1201,6 +1250,7 @@ function renderMarkerLists() {
   fill('dock-list', 'dock', dock.length, (i) => L(`${i + 1}号口`, `Port ${i + 1}`));
   fill('emitter-list', 'emitter', emit.length, (i) => L(`发射点 ${i + 1}`, `Emitter ${i + 1}`));
   fill('pulse-list', 'pulse', pairs.length, (i) => L(`第 ${i + 1} 对`, `Pair ${i + 1}`));
+  fill('at-list', 'attach', atts.length, (i) => atts[i].name || `#${i + 1}`);
 }
 
 /* ---------------------------------------------------------------- 属性面板 */
@@ -1217,6 +1267,20 @@ function addRow(parent, label, value, onChange, step = 1) {
     const v = Number(inp.value);
     if (Number.isFinite(v)) { onChange(v); markDirty(); }
   });
+  row.append(l, inp);
+  parent.appendChild(row);
+  return inp;
+}
+
+function addTextRow(parent, label, value, onCommit) {
+  const row = document.createElement('div');
+  row.className = 'prop-row';
+  const l = document.createElement('label');
+  l.textContent = label;
+  const inp = document.createElement('input');
+  inp.type = 'text';
+  inp.value = String(value ?? '');
+  inp.addEventListener('change', () => { onCommit(inp.value); markDirty(); });
   row.append(l, inp);
   parent.appendChild(row);
   return inp;
@@ -1274,10 +1338,36 @@ function updateProperties() {
   body.innerHTML = '';
   if (!show) return;
   title.textContent = L(
-    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', interior: '舰桥内饰模型' }[sel.kind] ?? sel.kind,
-    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', interior: 'Bridge Interior Model' }[sel.kind] ?? sel.kind,
+    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', interior: '舰桥内饰模型', attach: '附加模型' }[sel.kind] ?? sel.kind,
+    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', interior: 'Bridge Interior Model', attach: 'Attached Model' }[sel.kind] ?? sel.kind,
   );
-  if (sel.kind === 'interior') {
+  if (sel.kind === 'attach') {
+    const a = state.def.attachments[sel.index];
+    if (!a) return;
+    addTextRow(body, L('名称', 'Name'), a.name, (v) => {
+      a.name = v.trim() || a.name;
+      renderMarkerLists();
+    });
+    addVecRow(body, L('位置 m', 'Position m'), a.position, () => syncAttachTransform(sel.index), 0.1);
+    addVecRow(body, L('旋转°', 'Rotation°'), a.rotation_deg, () => syncAttachTransform(sel.index), 1);
+    addVecRow(body, L('缩放', 'Scale'), a.scale, () => {
+      a.scale = a.scale.map((v) => clamp(Math.abs(v), 1e-4, 1e6));
+      syncAttachTransform(sel.index);
+    }, 0.01);
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = L(
+      `文件：${a.model} · 位置/旋转/缩放都相对舰体局部坐标（+Z 船头，米）。模型已按包围盒中心对齐原点；缩放手柄中间的方块是等比缩放，三根轴可以单独拉某一维。`,
+      `File: ${a.model} · position / rotation / scale are all in hull-local coordinates (+Z bow, meters). The model is centered on its bounding box; the center cube of the scale gizmo scales uniformly, the three axes scale one dimension each.`,
+    );
+    addBtnRow(body, [[L('删除', 'Delete'), () => {
+      const removed = state.def.attachments.splice(sel.index, 1)[0];
+      if (removed) state.attachPending.delete(removed);
+      selectSel(null);
+      void loadAttachments().then(() => { updateProperties(); markDirty(); });
+      setStatus(L('已删除附加模型（保存类文件夹后才会从磁盘清理模型文件）', 'Attached model removed (its model file is cleaned from disk when you save the class folder)'));
+    }, 'danger']]);
+    return;
+  } else if (sel.kind === 'interior') {
     const it = state.def.interior;
     addVecRow(body, L('位置', 'Position'), it.position, () => applyInteriorTransform());
     addVecRow(body, L('旋转°', 'Rotation°'), it.rotation_deg, () => applyInteriorTransform(), 1);
@@ -1572,6 +1662,12 @@ renderer.domElement.addEventListener('pointermove', (e) => {
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || tc.dragging || tc.axis) return;
   if (state.wholeShip) return;                       // 整船旋转中：交给手柄
+  if (state.page === 'attach') {
+    // 附加模型页：点到模型本体就选中它（手柄跟着换目标），点空白处仍然交给 OrbitControls 转视角
+    const idx = pickAttachment(e);
+    if (idx != null) { e.stopPropagation(); selectSel({ kind: 'attach', index: idx }); }
+    return;
+  }
   if (state.mode === 'view') return;                 // 这一页不标点：只转视角
   if (state.mode === 'shield') {
     const sel = pickSelectable(e, true);
@@ -2104,6 +2200,13 @@ async function saveClass() {
     return;
   }
   const audioSources = { ...state.audioSources };
+  // 附加模型：与 def.attachments 同序的导入数据（只有新导入/未保存的项才有内容）
+  const attachments = (state.def.attachments ?? []).map((a) => {
+    const p = state.attachPending.get(a);
+    if (!p) return null;
+    return p.sourcePath ? { sourcePath: p.sourcePath } : { binary: p.binary, fileName: p.fileName };
+  });
+  const hasPendingAttach = attachments.some(Boolean);
   const payload = {
     classId: state.classId,
     classDef: state.def,
@@ -2115,6 +2218,7 @@ async function saveClass() {
     interiorSourcePath: state.interiorSourcePath || null,
     interiorBinary: state.interiorBinary || null,
     interiorName: state.interiorBinary ? 'interior.glb' : null,
+    attachments,
   };
   const r = await API.saveClass(payload);
   if (!r?.ok) { setStatus(L('保存失败：', 'Save failed: ') + (r?.error || L('未知错误', 'unknown error')), false); return; }
@@ -2126,6 +2230,7 @@ async function saveClass() {
   state.audioSources = {};
   state.interiorSourcePath = null;
   state.interiorBinary = null;
+  state.attachPending.clear();
   const keepSel = state.selected;
   state.def = normalizeShipDef(r.classDef);
   cleanMark();
@@ -2137,6 +2242,9 @@ async function saveClass() {
   }
   if (usedNewInterior) await loadInteriorModel();
   else syncInteriorFields();
+  // 新导入的附加模型已落盘并拿到正式文件名：按磁盘内容重建一遍，确保所见即所存
+  if (hasPendingAttach) await loadAttachments();
+  else renderMarkerLists();
   setPage(state.page);
   setStatus(L(
     `已保存 <b>ships/${state.classId}/ship.json</b>（模型与音效已复制进文件夹）`,
@@ -2331,6 +2439,178 @@ function disposeCarved() {
   state.carvedHull.parent?.remove(state.carvedHull);
   state.carvedHull.geometry?.dispose();
   state.carvedHull = null;
+}
+
+/* ---------------------------------------------------------------- 附加模型（机库、吊舱等） */
+// 模型文件放在类文件夹里（与主舰体同目录），变换全部用舰体局部坐标（米，+Z 船头）。
+// 编辑器里每个附加模型是一个可直接用手柄拖动/旋转/缩放的 Group，挂在 shipRoot 下；
+// 进游戏后 shipModel.js 的 loadShipAttachments 按同一份 ship.json 重建，保证所见即所得。
+
+function attachModelUrl(a) {
+  const m = a?.model || '';
+  if (!m) return '';
+  if (/^(app|https?):\/\//.test(m)) return m;
+  return shipFileUrl(state.def, m);
+}
+
+function applyAttachTransform(g, a) {
+  if (!g || !a) return;
+  g.position.fromArray(a.position);
+  g.rotation.set(a.rotation_deg[0] * D2R, a.rotation_deg[1] * D2R, a.rotation_deg[2] * D2R);
+  g.scale.set(a.scale[0], a.scale[1], a.scale[2]);
+}
+
+/** 数值输入框改了之后，把配置里的变换同步回编辑器里的对象 */
+function syncAttachTransform(index) {
+  const a = state.def?.attachments?.[index];
+  const g = state.attachList[index];
+  if (!a || !g) return;
+  applyAttachTransform(g, a);
+}
+
+function disposeAttachments() {
+  if (state.selected?.kind === 'attach') { state.selected = null; tc.detach(); }
+  if (state.attachGroup) {
+    state.attachGroup.parent?.remove(state.attachGroup);
+    disposeObject(state.attachGroup);
+    state.attachGroup = null;
+  }
+  state.attachList = [];
+  state.attachPending.clear();
+}
+
+/** 重新加载全部附加模型（来自类文件夹里的 GLB，或尚未保存的导入数据） */
+async function loadAttachments() {
+  if (state.attachGroup) {
+    if (state.selected?.kind === 'attach') { state.selected = null; tc.detach(); }
+    state.attachGroup.parent?.remove(state.attachGroup);
+    disposeObject(state.attachGroup);
+    state.attachGroup = null;
+  }
+  state.attachList = [];
+  const list = state.def?.attachments ?? [];
+  if (!list.length) { applyPageVisibility(); renderMarkerLists(); return; }
+  const root = new THREE.Group();
+  root.name = 'shipAttachments';
+  state.attachGroup = root;
+  state.shipRoot.add(root);
+  let failed = 0;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    let obj = null;
+    try {
+      const pend = state.attachPending.get(a);
+      if (pend) {
+        // 刚导入还没保存：第一次直接用已经解析好的对象，之后从内存里的 GLB 重新解析
+        obj = pend.object || await parseShipAttachment(toArrayBuffer(pend.buffer));
+        pend.object = null;
+      } else {
+        const url = attachModelUrl(a);
+        if (url) obj = await loadShipAttachment(url);
+      }
+    } catch (e) {
+      failed++;
+      console.warn('EDITOR_ATTACH_LOAD_FAIL ' + (a?.model ?? '') + ' :: ' + (e?.message || e));
+    }
+    if (!obj) continue;
+    const g = new THREE.Group();
+    g.name = `attach_${i}`;
+    g.userData.attachIndex = i;
+    g.add(obj);
+    applyAttachTransform(g, a);
+    root.add(g);
+    state.attachList[i] = g;
+  }
+  if (failed) setStatus(L(`有 ${failed} 个附加模型加载失败（文件可能已被删除）`, `${failed} attached model(s) failed to load (file may be missing)`), false);
+  applyPageVisibility();
+  renderMarkerLists();
+  // 选中的附加模型保持选中，手柄重新挂到新的对象上
+  if (state.selected?.kind === 'attach') {
+    const i = state.selected.index;
+    if (state.attachList[i]) { selectSel({ kind: 'attach', index: i }); } else { selectSel(null); }
+  }
+}
+
+/** 整船旋转后：按新的 def.attachments 把编辑器里的附加模型摆到旋转后的位置 */
+function refreshAttachTransforms() {
+  const list = state.def?.attachments ?? [];
+  for (let i = 0; i < list.length; i++) applyAttachTransform(state.attachList[i], list[i]);
+}
+
+function pickAttachment(e) {
+  if (!state.attachGroup || !state.attachGroup.visible) return null;
+  updateNdc(e);
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObject(state.attachGroup, true);
+  for (const h of hits) {
+    for (let o = h.object; o && o !== state.attachGroup; o = o.parent) {
+      if (o.userData?.attachIndex !== undefined) return o.userData.attachIndex;
+    }
+  }
+  return null;
+}
+
+/**
+ * 导入一个附加模型（按钮与自动化共用）：
+ * 读取/转换 GLB → 编辑器里解析并居中 → 按合理初始大小放到舰体上方 → 加入 def.attachments（待保存）。
+ */
+async function importAttachment(filePath) {
+  if (!state.def || !state.classId) throw new Error(L('请先选择一个飞船类', 'Please pick a ship class first'));
+  let buffer; let sourcePath = null; let binary = null; let fileName;
+  const base = String(filePath).split(/[\\/]/).pop();
+  if (extOf(filePath) === 'glb') {
+    setStatus(L('读取附加模型…', 'Reading attached model…'));
+    const f = await API.readFile(filePath);
+    if (!f?.ok) throw new Error(f?.error || L('读取模型失败', 'Failed to read the model'));
+    buffer = toArrayBuffer(f.data);
+    sourcePath = filePath;
+    fileName = base;
+  } else {
+    setStatus(L('正在把附加模型转换为 GLB…', 'Converting the attached model to GLB…'));
+    binary = await convertToGlb(filePath);
+    buffer = toArrayBuffer(binary);
+    fileName = base.replace(/\.[^.]+$/, '') + '.glb';
+  }
+  const obj = await parseShipAttachment(toArrayBuffer(buffer));
+  obj.updateMatrixWorld(true);
+  const size = new THREE.Box3().setFromObject(obj).getSize(new THREE.Vector3());
+  const longest = Math.max(size.x, size.y, size.z) || 1;
+  // 初始大小：最长边 = 舰长的 10%；初始位置：舰体包围盒正上方，一眼看得到
+  const scale = Math.max(1e-4, (Math.max(1, state.def.length_m) * 0.1) / longest);
+  const top = state.bbox.isEmpty() ? 0 : state.bbox.max.y;
+  const att = {
+    name: fileName.replace(/\.[^.]+$/, '') || '附件',
+    model: `pending_${state.def.attachments.length}_${fileName}`,
+    position: [0, round(top + (size.y * scale) / 2, 1), 0],
+    rotation_deg: [0, 0, 0],
+    scale: [round(scale, 5), round(scale, 5), round(scale, 5)],
+  };
+  state.def.attachments.push(att);
+  state.attachPending.set(att, { sourcePath, binary, fileName, buffer, object: obj });
+  await loadAttachments();
+  selectSel({ kind: 'attach', index: state.def.attachments.length - 1 });
+  markDirty();
+  setStatus(L(
+    `<b>${att.name}</b> 已导入：用移动 / 旋转 / 缩放手柄摆到舰体上，保存类文件夹后进游戏生效`,
+    `<b>${att.name}</b> imported: place it with the move / rotate / scale gizmo; save the class folder to use it in game`,
+  ));
+  return att;
+}
+
+function bindAttachUI() {
+  $('at-pick')?.addEventListener('click', async () => {
+    if (!state.def || !state.classId) { setStatus(L('先创建或选择一艘飞船', 'Create or pick a ship first'), false); return; }
+    if (!API?.pickFile) { setStatus(L('浏览器模式无法选择模型', 'Picking a model is not available in browser mode'), false); return; }
+    const r = await API.pickFile({
+      filters: [{ name: L('3D 模型', '3D Model'), extensions: ['glb', 'gltf', 'fbx', 'obj', 'stl'] }],
+    });
+    if (!r?.ok || !r.path) return;
+    try {
+      await importAttachment(r.path);
+    } catch (e) {
+      setStatus(L('导入附加模型失败：', 'Failed to import the attached model: ') + (e?.message || e), false);
+    }
+  });
 }
 
 /* ---------------------------------------------------------------- 舰桥内饰 / 室内视角 */
@@ -2806,6 +3086,7 @@ function bindUI() {
   bindClassFields();
   bindNewClass();
   bindInteriorUI();
+  bindAttachUI();
   renderAudioFields();
 }
 
@@ -2833,6 +3114,7 @@ loadStationDefense();
 window.__shipEditor = {
   get def() { return state.def; },
   get modelGroup() { return state.modelGroup; },
+  openClassById: (classId) => openClass(classId),
   rotateWholeShip(degX = 0, degY = 0, degZ = 0) {
     if (!state.def) return null;
     const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(degX * D2R, degY * D2R, degZ * D2R, 'XYZ'));
@@ -2862,6 +3144,23 @@ window.__shipEditor = {
   setHideHullState: (on) => setHideHull(on),
   setPreviewState: (on) => setPreview(on),
   setInteriorPreviewLook(yaw = 0, pitch = 0) { pvYaw = yaw; pvPitch = pitch; },
+  // 附加模型（机库等）：自动化与截图脚本共用
+  get attachGroup() { return state.attachGroup; },
+  get attachList() { return state.attachList; },
+  openAttachPage() { setPage('attach'); return state.page; },
+  importAttachmentWithPath: (filePath) => importAttachment(filePath),
+  saveNow: () => saveClass(),
+  syncAttachTransform,
+  setAttachmentTransform(index, { position, rotation_deg, scale } = {}) {
+    const a = state.def?.attachments?.[index];
+    if (!a) return null;
+    if (Array.isArray(position)) a.position = position.slice(0, 3);
+    if (Array.isArray(rotation_deg)) a.rotation_deg = rotation_deg.slice(0, 3);
+    if (Array.isArray(scale)) a.scale = scale.slice(0, 3);
+    syncAttachTransform(index);
+    markDirty();
+    return { position: a.position, rotation_deg: a.rotation_deg, scale: a.scale };
+  },
 };
 
 if (EDIT_CLASS) {

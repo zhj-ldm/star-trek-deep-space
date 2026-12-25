@@ -9,7 +9,7 @@ import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
 import { CONFIG } from '../../shared/config.js';
 import { detectNoseAxis, noseAxisToYaw } from '../../shared/noseDetect.js';
 import { colliderLocalAABB } from '../../shared/colliders.js';
-import { resolveShipInteriorUrl } from '../../shared/ship/shipConfig.js';
+import { resolveShipInteriorUrl, resolveShipAttachmentUrl } from '../../shared/ship/shipConfig.js';
 import { interiorMatrix, interiorBox, carvePrism, carveHull } from '../../shared/ship/interiorView.js';
 
 const SAMPLE_STRIDE = 5;
@@ -234,6 +234,13 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   }
   ship.add(colliderGroup);
 
+  // --- 6. 附加模型（机库等）：挂在舰体局部坐标系（米，+Z 船头）下，跟船一起显示与转向 ---
+  // 编辑器自己加载可编辑的副本，传 attachments:false 跳过这里。
+  if (options.attachments !== false && Array.isArray(def.attachments) && def.attachments.length) {
+    const attachRoot = await loadShipAttachments(def);
+    if (attachRoot) ship.add(attachRoot);
+  }
+
   const metrics = {
     rawSize: size.map((v) => +v.toFixed(3)),
     scaledSize: scaledSize.map((v) => +v.toFixed(2)),
@@ -293,4 +300,73 @@ export function buildCarvedHull(shipGroup, interiorGroup, def) {
   const mesh = new Mesh(r.geometry, r.materials.length > 1 ? r.materials : r.materials[0]);
   mesh.name = 'hullCarved';
   return mesh;
+}
+
+// ---------------- 附加模型（机库、吊舱等） ----------------
+// 约定：模型以自身包围盒中心为原点，按 ship.json 的 position / rotation_deg / scale
+// 摆在舰体局部坐标系（米，+Z 船头）里；编辑器和游戏读的是同一套数据、同一套加载逻辑。
+const ATT_D2R = Math.PI / 180;
+
+/** 把解析出来的附加模型包成“包围盒中心 = 原点”的组，并挂上与舰体一致的 IBL/自发光材质节点 */
+function wrapAttachmentScene(scene3d) {
+  scene3d.updateMatrixWorld(true);
+  const box = new Box3().setFromObject(scene3d);
+  const center = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
+  scene3d.position.sub(center);
+  const wrap = new Group();
+  wrap.name = 'attachmentObject';
+  wrap.add(scene3d);
+  wrap.updateMatrixWorld(true);
+  applyShipEnv(wrap);
+  applyShipSpec(wrap);
+  return wrap;
+}
+
+/** 从 URL（类文件夹里的 GLB）加载一个附加模型，返回已居中的组 */
+export async function loadShipAttachment(url) {
+  const gltf = await registerGltfCompat(new GLTFLoader()).loadAsync(url);
+  return wrapAttachmentScene(gltf.scene);
+}
+
+/** 从内存里的 GLB 二进制解析一个附加模型（编辑器导入/转换后预览用） */
+export async function parseShipAttachment(buffer) {
+  const gltf = await registerGltfCompat(new GLTFLoader()).parseAsync(buffer, '');
+  return wrapAttachmentScene(gltf.scene);
+}
+
+/**
+ * 加载一艘船的全部附加模型，返回名为 shipAttachments 的组（舰体局部坐标）。
+ * 每个附加模型包一层 holder（应用 position/rotation/scale），holder 名 attachment_<i>。
+ * 某个文件缺失/损坏只跳过它自己，不影响主舰体和其它附加模型。
+ */
+export async function loadShipAttachments(def) {
+  const list = Array.isArray(def?.attachments) ? def.attachments : [];
+  if (!list.length) return null;
+  const root = new Group();
+  root.name = 'shipAttachments';
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    const url = resolveShipAttachmentUrl(def, a);
+    if (!url) continue;
+    try {
+      const obj = await loadShipAttachment(url);
+      const holder = new Group();
+      holder.name = `attachment_${i}`;
+      const p = a.position ?? [0, 0, 0];
+      holder.position.set(p[0] || 0, p[1] || 0, p[2] || 0);
+      const r = a.rotation_deg ?? [0, 0, 0];
+      holder.rotation.set((r[0] || 0) * ATT_D2R, (r[1] || 0) * ATT_D2R, (r[2] || 0) * ATT_D2R);
+      const s = a.scale ?? [1, 1, 1];
+      holder.scale.set(
+        Math.max(1e-4, Math.abs(s[0] || 1e-4)),
+        Math.max(1e-4, Math.abs(s[1] || 1e-4)),
+        Math.max(1e-4, Math.abs(s[2] || 1e-4)),
+      );
+      holder.add(obj);
+      root.add(holder);
+    } catch (e) {
+      console.warn('SHIP_ATTACH_FAIL ' + (def?.classId ?? def?.id ?? '') + ' #' + i + ' ' + (a?.model ?? '') + ' :: ' + (e?.message || e));
+    }
+  }
+  return root.children.length ? root : null;
 }

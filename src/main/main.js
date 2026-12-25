@@ -407,6 +407,17 @@ function safeName(name, fallback) {
   return base || fallback;
 }
 
+// 附加模型落盘文件名：att_<序号>_<原文件名>；重名就追加 _2、_3…，不会覆盖类文件夹里已有文件
+function uniqueAttachFileName(dir, index, baseName) {
+  const safe = baseName || 'part.glb';
+  const m = safe.match(/\.[^.]+$/);
+  const ext = m ? m[0] : '.glb';
+  const stem = m ? safe.slice(0, -ext.length) : safe;
+  let name = `att_${index}_${stem}${ext}`;
+  for (let n = 2; fs.existsSync(path.join(dir, name)); n++) name = `att_${index}_${stem}_${n}${ext}`;
+  return name;
+}
+
 // 类文件夹只保留当前在用的模型：保存 ship.json 后，删掉文件夹里没被 ship.json 引用的旧模型文件
 const CLASS_MODEL_FILE_RE = /\.(glb|gltf|fbx|obj|stl|bin|dae|3ds)$/i;
 function pruneUnusedClassModels(dir, defJsonText) {
@@ -512,6 +523,27 @@ ipcMain.handle('ships:save-class', (_e, payload = {}) => {
       const name = safeName(payload.interiorName, 'interior.glb');
       fs.writeFileSync(path.join(dir, name), Buffer.from(new Uint8Array(payload.interiorBinary)));
       classDef.interior = { ...(classDef.interior ?? {}), model: name };
+    }
+
+    // 附加模型（机库等）：payload.attachments[i] 与 classDef.attachments[i] 一一对应，
+    // 每项是 { sourcePath }（GLB 直接复制）或 { binary, fileName }（其它格式已转 GLB）；没有的项保持原文件名
+    if (Array.isArray(classDef.attachments) && classDef.attachments.length) {
+      const attPayload = Array.isArray(payload.attachments) ? payload.attachments : [];
+      classDef.attachments = classDef.attachments.map((a) => ({ ...(a ?? {}) }));
+      for (let i = 0; i < classDef.attachments.length; i++) {
+        const src = attPayload[i];
+        const a = classDef.attachments[i];
+        if (!src) continue;
+        if (src.sourcePath && fs.existsSync(src.sourcePath)) {
+          const name = uniqueAttachFileName(dir, i, safeName(src.sourcePath, 'part.glb'));
+          fs.copyFileSync(src.sourcePath, path.join(dir, name));
+          a.model = name;
+        } else if (src.binary) {
+          const name = uniqueAttachFileName(dir, i, safeName(src.fileName, 'part.glb'));
+          fs.writeFileSync(path.join(dir, name), Buffer.from(new Uint8Array(src.binary)));
+          a.model = name;
+        }
+      }
     }
 
     const normalized = normalizeShipDef({ ...classDef, id: classId, classId });
@@ -4103,6 +4135,112 @@ app.whenReady().then(async () => {
       console.log('EDITOR_TEST ' + JSON.stringify(out));
       try { fs.rmSync(path.join(SHIPS_DIR, 'zz-import-test'), { recursive: true, force: true }); } catch { /* ignore */ }
       try { fs.rmSync(path.join(SHIPS_DIR, 'zz-interior-test'), { recursive: true, force: true }); } catch { /* ignore */ }
+
+      // 附加模型（机库等）：导入 → 变换 → 保存落盘 → 重新打开 → 游戏侧加载路径 → 删除清理
+      const attachSrcPath = path.join(SHIPS_DIR, 'type6', 'star_trek_-_type_6_shuttle.glb');
+      const attachOut = await win.webContents.executeJavaScript(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const api = window.shipAPI;
+        const ed = window.__shipEditor;
+        const out = {};
+        const cls = await api.readClass('Defiant');
+        const modelBytes = await api.readFile(${JSON.stringify(path.join(SHIPS_DIR, 'Defiant', 'star_trek_defiant_class.glb'))});
+        const tmpDef = { ...cls.classDef, classId: 'zz-attach-test', id: 'zz-attach-test', name: 'Attach Test', model: 'model.glb', attachments: [] };
+        const created = await api.saveClass({ classId: 'zz-attach-test', classDef: tmpDef, modelBinary: modelBytes.data, modelName: 'model.glb' });
+        out.created = !!created.ok;
+        await ed.openClassById('zz-attach-test');
+        await sleep(400);
+        document.querySelector('#ed-nav button[data-page="attach"]').click();
+        await sleep(200);
+        out.page = {
+          on: document.querySelector('#ed-right .page.on')?.dataset.page ?? null,
+          pagesOn: document.querySelectorAll('#ed-right .page.on').length,
+          count0: document.getElementById('at-count').textContent,
+          pickBtn: !!document.getElementById('at-pick'),
+        };
+        await ed.importAttachmentWithPath(${JSON.stringify(attachSrcPath)});
+        await sleep(300);
+        const a0 = ed.def.attachments[0];
+        out.import = {
+          added: ed.def.attachments.length,
+          listChips: document.querySelectorAll('#at-list button').length,
+          count: document.getElementById('at-count').textContent,
+          groupChildren: ed.attachGroup?.children?.length ?? 0,
+          loaded: ed.attachList.filter(Boolean).length,
+          initialScale: a0?.scale?.[0],
+          initialPos: a0?.position,
+          selTitle: document.getElementById('prop-title').textContent,
+          selShown: !document.getElementById('sel-section').classList.contains('hidden'),
+          propInputs: document.getElementById('prop-body').querySelectorAll('input').length,
+        };
+        ed.setAttachmentTransform(0, { position: [12, 24, -36], rotation_deg: [0, 90, 0], scale: [2, 2, 2] });
+        await sleep(120);
+        const g = ed.attachList[0];
+        out.transform = {
+          groupPos: g.position.toArray().map((v) => +v.toFixed(3)),
+          groupRotYDeg: +(g.rotation.y * 180 / Math.PI).toFixed(2),
+          groupScale: g.scale.toArray().map((v) => +v.toFixed(3)),
+        };
+        await ed.saveNow();
+        await sleep(700);
+        const saved = await api.readClass('zz-attach-test');
+        const sa = saved.classDef.attachments?.[0];
+        out.saved = {
+          count: saved.classDef.attachments?.length ?? 0,
+          name: sa?.name, model: sa?.model,
+          position: sa?.position, rotation: sa?.rotation_deg, scale: sa?.scale,
+        };
+        const attFilePath = ${JSON.stringify(SHIPS_DIR)} + '/zz-attach-test/' + (sa?.model ?? 'x');
+        const fileOnDisk = await api.readFile(attFilePath);
+        out.saved.fileOk = !!fileOnDisk.ok;
+        out.saved.fileBytes = fileOnDisk.data?.byteLength ?? fileOnDisk.data?.length ?? 0;
+        await ed.openClassById('zz-attach-test');
+        await sleep(500);
+        document.querySelector('#ed-nav button[data-page="attach"]').click();
+        await sleep(250);
+        const g2 = ed.attachList[0];
+        out.reload = {
+          groupChildren: ed.attachGroup?.children?.length ?? 0,
+          pos: g2 ? g2.position.toArray().map((v) => +v.toFixed(3)) : null,
+          rotY: g2 ? +(g2.rotation.y * 180 / Math.PI).toFixed(2) : null,
+          scale: g2 ? g2.scale.toArray().map((v) => +v.toFixed(3)) : null,
+        };
+        // 游戏侧加载路径（与 loadShip 内部同一函数）
+        const mod = await import('app://bundle/src/renderer/ship/shipModel.js');
+        const T = await import('three');
+        const sdef = (await api.readClass('zz-attach-test')).classDef;
+        const rootA = await mod.loadShipAttachments(sdef);
+        rootA?.updateMatrixWorld(true);
+        const holder = rootA?.children?.[0];
+        const box = holder ? new T.Box3().setFromObject(holder) : null;
+        out.game = {
+          rootName: rootA?.name ?? null,
+          holders: rootA?.children?.length ?? 0,
+          holderName: holder?.name ?? null,
+          holderPos: holder ? holder.position.toArray().map((v) => +v.toFixed(3)) : null,
+          boxCenter: box ? box.getCenter(new T.Vector3()).toArray().map((v) => +v.toFixed(1)) : null,
+          boxSize: box ? box.getSize(new T.Vector3()).toArray().map((v) => +v.toFixed(1)) : null,
+        };
+        const loaded = await mod.loadShip('app://bundle/ships/zz-attach-test/model.glb', null, sdef, { debug: false });
+        const inShip = loaded.group.getObjectByName('shipAttachments');
+        out.game.inLoadShip = !!inShip;
+        out.game.inLoadShipChildren = inShip?.children?.length ?? 0;
+        // 删除 → 保存：字段清空、磁盘文件被清理
+        document.getElementById('at-list')?.querySelector('button')?.click();
+        await sleep(120);
+        const delBtn = [...document.querySelectorAll('#prop-body button')].find((b) => b.classList.contains('danger'));
+        delBtn?.click();
+        await sleep(300);
+        out.remove = { count: ed.def.attachments.length, listChips: document.querySelectorAll('#at-list button').length };
+        await ed.saveNow();
+        await sleep(600);
+        const saved2 = await api.readClass('zz-attach-test');
+        out.remove.savedCount = saved2.classDef.attachments?.length ?? 0;
+        out.remove.filePruned = !(await api.readFile(attFilePath)).ok;
+        return out;
+      })()`);
+      console.log('EDITOR_ATTACH ' + JSON.stringify(attachOut));
+      try { fs.rmSync(path.join(SHIPS_DIR, 'zz-attach-test'), { recursive: true, force: true }); } catch { /* ignore */ }
       app.exit(0);
       return;
     }
@@ -4149,7 +4287,7 @@ app.whenReady().then(async () => {
         `document.getElementById('it-preview')?.click()`,
       );
       await sleep(400);
-      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio', 'dock', 'interior']) {
+      for (const page of ['instance', 'warp', 'ring', 'torpedo', 'shield', 'phaser', 'torpedoParams', 'audio', 'dock', 'interior', 'attach']) {
         await win.webContents.executeJavaScript(
           `document.querySelector('#ed-nav button[data-page="${page}"]').click()`,
         );

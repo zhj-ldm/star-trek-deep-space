@@ -77,6 +77,32 @@ const dir3 = (v, d) => {
   return l > 1e-9 ? [a[0] / l, a[1] / l, a[2] / l] : d.slice();
 };
 
+/**
+ * 附加模型（机库、吊舱等）：导入别的模型，按舰体局部坐标（米）绑定在船身上，
+ * 游戏里与主舰体一起显示、一起转向。模型文件随类文件夹走，model 是类文件夹里的文件名。
+ * scale 为 [sx, sy, sz]（旧配置写单个数时按等比处理）；模型加载时以包围盒中心为原点。
+ */
+function normalizeAttachments(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const it of raw) {
+    if (!it || typeof it !== 'object') continue;
+    const model = String(it.model ?? '').trim();
+    if (!model) continue;
+    const sc = Array.isArray(it.scale)
+      ? vec3(it.scale, [1, 1, 1])
+      : (() => { const s = num(it.scale, 1); return [s, s, s]; })();
+    out.push({
+      name: String(it.name ?? '').trim() || model.replace(/\.[^.]+$/, '') || '附件',
+      model,
+      position: vec3(it.position, [0, 0, 0]),
+      rotation_deg: vec3(it.rotation_deg, [0, 0, 0]),
+      scale: sc.map((v) => Math.max(1e-4, Math.abs(v))),
+    });
+  }
+  return out;
+}
+
 /** 安防参数只认 JSON 里写的内容；缺省不编造数值（空间站模板见 ships/station-defense.json） */
 function normalizeDefense(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -270,6 +296,8 @@ export function normalizeShipDef(raw = {}) {
     },
     // 舰桥内饰 / 室内视角（类级：模型文件在类文件夹里）
     interior: normalizeInterior(def.interior),
+    // 附加模型（机库等）：与主舰体绑定的其它模型，模型文件在类文件夹里
+    attachments: normalizeAttachments(def.attachments),
     colliders: Array.isArray(def.colliders) ? def.colliders : [],
   };
 }
@@ -349,6 +377,15 @@ export function resolveShipModelUrl(def) {
   const m = def.model || 'model.glb';
   if (/^(app|https?):\/\//.test(m)) return m;
   return shipFileUrl(def, m);
+}
+
+/** 附加模型（机库等）的 URL：相对路径按飞船文件夹解析；空串表示没有模型 */
+export function resolveShipAttachmentUrl(def, att) {
+  const m = typeof att === 'string' ? att : att?.model;
+  const s = String(m ?? '').trim();
+  if (!s) return '';
+  if (/^(app|https?):\/\//.test(s)) return s;
+  return shipFileUrl(def, s);
 }
 
 /** 舰桥内饰模型 URL：没配置 / 没模型文件时返回空串（游戏里 I 键不切室内） */

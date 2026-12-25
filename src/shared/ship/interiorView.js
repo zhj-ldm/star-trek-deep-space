@@ -141,6 +141,7 @@ export function carveHull(root, prism) {
     for (let p = o; p && p !== root; p = p.parent) {
       if (p.name === 'colliderDebug' || p.name === 'noseAxisDebug') return true;
       if (p.name === 'bridgeInterior' || p.name === 'hullCarved') return true;
+      if (p.name === 'shipAttachments') return true;   // 附加模型（机库等）不是舰体本体
     }
     return false;
   };

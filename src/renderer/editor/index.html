@@ -162,6 +162,7 @@
     <button data-page="ship" class="on" data-en="Ship Class &amp; Hull">飞船类与舰体</button>
     <button data-page="instance" data-en="Sister Ships">同级舰实例</button>
     <button data-page="interior" data-en="Bridge Interior / Interior View">舰桥内饰 / 室内视角</button>
+    <button data-page="attach" data-en="Attached Models (Hangars…)">附加模型（机库等）</button>
   </div>
   <div class="nav-group">
     <div class="sec-title" data-en="Helpers">辅助</div>
@@ -395,6 +396,22 @@
         <button id="it-preview-reset" data-en="Reset View">视角复位</button>
       </div>
       <div class="hint tight" data-en="Drag the preview window by its title bar and resize it from the bottom-right corner; hold and drag inside to look around (drag right = the view turns left), just like in game.">预览窗可拖动标题移动、右下角缩放；窗内按住鼠标拖动就是环视（右滑 = 视角向左看），和游戏里一致。</div>
+    </div>
+  </section>
+
+  <!-- 附加模型（机库等）：导入别的模型，摆好位置/角度/大小后与舰体绑定 -->
+  <section class="page" data-page="attach">
+    <div class="section">
+      <div class="sec-title" data-en="Import Attached Model">导入附加模型</div>
+      <div class="row">
+        <button id="at-pick" class="primary" data-en="Import Model…">导入模型…</button>
+      </div>
+      <div class="hint" data-en="Supports GLB / GLTF / FBX / OBJ / STL (other formats are converted to GLB first). The model is centered on its own bounding box and appears above the hull at a reasonable size; then drag the move / rotate / scale gizmo to place it relative to the ship. Saving copies it into ships/&lt;classId&gt;/ with the ship; in game it is always rendered together with the hull (whole-ship rotation, instancing and shield all follow).">支持 GLB / GLTF / FBX / OBJ / STL（其它格式会先转成 GLB）。导入后模型以自身包围盒中心为原点、按合理大小出现在舰体上方；用移动 / 旋转 / 缩放手柄把它摆到相对舰体的位置即可。保存类文件夹时模型会复制进 ships/&lt;classId&gt;/，进游戏后与主舰体一起显示、一起转向（全选整船旋转、同级舰复制都会带上它）。</div>
+      <div class="hint tight" data-en="Attachments are visual only: markers (phaser ring, torpedoes…) still snap to the main hull. If a hangar sticks out of the shield, enlarge the shield ellipsoid on the Shield page.">附加模型只参与显示：标记点（相位环、鱼雷点等）仍然贴在主舰体上。机库超出护盾范围时，到「护盾」页把护盾椭球调大即可。</div>
+    </div>
+    <div class="section">
+      <div class="sec-title"><span data-en="Attached">已添加</span> <span id="at-count">0</span></div>
+      <div id="at-list" class="chips"></div>
     </div>
   </section>
 

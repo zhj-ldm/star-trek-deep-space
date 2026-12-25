@@ -21,7 +21,7 @@ Fly a starship from the surface, reach orbit, go to warp, intercept targets and 
 - **Warp intercept**: chase a target at warp with automatic deceleration; low-speed targets switch to velocity sync.
 - **Auto docking**: static and moving targets (orbiting stations/ships), tracks the docking port frame by frame and matches target velocity.
 - **Camera**: rigid chase / lagged follow (persisted locally), mouse orbit and wheel zoom.
-- **Ship editor**: model import, size/nose/HP, emitter rings or points, torpedo/pulse ports, shield ellipsoid, nacelle lights, docking ports, audio, weapon damage, shared-class instances and per-ship overrides.
+- **Ship editor**: model import, size/nose/HP, emitter rings or points, torpedo/pulse ports, shield ellipsoid, nacelle lights, docking ports, audio, weapon damage, shared-class instances, per-ship overrides, and attached models (import a hangar/etc. model, place/rotate/scale it and bind it to the hull).
 - **UI language**: Chinese and English, detected from the system language and switchable at runtime.
 
 ---
