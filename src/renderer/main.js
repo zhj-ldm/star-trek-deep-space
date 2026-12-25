@@ -52,6 +52,9 @@ import { L } from '../shared/i18n.js';
 import { createLookPanel } from './lookPanel.js';
 import { runHugFlight } from './perf/hugFlight.js';
 import { runPhaserTest } from './perf/phaserTest.js';
+import {
+  captureRuntimeScene, applyAiRuntimeSnapshot, applyPlayerRuntimeSnapshot, applySnapshotHealth, getShipActualPose,
+} from './sceneSnapshot.js';
 
 const canvas = document.getElementById('view');
 const el = {
@@ -78,6 +81,13 @@ let deathReady = false;
 const deathExplosions = [];
 deathEl.exit?.addEventListener('click', () => location.reload());
 let opsMenu = null;
+// 运行态场景保存/恢复：冻结所有 AI（轨道运动继续）、当前世界信息与快照元信息
+let aiFrozen = true;                    // 加载完成前先按冻结处理，避免 AI 在恢复快照前乱动
+let activeWorldInfo = null;
+let activeWorldSnapshot = null;
+let worldSaveBusy = false;
+let saveConfirmUntil = 0;
+let saveConfirmTimer = 0;
 let cameraMode = 'rigid';               // rigid = 旧/默认刚性跟随；lag = 相机姿态慢半拍
 try {
   const savedCamMode = localStorage.getItem('cameraMode');
@@ -875,6 +885,9 @@ async function buildAiShips(otherDefs, playerModelGroup) {
       continue;
     }
     createAiShipEntity(def, gm.g, gm.metrics, idx++);
+    // 世界文件带有运行态快照时，直接用保存时的位姿/轨道/停靠/巡逻状态覆盖初始部署
+    const snapEnt = aiShips[aiShips.length - 1];
+    if (def.runtime && snapEnt) applyAiRuntimeSnapshot(snapEnt, def.runtime, env);
   }
 
   // 初始停靠在某个对接口上的舰（例如奥德赛号停在 DS9）：先算好位姿
@@ -947,6 +960,7 @@ async function applyCampaignRuntime(id) {
       ent.group.visible = false;
       ent.group.quaternion.copy(ent.quat);
       combat?.registerAiShip?.(ent);
+      void shipAudio.prepareCombatFor?.(def);
       added.push(ent);
     }
     campaignRuntime.attach({
@@ -1037,6 +1051,7 @@ function updateAiPoses(t) {
   for (const s of aiShips) {
     if (s.dockedTo) continue;
     if (s.engaged) continue;          // 敌舰交战移动由 npcCombat 接管
+    if (aiFrozen && (s.frozenKeepPose || s.patrol)) continue;   // 冻结 AI：停在原地，轨道/固定位姿不受影响
     // 母舰侧解除对接后的子船：随动保持，相对母舰位置钉住（姿态不变）
     if (s.holdTo) {
       const h = s.holdTo;
@@ -1067,6 +1082,8 @@ function updateAiPoses(t) {
       s.relBody = [s.staticPos[0] - s.center[0], s.staticPos[1] - s.center[1], s.staticPos[2] - s.center[2]];
       continue;
     }
+    // 从保存的世界恢复的自由位姿：AI 没有接管（或解除交战）时就停在原地，不回退到旧部署轨道
+    if (s.snapshotFree) continue;
     const th = s.phase + s.omega * t;
     const c = Math.cos(th), sn = Math.sin(th);
     const rel = [
@@ -1082,12 +1099,135 @@ function updateAiPoses(t) {
       (-s.e1[2] * sn + s.e2[2] * c) * s.R * s.omega,
     ];
     // 船头沿轨道切向，机腹朝地（逆向公转时 omega 为负，切向自动反向）
-    _aiZ.set(s.vel[0], s.vel[1], s.vel[2]).normalize();
-    _aiY.set(rel[0], rel[1], rel[2]).normalize();
-    _aiX.crossVectors(_aiY, _aiZ).normalize();
-    _aiY.crossVectors(_aiZ, _aiX).normalize();
-    _aiM.makeBasis(_aiX, _aiY, _aiZ);
-    s.quat.setFromRotationMatrix(_aiM);
+    // 快照里保存过自定义姿态的船（例如手动调整过空间站朝向）保持该姿态，不强制切向。
+    if (s.fixedQuat) {
+      s.quat.copy(s.fixedQuat);
+    } else {
+      _aiZ.set(s.vel[0], s.vel[1], s.vel[2]).normalize();
+      _aiY.set(rel[0], rel[1], rel[2]).normalize();
+      _aiX.crossVectors(_aiY, _aiZ).normalize();
+      _aiY.crossVectors(_aiZ, _aiX).normalize();
+      _aiM.makeBasis(_aiX, _aiY, _aiZ);
+      s.quat.setFromRotationMatrix(_aiM);
+    }
+  }
+}
+
+/** 冻结瞬间把 AI 舰当前渲染位姿烘焙成逻辑位姿，之后即使玩家飞走它们也停在原地 */
+function bakeFrozenAiPoses() {
+  if (!env || !Array.isArray(env.bodies)) return;
+  const bodyMap = new Map(env.bodies.map((b) => [b.key, b]));
+  for (const s of aiShips) {
+    if (!s || s.dead || s.dockedTo || s.holdTo) continue;
+    if (!(s.engaged || s.fleetCtl || s.patrol || s.campaignScripted)) continue;
+    const pose = getShipActualPose(s, env, camRender);
+    const body = bodyMap.get(pose.bodyKey) ?? bodyMap.get(s.bodyKey) ?? env.bodies[0];
+    if (!body) continue;
+    s.center = body.center.slice();
+    s.bodyKey = body.key;
+    s.relBody = pose.rel.slice();
+    s.pos = [body.center[0] + pose.rel[0], body.center[1] + pose.rel[1], body.center[2] + pose.rel[2]];
+    s.vel = pose.vel.slice();
+    s.quat.set(pose.quat[0], pose.quat[1], pose.quat[2], pose.quat[3]);
+    s.renderRel = null;
+    s.renderCamRel = null;
+    s.renderRelBody = null;
+    s.renderQuat = null;
+    s.frozenKeepPose = true;
+    if (s.patrol) s.patrol.lastT = null;
+    else s.engaged = true;
+  }
+}
+
+/** 冻结/恢复所有 AI 行为（轨道公转、停靠/随动、玩家操作与玩家入轨不受影响） */
+function setAiFrozenState(next, { announce = false } = {}) {
+  const want = !!next;
+  if (want === aiFrozen) return;
+  aiFrozen = want;
+  if (want) {
+    bakeFrozenAiPoses();
+    fleetAI?.setFrozen?.(true);
+    npcCombat?.setFrozen?.(true);
+  } else {
+    for (const s of aiShips) {
+      if (!s || s.dead) continue;
+      if (s.frozenKeepPose) {
+        s.frozenKeepPose = false;
+        if (s.patrol) s.patrol.lastT = null;
+      }
+    }
+    fleetAI?.setFrozen?.(false);
+    npcCombat?.setFrozen?.(false);
+  }
+  if (announce) {
+    flashBanner(want
+      ? L('已冻结所有 AI 行为（轨道运动继续）', 'All AI behaviors frozen (orbits continue)')
+      : L('已恢复 AI 行为', 'AI behaviors resumed'));
+  }
+  opsMenu?.render?.();
+}
+
+/** 把场景里不与当前世界清单同源的动态舰（战役临时生成等）序列化成实例定义 */
+function runtimeDynamicInstance(def, id, classId) {
+  let data = { id, classId };
+  try {
+    const { runtime: _rt, _dup: _dup, ...rest } = def || {};
+    data = JSON.parse(JSON.stringify(rest));
+  } catch { /* 退回最小定义 */ }
+  data.id = id;
+  data.classId = classId;
+  return data;
+}
+
+/** 捕获当前场景并写入当前世界或另存为新世界（只保存飞船状态，不写星球数据） */
+async function saveRuntimeScene(mode = 'current', name = '') {
+  if (worldSaveBusy) return;
+  if (!playerDef || !Array.isArray(aiShips)) {
+    flashBanner(L('场景尚未加载完成，无法保存', 'Scene is not ready to save'));
+    return;
+  }
+  worldSaveBusy = true;
+  opsMenu?.render?.();
+  try {
+    const snap = captureRuntimeScene({
+      aiShips, playerDef, env, controller, combat, camRender, docking, frozen: aiFrozen,
+    });
+    const knownIds = new Set((worldCatalogDefs || []).map((d) => d.id));
+    const ships = [];
+    for (const e of snap.ships) {
+      const ent = e.id === playerDef.id ? null : aiShips.find((s) => s?.id === e.id);
+      const def = e.id === playerDef.id ? playerDef : ent?.def;
+      const classId = String(e.classId ?? def?.classId ?? e.id);
+      const item = { id: e.id, classId, runtime: e.runtime };
+      const dynamic = e.id === playerDef.id
+        ? true
+        : (!!ent?.campaignSpawned || !knownIds.has(e.id));
+      if (dynamic && def) item.instance = runtimeDynamicInstance(def, e.id, classId);
+      ships.push(item);
+    }
+    const res = await window.shipAPI?.worldsSaveScene?.({
+      mode: mode === 'new' ? 'new' : 'current',
+      name: mode === 'new' ? String(name ?? '').trim().slice(0, 40) : '',
+      playerId: snap.playerId,
+      ships,
+    });
+    if (!res?.ok) throw new Error(res?.error || L('保存失败', 'Save failed'));
+    activeWorldInfo = { id: res.world?.id ?? activeWorldInfo?.id ?? '', name: res.world?.name ?? activeWorldInfo?.name ?? '' };
+    activeWorldSnapshot = res.snapshot ?? null;
+    if (mode === 'new') {
+      flashBanner(L(`已另存为世界「${res.world?.name ?? name}」· ${res.world?.count ?? ships.length} 艘飞船`,
+        `Saved as world "${res.world?.name ?? name}" · ${res.world?.count ?? ships.length} ships`));
+    } else {
+      flashBanner(L(`已保存到当前世界「${res.world?.name ?? activeWorldInfo.name}」· ${res.world?.count ?? ships.length} 艘飞船`,
+        `Saved to current world "${res.world?.name ?? activeWorldInfo.name}" · ${res.world?.count ?? ships.length} ships`));
+    }
+  } catch (e) {
+    console.warn('SCENE_SAVE_FAIL ' + (e?.message || e));
+    flashBanner(L(`保存失败：${e?.message || e}`, `Save failed: ${e?.message || e}`));
+  } finally {
+    worldSaveBusy = false;
+    saveConfirmUntil = 0;
+    opsMenu?.render?.();
   }
 }
 
@@ -1284,7 +1424,7 @@ function resolveShipCollisions() {
     if (!e) continue;
     // 只给“由 AI 主动机动”的舰质量：编队舰 / 轨道舰 / 停靠舰 / 空间站 / 战役脚本舰视为不可推动（无穷大质量）。
     // 战役脚本舰的位姿/速度由脚本直接驱动，被碰撞推开会和脚本每帧互相顶 → 目标来回抖。
-    const movable = !s.campaignScripted && (isEnemy
+    const movable = !aiFrozen && !s.campaignScripted && (isEnemy
       ? (s.engaged && !s.static && s.def.kind !== 'station')
       : (s.engaged && !s.fleetCtl && !s.static && !s.holdTo && !s.patrol && s.def.kind !== 'station'));
     e.invMass = movable ? 1 / (e.rx * e.ry * e.rz) : 0;
@@ -1493,6 +1633,9 @@ function engageVelHold(ent, msg) {
     name: ent.short ?? ent.name ?? ent.id,
     offset: [env.p[0] - ent.pos[0], env.p[1] - ent.pos[1], env.p[2] - ent.pos[2]],
   };
+  // 立即锁到目标实际速度（本帧起就跳过重力/轨道漂移），随后每帧由 updateVelHold 续锁
+  const tv = docking.measureVel(ent);
+  env.autoVel = [tv[0], tv[1], tv[2]];
   if (msg) flashBanner(msg);
 }
 function releaseVelHold(msg) {
@@ -1600,7 +1743,7 @@ function updateVelHold() {
     if (manual) flashBanner(L('随动保持已解除', 'Velocity hold released'));
     return;
   }
-  // 目标速度 + 位置误差修正：纯速度锁会因跟踪滞后缓慢漂移，这里把相对位姿钉住
+  // 目标实际速度 + 位置误差修正：纯速度锁会因跟踪滞后缓慢漂移，这里把相对位姿钉住
   const k = 1.25;               // 1/s；误差 → 速度修正的增益
   const maxC = 3000;            // m/s；修正速度上限
   const ex = (ent.pos[0] + velHold.offset[0]) - env.p[0];
@@ -1608,7 +1751,8 @@ function updateVelHold() {
   const ez = (ent.pos[2] + velHold.offset[2]) - env.p[2];
   const em = Math.hypot(ex, ey, ez);
   const s = em > 1e-6 ? Math.min(k, maxC / em) : 0;
-  env.autoVel = [ent.vel[0] + ex * s, ent.vel[1] + ey * s, ent.vel[2] + ez * s];
+  const tv = docking.measureVel(ent);
+  env.autoVel = [tv[0] + ex * s, tv[1] + ey * s, tv[2] + ez * s];
 }
 
 function parkedEntity(def, group, pos, quat) {
@@ -1634,6 +1778,28 @@ function setPlayerPose(ent) {
   _pu.set(0, 1, 0).applyQuaternion(ent.quat);
   controller.setAttitude(_pf, _pu, 0);
   controller.position.set(env.p[0], env.p[1], env.p[2]);
+}
+
+/** 接管目标舰后调用：目标是定点保持的单位（omega=0，如地球船坞）时继续钉在原位，避免变成自由落体往下掉 */
+function adoptPinnedHold(ent) {
+  if (!ent?.orbitLike || ent.omega !== 0 || !(ent.R > 0) || !ent.e1 || !ent.e2) return false;
+  const body = env.bodies.find((b) => b.key === ent.bodyKey);
+  env.startOrbitHold({
+    center: (ent.center ?? body?.center ?? [0, 0, 0]).slice(),
+    R: ent.R,
+    e1: ent.e1,
+    e2: ent.e2,
+    angle: ent.phase + ent.omega * env.time,
+    omega: 0,
+    bodyR: body?.R ?? null,
+    bodyName: String(body?.profile?.name ?? body?.key ?? ''),
+  });
+  // startOrbitHold 会把机头对齐切向，这里恢复目标原本的朝向
+  _pf.set(0, 0, 1).applyQuaternion(ent.quat);
+  _pu.set(0, 1, 0).applyQuaternion(ent.quat);
+  controller.setAttitude(_pf, _pu, 0);
+  controller.position.set(env.p[0], env.p[1], env.p[2]);
+  return true;
 }
 
 function rebuildCombat() {
@@ -1692,6 +1858,16 @@ function switchPlayerTo(id) {
 
   autopilot.cancel();
   autopilot.stopOrbit();
+  // 旧舰若本来在环绕轨道（如默认开局的地球船坞），换驾驶后要继承同一条轨道继续运动
+  const oldOrbit = env.orbitHold ? {
+    bodyKey: env.orbitHold.bodyKey,
+    center: env.orbitHold.center.slice(),
+    R: env.orbitHold.R,
+    e1: env.orbitHold.e1.slice(),
+    e2: env.orbitHold.e2.slice(),
+    angle: env.orbitHold.angle,
+    omega: env.orbitHold.omega,
+  } : null;
   if (env.orbitHold) env.stopOrbitHold();
   if (env.warpActive || warpPending) toggleWarp();
   env.setImpulse(false, 0);
@@ -1735,6 +1911,32 @@ function switchPlayerTo(id) {
   target.group.position.set(0, 0, 0);
   target.group.quaternion.identity();
   shipRoot.add(target.group);
+  // 旧玩家在环绕轨道上时：留下的 oldEnt 继续沿同一条轨道飞（保持当前姿态），
+  // 不能就地定格——否则切到停靠的子舰再解除对接时，玩家速度为 0 而原空间站原本 7.6km/s，
+  // 看着就是「解除对接后速度不同步」。
+  if (oldOrbit && !oldEnt.dockedTo) {
+    oldEnt.static = false;
+    oldEnt.staticPos = null;
+    oldEnt.staticQuat = null;
+    oldEnt.center = oldOrbit.center.slice();
+    if (oldOrbit.bodyKey) oldEnt.bodyKey = oldOrbit.bodyKey;
+    oldEnt.R = oldOrbit.R;
+    oldEnt.e1 = oldOrbit.e1.slice();
+    oldEnt.e2 = oldOrbit.e2.slice();
+    oldEnt.omega = oldOrbit.omega;
+    oldEnt.phase = oldOrbit.angle - oldOrbit.omega * env.time;
+    const oc = Math.cos(oldOrbit.angle), osn = Math.sin(oldOrbit.angle);
+    oldEnt.relBody = [
+      (oldEnt.e1[0] * oc + oldEnt.e2[0] * osn) * oldOrbit.R,
+      (oldEnt.e1[1] * oc + oldEnt.e2[1] * osn) * oldOrbit.R,
+      (oldEnt.e1[2] * oc + oldEnt.e2[2] * osn) * oldOrbit.R,
+    ];
+    oldEnt.orbitLike = true;
+    oldEnt.snapshotFree = false;
+    oldEnt.frozenKeepPose = false;
+    oldEnt.engaged = false;
+    oldEnt.fixedQuat = oldQuat.clone();
+  }
   aiShips.push(oldEnt);
 
   playerDef = target.def;
@@ -1742,6 +1944,7 @@ function switchPlayerTo(id) {
   if (target.metrics) shipMetrics = target.metrics;
   env.applyColliders(playerDef.colliders);
   setPlayerPose(target);
+  adoptPinnedHold(target);
   docking.selectTarget(null);
   axisLine = null;
   colliderGroup = null;
@@ -1901,6 +2104,7 @@ function takeOverShipAfterDeath(id) {
   shipMetrics = target.metrics ?? null;
   env.applyColliders(playerDef.colliders);
   setPlayerPose(target);
+  adoptPinnedHold(target);
   axisLine = null;
   colliderGroup = null;
   void refreshPlayerInterior(playerGroup, playerDef);
@@ -3500,7 +3704,15 @@ function setWarpFactor(f) {
   env.warpFactor = v;
   refreshWarpUi();
 }
+/** 玩家是否处于「定点锚泊」（omega=0 的轨道保持，如地球船坞）：位置钉死，不受引力/推力影响 */
+function isPinnedHold() {
+  return !!env.orbitHold && env.orbitHold.omega === 0;
+}
 function toggleWarp() {
+  if (isPinnedHold()) {
+    flashBanner(L('定点锚泊中 · 无法启动曲速', 'Pinned in place · cannot engage warp'));
+    return;
+  }
   // 蓄力/拉长阶段再按一次 = 取消，不进入曲速
   if (warpPending) {
     warpPending = false;
@@ -3547,6 +3759,10 @@ function impulseSpeedOf(lv) {
   return Math.abs(f) * CONFIG.impulse.Vmax_mps;
 }
 function setImpulseLevel(level) {
+  if (isPinnedHold()) {
+    flashBanner(L('定点锚泊中 · 无法启动脉冲引擎', 'Pinned in place · impulse engines offline'));
+    return;
+  }
   const maxLv = CONFIG.impulse.levels;
   const l = Math.max(-1, Math.min(maxLv, Math.round(level)));
   if (l === 0) {
@@ -3572,6 +3788,10 @@ function stepImpulse(d) {
 }
 /** B / 菜单：常规脉冲（O/L 全推力）↔ 高速脉冲（1–6 档）；默认常规 */
 function setImpulseMode(mode) {
+  if (isPinnedHold()) {
+    flashBanner(L('定点锚泊中 · 无法切换推进模式', 'Pinned in place · cannot change drive mode'));
+    return;
+  }
   autopilot.abort();
   if (env.orbitHold) env.stopOrbitHold();
   if (env.warpActive || warpPending) toggleWarp();
@@ -3934,7 +4154,14 @@ opsMenu = new OpsMenu({
       orbitSetKm = Math.round(Math.max(o.minAlt_km, Math.min(o.maxAlt_km, Number(km) || o.defaultAlt_km)));
       opsMenu.render();
     },
-    orbitStop: () => { autopilot.stopOrbit(); opsMenu.render(); },
+    orbitStop: () => {
+      if (isPinnedHold()) {
+        flashBanner(L('定点锚泊中 · 无法脱离', 'Pinned in place · cannot release'));
+        return;
+      }
+      autopilot.stopOrbit();
+      opsMenu.render();
+    },
     land: () => { autopilot.startLanding(); opsMenu.render(); },
     intercept: () => {
       const t = combat?.lock;
@@ -3974,7 +4201,11 @@ opsMenu = new OpsMenu({
     undock: () => {
       const t = docking.docked ? aiShips.find((s) => s.id === docking.docked.targetId) : null;
       const ok = docking.undock();
-      if (ok && t) engageVelHold(t, L('已解除对接 · 随动保持', 'Undocked · velocity hold'));
+      // 解除对接后保持与目标同速/随动；先把可能残留的档位锁存归零，避免保持被立刻判成手动推进
+      if (ok) {
+        setRcsGear(0, true);
+        if (t) engageVelHold(t, L('已解除对接 · 随动保持', 'Undocked · velocity hold'));
+      }
       opsMenu.render();
       return ok;
     },
@@ -4008,6 +4239,23 @@ opsMenu = new OpsMenu({
     bgmVolumeOpen: () => openBgmVolumePopup(),
     bgmOpenFolder: () => { window.musicAPI?.openFolder?.(); },
     bgmRefresh: () => { void bgmPlayer.refresh().then(() => opsMenu.render()); },
+    // 开发人员选项：冻结 AI / 保存场景到当前世界（二次确认）/ 另存为世界
+    toggleFreeze: () => setAiFrozenState(!aiFrozen, { announce: true }),
+    saveCurrent: () => {
+      if (worldSaveBusy) return;
+      const now = performance.now();
+      if (now < saveConfirmUntil) {
+        saveConfirmUntil = 0;
+        clearTimeout(saveConfirmTimer);
+        void saveRuntimeScene('current');
+        return;
+      }
+      saveConfirmUntil = now + 8000;
+      clearTimeout(saveConfirmTimer);
+      saveConfirmTimer = setTimeout(() => { saveConfirmUntil = 0; opsMenu.render(); }, 8000);
+      opsMenu.render();
+    },
+    saveAs: () => openWorldSaveAsDialog(),
   },
   state: () => {
     const t = combat?.lock;
@@ -4034,6 +4282,7 @@ opsMenu = new OpsMenu({
       lockDist: d,
       manualAim: combat?.manualAim ?? false,
       orbitHold: !!env.orbitHold,
+      orbitPinned: !!env.orbitHold && env.orbitHold.omega === 0,
       orbitAltKm: env.orbitHold
         ? (env.orbitHold.R - (env.orbitHold.bodyR ?? R_PLANET)) / 1000 : 0,
       orbitSetKm,
@@ -4066,6 +4315,12 @@ opsMenu = new OpsMenu({
       colliders: !!colliderGroup?.visible,
       noseAxis: !!axisLine?.visible,
       interior: { available: interiorAvailable(), on: interiorOn },
+      dev: {
+        frozen: !!aiFrozen,
+        saveConfirm: performance.now() < saveConfirmUntil,
+        busy: !!worldSaveBusy,
+        worldName: activeWorldInfo?.name ?? '',
+      },
       campaign: {
         list: campaignList,
         active: !!campaignRuntime,
@@ -4130,6 +4385,56 @@ bgmVolRange?.addEventListener('keydown', (e) => {
 bgmVolSave?.addEventListener('click', saveBgmVolumePopup);
 bgmVolCancel?.addEventListener('click', cancelBgmVolumePopup);
 
+// ---------------- 另存为世界：世界名输入弹窗
+const worldSavePop = document.getElementById('world-save-pop');
+const worldSaveTitle = document.getElementById('world-save-title');
+const worldSaveName = document.getElementById('world-save-name');
+const worldSaveHint = document.getElementById('world-save-hint');
+const worldSaveOk = document.getElementById('world-save-ok');
+const worldSaveCancel = document.getElementById('world-save-cancel');
+
+function openWorldSaveAsDialog() {
+  if (!worldSavePop || worldSaveBusy) return;
+  worldSaveTitle.textContent = L('另存为世界', 'Save scene as world');
+  worldSaveHint.textContent = L(
+    '保存当前所有飞船的位置、姿态、速度、轨道、血量等状态；不会修改星球数据。',
+    'Saves all ship positions, attitudes, velocities, orbits and health. Planet data is not modified.',
+  );
+  worldSaveName.placeholder = L('世界名称', 'World name');
+  worldSaveOk.textContent = L('保存', 'Save');
+  worldSaveCancel.textContent = L('取消', 'Cancel');
+  worldSaveName.value = activeWorldInfo?.name ? `${activeWorldInfo.name} 副本` : '';
+  worldSavePop.hidden = false;
+  setTimeout(() => { worldSaveName.focus(); worldSaveName.select(); }, 0);
+}
+
+function closeWorldSaveAsDialog() {
+  if (worldSavePop) worldSavePop.hidden = true;
+}
+
+function submitWorldSaveAs() {
+  const name = String(worldSaveName?.value ?? '').trim().slice(0, 40);
+  if (!name) {
+    worldSaveHint.textContent = L('请输入世界名称', 'Please enter a world name');
+    worldSaveName?.focus();
+    return;
+  }
+  if (worldSaveBusy) return;
+  closeWorldSaveAsDialog();
+  void saveRuntimeScene('new', name);
+}
+
+worldSaveName?.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Enter') { e.preventDefault(); submitWorldSaveAs(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeWorldSaveAsDialog(); }
+});
+worldSaveOk?.addEventListener('click', submitWorldSaveAs);
+worldSaveCancel?.addEventListener('click', closeWorldSaveAsDialog);
+worldSavePop?.addEventListener('mousedown', (e) => {
+  if (e.target === worldSavePop) closeWorldSaveAsDialog();
+});
+
 const NO_INPUT = location.search.includes('noinput');
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Shift') shiftHeld = true;
@@ -4148,6 +4453,10 @@ window.addEventListener('keydown', (e) => {
   if (bgmVolPop && !bgmVolPop.hidden) {
     if (k === 'escape') cancelBgmVolumePopup();
     else if (k === 'enter') saveBgmVolumePopup();
+    return;
+  }
+  if (worldSavePop && !worldSavePop.hidden) {
+    if (k === 'escape') closeWorldSaveAsDialog();
     return;
   }
   // 驾驶舱内自由移动：U 解锁/锁定（再按一次锁定），解锁后方向键前后左右、N/M 上下；连按 3 次 U 复位。
@@ -4243,7 +4552,8 @@ window.addEventListener('keydown', (e) => {
     autopilot.abort();
     opsMenu.render();
   }
-  if (thrustManual && env.orbitHold) {
+  // 定点锚泊（omega=0）不受手动推力影响，避免误触解除后掉入引力
+  if (thrustManual && env.orbitHold && env.orbitHold.omega !== 0) {
     env.stopOrbitHold();
     opsMenu.render();
   }
@@ -4986,6 +5296,7 @@ function boardAiShip(target) {
   if (target.metrics) shipMetrics = target.metrics;
   env.applyColliders(playerDef.colliders);
   setPlayerPose(target);
+  adoptPinnedHold(target);
   docking.selectTarget(null);
   docking.setPlayerDocked(null);
   axisLine = null;
@@ -5271,6 +5582,29 @@ function frame(now) {
   // 室内视角只在被摧毁时退回室外；曲速可以在室内直接起（起后仍留在室内）
   if (interiorOn && playerDead) toggleInteriorView(false);
 
+  // 加载阶段（planetReady 之前）冻结世界时间：只摆相机、更新行星 LOD 并渲染，
+  // 不推进物理/AI/环境时间。否则每次进入场景的加载耗时不同，轨道相位（空间站/轨道舰）、
+  // 部署位姿、星云云层等时间相位都会漂移——看起来每次进场景地球明暗、空间站位置都不一样。
+  if (!planetReady) {
+    acc = 0;
+    const groundLift = computeGroundLift();
+    if (onFoot) updateFoot(raw); else placeCamera(raw, groundLift);
+    shipRoot.position.set(
+      (groundLift ? groundLift[0] : 0) + camRender.px,
+      (groundLift ? groundLift[1] : 0) + camRender.py,
+      (groundLift ? groundLift[2] : 0) + camRender.pz,
+    );
+    shipRoot.quaternion.copy(controller.quaternion);
+    updateAiShips(camRender);
+    shipInstancer.update();
+    for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
+    updateStarVisibility();
+    updateSunDirection();
+    if (renderPipeline) renderPipeline.render(); else renderer.render(scene, camera);
+    if (fxLayer && fxLayer.hasActiveContent()) fxLayer.render();
+    return;
+  }
+
   const pitchDir = onFoot ? 0 : (keys.pitchDown ? +1 : 0) + (keys.pitchUp ? -1 : 0);
   const rollDir = onFoot ? 0 : (keys.rollLeft ? +1 : 0) + (keys.rollRight ? -1 : 0);
   const yawDir = onFoot ? 0 : (keys.yawLeft ? +1 : 0) + (keys.yawRight ? -1 : 0);
@@ -5349,14 +5683,16 @@ function frame(now) {
   // 共享舰船网格（T3：AI 软分离查询用；碰撞阶段会按当前位姿再重建）
   rebuildShipGrid();
   // 编队 AI（必须在 updateAiPoses 之前：它接管编队舰的位姿并置 engaged）；运动/决策走固定步长
-  for (let i = 0; i < aiSteps; i++) fleetAI?.update(AI_DT, camRender);
-  // 开火调度/充能/光束表现跟渲染帧跑（不能跟 AI 步长，否则视觉会跳）
-  fleetAI?.updateWeapons(raw, camRender);
+  if (!aiFrozen) {
+    for (let i = 0; i < aiSteps; i++) fleetAI?.update(AI_DT, camRender);
+    // 开火调度/充能/光束表现跟渲染帧跑（不能跟 AI 步长，否则视觉会跳）
+    fleetAI?.updateWeapons(raw, camRender, simDt);
+  }
   // AI 世界位姿 → 战役脚本 → 曲速伴飞跟随 → 停靠跟随（玩家）→ 停靠链（AI）→ 碰撞 → 相机
   updateAiPoses(env.time);
   // 战役脚本必须在碰撞之前更新：否则脚本舰（博格方块）的 s.pos 比玩家慢一帧，
   // 267 km/s 下一帧就是 4.4 km（大于方块护盾尺寸），碰撞检测会永远对不上/直接穿过。
-  campaignRuntime?.update(simDt, camRender);
+  if (!aiFrozen) campaignRuntime?.update(simDt, camRender);
   autopilot.postUpdate(simDt);
   docking.syncDocked();
   resolveDockedPoses();
@@ -5392,19 +5728,21 @@ function frame(now) {
   }
   // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）；运动/决策走固定步长，武器表现逐帧
   rebuildShipGrid();
-  for (let i = 0; i < aiSteps; i++) npcCombat?.update(AI_DT, camRender);
-  npcCombat?.updateWeapons(raw, camRender);
+  if (!aiFrozen) {
+    for (let i = 0; i < aiSteps; i++) npcCombat?.update(AI_DT, camRender);
+    npcCombat?.updateWeapons(raw, camRender, simDt);
+  }
   // 战役脚本逻辑已在碰撞阶段之前以 simDt 推进；这里只更新光束表现（逐渲染帧 raw dt 淡出）
   campaignRuntime?.updateVisuals?.(raw, camRender);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。
-  fleetAI?.updateRenderRel?.();
+  if (!aiFrozen) fleetAI?.updateRenderRel?.();
   // AI 舰（相机相对渲染）
   updateAiShips(camRender);
   // 护盾-护盾碰撞的轻微护盾受击亮斑（碰撞阶段已记录世界坐标接触点，此时 camRender 已就绪）
   flushCollisionShieldFx(camRender);
   // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）
-  fleetAI?.updateWarpFx(raw);
+  if (!aiFrozen) fleetAI?.updateWarpFx(raw);
   shipInstancer.update();
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
@@ -5539,6 +5877,22 @@ function spawnPlayerFromScenario(def) {
       const pos = base.addScaledVector(tangent, def.orbit.lateral_m ?? 0);
       env.p = [pos.x, pos.y, pos.z];
       env.v = [0, 0, 0];
+      // 该分支只有地球船坞：它是定点设施，不绕行也不受引力下落（omega=0 运动学锚定）
+      const rel = [pos.x - body.center[0], pos.y - body.center[1], pos.z - body.center[2]];
+      const e1 = new Vector3(...rel).normalize();
+      const e2 = tangent.clone().addScaledVector(e1, -tangent.dot(e1));
+      if (e2.lengthSq() < 1e-12) e2.set(0, 1, 0).addScaledVector(e1, -e1.y);
+      e2.normalize();
+      env.startOrbitHold({
+        center: body.center,
+        R: new Vector3(...rel).length(),
+        e1: [e1.x, e1.y, e1.z],
+        e2: [e2.x, e2.y, e2.z],
+        angle: 0,
+        omega: 0,
+        bodyR: body.R,
+        bodyName: String(body.profile?.name ?? body.key ?? ''),
+      });
       setAttitude(
         [tangent.x, tangent.y, tangent.z],
         [radial.x, radial.y, radial.z],
@@ -5599,13 +5953,40 @@ async function boot() {
   // 先选船（--smoke / noinput 自动选第一艘；?ship=id 指定）
   const params = new URLSearchParams(location.search);
   const autoShip = params.get('ship') || (NO_INPUT ? true : null);
-  const defs = await loadShipCatalog();
+  let defs = await loadShipCatalog();
   campaignList = await listCampaigns();
-  const picked = await presentStartScreen(defs, { auto: autoShip, campaign: params.get('campaign') });
+  // 保存过的世界默认选中上次作为玩家保存的飞船
+  let startMeta = null;
+  try {
+    const info = await window.shipAPI?.worldsSnapshot?.();
+    if (info?.ok) startMeta = info;
+  } catch { /* 忽略 */ }
+  let picked = await presentStartScreen(defs, {
+    auto: autoShip,
+    campaign: params.get('campaign'),
+    preferredId: startMeta?.snapshot?.playerId ?? '',
+  });
+  // 开始界面里可能切换了世界：重新读取当前世界的飞船清单，避免沿用上一个世界的舰队
+  {
+    const fresh = await loadShipCatalog();
+    if (fresh?.length) {
+      defs = fresh;
+      if (picked && picked.def) picked.def = fresh.find((d) => d.id === picked.def.id) ?? picked.def;
+      else if (picked) picked = fresh.find((d) => d.id === picked.id) ?? picked;
+    }
+  }
   const selected = picked?.def ?? picked;
   const startCampaignId = picked?.campaignId ?? '';
   if (!selected) throw new Error(L('ships/ 中没有可用飞船，请用飞船编辑器新建', 'No usable ships in ships/ · create one with the ship editor'));
   worldCatalogDefs = defs.slice();
+  // 当前世界信息与运行态快照元信息（开始界面可能已切换世界，必须在选完船之后读）
+  try {
+    const info = await window.shipAPI?.worldsSnapshot?.();
+    if (info?.ok) {
+      activeWorldInfo = info.world ?? null;
+      activeWorldSnapshot = info.snapshot ?? null;
+    }
+  } catch (e) { console.warn('WORLD_SNAPSHOT_META_FAIL ' + (e?.message || e)); }
   // 战役：只在当前世界基础上追加飞船/行为（引用的飞船类不存在则跳过该艘，世界场景保持不变）
   {
     const campData = startCampaignId ? await readCampaign(startCampaignId) : null;
@@ -5668,6 +6049,8 @@ async function boot() {
   // 场景只放 index.json 里显式配置的舰；未配置的类只在开始列表里可选，不自动刷进场景
   const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
   await buildAiShips(others, group);
+  // AI 舰（敌舰/友舰）的武器音效按各自 ship.json 的 audio 配置预载；URL 组合相同的舰只解码一次
+  for (const s of aiShips) void shipAudio.prepareCombatFor?.(s.def);
   // 场景编辑器里把舰船编进了编队，玩家又选了其中一艘友舰：
   // 整支编队直接归玩家指挥（跟随玩家、HUD 可下指令），不需要再在游戏里集结。
   const pf = selected.fleet;
@@ -5830,8 +6213,21 @@ async function boot() {
     window.__campaign = campaignRuntime;
     if (campaignRuntime.name) flashBanner(L(`战役：${campaignRuntime.name}`, `Campaign: ${campaignRuntime.name}`));
   }
+  // 从保存的世界加载：还原玩家位姿/轨道高度/停靠/档位/血量
+  if (selected.runtime?.player) {
+    try {
+      applyPlayerRuntimeSnapshot({ env, controller, docking, combat, aiShips, playerDef: selected }, selected.runtime);
+      applySnapshotHealth(combat, aiShips);
+      placeCamera();
+      console.log('SCENE_RESTORED world=' + (activeWorldInfo?.id ?? '') + ' player=' + selected.id);
+    } catch (e) { console.warn('SCENE_RESTORE_FAIL ' + (e?.message || e)); }
+  }
+  // 「冻结所有 AI」只是运行时调试开关，不随世界存档恢复：
+  // 否则读到冻结时保存的存档，编队集结、战役敌方、轨道站等全部静止不动
+  setAiFrozenState(false, { announce: false });
   // 玩家从场景编队选的舰：开局首帧就把整支编队排到玩家周围（和场景里一样已经成型）
-  if (playerDef?.fleet?.id && playerDef.role !== 'enemy') fleetAI.snapFleetToPlayer();
+  // 从运行态快照加载时保留保存下来的编队位姿，不在这里重新吸附。
+  if (!activeWorldSnapshot && playerDef?.fleet?.id && playerDef.role !== 'enemy') fleetAI.snapFleetToPlayer();
   await combat.prepareAudio();
 
   axisLine = ax;

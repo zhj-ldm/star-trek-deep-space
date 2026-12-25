@@ -9,7 +9,7 @@ import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { smoothTurnTowards } from '../../shared/smoothTurn.js';
 import { PhaserBeam, extendBeamEnd } from './phaserBeam.js';
-import { TorpedoPool, closestPointOnEllipsoid } from './photonTorpedo.js';
+import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
 import { allowFire, playWeapon } from './fireAudio.js';
@@ -95,13 +95,14 @@ export class NpcCombat {
     this.states = new Map();          // enemy ship -> { beam, target, phaserCd, torpCd }
     this.chargeFx = new Map();        // 敌舰 -> 相位炮汇聚球（逐舰独立，惰性创建）
     // 敌舰鱼雷共用一个池（场景坐标 = 相机相对坐标）
-    this.torpedoes = new TorpedoPool(12, 40, '#ff5a3c');
+    this.torpedoes = new TorpedoPool(12, 40, DEFAULT_TORPEDO_COLOR);
     this.fx.scene.add(this.torpedoes);
     // 与玩家同一套爆炸特效：任何一方鱼雷命中都有火花
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 8 });
-    this.torpedoes.onBurst = (at) => {
+    this.torpedoes.onBurst = (at, dir, vel) => {
       const c = this.getCamRender();
-      this.boomFx.burst(at, 20, [c.x, c.y, c.z]);
+      // 爆炸继承被命中舰的速度：目标高速航行时爆炸跟着舰走，不会留在原地被甩飞
+      this.boomFx.burst(at, 20, [c.x, c.y, c.z], vel);
     };
     this.time = 0;
   }
@@ -748,7 +749,7 @@ export class NpcCombat {
       this._ballPos(s, ring, charge.ring.from1, fx.balls.b.position);
     }
     st.charge = charge;
-    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16 });
+    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16, set: this.audio?.combatSetFor?.(s.def) ?? null });
     return true;
   }
 
@@ -850,6 +851,8 @@ export class NpcCombat {
     let fired = false;
     // 音效距离：舰到相机（玩家）的距离，越远越小声
     const camDist = player?.pos ? dist3(s.pos, player.pos) : 0;
+    // 该舰自己的武器音效集（按它的 ship.json audio 配置；没配的键回落到默认资源）
+    const aset = this.audio?.combatSetFor?.(s.def) ?? null;
     const applyDamage = (shieldDmg, hullDmg, hitPoint) => {
       if (fireTarget.type === 'player') {
         this.damagePlayer(shieldDmg, hullDmg, fromPhaser);
@@ -882,7 +885,7 @@ export class NpcCombat {
       extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
       applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
-      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16 });
+      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16, set: aset });
       fired = true;
     }
 
@@ -892,22 +895,16 @@ export class NpcCombat {
       st.torpCd = cfg.torpedoCooldown_s;
       // 鱼雷速度与玩家舰的鱼雷完全一致（玩家舰配置优先，缺省回落到 AI 配置）
       const torpSpeed = player?.def?.torpedo?.speed_mps ?? cfg.torpedoSpeed_mps;
-      // 瞄点：T7 先按目标速度做一阶提前量预测（两次迭代），再取目标护盾椭球表面最近点
+      // 瞄点：先取目标护盾椭球表面最近点，再按「目标相对发射舰的速度」求拦截点
+      //（鱼雷继承发射舰速度，飞行时间按真实加速曲线算；旧的 2 次迭代 t=dist/6000 且不扣
+      //  发射舰速度，高速追击/被高速目标跟随时提前量会甩出极远，鱼雷全部打偏）
+      const isPlayerT = fireTarget.type === 'player';
+      const tVelTorp = isPlayerT ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? [0, 0, 0]);
       const toTorp = (() => {
         const e = this._targetShield(fireTarget, camWorld, player);
         if (!e) return to.clone();
-        const isPlayer = fireTarget.type === 'player';
-        const tVel = isPlayer ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.vel ?? [0, 0, 0]);
-        let ax = e.center.x, ay = e.center.y, az = e.center.z;
-        const bx = ax, by = ay, bz = az;
-        for (let it = 0; it < 2; it++) {
-          const t = Math.hypot(ax - fromTorp.x, ay - fromTorp.y, az - fromTorp.z) / Math.max(1, torpSpeed);
-          ax = bx + (tVel[0] ?? 0) * t;
-          ay = by + (tVel[1] ?? 0) * t;
-          az = bz + (tVel[2] ?? 0) * t;
-        }
-        const center = new Vector3(ax, ay, az);
-        return closestPointOnEllipsoid(fromTorp, center, e.q, e.r, new Vector3());
+        const base = closestPointOnEllipsoid(fromTorp, e.center, e.q, e.r, new Vector3());
+        return torpedoInterceptPoint(fromTorp, base, tVelTorp, s.vel, torpSpeed);
       })();
       // 追踪：飞行中每帧修正到目标护盾表面最近点（目标移动也打得到）
       const track = (fromPos) => {
@@ -918,11 +915,17 @@ export class NpcCombat {
         fromTorp.clone(), toTorp, torpSpeed, track,
         (hitPoint) => {
           applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint);
-          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2 });
+          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2, set: aset });
         },
         s.def?.torpedo?.color,
+        s.vel ?? null,   // 继承发射舰世界速度：高速飞行/速度同步时鱼雷不会被甩在原地
+        null,            // spawnCam（开火在相机推进后，无需补上一帧）
+        // 起爆时取被命中目标的实时世界速度（玩家或目标舰）交给爆炸特效继承
+        () => (isPlayerT
+          ? (player?.vel ?? null)
+          : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? null)),
       );
-      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.5 });
+      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.5, set: aset });
       fired = true;
     }
     return fired;
@@ -1068,7 +1071,7 @@ export class NpcCombat {
    * T6: 武器调度与表现（每渲染帧调用，不跟 AI 固定步长）：
    * 开火放行（先充能汇聚，最久未开火优先）、充能推进、光束每帧重锚、鱼雷/爆炸特效。
    */
-  updateWeapons(dt, camWorld) {
+  updateWeapons(dt, camWorld, physDt = dt) {
     const pendingFires = this._pendingFires;
     // 全舰错开开火：最久未开火的先打，其余下一帧再来（不会被饿死）
     if (pendingFires.length) {
@@ -1202,16 +1205,12 @@ export class NpcCombat {
           (aimPos[2] - camWorld.az) - camWorld.z,
         );
       }
-      // 方向按有限角速度从固定发射点转向跟随（目标/自身转向都从同一点跟上）
+      // 取消相位炮转速限制：瞄准方向每帧直接对准目标
       _slewDes.subVectors(_bt, _bf);
       const dist = _slewDes.length();
       if (dist > 1e-6) {
         _slewDes.multiplyScalar(1 / dist);
-        const maxRad = Math.max(1, s.def?.phaser?.aimSlewDeg_s ?? 90) * Math.PI / 180 * dt;
-        const dot = Math.max(-1, Math.min(1, st.beamDir.dot(_slewDes)));
-        const ang = Math.acos(dot);
-        if (ang <= maxRad || ang < 1e-6) st.beamDir.copy(_slewDes);
-        else st.beamDir.lerp(_slewDes, maxRad / ang).normalize();
+        st.beamDir.copy(_slewDes);
         _bt.copy(_bf).addScaledVector(st.beamDir, dist);
       }
       // 视觉光柱沿射线从护盾瞄点继续延伸进舰体（深度遮挡截断），实际命中点仍在护盾表面
@@ -1220,8 +1219,26 @@ export class NpcCombat {
       st.beam.setEndpoints(_bf, _bt, _btHit);
     }
     // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（绝对坐标在远星系会量化成 64 m 台阶而抖）
+    // 速度继承用 physDt（本帧 physics 推进时间），不能用 raw rAF dt：高速下每帧误差达数百米~数公里
     const cw = [camWorld.x, camWorld.y, camWorld.z];
-    this.torpedoes.update(dt, this.camera, cw);
-    this.boomFx.update(dt, cw);
+    this.torpedoes.update(dt, this.camera, cw, physDt);
+    // 爆炸速度继承也要按 physDt 推进（与鱼雷/舰体位移同一时间基准）
+    this.boomFx.update(dt, cw, physDt);
+  }
+
+  /** 冻结所有 AI 行为时调用：清掉正在充能/在飞/已射出的敌方武器与爆炸，避免冻结后继续造成伤害 */
+  setFrozen(frozen) {
+    this.frozen = !!frozen;
+    if (!this.frozen) return;
+    this._pendingFires.length = 0;
+    for (const [s, st] of this.states) {
+      st.charge = null;
+      st.aim = null;
+      if (st.beam) st.beam.stopNow();
+      const fx = this.chargeFx.get(s);
+      if (fx?.balls) fx.balls.visible = false;
+    }
+    this.torpedoes.clear();
+    this.boomFx.clear();
   }
 }

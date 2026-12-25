@@ -317,11 +317,11 @@ export class OpsMenu {
       nav: {
         title: L('导航', 'Navigation'),
         note: L(
-          `${s.orbitHold ? `当前圆轨道 ${Math.round(s.orbitAltKm)} km · ` : ''}`
+          `${s.orbitHold ? `${s.orbitPinned ? '定点锚泊' : '当前圆轨道'} ${Math.round(s.orbitAltKm)} km · ` : ''}`
             + `自动选择最近星球（${s.orbitBody ?? '星球'}） · 默认 ${CONFIG.orbit.defaultAlt_km} km`
             + ` · 最低 ${CONFIG.orbit.minAlt_km} km`
             + (s.autoText ? ` · ${s.autoText}` : ''),
-          `${s.orbitHold ? `Orbit ${Math.round(s.orbitAltKm)} km · ` : ''}`
+          `${s.orbitHold ? `${s.orbitPinned ? 'Pinned' : 'Orbit'} ${Math.round(s.orbitAltKm)} km · ` : ''}`
             + `Auto-select nearest body (${s.orbitBody ?? 'planet'}) · default ${CONFIG.orbit.defaultAlt_km} km`
             + ` · min ${CONFIG.orbit.minAlt_km} km`
             + (s.autoText ? ` · ${s.autoText}` : ''),
@@ -348,8 +348,12 @@ export class OpsMenu {
       },
       system: {
         title: L('系统', 'Systems'),
-        note: L(`时间 ${s.timeAccel}× · 按键音效 ${s.soundOn ? '开' : '关'} · 锁定友舰 ${s.allowLockFriendly ? '开' : '关'}`,
-          `Time ${s.timeAccel}× · Key sounds ${s.soundOn ? 'on' : 'off'} · Lock friendly ${s.allowLockFriendly ? 'on' : 'off'}`),
+        note: L(
+          `时间 ${s.timeAccel}× · 按键音效 ${s.soundOn ? '开' : '关'} · AI ${s.dev?.frozen ? '已冻结' : '运行中'}`
+            + (s.dev?.worldName ? ` · 世界 ${s.dev.worldName}` : ''),
+          `Time ${s.timeAccel}× · Key sounds ${s.soundOn ? 'on' : 'off'} · AI ${s.dev?.frozen ? 'frozen' : 'running'}`
+            + (s.dev?.worldName ? ` · World ${s.dev.worldName}` : ''),
+        ),
         items: [
           { k: '1', label: L('时间倍率（= / -）', 'Time scale (= / -)'), input: { mode: 'int', commit: (v) => this.actions.time(v) } },
           { k: '2', label: L('相机复位（/）', 'Reset camera (/)'), run: () => this.actions.camReset() },
@@ -365,7 +369,7 @@ export class OpsMenu {
             on: !!s.interior?.on,
             run: () => this.actions.interiorView?.(),
           },
-          { k: '8', label: L(`锁定友舰 ${s.allowLockFriendly ? '开' : '关'}（永久保存）`, `Lock friendly ${s.allowLockFriendly ? 'on' : 'off'} (saved)`), on: !!s.allowLockFriendly, run: () => this.actions.allowLockFriendly?.() },
+          { k: '8', label: L('开发人员选项', 'Developer options'), to: 'dev' },
           {
             k: '9',
             cls: 'ops-trunc',
@@ -375,6 +379,51 @@ export class OpsMenu {
             title: s.bgm?.current ? L(`当前背景音乐：${s.bgm.current}`, `Current BGM: ${s.bgm.current}`) : '',
             on: !!s.bgm?.playing,
             to: () => { this.actions.bgmRefresh?.(); return 'music'; },
+          },
+        ],
+      },
+      dev: {
+        title: L('开发人员选项', 'Developer options'),
+        note: (() => {
+          const d = s.dev ?? {};
+          const parts = [
+            L(`当前世界：${d.worldName || '未命名'}`, `World: ${d.worldName || 'untitled'}`),
+            d.frozen
+              ? L('AI 已冻结（轨道公转继续）', 'AI frozen (orbits continue)')
+              : L('AI 运行中', 'AI running'),
+          ];
+          if (d.saveConfirm) parts.push(L('再按 2 确认覆盖当前世界', 'Press 2 again to overwrite'));
+          if (d.busy) parts.push(L('正在保存…', 'Saving…'));
+          return parts.join(' · ');
+        })(),
+        items: [
+          {
+            k: '1',
+            label: s.dev?.frozen
+              ? L('冻结所有 AI 行为 · 开（停在原地，轨道照常）', 'Freeze all AI · on (hold position, orbits continue)')
+              : L('冻结所有 AI 行为 · 关', 'Freeze all AI · off'),
+            on: !!s.dev?.frozen,
+            run: () => this.actions.toggleFreeze?.(),
+          },
+          {
+            k: '2',
+            cls: 'ops-trunc',
+            label: s.dev?.saveConfirm
+              ? L('再次按 2 确认覆盖当前世界', 'Press 2 again to overwrite current world')
+              : L('保存场景到当前世界（需二次确认）', 'Save scene to current world (confirm required)'),
+            on: !!s.dev?.saveConfirm,
+            run: () => this.actions.saveCurrent?.(),
+          },
+          {
+            k: '3',
+            label: L('另存为世界…', 'Save scene as world…'),
+            run: () => this.actions.saveAs?.(),
+          },
+          {
+            k: '4',
+            label: L(`锁定友舰 ${s.allowLockFriendly ? '开' : '关'}（永久保存）`, `Lock friendly ${s.allowLockFriendly ? 'on' : 'off'} (saved)`),
+            on: !!s.allowLockFriendly,
+            run: () => this.actions.allowLockFriendly?.(),
           },
         ],
       },

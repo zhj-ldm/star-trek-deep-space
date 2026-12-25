@@ -2,7 +2,8 @@
 //   1) 按 key 分闸（舰队 id / 'npc' / 'campaign:xxx'）—— 每个战场分组独立错开，
 //      任意两艘同组舰之间至少隔 GAP_S，不会再让一个全局闸门卡住整个战场；
 //   2) 按「最久未开火」优先放行 —— 保证每艘舰最终都能开火，不会某舰一直轮不到；
-//   3) 武器音效与玩家同一套资源，只是音量更小并按距离衰减；
+//   3) 武器音效按开火舰自己的 ship.json audio 配置（set = 该舰的音效集；没配则回落到默认资源），
+//      音量更小并按距离衰减；
 //   4) 播放层做全局节流 + 并发预算：大编队互殴时同时最多响 MAX_VOICES 条 AI 武器音，
 //      超出按「距离 + 类型权重」打分，留下最值得听的、低分的快速淡出顶掉；
 //      被丢掉的只是不出声，开火本身照常进行。
@@ -42,6 +43,7 @@ export function playWeapon(audio, name, {
   cutAt = 0,
   refDist = REF_DIST_M,
   maxDist = MAX_DIST_M,
+  set = null,
 } = {}) {
   if (!audio || !Number.isFinite(dist) || dist > maxDist) return;
   const t = nowS();
@@ -63,7 +65,7 @@ export function playWeapon(audio, name, {
     try { voices[lo].stop?.(0.05); } catch { /* 已停止 */ }
     voices.splice(lo, 1);
   }
-  const res = audio.playClip(name, volume * att, cutAt);
+  const res = audio.playClip(name, volume * att, cutAt, set);
   if (!res) return;
   lastAny = t;
   lastAnyByType.set(name, t);

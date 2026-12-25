@@ -7,10 +7,9 @@
 //   - 每舰有「停滞看门狗」：目标在射程内但距离长时间不缩短 → 放弃目标、随机侧移解卡。
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG, warpSpeed } from '../../shared/config.js';
-import { smoothTurnTowards, resetSmoothTurn } from '../../shared/smoothTurn.js';
 import { L } from '../../shared/i18n.js';
 import { PhaserBeam, extendBeamEnd } from '../combat/phaserBeam.js';
-import { TorpedoPool, closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
+import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
 import { WarpFx } from '../effects/warpFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
@@ -30,12 +29,9 @@ const _u = new Vector3();
 const _r = new Vector3();
 const _m = new Matrix4();
 const _q = new Quaternion();
-const _qInv = new Quaternion();
 const _v = new Vector3();
 const _v2 = new Vector3();
 const _v3 = new Vector3();
-const _fwd = new Vector3();      // 机头方向（船头 +Z）
-const _wantDir = new Vector3();  // 期望运动方向（限速转向目标）
 const _offT = new Vector3();   // 目标偏移（相对指挥舰，小量，全精度）
 const _up = new Vector3();
 // 光束每帧重锚定用的临时向量
@@ -100,20 +96,9 @@ const ORBIT_HIT_WINDOW = 0.55;   // 受击后多久内触发受击规避（秒�
 const ORBIT_HIT_EVADE_CD = 3.0;  // 单舰受击规避冷却（秒），防止连续命中时抖个不停
 const TARGET_FIRE_MAX_PER_S = 6; // 同一目标每秒最多被放行开火次数（防秒杀）
 const SEP_GAIN = 300;            // 同阵营软分离最大排斥速度（m/s）
-const FORM_TURN = 1.2;           // 编队参考姿态低通角速度上限（rad/s，约 69°/s）：跟上玩家转向，但仍由成员自身角速度惯性平滑跟随
-const FORM_RETURN_KP = 1.5;      // 编队归位：槽位误差 → 期望修正速度的比例
-const FORM_RETURN_NEAR_K = 0.35; // 归位/编队姿态过渡起点（×领航舰长）
-const FORM_RETURN_FAR_K = 1.0;   // 归位/编队姿态过渡终点（×领航舰长）
-const FORM_VEL_TAU = 0.25;       // 编队在位时位置微调的速度响应时间常数（秒）
-const FORM_ROT_HOLD_LO = 0.10;   // 玩家/编队角速度超过此值（rad/s）时保持编队姿态跟随
-const FORM_ROT_HOLD_HI = 0.35;
+const FORM_TURN = 0.5;           // 编队参考姿态低通角速度上限（rad/s，约 28°/s）
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const smoothstep = (a, b, x) => {
-  if (b <= a) return x >= b ? 1 : 0;
-  const t = clamp((x - a) / (b - a), 0, 1);
-  return t * t * (3 - 2 * t);
-};
 const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
 /** 稳定哈希（[0,1)）：同一艘舰每次进入环绕都落到同一条「车道」，不随帧/重选目标乱跳 */
@@ -240,7 +225,7 @@ export class FleetAI {
     this._targetFireLog = new Map();   // 每目标受击节流：targetKey -> { count, windowStart }
     this.targetQuota = new Map();      // T4 目标配额：shipId -> 在锁攻击者数（npcCombat 共享读取）
     this.fleetSmoothQuat = new Map();  // T5 各编队参考姿态低通（fleetId -> Quaternion）
-
+    this.fleetTurnState = new Map();   // T5 领航过弯检测（fleetId -> { prev, t, on }）
     this.slotAssign = new Map();   // fleetId -> 有序 shipId 列表（固定号位）
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
@@ -268,14 +253,15 @@ export class FleetAI {
     this._slotRandSeed = 0;
     this.selecting = false;
     this.selected = new Set();
-    this.torpEnemy = new TorpedoPool(16, 40, '#ff5a3c');
-    this.torpFriendly = new TorpedoPool(16, 40, '#ffd66b');
+    this.torpEnemy = new TorpedoPool(16, 40, DEFAULT_TORPEDO_COLOR);
+    this.torpFriendly = new TorpedoPool(16, 40, DEFAULT_TORPEDO_COLOR);
     scene.add(this.torpEnemy, this.torpFriendly);
     // 编队鱼雷命中也要有爆炸（与玩家/敌舰同一套特效）
     this.boomFx = new ExplosionPool({ parent: (fx?.scene ?? scene), count: 8 });
-    const onBurst = (at) => {
+    const onBurst = (at, dir, vel) => {
       const c = this.getCamRender();
-      this.boomFx.burst(at, 20, [c.x, c.y, c.z]);
+      // 爆炸继承被命中舰的速度：目标高速航行时爆炸跟着舰走，不会留在原地被甩飞
+      this.boomFx.burst(at, 20, [c.x, c.y, c.z], vel);
     };
     this.torpEnemy.onBurst = onBurst;
     this.torpFriendly.onBurst = onBurst;
@@ -544,6 +530,33 @@ export class FleetAI {
         ? this._fleetQuat(lead, fleet, dt)
         : this.formQuatLock.get(fleet.id);
       fleet.leadPos = lead.pos.slice();
+      // T5.3 领航过弯检测：角速度 > 0.3 rad/s 持续 0.2s → 发 turnStart，成员按横排列号依次延迟
+      {
+        const ts = this.fleetTurnState.get(fleet.id) ?? { prev: null, t: 0, on: false };
+        if (!ts.prev) ts.prev = lead.quat.clone ? lead.quat.clone() : new Quaternion().copy(lead.quat);
+        else {
+          const ang = ts.prev.angleTo(lead.quat);
+          const rate = dt > 0 ? ang / dt : 0;
+          if (rate > 0.3) ts.t += dt; else { ts.t = 0; ts.on = false; }
+          if (ts.t >= 0.2 && !ts.on) {
+            ts.on = true;
+            const baseLen = Math.max(60, lead.def?.length_m ?? 300);
+            for (const s of fleet.ships) {
+              if (s.dead || s === fleet.leaderShip) continue;
+              const st = this.states.get(s);
+              if (!st) continue;
+              const slotIdx = (fleet.slotOf?.get(s.id) ?? 0) + (fleet.id === 'player' ? 1 : 0);
+              const slot = fleet.slots?.[slotIdx];
+              const rank = slot ? Math.min(3, Math.round(Math.abs(slot.x) / (baseLen * 1.3))) : 0;
+              st.quatDelay = 0.1 * rank;
+              if (!st.quatHoldQuat) st.quatHoldQuat = new Quaternion();
+              st.quatHoldQuat.copy(fleet.formQuat ?? lead.quat);
+            }
+          }
+          if (ts.prev.copy) ts.prev.copy(lead.quat); else ts.prev = lead.quat.clone();
+        }
+        this.fleetTurnState.set(fleet.id, ts);
+      }
       const offset = fleet.id === 'player' ? 1 : 0;
       // 场景编辑器里预设的编队（非玩家集结）：首帧直接按阵列槽位摆好，
       // 不再让成员从各自部署点飞过来「集结」。
@@ -620,7 +633,8 @@ export class FleetAI {
    * T6: 武器调度与表现（每渲染帧调用，不跟 AI 固定步长——开火节奏/充能/光束视觉必须跟帧）。
    * 必须在 update(dt)（所有舰位姿/目标更新）之后调用。
    */
-  updateWeapons(dt, camRender) {
+  updateWeapons(dt, camRender, physDt = dt) {
+    this._physDt = physDt;   // 本帧真实推进的物理时间（相机位移补偿 + 速度继承都必须用它，不能用 raw dt）
     const player = this.getPlayer();
     // 开火调度（必须在所有舰的位姿/目标都更新之后）
     this._dispatchFire(camRender, player);
@@ -631,6 +645,24 @@ export class FleetAI {
     // 光束推进：PhaserBeam 只有 update 才会真正显示（active/透明度/生长），
     // 少了这一步，友军开火就只有伤害和音效、看不到光束。
     for (const st of this.states.values()) st.beam.update(dt);
+  }
+
+  /** 冻结所有 AI 行为时调用：清掉正在充能/在飞/已射出的 AI 武器，避免冻结后继续造成伤害 */
+  setFrozen(frozen) {
+    this.frozen = !!frozen;
+    if (!this.frozen) return;
+    for (const [s, st] of this.states) {
+      st.charge = null;
+      st.pendingFirePos = null;
+      st.wantFire = false;
+      st.aim = null;
+      if (st.beam) st.beam.stopNow();
+      const fx = this.chargeFx.get(s);
+      if (fx?.balls) fx.balls.visible = false;
+    }
+    this.torpEnemy.clear();
+    this.torpFriendly.clear();
+    this.boomFx?.clear?.();
   }
 
   // ---------------- 编队组装
@@ -808,6 +840,7 @@ export class FleetAI {
       if (parked.quat) s.quat.copy(parked.quat);
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
+      s.fleetVel = [0, 0, 0];
       st.vel.set(0, 0, 0);
       st.off = null;
       st.prevOk = false;
@@ -827,9 +860,9 @@ export class FleetAI {
       s.pos = [lead.pos[0] + _v.x, lead.pos[1] + _v.y, lead.pos[2] + _v.z];
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
+      s.fleetVel = [lead.vel?.[0] ?? 0, lead.vel?.[1] ?? 0, lead.vel?.[2] ?? 0];
       s.quat.copy(formQuat);
       st.prevOk = false;                 // 曲速刚性贴槽：不插值（否则进曲速瞬间拉出长条残影）
-      st.prevLockQuat = null;
       st.wantFire = false;               // 曲速中不开火
       return;
     }
@@ -868,14 +901,18 @@ export class FleetAI {
       const slot = fleet.slots[slotIdx] ?? fleet.slots[fleet.slots.length - 1];
       // 槽位与姿态都用编队参考姿态 → 全队共面、朝向一致，成为规整长方体阵列
       // 驻留模式下 lead 是冻结锚点（_leaderPose 返回 holdPose），因此成员停在原地不动
-      const formQuat = fleet.formQuat ?? lead.quat;
-      // T5.2 槽位随速度拉伸：领航超过巡航档后纵深平滑放大，最高 ×1.3。
-      // 必须从巡航档连续起算（之前 lv 刚超过巡航档就跳 18%，槽位瞬间后移数百米，成员永远追不齐）
+      let formQuat = fleet.formQuat ?? lead.quat;
+      // T5.3 过弯依次延迟：延迟期内保持上一姿态，延迟结束后才跟随平滑后的编队姿态
+      if (st.quatDelay > 0) {
+        st.quatDelay -= dt;
+        if (st.quatHoldQuat) formQuat = st.quatHoldQuat;
+      } else if (st.quatHoldQuat) {
+        st.quatHoldQuat = null;
+      }
+      // T5.2 槽位随速度拉伸：领航超过巡航档时纵深 ×(1 + v/vmax×0.3)
       const lv = lead.vel ? Math.hypot(lead.vel[0], lead.vel[1], lead.vel[2]) : 0;
-      const cruise = this._cruiseSpeed();
-      const stretchK = drive === DRIVE_MODE.FOLLOW && lv > cruise && maxSpeed > cruise + 1
-        ? clamp((lv - cruise) / (maxSpeed - cruise), 0, 1) : 0;
-      const stretch = 1 + stretchK * 0.3;
+      const stretch = (drive === DRIVE_MODE.FOLLOW && lv > this._cruiseSpeed())
+        ? 1 + Math.min(1, lv / Math.max(1, maxSpeed)) * 0.3 : 1;
       // 目标偏移在小量空间里算好再传下去：远星系用绝对坐标相减会被量化成百公里台阶
       _offT.set(slot.x, slot.y, slot.z * stretch).applyQuaternion(formQuat);
       const target = [lead.pos[0] + _offT.x, lead.pos[1] + _offT.y, lead.pos[2] + _offT.z];
@@ -895,6 +932,7 @@ export class FleetAI {
         s.pos = st.home.slice();
         s.vel = [0, 0, 0];
         s.aiVel = [0, 0, 0];
+        s.fleetVel = [0, 0, 0];
         if (st.off) st.off.set(0, 0, 0);
         st.prevLead = [s.pos[0], s.pos[1], s.pos[2]];
         if (aimPos) {
@@ -939,9 +977,8 @@ export class FleetAI {
         const lead = fl ? this._leaderPose(fl, player) : null;
         if (lead && dist3(lead.pos, tp) > rng) continue;
       }
-      if (st.attackMode !== ATTACK_MODE.ORBIT && (st.speed ?? 0) <= 2) {
-        // 环绕铁律：船头始终沿航向（侧对目标），不要求机头对准，直接允许开火；
-        // 其他模式在移动中船头同样必须沿航向（严禁扭头侧移），因此只在静止时要求机头对准。
+      if (st.attackMode !== ATTACK_MODE.ORBIT) {
+        // 环绕铁律：船头始终沿航向（侧对目标），不要求机头对准，直接允许开火
         _f.set(0, 0, 1).applyQuaternion(s.quat);
         _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]).normalize();
         if (_v.dot(_f) < AIM_DOT) continue;               // 还没对准
@@ -1069,7 +1106,7 @@ export class FleetAI {
       this._ballPos(s, ring, charge.ring.from1, fx.balls.b.position);
     }
     st.charge = charge;
-    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16 });
+    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22, set: this.audio?.combatSetFor?.(s.def) ?? null });
     return true;
   }
 
@@ -1150,81 +1187,27 @@ export class FleetAI {
         if (ulp > 1) st.off.set(toX, toY, toZ);
         else st.off.set(s.pos[0] - lx, s.pos[1] - ly, s.pos[2] - lz);
         st.vel.set(0, 0, 0);   // 顺带清掉瞬移带来的旧速度，避免冲过头
-        st.speed = 0;
-        st.steerDir = null;
-        st.prevLockQuat = null;
-        resetSmoothTurn(st, 'turnVel');
         st.prevOk = false;     // 外部瞬移对齐：不做插值，避免跨屏拉丝
       }
     }
     // 环绕模式：期望速度由轨道速度场（切向 + 径向/法向纠偏）直接给出。
     // 不能走「朝目标点追」的比例项：追一个绕圈的动点会持续向内切、绕成更小的圈并冲进目标。
-    let slotErr = null;
-    let formRotRate = 0;
     if (opts?.orbitVel) {
       _v.copy(opts.orbitVel);
     } else {
-      // 编队/定点随队：领航速度前馈 + 槽位偏移误差 P（速度式伺服）
-      // 旧做法「朝槽位误差方向飞」在机头即航向时会放大微小侧向误差：
-      // 机头左右反复修正槽位 → 直线飞行也持续轻微摆头（画龙）。改为速度式伺服后，
-      // 匀速直飞时期望速度 ≈ 领航速度（侧向指令趋近 0），机头自然稳定朝前。
-      const ex = toX - st.off.x, ey = toY - st.off.y, ez = toZ - st.off.z;
-      slotErr = Math.hypot(ex, ey, ez);
-      const lvx = lead.vel ? (lead.vel[0] ?? 0) : 0;
-      const lvy = lead.vel ? (lead.vel[1] ?? 0) : 0;
-      const lvz = lead.vel ? (lead.vel[2] ?? 0) : 0;
-      if (targetOff) {
-        // 跟随编队槽位：期望的是「世界系实际速度」= 领航/旋转槽位速度 + 槽位修正速度。
-        let rvx = 0, rvy = 0, rvz = 0;
-        // 槽位随编队姿态旋转：补 ω×r 前馈，转弯时不因槽位切向移动而永久掉队
-        if (lockQuat) {
-          if (!st.prevLockQuat) st.prevLockQuat = lockQuat.clone();
-          else {
-            _qInv.copy(st.prevLockQuat).invert();
-            _q.copy(lockQuat).multiply(_qInv);
-            if (_q.w < 0) _q.set(-_q.x, -_q.y, -_q.z, -_q.w);
-            const ang = 2 * Math.acos(clamp(_q.w, -1, 1));
-            const rate = dt > 1e-6 ? ang / dt : 0;
-            formRotRate = rate;
-            if (ang > 1e-5 && rate < 2.5) {
-              const sinH = Math.sin(ang * 0.5);
-              if (sinH > 1e-6) {
-                const k = rate / sinH;
-                const wx = _q.x * k, wy = _q.y * k, wz = _q.z * k;
-                rvx = wy * toZ - wz * toY;
-                rvy = wz * toX - wx * toZ;
-                rvz = wx * toY - wy * toX;
-              }
-            }
-            st.prevLockQuat.copy(lockQuat);
-          }
-        }
-        if (lockQuat) {
-          // 编队归位：修正速度按误差 P 给出，只用「进近刹车曲线」封顶（不再按领航速度比例慢悠悠限幅）。
-          // 大误差时朝拦截方向飞过去，接近槽位时自动收速，不会冲过头再掉头。
-          let cx = ex * FORM_RETURN_KP, cy = ey * FORM_RETURN_KP, cz = ez * FORM_RETURN_KP;
-          const clen = Math.hypot(cx, cy, cz);
-          const brakeCap = Math.sqrt(Math.max(0, 2 * ACCEL * slotErr * 0.9));
-          if (clen > brakeCap && clen > 1e-6) {
-            const sc = brakeCap / clen;
-            cx *= sc; cy *= sc; cz *= sc;
-          }
-          _v.set(lvx + rvx + cx, lvy + rvy + cy, lvz + rvz + cz);
-        } else {
-          // 自由游弋/无姿态锁定的目标偏移：沿用限制修正速度的平滑写法
-          let cx = ex * 1.2, cy = ey * 1.2, cz = ez * 1.2;
-          const lSpd = Math.hypot(lvx, lvy, lvz);
-          if (lSpd > 5) {
-            const cmax = lSpd * Math.min(0.65, 0.35 + Math.max(0, slotErr - 50) * 0.00008);
-            const clen = Math.hypot(cx, cy, cz);
-            if (clen > cmax) { const sc = cmax / clen; cx *= sc; cy *= sc; cz *= sc; }
-          }
-          _v.set(lvx + rvx + cx, lvy + rvy + cy, lvz + rvz + cz);
-        }
-      } else {
-        // 绝对目标（追击/任务点）：误差就是当前世界位置到目标的向量，直接作为期望世界速度
-        _v.set(ex * 1.4, ey * 1.4, ez * 1.4);
+      _v.set(toX - st.off.x, toY - st.off.y, toZ - st.off.z);
+      const err = _v.length();
+      // T5.4 掉队截击：偏差 > 3×正常编队间距时，目标点加上领航速度提前量（追上后自动回落）
+      const normSpacing = Math.max(300, lead.def?.length_m ?? s.def?.length_m ?? 300) * 1.7;
+      if (err > normSpacing * 3 && lead.vel) {
+        const k = Math.min(2, err / Math.max(1, maxSpeed));
+        _v.x += (lead.vel[0] ?? 0) * k;
+        _v.y += (lead.vel[1] ?? 0) * k;
+        _v.z += (lead.vel[2] ?? 0) * k;
       }
+      const cap = Math.min(maxSpeed, Math.max(12, err * 1.4));
+      if (err > 1e-6) _v.multiplyScalar(Math.min(1.4, cap / err));
+      else _v.set(0, 0, 0);
 
       if (!lockQuat && st.jitter.lengthSq() > 1e-4) {
         _v.add(st.jitter);
@@ -1242,156 +1225,72 @@ export class FleetAI {
     }
 
     const spd = _v.length();
-    // 掉队追赶：远处落队时允许临时超出脉冲上限最多 50%，否则领航满速时一旦被甩开就永远追不回编队
-    const vmax = (!opts?.orbit && targetOff && lockQuat && slotErr != null)
-      ? maxSpeed + Math.min(maxSpeed * 0.5, Math.max(0, slotErr - 20) * 0.8)
-      : maxSpeed;
-    if (spd > vmax) _v.multiplyScalar(vmax / spd);
+    if (spd > maxSpeed) _v.multiplyScalar(maxSpeed / spd);
 
-    // ---- 铁律：船头即航向（所有编队/环绕/追击 AI 严禁横向或任意方向漂移） ----
-    // 流程改为：①把机头限速转向期望运动方向 → ②位移严格沿机头方向前进。
-    // 原实现是「速度向量独立积分、姿态另外转」，编队跟随时机头锁编队前向而速度去追槽位、
-    // 瞄准时船头指目标而身体侧移、环绕时速度场方向与机头有相位差 → 都会出现横向漂移/一顿一顿。
-    const wantSpd = Math.min(spd, vmax);
-    const leadSpd = lead.vel ? Math.hypot(lead.vel[0] ?? 0, lead.vel[1] ?? 0, lead.vel[2] ?? 0) : 0;
-    // 静止锚点（驻留/固守编队）已到位的小误差死区：避免在槽位附近来回微调、抖动
-    const parked = !opts?.orbit && slotErr != null && leadSpd < 5 && slotErr < 4;
-    const hasWant = !parked && wantSpd > 0.5 && spd > 1e-6;
-    if (hasWant) {
-      _wantDir.copy(_v).multiplyScalar(1 / spd);
-      // 期望方向低通：滤掉槽位/分离/数值量化带来的高频抖动，避免机头左右来回修正
-      if (!st.steerDir) st.steerDir = _wantDir.clone();
-      else {
-        const k = 1 - Math.exp(-dt * 7);
-        st.steerDir.lerp(_wantDir, k);
-        if (st.steerDir.lengthSq() < 1e-8) st.steerDir.copy(_wantDir);
-        else st.steerDir.normalize();
-        _wantDir.copy(st.steerDir);
-      }
-    } else {
-      st.steerDir = null;
-    }
-    const upRef = lockQuat ? this._upOf(lockQuat) : lead.up;
-    const fwdRef = _v2.set(0, 0, 1).applyQuaternion(lockQuat ?? lead.quat).normalize();
+    _v3.copy(_v).sub(st.vel);
+    const maxDv = ACCEL * dt;
+    if (_v3.length() > maxDv) _v3.setLength(maxDv);
+    st.vel.add(_v3);
+    // 硬上限：编队机动永不突破低速脉冲第 8 档
+    const vlen = st.vel.length();
+    if (vlen > maxSpeed) st.vel.multiplyScalar(maxSpeed / vlen);
 
-    // 编队归位/编队保持的混合权重：
-    // - 近槽位或在转弯中：姿态跟随编队（玩家）转向，位置用速度伺服微调，船头不跟着切向速度乱摆；
-    // - 明显掉队且玩家没有在转向：船头转向拦截方向平滑飞回来，接近槽位后再自动转回编队姿态。
-    const inFormation = !opts?.orbit && !!targetOff && !!lockQuat;
-    let returnW = 0;
-    if (inFormation && hasWant) {
-      const baseLen = Math.max(80, lead.def?.length_m ?? s.def?.length_m ?? 300);
-      const nearR = Math.max(50, baseLen * FORM_RETURN_NEAR_K);
-      const farR = Math.max(140, baseLen * FORM_RETURN_FAR_K);
-      const turnHold = smoothstep(FORM_ROT_HOLD_LO, FORM_ROT_HOLD_HI, formRotRate);
-      const veryFar = smoothstep(farR * 2.5, farR * 5, slotErr ?? 0);
-      returnW = smoothstep(nearR, farR, slotErr ?? 0) * (1 - turnHold * (1 - veryFar));
-    }
-    st.returnW = returnW;
-
-    // ① 限速转动机头
-    let steerQuat = null;
-    if (hasWant) {
-      let bank = 0;
-      if (inFormation) {
-        if (returnW > 0.001) {
-          const qTravel = attitude(_wantDir, upRef, 0);
-          _q.copy(qTravel).slerp(lockQuat, 1 - returnW);
-          steerQuat = _q;
-        } else {
-          steerQuat = lockQuat;
-        }
-      } else {
-        if (opts?.orbit) {
-          bank = opts.bank ?? 0;
-        } else if (!lockQuat) {
-          // 自由/追击：按期望转向方向的侧向差压坡度（小量，不翻滚）
-          _v3.set(targetAbs[0] - s.pos[0], targetAbs[1] - s.pos[1], targetAbs[2] - s.pos[2]);
-          if (_v3.lengthSq() > 1) {
-            _v3.normalize().cross(fwdRef);
-            bank = clamp(_v3.dot(_u.set(upRef[0], upRef[1], upRef[2])) * 0.8, -BANK_MAX, BANK_MAX);
-          }
-        }
-        steerQuat = attitude(_wantDir, upRef, bank);
-      }
-    } else if (st.speed > 0.5) {
-      // 无期望位移但还有余速：保持当前航向，靠减速平滑停下（不横移）
-    } else if (aimPos) {
-      // 静止固守/随队瞄准：原地平滑转向目标（位移为 0，原地转向不算漂移）
-      _v3.set(aimPos[0] - s.pos[0], aimPos[1] - s.pos[1], aimPos[2] - s.pos[2]);
-      if (_v3.lengthSq() > 1e-9) {
-        _v3.normalize();
-        if (!fullAim) {
-          // 随队瞄准：相对编队前向最多偏转约 25°
-          const ang = Math.acos(clamp(fwdRef.dot(_v3), -1, 1));
-          if (ang > 0.44) _v3.copy(fwdRef).lerp(_v3, 0.44 / ang).normalize();
-        }
-        steerQuat = attitude(_v3, upRef, 0);
-      }
-    } else if (lockQuat) {
-      // 静止编队待命：允许原地平滑转到编队姿态（位移为 0，不是漂移）
-      steerQuat = lockQuat;
-    }
-    // 转向带角速度惯性（起转加速、到角度提前收速、松开/无目标按惯性衰减）
-    if (steerQuat) smoothTurnTowards(st, 'turnVel', s.quat, steerQuat, TURN_RATE, dt, { tauUp: 0.34, tauDown: 0.3 });
-    else smoothTurnTowards(st, 'turnVel', s.quat, null, TURN_RATE, dt, { tauUp: 0.34, tauDown: 0.3 });
-
-    // ② 速度更新
-    // 编队模式：归位阶段位移沿机头（平滑飞回），在队/转向阶段用速度向量伺服保持槽位且姿态跟随玩家；
-    // 其他模式（追击/环绕/自由）：位移严格沿船头（st.vel = fwd * speed），严禁横向漂移。
-    const fwd = _fwd.set(0, 0, 1).applyQuaternion(s.quat);
-    if (inFormation) {
-      if (!st.vel) st.vel = new Vector3();
-      if (hasWant) {
-        const align = clamp(fwd.dot(_wantDir), 0, 1);
-        let targetSpeed = wantSpd * align * align;
-        if (leadSpd < 5) targetSpeed = Math.min(targetSpeed, (slotErr ?? 0) * 1.2 + 0.5);
-        _v2.copy(fwd).multiplyScalar(targetSpeed);   // 归位：沿机头飞向拦截点
-        _v.lerp(_v2, returnW);                        // 0 → 编队速度向量伺服；1 → 机头向前归位
-        if (returnW < 0.5) {
-          // 编队内位置微调：速度平滑跟随期望，不限制在领航速度的固定比例内
-          const k = 1 - Math.exp(-dt / FORM_VEL_TAU);
-          st.vel.lerp(_v, k);
-        } else {
-          // 归位飞行：按 ACCEL 平滑加减速
-          _v3.copy(_v).sub(st.vel);
-          const dl = _v3.length();
-          const maxDv = ACCEL * dt;
-          if (dl > maxDv) _v3.multiplyScalar(maxDv / dl);
-          st.vel.add(_v3);
-        }
-      } else {
-        const sp = st.vel.length();
-        const ns = Math.max(0, sp - ACCEL * dt);
-        if (sp > 1e-6) st.vel.multiplyScalar(ns / sp);
-      }
-      const vl = st.vel.length();
-      if (vl > vmax) st.vel.multiplyScalar(vmax / vl);
-      st.speed = st.vel.length();
-    } else {
-      let targetSpeed = 0;
-      if (hasWant) {
-        const align = clamp(fwd.dot(_wantDir), 0, 1);
-        targetSpeed = wantSpd * align * align;
-        if (!opts?.orbit && slotErr != null && leadSpd < 5) {
-          targetSpeed = Math.min(targetSpeed, slotErr * 1.2 + 0.5);
-        }
-      }
-      if (st.speed == null) st.speed = st.vel ? st.vel.length() : 0;
-      const dSpd = ACCEL * dt;
-      if (st.speed < targetSpeed) st.speed = Math.min(targetSpeed, st.speed + dSpd);
-      else st.speed = Math.max(targetSpeed, st.speed - dSpd);
-      st.vel.copy(fwd).multiplyScalar(st.speed);
-    }
-    const lvxNow = lead.vel ? (lead.vel[0] ?? 0) : 0;
-    const lvyNow = lead.vel ? (lead.vel[1] ?? 0) : 0;
-    const lvzNow = lead.vel ? (lead.vel[2] ?? 0) : 0;
-    st.off.x += (st.vel.x - lvxNow) * dt;
-    st.off.y += (st.vel.y - lvyNow) * dt;
-    st.off.z += (st.vel.z - lvzNow) * dt;
+    st.off.addScaledVector(st.vel, dt);
     s.pos = [lead.pos[0] + st.off.x, lead.pos[1] + st.off.y, lead.pos[2] + st.off.z];
     s.vel = [st.vel.x, st.vel.y, st.vel.z];
     s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
+    // 真实世界速度 = 领航世界速度 + 槽位相对速度（s.pos 恒为 lead.pos + st.off）。
+    // s.vel 只存了相对槽位速度（跟随高速指挥舰时约等于 0），鱼雷提前量/速度继承
+    // 必须用真实世界速度，否则高速伴随时鱼雷会留在原地、全部打偏。
+    s.fleetVel = [
+      (lead.vel?.[0] ?? 0) + st.vel.x,
+      (lead.vel?.[1] ?? 0) + st.vel.y,
+      (lead.vel?.[2] ?? 0) + st.vel.z,
+    ];
+
+    // ---- 姿态 ----
+    // 编队跟随且不开火瞄准：直接锁定编队参考姿态（与指挥舰一致的朝向与上方向）
+    if (lockQuat && !aimPos) {
+      s.quat.rotateTowards(lockQuat, TURN_RATE * dt);
+      return;
+    }
+
+    const upRef = lockQuat ? this._upOf(lockQuat) : lead.up;
+    const fwdRef = _v2.set(0, 0, 1).applyQuaternion(lockQuat ?? lead.quat).clone();
+
+    // 环绕：铁律「头朝前飞」——机头始终沿航向（速度方向）做六自由度平滑转向，
+    // 不追目标方向；横滚角由 opts.bank 给出（限速跟随，不会自转）
+    if (opts?.orbit) {
+      _f.copy(st.vel);
+      if (_f.lengthSq() < 400) _f.copy(fwdRef);
+      _f.normalize();
+      s.quat.rotateTowards(attitude(_f, upRef, opts.bank ?? 0), TURN_RATE * dt);
+      return;
+    }
+
+    // 固守 / 随队瞄准：船头指向目标，但上方向仍用编队上方向（不歪、不翻滚）
+    if (aimPos) {
+      _v3.set(aimPos[0] - s.pos[0], aimPos[1] - s.pos[1], aimPos[2] - s.pos[2]).normalize();
+      if (!fullAim) {
+        // 随队瞄准：相对编队前向最多偏转约 25°
+        const ang = Math.acos(clamp(fwdRef.dot(_v3), -1, 1));
+        if (ang > 0.44) _v3.copy(fwdRef).lerp(_v3, 0.44 / ang).normalize();
+      }
+      s.quat.rotateTowards(attitude(_v3, upRef, 0), TURN_RATE * dt);
+      return;
+    }
+
+    // 自由飞行 / 脱离追击：按航向调整，并允许压坡度
+    _f.copy(st.vel);
+    if (_f.lengthSq() < 400) _f.copy(fwdRef);
+    _f.normalize();
+    _v3.set(targetAbs[0] - s.pos[0], targetAbs[1] - s.pos[1], targetAbs[2] - s.pos[2]);
+    let bank = 0;
+    if (_v3.lengthSq() > 1) {
+      _v3.normalize().cross(fwdRef);
+      bank = clamp(_v3.dot(_u.set(upRef[0], upRef[1], upRef[2])) * 0.8, -BANK_MAX, BANK_MAX);
+    }
+    s.quat.rotateTowards(attitude(_f, upRef, bank), TURN_RATE * dt);
   }
 
   /**
@@ -2087,7 +1986,7 @@ export class FleetAI {
       (s.pos[2] - camRender.az) - camRender.z,
     );
     const aimDot = _v.copy(worldTo).sub(worldFrom).normalize().dot(fwd);
-    if (st.attackMode !== ATTACK_MODE.ORBIT && (st.speed ?? 0) <= 2 && aimDot < AIM_DOT) return false;
+    if (st.attackMode !== ATTACK_MODE.ORBIT && aimDot < AIM_DOT) return false;
 
     const len = s.def?.length_m ?? 300;
     const ph = s.def?.phaser ?? {};
@@ -2117,6 +2016,8 @@ export class FleetAI {
     let fired = false;
     // 音效距离：舰到相机（玩家）的距离，越远越小声
     const camDist = player?.pos ? dist3(s.pos, player.pos) : 0;
+    // 该舰自己的武器音效集（按它的 ship.json audio 配置；编辑器改了音效的 AI 舰也照此播放）
+    const aset = this.audio?.combatSetFor?.(s.def) ?? null;
     const applyDamage = (shieldDmg, hullDmg, hitPoint) => {
       if (fireTarget.kind === 'player') this.damagePlayer(shieldDmg, hullDmg, fromPhaser);
       else {
@@ -2146,7 +2047,7 @@ export class FleetAI {
       st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
       const pd = this._weaponDamage(s, 'phaser');
       applyDamage(pd.shield, pd.hull, phAim.clone());
-      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16 });
+      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22, set: aset });
       fired = true;
     }
 
@@ -2165,23 +2066,31 @@ export class FleetAI {
       const tDef = isPlayer ? player?.def : fireTarget.ship?.def;
       const tPos = isPlayer ? player?.pos : fireTarget.ship?.pos;
       const tQuat = isPlayer ? player?.quat : fireTarget.ship?.quat;
-      const tVel = isPlayer ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.vel ?? [0, 0, 0]);
+      const tVel = isPlayer ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? [0, 0, 0]);
+      const sVelWorld = s.fleetVel ?? s.vel ?? [0, 0, 0];   // 本舰真实世界速度（含跟随领航的速度）
       let aim = worldTo.clone();
       if (tDef && tPos && tQuat) {
-        let ax = (tPos[0] - camRender.ax) - camRender.x;
-        let ay = (tPos[1] - camRender.ay) - camRender.y;
-        let az = (tPos[2] - camRender.az) - camRender.z;
-        const bx = ax, by = ay, bz = az;
-        for (let it = 0; it < 2; it++) {
-          const t = Math.hypot(ax - fromTorp.x, ay - fromTorp.y, az - fromTorp.z) / Math.max(1, torpSpeed);
-          ax = bx + (tVel[0] ?? 0) * t;
-          ay = by + (tVel[1] ?? 0) * t;
-          az = bz + (tVel[2] ?? 0) * t;
-        }
-        const center = new Vector3(ax, ay, az)
-          .add(new Vector3(...(tDef.shield?.center ?? [0, 0, 0])).applyQuaternion(tQuat));
+        // 开火发生在 placeCamera 之前：camRender 是本帧物理推进前的相机，编队舰 s.pos 已是本帧位置，
+        // 而被射击的 AI/战役舰（如 266 km/s 的博格方块）s.pos 还停在上一次 campaignRuntime.update
+        // 的位置（本帧稍后才推进）。高速目标一帧就差 4 km 以上，用过期位置算出来的「护盾最近点」
+        // 会落在过期护盾内部（甚至发射口背后），鱼雷出膛方向偏掉、极端时出膛即判已越过瞄点。
+        // 用本帧的物理步长把目标位置补到与发射口同一时刻（玩家位置本身已在本帧推进，不补）。
+        const ex = this._physDt ?? 0;
+        const tpEx = isPlayer
+          ? tPos
+          : [tPos[0] + tVel[0] * ex, tPos[1] + tVel[1] * ex, tPos[2] + tVel[2] * ex];
+        const center = new Vector3(
+          (tpEx[0] - camRender.ax) - camRender.x,
+          (tpEx[1] - camRender.ay) - camRender.y,
+          (tpEx[2] - camRender.az) - camRender.z,
+        ).add(new Vector3(...(tDef.shield?.center ?? [0, 0, 0])).applyQuaternion(tQuat));
         const radii = tDef.shield?.radius ?? [1, 1, 1];
-        aim = closestPointOnEllipsoid(fromTorp, center, tQuat, radii, new Vector3());
+        const base = closestPointOnEllipsoid(fromTorp, center, tQuat, radii, new Vector3());
+        // 鱼雷继承发射舰速度（s.vel）：提前量只按「目标相对发射舰的速度」求解，
+        // 飞行时间按鱼雷真实加速曲线（torpedoDistanceAt）而不是配置速度 6000 m/s。
+        // 旧实现用 t = dist / 6000 且没扣发射舰速度：高速追击（如跟随 266 km/s 的博格方块）时
+        // 提前量会甩出几十万公里，鱼雷全部打偏。
+        aim = torpedoInterceptPoint(fromTorp, base, tVel, sVelWorld, torpSpeed);
       }
       // 追踪：飞行中每帧把落点修正到目标护盾表面最近点（目标移动也打得到）
       const track = (fromPos) => {
@@ -2201,11 +2110,17 @@ export class FleetAI {
         (hitPoint) => {
           const td = this._weaponDamage(s, 'torpedo');
           applyDamage(td.shield, td.hull, hitPoint);
-          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2 });
+          playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.28, set: this.audio?.combatSetFor?.(s.def) ?? null });
         },
         s.def?.torpedo?.color,
+        sVelWorld,   // 继承发射舰真实世界速度：高速飞行/速度同步时鱼雷不会被甩在原地
+        [camRender.x, camRender.y, camRender.z],   // from/aim 是按这帧相机偏移算的
+        // 起爆时取被命中目标的实时世界速度（玩家或目标舰）交给爆炸特效继承
+        () => (isPlayer
+          ? (player?.vel ?? null)
+          : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? null)),
       );
-      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.5 });
+      playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.7, set: aset });
       fired = true;
     }
     return fired;
@@ -2369,22 +2284,7 @@ export class FleetAI {
     r.t += dt;
     const k = Math.min(1, r.t / r.dur);
     const ease = k < 0.15 ? k / 0.15 : (k > 0.85 ? (1 - k) / 0.15 : 1);
-    // 航向：船头对准航线，上方向取当地竖直（不随上一步姿态累积翻滚）
-    _v.set(r.dir[0], r.dir[1], r.dir[2]);
-    let upRef = [0, 1, 0];
-    if (s.bodyKey) {
-      const c = bodyGamePos(s.bodyKey);
-      const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
-      if (Math.hypot(up[0], up[1], up[2]) > 1) upRef = norm3(up);
-    }
-    smoothTurnTowards(s, '_turnVel', s.quat, attitude(_v, upRef, 0), 1.2, dt, { tauUp: 0.38, tauDown: 0.32 });
-    // 铁律：船头即航向。先平滑把机头转向航线，对准后才加速曲线速集合；
-    // 机头没对准时速度为 0（原地转向），彻底杜绝大编队横向漂移。
-    const fwd = _f.set(0, 0, 1).applyQuaternion(s.quat);
-    const align = clamp(fwd.x * r.dir[0] + fwd.y * r.dir[1] + fwd.z * r.dir[2], 0, 1);
-    const alignK = clamp((align - 0.9) / 0.08, 0, 1);
-    const baseSpeed = r.v * (k >= 1 ? 1 : 0.25 + 0.75 * Math.max(0, ease));
-    const speed = baseSpeed * alignK;
+    const speed = r.v * (0.25 + 0.75 * ease);
     // 里程用标量累加（从起点按方向 × 里程算出位置，避免大坐标逐步累加丢精度）
     r.traveled = Math.min(r.dist, r.traveled + speed * dt);
     s.pos = [
@@ -2394,14 +2294,24 @@ export class FleetAI {
     ];
     s.vel = [r.dir[0] * speed, r.dir[1] * speed, r.dir[2] * speed];
     s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
+    s.fleetVel = [s.vel[0], s.vel[1], s.vel[2]];
     st.vel.set(s.vel[0], s.vel[1], s.vel[2]);
-    if (r.dist - r.traveled <= Math.max(5, (s.def?.length_m ?? 300) * 0.02)) {
+    // 航向：船头对准航线，上方向取当地竖直（不随上一步姿态累积翻滚）
+    _v.set(r.dir[0], r.dir[1], r.dir[2]);
+    let upRef = [0, 1, 0];
+    if (s.bodyKey) {
+      const c = bodyGamePos(s.bodyKey);
+      const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
+      if (Math.hypot(up[0], up[1], up[2]) > 1) upRef = norm3(up);
+    }
+    s.quat.rotateTowards(attitude(_v, upRef, 0), 1.2 * dt);
+    if (k >= 1 || r.dist - r.traveled <= Math.max(5, (s.def?.length_m ?? 300) * 0.02)) {
       s.pos = r.to.slice();
       s.rallying = null;
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
+      s.fleetVel = [0, 0, 0];
       st.vel.set(0, 0, 0);
-      st.speed = 0;
       st.off = null;      // 抵达后按集结点重新建立编队偏移
       st.wander = null;
       // 抵达集结点：与曲速结束完全同款的退出星芒（在 updateWarpFx 里按本帧位姿触发）
@@ -2718,16 +2628,12 @@ export class FleetAI {
           );
         }
       }
-      // 方向按有限角速度从固定发射点转向跟随（目标/自身转向都从同一点跟上）
+      // 取消相位炮转速限制：瞄准方向每帧直接对准目标
       _slewDes.subVectors(_bt, _bf);
       const dist = _slewDes.length();
       if (dist > 1e-6) {
         _slewDes.multiplyScalar(1 / dist);
-        const maxRad = Math.max(1, s.def?.phaser?.aimSlewDeg_s ?? 90) * Math.PI / 180 * dt;
-        const dot = Math.max(-1, Math.min(1, sst.beamDir.dot(_slewDes)));
-        const ang = Math.acos(dot);
-        if (ang <= maxRad || ang < 1e-6) sst.beamDir.copy(_slewDes);
-        else sst.beamDir.lerp(_slewDes, maxRad / ang).normalize();
+        sst.beamDir.copy(_slewDes);
         _bt.copy(_bf).addScaledVector(sst.beamDir, dist);
       }
       // 视觉光柱沿射线从护盾瞄点继续延伸进舰体（深度遮挡截断），实际命中点仍在护盾表面
@@ -2736,10 +2642,14 @@ export class FleetAI {
       sst.beam.setEndpoints(_bf, _bt, _btHit);
     }
     // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（不是绝对坐标：远星系量化为 64 m 台阶会抖）
+    // 高速下必须传 physDt（= 本帧 physics 推进时间）：相机位移按它走，速度继承也必须按它走，
+    // 用 raw rAF dt 会每帧差出几百米~几公里，鱼雷在画面里抖飞、判定提前引爆。
     const cw = [cam.x, cam.y, cam.z];
-    this.torpEnemy.update(dt, this.camera, cw);
-    this.torpFriendly.update(dt, this.camera, cw);
-    this.boomFx.update(dt, cw);
+    const physDt = this._physDt ?? dt;
+    this.torpEnemy.update(dt, this.camera, cw, physDt);
+    this.torpFriendly.update(dt, this.camera, cw, physDt);
+    // 爆炸速度继承也要按 physDt 推进（与鱼雷/舰体位移同一时间基准）
+    this.boomFx.update(dt, cw, physDt);
     const pending = !!st.pending;
     const active = !!st.active;
     if (pending && !this.warpPrev.pending) this._warpAll('engage');

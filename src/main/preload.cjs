@@ -19,6 +19,8 @@ contextBridge.exposeInMainWorld('shipAPI', {
   worldsCreate: (payload) => ipcRenderer.invoke('worlds:create', payload || {}),
   worldsActivate: (id) => ipcRenderer.invoke('worlds:activate', id),
   worldsRename: (payload) => ipcRenderer.invoke('worlds:rename', payload || {}),
+  worldsSnapshot: () => ipcRenderer.invoke('worlds:snapshot'),
+  worldsSaveScene: (payload) => ipcRenderer.invoke('worlds:save-scene', payload || {}),
   campaignsList: () => ipcRenderer.invoke('campaigns:list'),
   readCampaign: (id) => ipcRenderer.invoke('campaigns:read', id),
   deleteShip: (payload) => ipcRenderer.invoke('ships:delete-ship', payload || {}),

@@ -151,6 +151,36 @@ export class DockingSystem {
     this.dockMyPortIndex = null;    // 本次停靠实际使用的本舰对接口（保持在整个停靠期间）
     // 解除对接后的碰撞宽限：玩家仍停在解锁时的对接口原位时，不被原目标的护盾椭球碰撞顶开
     this.undockGrace = null;        // { targetId, rel: [x,y,z] }
+    // 目标实际速度（按位移实测）：目标被冻结/静止时缓存 ent.vel 可能还是旧的轨道速度，
+    // 直接拿来同步/解除对接会让本船以几 km/s 飞走
+    this._mv = null;                // { id, pos, t, vel }
+  }
+
+  /** 目标当前实际速度：每 0.12s 用位移差实测一次，首次回退到实体缓存速度 */
+  measureVel(t) {
+    if (!t?.pos) return [0, 0, 0];
+    const now = this.env.time ?? 0;
+    let m = this._mv;
+    if (!m || m.id !== t.id) {
+      m = this._mv = {
+        id: t.id,
+        pos: [t.pos[0], t.pos[1], t.pos[2]],
+        t: now,
+        vel: [t.vel[0] ?? 0, t.vel[1] ?? 0, t.vel[2] ?? 0],
+      };
+      return m.vel;
+    }
+    const dt = now - m.t;
+    if (dt >= 0.12) {
+      m.vel = [
+        (t.pos[0] - m.pos[0]) / dt,
+        (t.pos[1] - m.pos[1]) / dt,
+        (t.pos[2] - m.pos[2]) / dt,
+      ];
+      m.pos = [t.pos[0], t.pos[1], t.pos[2]];
+      m.t = now;
+    }
+    return m.vel;
   }
 
   get isDocked() { return this.mode === 'docked' && !!this.docked; }
@@ -186,7 +216,15 @@ export class DockingSystem {
     this.docked = rel ? { targetId: rel.targetId, portIndex: rel.portIndex ?? 0 } : null;
     if (this.docked) {
       this.mode = 'docked';
-      this.env.autoVel = null;
+      // 对接完成（含停靠出生/换舰/读档）立即与目标同速，不必等下一帧 syncDocked
+      const t = this.entityById(this.docked.targetId);
+      if (t) {
+        const tv = this.measureVel(t);
+        this.env.v = [tv[0], tv[1], tv[2]];
+        this.env.autoVel = [tv[0], tv[1], tv[2]];
+      } else {
+        this.env.autoVel = null;
+      }
     } else {
       this.mode = 'idle';
       this.env.autoVel = null;
@@ -417,8 +455,9 @@ export class DockingSystem {
     this.env.orbitHold = null;
     if (pose && t) {
       const p = pose.pos;
+      const tv = this.measureVel(t);
       this.env.p = [p.x, p.y, p.z];
-      this.env.v = [t.vel[0], t.vel[1], t.vel[2]];
+      this.env.v = [tv[0], tv[1], tv[2]];
       this.controller.setAttitude(pose.forward, pose.up, 0);
       this.controller.position.set(p.x, p.y, p.z);
       // 解锁时急停护盾碰撞：玩家停在接口原位（可能落在目标护盾椭球内）时不被顶开，
@@ -544,7 +583,7 @@ export class DockingSystem {
 
     // 全程按"目标上方"为基准对齐姿态（含滚转），平着飞进口，不在贴口瞬间掰正
     this.controller.aimAttitude(aim, pose.up, turn, pose.forward);
-    const tvel = t.vel;
+    const tvel = this.measureVel(t);
     this.env.autoVel = [
       tvel[0] + velDir.x * speed,
       tvel[1] + velDir.y * speed,
@@ -603,9 +642,10 @@ export class DockingSystem {
     }
     const pose = dockingPose(t, this.docked.portIndex, this.getPlayerDef(), this.dockMyPortIndex);
     if (!pose) return;
+    const tv = this.measureVel(t);
     this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
-    this.env.v = [t.vel[0], t.vel[1], t.vel[2]];
-    this.env.autoVel = [t.vel[0], t.vel[1], t.vel[2]];
+    this.env.v = [tv[0], tv[1], tv[2]];
+    this.env.autoVel = [tv[0], tv[1], tv[2]];
     this.controller.setAttitude(pose.forward, pose.up, 0);
     this.controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
   }

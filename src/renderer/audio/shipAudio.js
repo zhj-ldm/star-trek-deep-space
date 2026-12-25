@@ -1,6 +1,9 @@
 // 曲速音效层（纯 2D、不做距离衰减）：进入/退出一次性音 + 引擎巡航 / RCS 循环音
 // 淡入淡出全部用 GainNode 包络实现，避免爆音；循环音重复调用 setLoop(true) 不会重启。
 import { CONFIG } from '../../shared/config.js';
+import { resolveShipAudioUrl } from '../../shared/ship/shipConfig.js';
+
+const COMBAT_KEYS = ['phaser', 'phaserEmitter', 'torpedoLaunch', 'torpedoHit', 'pulse'];
 
 export class ShipAudio {
   constructor(cfg = CONFIG.audio) {
@@ -9,7 +12,11 @@ export class ShipAudio {
     this.master = null;
     this.buffers = new Map();
     this.loops = new Map();      // name -> { src, gain, on }
-    this.combat = new Map();     // phaser / torpedoLaunch / torpedoHit -> AudioBuffer|null
+    this.combat = new Map();     // 玩家舰的 phaser / torpedoLaunch / torpedoHit -> AudioBuffer|null
+    this.combatSets = new Map(); // setKey -> Map(name -> AudioBuffer|null)：AI 舰按各自配置的武器音效集
+    this._combatSetPromises = new Map();
+    this._shipSetKeys = new WeakMap(); // def 对象 -> setKey（同一 URL 组合只解码一次）
+    this._initPromise = null;
     this._urlCache = new Map();  // url -> AudioBuffer
     this.phaserSrc = null;
     this.torpedoSrc = null;
@@ -18,7 +25,12 @@ export class ShipAudio {
     this._warned = new Set();
   }
 
-  async init() {
+  init() {
+    if (!this._initPromise) this._initPromise = this._initImpl();
+    return this._initPromise;
+  }
+
+  async _initImpl() {
     if (!this.cfg?.enabled) return;
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -158,6 +170,59 @@ export class ShipAudio {
     }));
   }
 
+  /** 某艘舰的武器音效 URL 组合（与玩家舰同一套规则：编辑器没配的键回落到项目默认资源） */
+  _combatUrlsOf(def) {
+    const urls = {};
+    for (const key of COMBAT_KEYS) urls[key] = resolveShipAudioUrl(def, key);
+    return { urls, setKey: COMBAT_KEYS.map((k) => urls[k]).join('|') };
+  }
+
+  /**
+   * 某艘 AI 舰的武器音效集 key（同步返回，可直接传给 playClip/playWeapon 的 set 参数）。
+   * 首次见到该 def 时按需触发加载；URL 组合相同的舰（同型舰 / 都用默认资源）只解码一次。
+   */
+  combatSetFor(def) {
+    if (!def) return null;
+    let setKey = this._shipSetKeys.get(def);
+    if (setKey === undefined) {
+      setKey = this._combatUrlsOf(def).setKey;
+      this._shipSetKeys.set(def, setKey);
+      void this.prepareCombatFor(def);
+    }
+    return setKey;
+  }
+
+  /** 按某艘舰自己的配置预载武器音效集（AI 舰用；玩家舰仍走 prepareCombat 的 this.combat） */
+  async prepareCombatFor(def) {
+    if (!def) return null;
+    await this.init();
+    if (!this.ctx) return null;
+    const { urls, setKey } = this._combatUrlsOf(def);
+    if (this.combatSets.has(setKey)) return setKey;
+    let p = this._combatSetPromises.get(setKey);
+    if (!p) {
+      p = (async () => {
+        const set = new Map();
+        await Promise.all(COMBAT_KEYS.map(async (key) => {
+          try {
+            set.set(key, await this._loadUrl(urls[key]));
+          } catch (e) {
+            set.set(key, null);
+            this._warnOnce('fail:' + urls[key], `AUDIO_COMBAT_FAIL ${key} :: ${e?.message || e}（使用兜底时长）`);
+          }
+        }));
+        this.combatSets.set(setKey, set);
+        return setKey;
+      })();
+      this._combatSetPromises.set(setKey, p);
+    }
+    try {
+      return await p;
+    } finally {
+      this._combatSetPromises.delete(setKey);
+    }
+  }
+
   /** 相位炮光束时长 = 音效长度；没有音效时 6 秒 */
   phaserDuration() {
     return this.combat.get('phaser')?.duration ?? 6;
@@ -169,9 +234,10 @@ export class ShipAudio {
    * @param {string} name combat 音效名（phaser / torpedoLaunch / torpedoHit / pulse）
    * @param {number} vol 音量（已含距离衰减）
    * @param {number} cutAt >0 时在该秒数处淡出（相位炮用它压到与光束同长）
+   * @param {string|null} setKey 开火舰自己的音效集（combatSetFor(def) 的返回值）；缺省用玩家舰那套
    */
-  playClip(name, vol = 0.3, cutAt = 0) {
-    const buf = this.combat.get(name);
+  playClip(name, vol = 0.3, cutAt = 0, setKey = null) {
+    const buf = (setKey && this.combatSets.get(setKey)?.get(name)) ?? this.combat.get(name);
     if (!this.ctx || !buf || vol <= 0.002) return null;
     this.resume();
     const t0 = this.ctx.currentTime;

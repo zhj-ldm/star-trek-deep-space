@@ -451,7 +451,7 @@ export class CampaignRuntime {
         self.beamInfo.set(beamKey, { ship: s, target });
         const dmg = opts.damage ?? {};
         damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp, s);
-        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16 });
+        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16, set: h2.audio?.combatSetFor?.(s.def) ?? null });
         return true;
       },
     };

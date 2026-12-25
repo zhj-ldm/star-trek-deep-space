@@ -145,9 +145,10 @@ export class CombatSystem {
     this.fx.scene.add(this.torpedoes);
     // 鱼雷/舰船共用的爆炸特效池（8 层粒子，尺寸/数量随倍率自适应，不用 group.scale）
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 10 });
-    this.torpedoes.onBurst = (at) => {
+    this.torpedoes.onBurst = (at, dir, vel) => {
       const cr = this.getCamRender?.();
-      this.boomFx.burst(at, 20, cr ? [cr.x, cr.y, cr.z] : null);
+      // 爆炸继承被命中舰的速度：目标高速航行时爆炸跟着舰走，不会留在原地被甩飞
+      this.boomFx.burst(at, 20, cr ? [cr.x, cr.y, cr.z] : null, vel);
     };
     // 两颗汇聚球：直径 = 舰长 × 1.5%
     this.balls = new PhaserBalls({
@@ -868,28 +869,15 @@ export class CombatSystem {
     this.beamHit = this._beamHitsTarget(this.fireTarget);
   }
 
-  /** 瞄准方向按最大转速（默认 90°/s）追目标；目标角速度超过它就会落后、打偏 */
+  /** 瞄准方向每帧直接对准目标（取消相位炮转速限制） */
   _slewBeamAim(dt) {
     const aim = this._aimPointFor(this.beamOrigin);
     _aimDir.subVectors(aim, this.beamOrigin);
     const dist = _aimDir.length();
     if (dist < 1e-6) return;
     _aimDir.multiplyScalar(1 / dist);
-    // 手动瞄准直接跟随光标，没有炮塔转速滞后
-    if (this.manualAim) {
-      this.beamAimDir.copy(_aimDir);
-      this.fireTarget.copy(aim);
-      return;
-    }
-    const maxRad = Math.max(1, this.def.phaser.aimSlewDeg_s ?? 90) * Math.PI / 180 * dt;
-    const ang = Math.acos(clamp(this.beamAimDir.dot(_aimDir), -1, 1));
-    if (ang <= maxRad || ang < 1e-6) {
-      this.beamAimDir.copy(_aimDir);
-    } else {
-      this.beamAimDir.lerp(_aimDir, maxRad / ang).normalize();
-    }
-    // 落点保持在瞄点距离上，方向按受限后的瞄准方向
-    this.fireTarget.copy(this.beamOrigin).addScaledVector(this.beamAimDir, dist);
+    this.beamAimDir.copy(_aimDir);
+    this.fireTarget.copy(aim);
   }
 
   /** 光束（发射点 -> 瞄准点）是否与目标护盾椭球相交 */
@@ -1354,6 +1342,7 @@ export class CombatSystem {
       this.shipRoot.position,
       explosionScaleForLength(this.def.length_m),
       cr ? [cr.x, cr.y, cr.z] : null,
+      this.getShipVel?.() ?? null,
     );
     this._refreshHud();
   }
@@ -1554,7 +1543,9 @@ export class CombatSystem {
     const gp = target.group.position;
     if (gp.lengthSq() < 1e26) {
       const cr = this.getCamRender?.();
-      this.boomFx.burst(gp, explosionScaleForLength(target.def?.length_m), cr ? [cr.x, cr.y, cr.z] : null);
+      // 与被摧毁舰的碎片（ShipExplosion.worldVel）取同一速度，爆炸与碎片一起随舰飞
+      const tv = target.vel ?? target.fleetVel ?? null;
+      this.boomFx.burst(gp, explosionScaleForLength(target.def?.length_m), cr ? [cr.x, cr.y, cr.z] : null, tv);
     }
     target.group.parent?.remove(target.group);
     this._refreshHud();
@@ -1665,7 +1656,12 @@ export class CombatSystem {
         .add(new Vector3(...(sh.center ?? [0, 0, 0])).applyQuaternion(targetShip.quat));
       return closestPointOnEllipsoid(fromPos, center, targetShip.quat, sh.radius ?? [1, 1, 1], new Vector3());
     };
-    this.torpedoes.fire(from, to, cfg.speed_mps, track, onHit, null, this.getShipVel?.() ?? null);
+    // 起爆时取命中舰的实时速度交给爆炸特效继承（目标移动/被击毁后回落为不继承）
+    const targetVelFn = () => {
+      if (!targetShip || targetShip.dead) return null;
+      return targetShip.fleetVel ?? targetShip.vel ?? null;
+    };
+    this.torpedoes.fire(from, to, cfg.speed_mps, track, onHit, null, this.getShipVel?.() ?? null, null, targetVelFn);
     this.audio?.playTorpedoLaunch();
 
     t.loaded -= 1;
@@ -1808,7 +1804,7 @@ export class CombatSystem {
       this.pulseBolts.explode(scenePos);
       // 脉冲炮命中：与鱼雷同一套爆炸特效，但口径小得多（约 1/3 鱼雷）
       const pcr = this.getCamRender?.();
-      this.boomFx.burst(scenePos, 8, pcr ? [pcr.x, pcr.y, pcr.z] : null);
+      this.boomFx.burst(scenePos, 8, pcr ? [pcr.x, pcr.y, pcr.z] : null, hit.fleetVel ?? hit.vel ?? null);
       this.aiShields.get(hit)?.impact(scenePos, 0.85);
       this.impacts.push({ t: 0 });
       if (this.impacts.length > 8) this.impacts.shift();
@@ -1828,7 +1824,7 @@ export class CombatSystem {
     // 64 m 台阶，鱼雷做相机位移补偿时会跟着一抖一抖。锚点在同一星系内不变，偏移增量即真实位移。
     const cr = this.getCamRender?.();
     this.torpedoes.update(dt, this.camera, cr ? [cr.x, cr.y, cr.z] : null, physDt);
-    this.boomFx.update(dt, cr ? [cr.x, cr.y, cr.z] : null);
+    this.boomFx.update(dt, cr ? [cr.x, cr.y, cr.z] : null, physDt);
     // 火斑/焦痕寿命与生长：5 分钟后淡去（舰体被击毁时由 clearHullBurns 统一清理）
     updateHullBurns(dt);
     this._updatePulse(dt);

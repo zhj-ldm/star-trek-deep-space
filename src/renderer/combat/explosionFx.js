@@ -185,7 +185,21 @@ export class ExplosionPool {
       group, state, systems,
       age: 1e3, totalLife: 0, alive: false, prevCam: null,
       pos: new Vector3(),
+      vel: null,      // 继承被命中舰的世界速度 [x,y,z]（m/s）：爆点随舰一起飞，不被甩在原地
     };
+  }
+
+  /** 立即结束所有进行中的爆炸（冻结 AI 时避免残留定格画面） */
+  clear() {
+    for (const u of this.units) {
+      u.alive = false;
+      u.age = 1e3;
+      u.totalLife = 0;
+      u.state.age = 1e3;
+      u.prevCam = null;
+      u.vel = null;
+      u.group.visible = false;
+    }
   }
 
   /**
@@ -193,8 +207,9 @@ export class ExplosionPool {
    * @param {Vector3} position 相机相对坐标（fx 场景坐标）
    * @param {number} k 倍率（参考实现里 scale 的含义；鱼雷 ~20，舰船按舰长）
    * @param {number[]|null} cam 当前相机相对锚点偏移 [x,y,z]
+   * @param {number[]|null} vel 被命中舰的世界速度 [x,y,z]（m/s）；继承后爆炸跟着舰走
    */
-  burst(position, k = 20, cam = null) {
+  burst(position, k = 20, cam = null, vel = null) {
     const unit = this._pick();
     const sizeK = clamp(k, 2, 96);
     // 与参考实现一致：尺寸、速度同乘 k（形状按比例放大），寿命不缩放
@@ -213,6 +228,9 @@ export class ExplosionPool {
     unit.alive = true;
     unit.pos.copy(position);
     unit.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+    unit.vel = vel
+      ? [Number(vel[0]) || 0, Number(vel[1]) || 0, Number(vel[2]) || 0]
+      : null;
     unit.group.position.copy(position);
     unit.group.visible = true;
     unit.group.renderOrder = 2;
@@ -228,19 +246,29 @@ export class ExplosionPool {
     return oldest;
   }
 
-  /** @param {number[]|null} cam 当前相机相对锚点偏移 [x,y,z] */
-  update(dt, cam) {
+  /**
+   * @param {number[]|null} cam 当前相机相对锚点偏移 [x,y,z]
+   * @param {number} [physDt] 本帧物理推进时间：速度继承必须按它走（与舰体/鱼雷位移同一时间基准）
+   */
+  update(dt, cam, physDt = dt) {
     let any = false;
     for (const u of this.units) {
       if (!u.alive) continue;
       any = true;
-      // 相机位移补偿：爆点在世界里不动，场景坐标要反向平移
+      const moved = !!(cam && u.prevCam) || !!(u.vel && physDt);
+      // 相机位移补偿：爆点在世界里随被命中舰移动，场景坐标要反向平移相机位移
       if (cam && u.prevCam) {
         u.pos.x -= cam[0] - u.prevCam[0];
         u.pos.y -= cam[1] - u.prevCam[1];
         u.pos.z -= cam[2] - u.prevCam[2];
-        u.group.position.copy(u.pos);
       }
+      // 继承被命中舰的世界速度：舰高速飞行时爆炸跟着舰走，不会打上去就留在原地被甩飞
+      if (u.vel && physDt) {
+        u.pos.x += u.vel[0] * physDt;
+        u.pos.y += u.vel[1] * physDt;
+        u.pos.z += u.vel[2] * physDt;
+      }
+      if (moved) u.group.position.copy(u.pos);
       u.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
       u.age += dt;
       u.state.age = u.age;

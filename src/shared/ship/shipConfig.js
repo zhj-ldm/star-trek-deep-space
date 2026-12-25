@@ -16,6 +16,9 @@ import { normalizeFleet } from '../fleet/formation.js';
 
 export const SHIP_SCHEMA_VERSION = 1;
 
+// 光子鱼雷默认颜色（与《光子鱼雷.html》示例的橙色调一致）
+export const DEFAULT_TORPEDO_COLOR = '#ff8a33';
+
 export const DEFAULT_AUDIO_URLS = {
   phaser: 'app://bundle/assets/audio/PhaserFire.mp3',
   // 发射点模式（emitter）用的相位炮音效；相位阵列环仍用上面的 phaser
@@ -218,7 +221,7 @@ export function normalizeShipDef(raw = {}) {
         position: vec3(l?.position, [0, 0, 100]),
         direction: vec3(l?.direction, [0, 0, 1]),
       })),
-      color: String(torpedo.color ?? '#ff5a3c'),
+      color: String(torpedo.color ?? DEFAULT_TORPEDO_COLOR),
       reload_s: Math.max(0.1, num(torpedo.reload_s, 8.0)),
       magazine: Math.max(1, Math.round(num(torpedo.magazine, 5))),
       burstInterval_s: Math.max(0.05, num(torpedo.burstInterval_s, 1.0)),
@@ -329,7 +332,10 @@ export function mergeShipInstance(classDef = {}, instance = {}) {
       ...(o.interior ?? {}),
     },
   };
-  return normalizeShipDef(merged);
+  const out = normalizeShipDef(merged);
+  // 世界保存的飞船运行态快照（位置/姿态/轨道/血量等）：归一化会丢掉未知字段，这里显式保留
+  if (instance.runtime && typeof instance.runtime === 'object') out.runtime = instance.runtime;
+  return out;
 }
 
 /** ships/<classId>/<file> 的 app:// 地址 */

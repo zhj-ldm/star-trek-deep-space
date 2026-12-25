@@ -68,6 +68,35 @@
   }
   #bgm-vol-pop button:hover { border-color: var(--accent); color: var(--accent); }
   #bgm-vol-pop button.save { border-color: rgba(255, 184, 107, .55); color: var(--warn); }
+  /* 另存为世界：世界名输入弹窗 */
+  #world-save-pop {
+    position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
+    background: rgba(2, 6, 12, 0.55);
+  }
+  #world-save-pop[hidden] { display: none; }
+  #world-save-pop .ws-card {
+    width: min(360px, 82vw); padding: 16px 16px 12px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--line);
+    box-shadow: 0 14px 40px rgba(0, 0, 0, .55);
+    font: 11px/1.5 ui-monospace, "SF Mono", Menlo, monospace; color: var(--fg);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  #world-save-pop .ws-title { color: var(--accent); letter-spacing: .1em; }
+  #world-save-pop input {
+    width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 6px;
+    background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line); color: var(--fg);
+    font: 12px ui-monospace, Menlo, monospace; outline: none;
+  }
+  #world-save-pop input:focus { border-color: var(--accent); }
+  #world-save-pop .ws-hint { color: var(--dim); font-size: 10px; }
+  #world-save-pop .ws-actions { display: flex; justify-content: flex-end; gap: 8px; }
+  #world-save-pop button {
+    cursor: pointer; padding: 5px 12px; border-radius: 6px;
+    background: rgba(8, 18, 32, 0.85); border: 1px solid var(--line); color: var(--fg);
+    font: 10.5px ui-monospace, Menlo, monospace;
+  }
+  #world-save-pop button:hover { border-color: var(--accent); color: var(--accent); }
+  #world-save-pop button.save { border-color: rgba(255, 184, 107, .55); color: var(--warn); }
   .ops-hint { color: var(--accent); white-space: nowrap; flex: none; }
   #ops-foot { margin-left: auto; color: rgba(124, 147, 170, 0.7); font-size: 9.5px; padding-left: 12px; flex: none; }
   /* 出舱步行：顶栏下方显示附近可登舰的飞船（数字键 / 点击登舰） */
@@ -590,6 +619,18 @@
         <path d="M4.3 4.1c1.6 1.2 1.6 6.6 0 7.8M11.7 4.1c-1.6 1.2-1.6 6.6 0 7.8" />
       </svg>
     </button>
+  </div>
+  <!-- 另存为世界：输入新世界名称 -->
+  <div id="world-save-pop" hidden>
+    <div class="ws-card">
+      <div class="ws-title" id="world-save-title" data-en="Save scene as world">另存为世界</div>
+      <input id="world-save-name" type="text" maxlength="40" autocomplete="off" spellcheck="false" placeholder="世界名称" />
+      <div class="ws-hint" id="world-save-hint" data-en="Saves all ship positions, attitudes, velocities, orbits and health. Planet data is not modified.">保存当前所有飞船的位置、姿态、速度、轨道、血量等状态；不会修改星球数据。</div>
+      <div class="ws-actions">
+        <button id="world-save-ok" class="save" type="button" data-en="Save">保存</button>
+        <button id="world-save-cancel" type="button" data-en="Cancel">取消</button>
+      </div>
+    </div>
   </div>
   <!-- 出舱步行：附近可登舰列表（顶栏） -->
   <div id="foot-bar"></div>

@@ -1677,7 +1677,7 @@ function syncClassFields() {
   $('torp-reserve').value = String(state.def.torpedo.reserve);
   if ($('torp-shield-dmg')) $('torp-shield-dmg').value = String(round(state.def.torpedo.shieldDamage, 0));
   if ($('torp-hull-dmg')) $('torp-hull-dmg').value = String(round(state.def.torpedo.hullDamage, 0));
-  if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || '#ff5a3c';
+  if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || '#ff8a33';
   syncEmitterFields();
   syncPulseFields();
 }
@@ -1782,7 +1782,7 @@ function bindClassFields() {
     markDirty();
   });
   $('torp-color')?.addEventListener('change', () => {
-    state.def.torpedo.color = $('torp-color').value || '#ff5a3c';
+    state.def.torpedo.color = $('torp-color').value || '#ff8a33';
     markDirty();
   });
 

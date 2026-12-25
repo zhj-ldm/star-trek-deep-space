@@ -46,7 +46,7 @@ const SPEC_MATS = new Set();   // 已安装节点的材质（只安装一次）
 export function setShipMinRoughness(v) { MIN_ROUGH_U.value = v; }
 export function getShipMinRoughness() { return MIN_ROUGH_U.value; }
 function applyShipSpec(root) {
-  if (!root) return;
+  if (!root || !SHIP_ENV) return;
   root.traverse((o) => {
     if (!o.isMesh) return;
     const mats = Array.isArray(o.material) ? o.material : [o.material];

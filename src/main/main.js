@@ -197,21 +197,36 @@ function readWorldShips(id) {
   return Array.isArray(j?.ships) ? j.ships : [];
 }
 
-function writeWorldShips(id, ships) {
-  writeJson(worldFile(id), { schemaVersion: 1, ships });
+function readWorldSnapshot(id) {
+  const j = readJsonSafe(worldFile(id));
+  return j?.sceneSnapshot && typeof j.sceneSnapshot === 'object' ? j.sceneSnapshot : null;
+}
+
+function writeWorldShips(id, ships, sceneSnapshot = null) {
+  const doc = { schemaVersion: 1, ships };
+  if (sceneSnapshot && typeof sceneSnapshot === 'object') doc.sceneSnapshot = sceneSnapshot;
+  writeJson(worldFile(id), doc);
+}
+
+function readManifestSnapshot() {
+  const live = readJsonSafe(MANIFEST);
+  return live?.sceneSnapshot && typeof live.sceneSnapshot === 'object' ? live.sceneSnapshot : null;
 }
 
 /** 把实时 index.json 里的场景写回当前世界文件（切走 / 新建前调用） */
 function syncActiveWorldFile() {
   const reg = readWorldRegistry();
   const live = readJsonSafe(MANIFEST);
-  writeWorldShips(reg.activeWorldId, Array.isArray(live?.ships) ? live.ships : []);
+  writeWorldShips(reg.activeWorldId, Array.isArray(live?.ships) ? live.ships : [], live?.sceneSnapshot ?? null);
 }
 
 /** 把某个世界的内容装载为实时 index.json */
 function activateWorld(id, reg = readWorldRegistry()) {
   syncActiveWorldFile();
-  writeJson(MANIFEST, { schemaVersion: 1, ships: readWorldShips(id) });
+  const doc = { schemaVersion: 1, ships: readWorldShips(id) };
+  const snap = readWorldSnapshot(id);
+  if (snap) doc.sceneSnapshot = snap;
+  writeJson(MANIFEST, doc);
   reg.activeWorldId = id;
   const w = reg.worlds.find((x) => x.id === id);
   if (w) w.updatedAt = new Date().toISOString();
@@ -309,7 +324,7 @@ function readManifest() {
   }
 }
 
-function writeManifest(instances) {
+function writeManifest(instances, opts = {}) {
   const seen = new Set();
   const out = [];
   for (const s of instances) {
@@ -318,13 +333,19 @@ function writeManifest(instances) {
     seen.add(id);
     const classId = String(s.classId ?? id);
     if (!SAFE_ID.test(classId)) continue;
-    const { _dup, ...rest } = s;   // 忽略历史巡检标记
-    out.push({ ...rest, id, classId });
+    // 静态编辑（场景/飞船编辑器）会丢弃旧的运行态快照，避免过期位姿覆盖新部署
+    const { _dup, runtime, ...rest } = s;
+    const item = { ...rest, id, classId };
+    if (opts.keepRuntime && runtime && typeof runtime === 'object') item.runtime = runtime;
+    out.push(item);
   }
-  fs.writeFileSync(MANIFEST, JSON.stringify({ schemaVersion: 1, ships: out }, null, 2));
+  const snap = opts.sceneSnapshot && typeof opts.sceneSnapshot === 'object' ? opts.sceneSnapshot : null;
+  const doc = { schemaVersion: 1, ships: out };
+  if (snap) doc.sceneSnapshot = snap;
+  fs.writeFileSync(MANIFEST, JSON.stringify(doc, null, 2));
   // 同步写回当前世界：之后切换世界不会丢掉刚保存的场景
   try {
-    writeWorldShips(readWorldRegistry().activeWorldId, out);
+    writeWorldShips(readWorldRegistry().activeWorldId, out, snap);
   } catch (e) {
     console.warn('WORLD_SYNC_FAIL ' + (e?.message || e));
   }
@@ -768,17 +789,21 @@ ipcMain.handle('worlds:create', (_e, payload = {}) => {
     const id = `world-${n}`;
     const copyFrom = String(payload.copyFrom ?? '');
     let ships = [];
+    let snapshot = null;
     if (copyFrom) {
       if (!reg.worlds.some((w) => w.id === copyFrom)) throw new Error(L('要复制的世界不存在', 'The world to copy does not exist'));
       if (copyFrom === reg.activeWorldId) syncActiveWorldFile();
       ships = readWorldShips(copyFrom);
+      snapshot = readWorldSnapshot(copyFrom);
     }
     syncActiveWorldFile();      // 先保住当前世界的场景，再切换
-    writeWorldShips(id, ships);
+    writeWorldShips(id, ships, snapshot);
     const now = new Date().toISOString();
     reg.worlds.push({ id, name, createdAt: now, updatedAt: now });
     reg.activeWorldId = id;
-    writeJson(MANIFEST, { schemaVersion: 1, ships });
+    const doc = { schemaVersion: 1, ships };
+    if (snapshot) doc.sceneSnapshot = snapshot;
+    writeJson(MANIFEST, doc);
     saveWorldRegistry(reg);
     return { ok: true, world: { id, name, count: ships.length }, activeWorldId: id };
   } catch (e) {
@@ -794,6 +819,96 @@ ipcMain.handle('worlds:activate', (_e, id) => {
     if (!w) throw new Error(L('世界不存在', 'World not found'));
     if (w.id !== reg.activeWorldId) activateWorld(w.id, reg);
     return { ok: true, activeWorldId: w.id, world: { id: w.id, name: w.name } };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 当前世界的运行态快照元信息（开始界面切换世界后，游戏读取它恢复冻结开关） */
+ipcMain.handle('worlds:snapshot', () => {
+  try {
+    return { ok: true, world: activeWorldInfo(), snapshot: readManifestSnapshot() };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+/** 游戏内保存场景：把当前所有飞船的运行态写进当前世界或另存为新世界（不写星球信息） */
+ipcMain.handle('worlds:save-scene', (_e, payload = {}) => {
+  try {
+    const mode = payload.mode === 'new' ? 'new' : 'current';
+    const entries = Array.isArray(payload.ships) ? payload.ships : [];
+    if (!entries.length) throw new Error(L('场景里没有可保存的飞船', 'No ships to save'));
+    const rawDoc = readJsonSafe(MANIFEST);
+    const rawShips = Array.isArray(rawDoc?.ships) ? rawDoc.ships : [];
+    const rawById = new Map();
+    for (const s of rawShips) {
+      if (typeof s === 'string') {
+        if (SAFE_ID.test(s)) rawById.set(s, { id: s, classId: s });
+      } else if (s && SAFE_ID.test(String(s.id ?? ''))) {
+        rawById.set(String(s.id), s);
+      }
+    }
+    const liveById = new Map();
+    for (const e of entries) {
+      const id = String(e?.id ?? '');
+      if (!SAFE_ID.test(id) || liveById.has(id)) continue;
+      liveById.set(id, e);
+    }
+    const out = [];
+    const buildInstance = (id, entry) => {
+      const classId = String(entry?.classId ?? entry?.instance?.classId ?? rawById.get(id)?.classId ?? id);
+      if (!SAFE_ID.test(classId)) return null;
+      const src = rawById.get(id) ?? (entry?.instance && typeof entry.instance === 'object' ? entry.instance : { id, classId });
+      const { _dup, runtime, ...rest } = src;
+      const item = { ...rest, id, classId };
+      const rt = entry?.runtime;
+      if (rt && typeof rt === 'object') {
+        try { item.runtime = JSON.parse(JSON.stringify(rt)); } catch { throw new Error(L('运行态数据无法序列化', 'Runtime state is not serializable')); }
+      }
+      return item;
+    };
+    // 保留原世界里的单位顺序，只写出当前场景里仍存在的飞船
+    for (const [id] of rawById) {
+      if (!liveById.has(id)) continue;
+      const item = buildInstance(id, liveById.get(id));
+      if (item) out.push(item);
+      liveById.delete(id);
+    }
+    for (const [id, entry] of liveById) {
+      const item = buildInstance(id, entry);
+      if (item) out.push(item);
+    }
+    if (!out.length) throw new Error(L('场景里没有可保存的飞船', 'No ships to save'));
+    const snapshot = {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      playerId: String(payload.playerId ?? ''),
+    };
+    if (mode === 'current') {
+      writeManifest(out, { keepRuntime: true, sceneSnapshot: snapshot });
+      const reg = readWorldRegistry();
+      const w = reg.worlds.find((x) => x.id === reg.activeWorldId);
+      if (w) w.updatedAt = snapshot.savedAt;
+      saveWorldRegistry(reg);
+      const info = activeWorldInfo();
+      console.log(`SCENE_SAVED current world=${info.id} ships=${out.length}`);
+      return { ok: true, mode, world: { id: info.id, name: info.name, count: out.length }, snapshot };
+    }
+    const name = String(payload.name ?? '').trim().slice(0, 40);
+    if (!name) throw new Error(L('请给新世界起个名字', 'Please give the new world a name'));
+    const reg = readWorldRegistry();
+    let n = reg.worlds.length + 1;
+    while (reg.worlds.some((w) => w.id === `world-${n}`) || fs.existsSync(worldFile(`world-${n}`))) n++;
+    const id = `world-${n}`;
+    const now = snapshot.savedAt;
+    writeWorldShips(id, out, snapshot);
+    writeJson(MANIFEST, { schemaVersion: 1, ships: out, sceneSnapshot: snapshot });
+    reg.worlds.push({ id, name, createdAt: now, updatedAt: now });
+    reg.activeWorldId = id;
+    saveWorldRegistry(reg);
+    console.log(`SCENE_SAVED new world=${id} ships=${out.length}`);
+    return { ok: true, mode, world: { id, name, count: out.length }, activeWorldId: id, snapshot };
   } catch (e) {
     return { ok: false, error: String(e?.message || e) };
   }

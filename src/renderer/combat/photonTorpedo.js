@@ -1,16 +1,18 @@
-// 光子鱼雷：照 phaser-demo/PhotonTorpedo.js 移植到 WebGPU（TSL）。
-// 着色器与时序常量原样保留；参考实现里按 size=1 写的绝对尺寸，这里统一乘 size。
+// 光子鱼雷：飞行形态照《光子鱼雷.html》示例移植到 WebGPU（TSL）。
+// 示例的着色器（径向辉光 / 放射光带）与时序常量原样保留；示例按 1 单位写的尺寸统一乘 size*FX_SCALE。
+// 本文件只管飞行弹体视觉；命中爆炸仍由外层 ExplosionPool 播放（不改）。
 import {
-  Group, Mesh, PlaneGeometry, SphereGeometry, MeshBasicMaterial, AdditiveBlending,
-  Vector3, Quaternion, Color, Sprite, SpriteMaterial,
+  Group, Mesh, PlaneGeometry, AdditiveBlending, DoubleSide,
+  Vector3, Quaternion, Color,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
-  Fn, uniform, uv, Discard,
-  vec3, vec4, float, sin, mix, clamp, pow, fract,
-  abs, exp, min, max, atan,
+  Fn, uniform, uv,
+  vec3, vec4, float, sin, mix, clamp, pow, exp, max, abs, atan, length, smoothstep,
 } from 'three/tsl';
-import { radialTexture } from './effects.js';
+import { DEFAULT_TORPEDO_COLOR } from '../../shared/ship/shipConfig.js';
+
+export { DEFAULT_TORPEDO_COLOR };
 
 const PI2 = 6.2831853;
 // 鱼雷出膛速度 = 基础速度的 12%，缓慢加速到 26%；二次曲线保证起步更慢（全程肉眼能跟住）
@@ -76,76 +78,134 @@ export function closestPointOnEllipsoid(from, center, q, radii, out = new Vector
   return out.set(lx, ly, lz).applyQuaternion(q).add(center);
 }
 
-const hash1 = Fn(([n]) => fract(sin(n).mul(43758.5453)));
+// 示例尺寸 → 本实现：示例 4.8 单位的长光带 ≈ 旧星芒半径 0.66*size，取 0.14 保持整体观感大小
+const FX_SCALE = 0.14;
+// 旧默认色（红橙）视作“未改色”→ 播放示例默认橙，兼容旧 ship.json / 旧存档里的覆盖值
+const LEGACY_DEFAULT_COLOR = '#ff5a3c';
 
-// 星芒材质全池共享一个（原先每枚鱼雷 new 一个 NodeMaterial，节点 id 不同导致每枚
-// 首次发射都要单独编译一次着色器 → 战斗里陆续出现 20~50ms 卡顿）。
-// 每枚鱼雷的 time/seed/intensity/tint 存在 mesh.userData.__torpRay 里，渲染前写入 uniform。
-let _rayMat = null;
+// 放射光带：与示例命中爆点同款的长短与粗细（角度在相机屏幕平面内，从中心向外延伸）
+const TORP_RAY_DEFS = [
+  { ang: Math.PI + 0.60, len: 4.8, wid: 0.95, alpha: 0.95, hot: 0.55 },     // 左下长光带
+  { ang: -Math.PI / 2 + 0.02, len: 3.3, wid: 1.05, alpha: 0.88, hot: 0.50 }, // 正下光柱
+  { ang: Math.PI - 0.42, len: 3.8, wid: 0.72, alpha: 0.80, hot: 0.45 },      // 左上光带
+  { ang: 0.10, len: 2.6, wid: 0.72, alpha: 0.55, hot: 0.30 },                // 右侧淡光带
+  { ang: Math.PI / 2 + 0.16, len: 2.3, wid: 0.55, alpha: 0.50, hot: 0.25 },  // 上方淡光带
+];
 
-/** 放射星芒：中心亮核 + 一圈向外散的光刺，全部程序化、逐帧抖动 */
-function rayMaterial() {
-  if (_rayMat) return _rayMat;
+// 单位公告板几何：中心在原点
+const quadGeo = new PlaneGeometry(1, 1);
+// 单位光带几何：从原点沿 +X 延伸到 1，宽 1（uv.x = 0 在中心端，1 在远端）
+const streakGeo = new PlaneGeometry(1, 1);
+streakGeo.translate(0.5, 0, 0);
 
-  const uTime = uniform(0);
+// 材质全池共享（每枚鱼雷 new 一个 NodeMaterial 会让每枚首次发射都单独编译一次着色器
+// → 战斗里陆续卡顿）。每枚鱼雷的 alpha/hot/seed/time/tint 存在 mesh.userData.__torpFx 里，
+// 渲染前写入 uniform。
+let _radialMat = null;
+
+/** 径向辉光：带不规则云团状外晕 + 正圆白热核心（示例 radialFrag） */
+function radialMaterial() {
+  if (_radialMat) return _radialMat;
+
+  const uInner = uniform(new Color(1.0, 0.64, 0.30));
+  const uOuter = uniform(new Color(1.0, 0.24, 0.03));
+  const uAlpha = uniform(0);
+  const uHot = uniform(0);
+  const uPower = uniform(2.8);
+  const uIrreg = uniform(0.24);
   const uSeed = uniform(0);
-  const uIntensity = uniform(1);
+  const uTime = uniform(0);
   const uTint = uniform(new Color(1, 1, 1));
 
   const material = new NodeMaterial();
   material.colorNode = Fn(() => {
-    const p = uv().mul(2).sub(1);
-    const r = p.length();
-    Discard(r.greaterThan(1));
-
+    const p = uv().sub(0.5).mul(2.0);
+    const r = length(p);
     const ang = atan(p.y, p.x);
 
-    // 中心白热核 + 红晕
-    const core = exp(r.mul(r).mul(-30));
-    const glow = exp(r.mul(r).mul(-6)).mul(0.34);
+    // 按角度扰动半径：外晕不是规整的圆，而是带起伏的云团状
+    const w = float(1.0).add(uIrreg.mul(
+      sin(ang.mul(3.0).add(uSeed).add(uTime.mul(0.85))).mul(0.55)
+        .add(sin(ang.mul(5.0).sub(uSeed.mul(1.7)).sub(uTime.mul(1.25))).mul(0.34))
+        .add(sin(ang.mul(8.0).add(uSeed.mul(2.3)).add(uTime.mul(1.8))).mul(0.22)),
+    ));
+    const rr = r.div(max(w, 0.5));
 
-    // 6 片花瓣状光芒：越往外越宽，边缘柔化 —— 企业号 D 那种星形
-    const petals = float(0).toVar();
-    for (let i = 0; i < 6; i++) {
-      const fi = float(i);
-      const a0 = hash1(fi.mul(1.31).add(uSeed.mul(1.7))).mul(PI2)
-        .add(sin(uTime.mul(1.4).add(fi.mul(2.1))).mul(0.10));
-      const d = min(abs(ang.sub(a0)), float(PI2).sub(abs(ang.sub(a0))));
+    const d = clamp(float(0.92).sub(rr), 0.0, 0.92).div(0.92);
+    const win = float(1.0).sub(smoothstep(0.76, 0.95, r));   // 用原始半径收口：四边形边界内必定归零
+    const act = clamp(uAlpha.mul(4.0), 0.0, 1.0);            // alpha 为 0 时白热核心一并隐藏
 
-      const len = float(0.62).add(hash1(fi.add(21).add(uSeed.mul(7))).mul(0.36));
-      const w0 = float(0.150).add(hash1(fi.add(33).add(uSeed.mul(4))).mul(0.110));
-      const wNow = w0.mul(float(0.40).add(r.mul(0.95)));
-
-      const s = exp(pow(d.div(wNow), 2).negate())
-        .mul(pow(max(float(0), float(1).sub(r.div(len))), 1.35))
-        .mul(float(0.70).add(hash1(fi.add(uSeed.mul(12))).mul(0.55)));
-      petals.addAssign(s);
-    }
-
-    const a = core.mul(0.62).add(glow).add(petals.mul(1.05));
-    // 整体红，只有最中心偏一点橙白
-    const white = clamp(core.mul(0.55).add(petals.mul(0.06)), 0, 1);
-    const col = mix(vec3(1.0, 0.10, 0.03), vec3(1.0, 0.48, 0.30), white).mul(uTint);
-    // 整体亮度提升（更亮、更容易触发 bloom）
-    return vec4(col.mul(a).mul(uIntensity).mul(1.75), 1);
+    const halo = pow(d, uPower).mul(win);
+    const hot = exp(r.mul(r).mul(-30.0)).mul(uHot).mul(act); // 白热核心保持正圆
+    const col = mix(uOuter, uInner, pow(d, 2.0)).add(vec3(1.0, 0.93, 0.80).mul(hot));
+    const a = clamp(halo.mul(uAlpha).add(hot.mul(1.1)), 0.0, 1.0);
+    return vec4(col.mul(uTint).mul(a), 1.0);
   })();
   material.transparent = true;
   material.blending = AdditiveBlending;
   material.depthWrite = false;
-  // 弹体要参与深度测试：特效层用只写深度的代理写入舰体/天体深度，否则鱼雷会穿过空间站
+  // 特效层已把主场景真实深度拷进 RT：depthTest 让弹体被舰体/空间站遮住，不浮在遮挡物前面
   material.depthTest = true;
+  material.side = DoubleSide;
 
   uTime.onObjectUpdate((frame) => {
-    const st = frame?.object?.userData?.__torpRay;
+    const st = frame?.object?.userData?.__torpFx;
     if (!st) return;
-    uTime.value = st.time;
+    uInner.value.copy(st.inner);
+    uOuter.value.copy(st.outer);
+    uAlpha.value = st.alpha;
+    uHot.value = st.hot;
+    uPower.value = st.power;
+    uIrreg.value = st.irreg;
     uSeed.value = st.seed;
-    uIntensity.value = st.intensity;
+    uTime.value = st.time;
     uTint.value.copy(st.tint);
   });
 
-  _rayMat = { material, u: { uTime, uSeed, uIntensity, uTint } };
-  return _rayMat;
+  _radialMat = { material, u: { uAlpha, uHot } };
+  return _radialMat;
+}
+
+let _streakMat = null;
+
+/** 放射光带：根部圆头 + 沿长度衰减 + 横向柔化（示例 streakFrag） */
+function streakMaterial() {
+  if (_streakMat) return _streakMat;
+
+  const uColorA = uniform(new Color(1.0, 0.64, 0.28));
+  const uColorB = uniform(new Color(0.95, 0.25, 0.035));
+  const uAlpha = uniform(0);
+  const uHot = uniform(0);
+  const uTint = uniform(new Color(1, 1, 1));
+
+  const material = new NodeMaterial();
+  material.colorNode = Fn(() => {
+    const x = uv().x;
+    const y = abs(uv().y.sub(0.5)).mul(2.0);
+    const body = pow(max(float(1.0).sub(y), 0.0), 1.9);
+    const capHead = smoothstep(0.0, 0.06, x);   // 根部也收成圆头，不出现硬边
+    const along = exp(x.mul(-1.9)).mul(float(1.0).sub(smoothstep(0.66, 1.0, x))).mul(capHead);
+    const a = clamp(body.mul(along).mul(uAlpha), 0.0, 1.0);
+    const col = mix(uColorA, uColorB, smoothstep(0.0, 0.6, x))
+      .add(vec3(1.0, 0.88, 0.66).mul(exp(x.mul(-9.0)).mul(uHot)));
+    return vec4(col.mul(uTint).mul(a), 1.0);
+  })();
+  material.transparent = true;
+  material.blending = AdditiveBlending;
+  material.depthWrite = false;
+  material.depthTest = true;
+  material.side = DoubleSide;
+
+  uAlpha.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__torpFx;
+    if (!st) return;
+    uAlpha.value = st.alpha;
+    uHot.value = st.hot;
+    uTint.value.copy(st.tint);
+  });
+
+  _streakMat = { material, u: { uAlpha, uHot } };
+  return _streakMat;
 }
 
 export class PhotonTorpedo extends Group {
@@ -154,19 +214,17 @@ export class PhotonTorpedo extends Group {
    * @param {number} o.speed  飞行速度（世界单位/秒）
    * @param {number} o.size   整体尺寸倍数
    */
-  constructor({ speed = 6.5, size = 1, color = '#ff5a3c' } = {}) {
+  constructor({ speed = 6.5, size = 1, color = DEFAULT_TORPEDO_COLOR } = {}) {
     super();
     this.speed = speed;
     this.size = size;
     this.time = 0;
     this.state = 'idle';
-    this.seed = 0;
-    this.seedTimer = 0;
-    this.seedStep = 0.06;
     this.from = new Vector3();
     this.to = new Vector3();
     this.dir = new Vector3(0, 0, 1);   // 当前飞行方向（受转速限制转向）
     this.targetFn = null;
+    this.targetVelFn = null;  // 命中目标的实时世界速度（起爆时交给爆炸特效继承）
     this.onHit = null;
     this.onBurst = null;      // 起爆回调：由外层特效池播放大爆炸
     this.v0 = 0;             // 出膛速度
@@ -175,98 +233,79 @@ export class PhotonTorpedo extends Group {
     this.burstAt = -1;
     this.prevCam = null;     // 上一帧相机世界坐标（用于相机位移补偿）
 
-    // 颜色：默认红色；相对默认色做比值传给星芒着色器（实际颜色由 setColor 应用）
-    const tint = new Color(1, 1, 1);
-    this.tint = tint;
-    this.glowRgb = '';
+    // 颜色：默认 = 示例默认橙（tint 1,1,1 时完全照示例着色）；改色时由 setColor 写入 tint
+    this.tint = new Color(1, 1, 1);
+    this.colorHex = DEFAULT_TORPEDO_COLOR;
 
     // ---- 弹体（挂在 head 上，head 随位置移动）----
     this.head = new Group();
     this.add(this.head);
 
-    // 白热核心
-    this.core = new Mesh(
-      new SphereGeometry(0.055 * size, 16, 12),
-      new MeshBasicMaterial({ color: new Color(4.8, 2.35, 1.6).multiply(tint) }),
-    );
+    // 中层辉光 + 大范围橙色薄雾：径向辉光公告板（任意角度都是正圆，边缘归零无硬边）
+    const radial = radialMaterial();
+    this.coreState = {
+      inner: new Color(1.0, 0.64, 0.30), outer: new Color(1.0, 0.24, 0.03),
+      alpha: 0, hot: 0, power: 2.8, irreg: 0.24, seed: 0, time: 0, tint: this.tint,
+    };
+    this.hazeState = {
+      inner: new Color(1.0, 0.42, 0.14), outer: new Color(0.85, 0.16, 0.02),
+      alpha: 0, hot: 0.08, power: 2.2, irreg: 0.34, seed: 0, time: 0, tint: this.tint,
+    };
+    this.core = new Mesh(quadGeo, radial.material);
+    this.core.renderOrder = 5;
+    this.core.frustumCulled = false;
+    this.core.userData.__torpFx = this.coreState;
     this.head.add(this.core);
 
-    // 外壳（半透明，制造"里面有余量在烧"的体积感）
-    this.shell = new Mesh(
-      new SphereGeometry(0.115 * size, 18, 14),
-      new MeshBasicMaterial({
-        color: new Color(3.8, 0.42, 0.18).multiply(tint),
-        transparent: true, opacity: 0.68,
-        blending: AdditiveBlending, depthWrite: false,
-      }),
-    );
-    this.head.add(this.shell);
+    this.haze = new Mesh(quadGeo, radial.material);
+    this.haze.renderOrder = 1;
+    this.haze.frustumCulled = false;
+    this.haze.userData.__torpFx = this.hazeState;
+    this.head.add(this.haze);
 
-    // 放射星芒（billboard，始终面向相机）；材质全池共享，逐枚状态挂在 userData 上
-    const ray = rayMaterial();
-    this.rayMat = ray.material;
-    this.rayState = { time: 0, seed: 0, intensity: 1, tint: new Color(1, 1, 1) };
-    this.rays = new Mesh(new PlaneGeometry(2, 2), this.rayMat);
-    this.rays.scale.setScalar(0.66 * size);
-    this.rays.frustumCulled = false;
-    this.rays.userData.__torpRay = this.rayState;
-    this.head.add(this.rays);
-
-    // 外层柔和光晕（用配置颜色重新生成渐变，换色才自然）
-    this.glow = new Sprite(new SpriteMaterial({
-      map: radialTexture([
-        [0.0, 'rgba(255,240,225,0.95)'],
-        [0.25, 'rgba(255,90,60,0.55)'],
-        [0.55, 'rgba(255,90,60,0.20)'],
-        [1.0, 'rgba(255,90,60,0)'],
-      ]),
-      color: new Color(2.8, 2.8, 2.8),
-      blending: AdditiveBlending,
-      transparent: true, depthWrite: false, depthTest: true,
-    }));
-    this.glow.scale.setScalar(0.26 * size);
-    this.head.add(this.glow);
+    // 放射光带：从发射起就完全散开（相机平面内按固定角度 + 缓慢旋转 + 各自摆动）
+    const streak = streakMaterial();
+    this.rays = TORP_RAY_DEFS.map((d) => {
+      const state = { alpha: 0, hot: d.hot, tint: this.tint };
+      const mesh = new Mesh(streakGeo, streak.material);
+      mesh.renderOrder = 6;
+      mesh.frustumCulled = false;
+      mesh.userData.__torpFx = state;
+      this.head.add(mesh);
+      return { mesh, state, def: d };
+    });
 
     this.setColor(color);
     this.visible = false;
   }
 
   /** 按飞船配置切换鱼雷颜色（池内复用：每次发射前调用，各枚互不影响） */
-  setColor(color = '#ff5a3c') {
-    const base = new Color('#ff5a3c');
-    const c = new Color(color);
-    // 相对默认色的最大通道做归一化（保留配置色相，避免绿/紫被算成过曝白）
-    const denom = Math.max(base.r, base.g, base.b, 1e-4);
-    const gain = 1.3;
-    this.tint.set(
-      (c.r / denom) * gain,
-      (c.g / denom) * gain,
-      (c.b / denom) * gain,
-    );
-    this.core.material.color.setRGB(4.8, 2.35, 1.6).multiply(this.tint);
-    this.shell.material.color.setRGB(3.8, 0.42, 0.18).multiply(this.tint);
-    this.rayState.tint.copy(this.tint);
-    const rgb = [
-      Math.round(c.r * 255), Math.round(c.g * 255), Math.round(c.b * 255),
-    ].join(',');
-    if (rgb !== this.glowRgb) {
-      this.glowRgb = rgb;
-      const prev = this.glow.material.map;
-      this.glow.material.map = radialTexture([
-        [0.0, 'rgba(255,240,225,0.95)'],
-        [0.25, `rgba(${rgb},0.55)`],
-        [0.55, `rgba(${rgb},0.20)`],
-        [1.0, `rgba(${rgb},0)`],
-      ]);
-      this.glow.material.needsUpdate = true;
-      if (prev) prev.dispose();
+  setColor(color = DEFAULT_TORPEDO_COLOR) {
+    let hex = String(color || DEFAULT_TORPEDO_COLOR).trim().toLowerCase();
+    // 旧默认红橙 = 从未改过颜色（旧配置/旧存档里的值）→ 按默认色显示示例橙
+    if (hex === LEGACY_DEFAULT_COLOR) hex = DEFAULT_TORPEDO_COLOR;
+    const base = new Color(DEFAULT_TORPEDO_COLOR);
+    const c = new Color(hex);
+    const isDefault = Math.abs(c.r - base.r) < 1e-4
+      && Math.abs(c.g - base.g) < 1e-4
+      && Math.abs(c.b - base.b) < 1e-4;
+    if (isDefault) {
+      // 默认色：不改示例配色（tint=1），画面与示例完全一致
+      this.tint.set(1, 1, 1);
+    } else {
+      // 配置色按主通道归一后提亮一点：色相准确、各色亮度接近（最终乘到示例配色上）
+      const m = Math.max(c.r, c.g, c.b, 1e-4);
+      const k = 1.4 / m;
+      this.tint.set(c.r * k, c.g * k, c.b * k);
     }
+    this.colorHex = hex;
   }
 
-  fire(from, to, speed = this.speed, targetFn = null, onHit = null, inheritVel = null) {
+  fire(from, to, speed = this.speed, targetFn = null, onHit = null, inheritVel = null, spawnCam = null, targetVelFn = null) {
     this.from.copy(from);
     this.to.copy(to);
     this.targetFn = targetFn;
+    this.targetVelFn = targetVelFn;
     this.onHit = onHit;
     // 发射平台的世界速度：鱼雷应继承（否则玩家高速飞行时鱼雷留在原地，
     // 在镜头里会以玩家速度“嗖”地倒退/前冲，看起来速度飘忽甚至瞬间命中）
@@ -281,11 +320,22 @@ export class PhotonTorpedo extends Group {
     this.startTime = this.time;
     this.state = 'flying';
     this.burstAt = -1;
-    this.prevCam = null;
-    this.seed = Math.random() * 100;
-    this.seedTimer = 0;
+    // from/to 是在「发射当帧调用方手里的 camRender」坐标系里算的；若发射帧的相机帧比
+    // 首次 update 的相机帧旧一帧（编队 AI 的开火在 placeCamera 之前），必须把发射帧的
+    // 相机偏移作为 prevCam，首次 update 才能补上这一帧的相机位移，否则高速下鱼雷会
+    // 直接偏出几公里。
+    this.prevCam = spawnCam ? [spawnCam[0], spawnCam[1], spawnCam[2]] : null;
+
+    // 视觉状态复位（池内复用时不能带着上一发的残留光斑）：从 alpha 0 淡入
+    const seed = Math.random() * PI2;
+    this.coreState.seed = seed;
+    this.coreState.time = 0; this.coreState.alpha = 0; this.coreState.hot = 0;
+    this.hazeState.seed = seed + 1.7;
+    this.hazeState.time = 0; this.hazeState.alpha = 0;
+    for (const ray of this.rays) { ray.state.alpha = 0; ray.state.hot = ray.def.hot; }
 
     this.head.position.copy(this.from);
+    this.head.scale.setScalar(1);
     this.head.visible = true;
     this.visible = true;
   }
@@ -344,34 +394,57 @@ export class PhotonTorpedo extends Group {
       if (reached || timedOut) {
         this.state = 'burst';
         this.burstAt = this.time;
-        // 命中/引爆瞬间立刻隐藏飞行光迹（核心/外壳/星芒/光晕），否则会在背景星空上
+        // 命中/引爆瞬间立刻隐藏飞行光迹（辉光/橙雾/放射光带），否则会在背景星空上
         // 留下一枚停滞的「光印」，要等整段爆炸播放完（约 3 s）才消失。
         this.head.visible = false;
         this._explode(reached ? this.to : this.head.position);
       } else {
+        // 飞行形态（照示例）：发射后 0.10s 快速显形，之后全程保持“爆点散开”状态
+        const tf = this.time - this.startTime;   // 发射后经过的时间（秒）
+        const tIn = Math.min(tf / 0.10, 1);
+        const pulse = 0.93 + 0.07 * Math.sin(tf * 23.0);
+        const unit = this.size * FX_SCALE;
 
-        const speedPulse = 1.35 + 0.16 * Math.sin(this.time * 55);
+        // 中层辉光（核心公告板）：白热核心保持正圆，整体缓慢呼吸
+        this.coreState.time = tf;
+        this.coreState.alpha = tIn * 0.92 * pulse;
+        this.coreState.hot = tIn * 0.85 * pulse;
+        const coreS = (3.3 + 0.25 * Math.sin(tf * 17.0)) * unit;
+        this.core.scale.set(coreS, coreS, 1);
 
-        // 每 40~90ms 换一次 seed —— 光刺方向突变，形成"不断闪"
-        this.seedTimer += dt;
-        if (this.seedTimer > this.seedStep) {
-          this.seedTimer = 0;
-          this.seedStep = 0.10 + Math.random() * 0.14;
-          this.seed = Math.random() * 100;
+        // 大范围橙色薄雾
+        this.hazeState.time = tf;
+        this.hazeState.alpha = tIn * 0.40 * pulse;
+        const hazeS = (8.5 + 0.5 * Math.sin(tf * 11.0)) * unit;
+        this.haze.scale.set(hazeS, hazeS, 1);
+
+        // 自旋：整个弹体绕视线轴缓缓自转（放射光带转得明显些，核心/橙雾的云团跟着慢慢转）
+        const spin = 1.0 * tf + 0.10 * Math.sin(tf * 4.6);
+        const spinHalo = 0.36 * tf;
+        for (let i = 0; i < this.rays.length; i++) {
+          const ray = this.rays[i];
+          const d = ray.def;
+          const flick = 0.90 + 0.10 * Math.sin(tf * 15.0 + i * 1.9)
+            + 0.04 * Math.sin(tf * 27.0 + i * 3.1);
+          const jitter = 0.055 * Math.sin(tf * (2.1 + i * 0.37) + i * 1.3);
+          const len = d.len * (0.92 + 0.08 * tIn) * flick * unit;
+          const wid = d.wid * (0.9 + 0.12 * flick) * unit;
+          ray.mesh.scale.set(len, wid, 1);
+          if (camera) {
+            // 光带在相机平面内：先对齐相机朝向，再绕视线轴转到固定角度
+            ray.mesh.quaternion.copy(camera.quaternion);
+            ray.mesh.rotateZ(d.ang + spin + jitter);
+          }
+          ray.state.alpha = tIn * d.alpha * (0.86 + 0.14 * flick);
+          ray.state.hot = d.hot * flick;
         }
 
-        this.rayState.time = this.time;
-        this.rayState.seed = this.seed;
-        this.rayState.intensity = speedPulse;
-
-        const flick = 0.85 + 0.3 * Math.random();
-        this.rays.scale.setScalar((0.58 + 0.09 * flick) * this.size);
-        this.glow.material.opacity = 0.88 + 0.12 * flick;
-        this.glow.scale.setScalar((0.22 + 0.05 * flick) * this.size);
-
-        // billboard：始终正对相机；并按镜头距离放大弹体，保证远处也看得见
+        // billboard：始终正对相机（再绕视线轴自旋）；并按镜头距离放大弹体，保证远处也看得见
         if (camera) {
-          this.rays.quaternion.copy(camera.quaternion);
+          this.core.quaternion.copy(camera.quaternion);
+          this.core.rotateZ(spinHalo);
+          this.haze.quaternion.copy(camera.quaternion);
+          this.haze.rotateZ(spinHalo);
           const camDist = this.head.position.length();   // 相机在原点（相机相对坐标）
           const q = Math.min(TORP_MAX_VIS_SCALE, Math.max(1, camDist / TORP_MIN_DIST_M));
           this.head.scale.setScalar(q);
@@ -392,8 +465,10 @@ export class PhotonTorpedo extends Group {
   }
 
   _explode(at = this.to) {
-    // 大爆炸交给外层 ExplosionPool（fx 场景，带 bloom）；鱼雷只把爆点与方向交出去
-    this.onBurst?.(at, this.dir);
+    // 大爆炸交给外层 ExplosionPool（fx 场景，带 bloom）；鱼雷把爆点、方向、目标速度交出去
+    let vel = null;
+    try { vel = this.targetVelFn ? this.targetVelFn() : null; } catch { vel = null; }
+    this.onBurst?.(at, this.dir, vel);
     this.onHit?.(at, this.dir);
   }
 }
@@ -425,9 +500,59 @@ export function torpedoFlightTime(dist, speed) {
   return hi;
 }
 
+/**
+ * 鱼雷拦截点（AI / 玩家共用）：鱼雷继承发射舰速度，所以只用「目标相对发射舰的速度」求解。
+ * r(t) = r0 + (tVel − sVel)·t，要求 |r(t)| = 鱼雷 t 秒飞过的距离（含出膛加速段）。
+ * 不能做不动点迭代 base + rv·f(|p-from|)：目标迎面高速接近时会发散，瞄点甩到发射舰身后，
+ * 鱼雷一出膛就判定"已越过瞄点"原地起爆。
+ * from / base / 返回值必须同一坐标系（相机相对或世界系皆可，只要一致）。
+ */
+export function torpedoInterceptPoint(from, base, tVel, sVel, speed, out = new Vector3()) {
+  out.copy(base);
+  const rx = (tVel?.[0] ?? 0) - (sVel?.[0] ?? 0);
+  const ry = (tVel?.[1] ?? 0) - (sVel?.[1] ?? 0);
+  const rz = (tVel?.[2] ?? 0) - (sVel?.[2] ?? 0);
+  const rv = Math.hypot(rx, ry, rz);
+  if (rv < 0.5) return out;
+  const r0x = base.x - from.x, r0y = base.y - from.y, r0z = base.z - from.z;
+  const g = (t) => Math.hypot(r0x + rx * t, r0y + ry * t, r0z + rz * t)
+    - torpedoDistanceAt(t, speed);
+  const r0dotrv = r0x * rx + r0y * ry + r0z * rz;
+  const tClose = r0dotrv < 0 ? -r0dotrv / (rv * rv) : -1;   // 最近接近时刻
+  // 采样找 g 的首个正→非正区间，再二分精化；时间点近距离加密，覆盖到鱼雷寿命上限 40 s
+  const ts = [];
+  for (let i = 1; i <= 48; i++) ts.push(0.02 * Math.pow(40 / 0.02, i / 48));
+  if (tClose > 0 && tClose < 40) ts.push(tClose);
+  ts.sort((a, b) => a - b);
+  let t = 0;
+  let prevT = 0;
+  for (const cur of ts) {
+    if (g(cur) <= 0) {
+      let lo = prevT, hi = cur;
+      for (let i = 0; i < 24; i++) {
+        const mid = (lo + hi) * 0.5;
+        if (g(mid) > 0) lo = mid; else hi = mid;
+      }
+      t = (lo + hi) * 0.5;
+      break;
+    }
+    prevT = cur;
+  }
+  if (t <= 0) {
+    // 追不上（目标比鱼雷快 / 横向错过）：迎面目标瞄最近接近点，其余瞄当前护盾表面点，
+    // 发射后的逐帧追踪会继续修正。
+    t = tClose > 0 ? Math.min(tClose, 40) : 0;
+  }
+  if (t <= 0.01) return out;
+  const x = base.x + rx * t, y = base.y + ry * t, z = base.z + rz * t;
+  // 防御：瞄点必须仍在发射口视线前方，否则退回当前护盾表面点
+  if ((x - from.x) * r0x + (y - from.y) * r0y + (z - from.z) * r0z <= 0) return out;
+  return out.set(x, y, z);
+}
+
 /** 鱼雷池（同时多枚在飞） */
 export class TorpedoPool extends Group {
-  constructor(count = 10, size = 1, color = '#ff5a3c') {
+  constructor(count = 10, size = 1, color = DEFAULT_TORPEDO_COLOR) {
     super();
     this.onBurst = null;      // 所有弹体共用的起爆特效回调
     this.units = [];
@@ -438,12 +563,27 @@ export class TorpedoPool extends Group {
     }
   }
 
-  fire(from, to, speed, targetFn, onHit, color = null, inheritVel = null) {
+  fire(from, to, speed, targetFn, onHit, color = null, inheritVel = null, spawnCam = null, targetVelFn = null) {
     const u = this.units.find((x) => x.state === 'idle') ?? this.units[0];
     if (color) u.setColor(color);
     u.onBurst = this.onBurst;
-    u.fire(from, to, speed, targetFn, onHit, inheritVel);
+    u.fire(from, to, speed, targetFn, onHit, inheritVel, spawnCam, targetVelFn);
     return u;
+  }
+
+  /** 立即清空所有在飞/起爆中的鱼雷（冻结 AI 时用，不再造成伤害或残留画面） */
+  clear() {
+    for (const u of this.units) {
+      u.onBurst = null;
+      u.onHit = null;
+      u.targetFn = null;
+      u.targetVelFn = null;
+      u.state = 'idle';
+      u.burstAt = -1;
+      u.prevCam = null;
+      u.visible = false;
+      u.head.visible = false;
+    }
   }
 
   update(dt, camera, camWorld = null, physDt = dt) {

@@ -68,7 +68,11 @@ export async function loadShipCatalog() {
     if (window.shipAPI?.listShips) {
       const r = await window.shipAPI.listShips();
       if (r?.ok && Array.isArray(r.ships) && r.ships.length) {
-        return r.ships.map(normalizeShipDef);
+        return r.ships.map((d) => {
+          const out = normalizeShipDef(d);
+          if (d?.runtime && typeof d.runtime === 'object') out.runtime = d.runtime;
+          return out;
+        });
       }
     }
   } catch (e) {
@@ -113,7 +117,7 @@ function cardHtml(def, byId) {
  * 显示开始界面。返回选中的飞船配置。
  * auto：测试/命令行跳过的自动选择（传 id 或 true）。
  */
-export function presentStartScreen(defs, { auto = null, campaign = null } = {}) {
+export function presentStartScreen(defs, { auto = null, campaign = null, preferredId = '' } = {}) {
   // 不再按“角色”筛选：每一艘飞船都可以驾驶，也不再限定为友军/敌军
   return new Promise((resolve) => {
     const root = document.getElementById('start-screen');
@@ -182,7 +186,8 @@ export function presentStartScreen(defs, { auto = null, campaign = null } = {}) 
       return;
     }
 
-    let selected = available.find((d) => d.playable) ?? available[0] ?? null;
+    let selected = (preferredId && available.find((d) => d.id === preferredId && d.playable))
+      ?? available.find((d) => d.playable) ?? available[0] ?? null;
     let cards = [];
     let byId = new Map(defs.map((d) => [d.id, d]));
 

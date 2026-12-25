@@ -74,8 +74,8 @@ const LIGHTING = lightingFor('n2o2');
 
 /** 云层：星系行星直接复用地球那张卫星云图与同一套云量参数 */
 const CLOUD_TEXTURE = 'app://bundle/assets/textures/earth_clouds_8k.jpg';
-// 云量按行星分类给：类地/海洋最厚，贫瘠/气态按比例，无大气岩体（D 类等）不挂云
-const CLOUD_DENSITY = { M: 1, O: 1, T: 1, L: 0.6, K: 0.4, J: 0.85, I: 0.85, H: 0.85, P: 0.35 };
+// 云量按行星分类给：类地/海洋最厚，贫瘠按比例，气态只留薄云丝（地球云图大片盖上去会把气态行星洗成白色），无大气岩体（D 类等）不挂云
+const CLOUD_DENSITY = { M: 1, O: 1, T: 1, L: 0.6, K: 0.4, J: 0.28, I: 0.28, H: 0.28, P: 0.25 };
 function cloudCfg(cls, radius_m) {
   const k = CLOUD_DENSITY[cls] ?? 0;
   if (!(k > 0)) return undefined;   // 没有云：PlanetSystem 看到 clouds 为空就不建云壳
