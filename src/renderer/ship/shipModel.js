@@ -3,6 +3,7 @@ import {
   Group, Box3, Vector3, BufferGeometry, LineSegments, LineBasicMaterial, EdgesGeometry,
   Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler,
 } from 'three';
+import { materialRoughness, uniform, max, materialEmissive, materialEnvIntensity } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
 import { CONFIG } from '../../shared/config.js';
@@ -12,6 +13,72 @@ import { resolveShipInteriorUrl } from '../../shared/ship/shipConfig.js';
 import { interiorMatrix, interiorBox, carvePrism, carveHull } from '../../shared/ship/interiorView.js';
 
 const SAMPLE_STRIDE = 5;
+
+// ---------------- IBL 环境贴图 + 自发光倍率（实时控制全部走自有/共享 UniformNode）
+// 为什么不能只改 m.envMapIntensity / m.emissiveIntensity：
+// three r187 的 NodeMaterialObserver 只在首次建缓存时读这两个字段，equals() 不再比较它们，
+// 而材质没标 needsUpdate 就不会刷新 uniform → 滑块数字变了、GPU 里还是启动时的旧值。
+// 这里统一改 UniformNode.value（与 minRoughness 同一套已验证实时生效的机制），不触发重编、不掉帧。
+let SHIP_ENV = null;
+const ENV_MATS = new Set();        // 已挂 envMap 的材质
+const EMIS_SCALE_U = uniform(CONFIG.look?.emissiveScale ?? 1.35);   // 自发光总倍率（乘模型原始基准）
+
+export function setShipEnvironment(tex, intensity = 1.1) {
+  SHIP_ENV = tex ? { tex, intensity } : null;
+  if (SHIP_ENV) {
+    materialEnvIntensity.value = intensity;
+    for (const m of ENV_MATS) m.envMapIntensity = intensity;
+  }
+}
+export function setShipEnvIntensity(intensity) {
+  if (!SHIP_ENV) return;
+  SHIP_ENV.intensity = intensity;
+  materialEnvIntensity.value = intensity;       // 直接写 EnvironmentNode 读取的 uniform
+  for (const m of ENV_MATS) m.envMapIntensity = intensity;   // 同步材质字段，防 onObjectUpdate 覆盖回旧值
+}
+export function getShipEnvIntensity() { return SHIP_ENV ? SHIP_ENV.intensity : 0; }
+export function setEmissiveScale(scale) { EMIS_SCALE_U.value = scale; }
+export function getEmissiveScale() { return EMIS_SCALE_U.value; }
+
+// ---------------- 舰体高光抑制（只挂舰船外壳：抬粗糙度下限，不碰灯表、不动 LightsNode）
+const MIN_ROUGH_U = uniform(CONFIG.look?.minRoughness ?? 0);
+const SPEC_MATS = new Set();   // 已安装节点的材质（只安装一次）
+export function setShipMinRoughness(v) { MIN_ROUGH_U.value = v; }
+export function getShipMinRoughness() { return MIN_ROUGH_U.value; }
+function applyShipSpec(root) {
+  if (!root) return;
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      if (!m?.isMeshStandardMaterial || SPEC_MATS.has(m)) continue;
+      m.roughnessNode = max(materialRoughness, MIN_ROUGH_U);
+      SPEC_MATS.add(m);
+      m.needsUpdate = true;
+    }
+  });
+}
+function applyShipEnv(root, { lights = true } = {}) {
+  if (!root || !SHIP_ENV) return;
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      if (!m?.isMeshStandardMaterial) continue;
+      if (ENV_MATS.has(m)) { m.envMapIntensity = SHIP_ENV.intensity; continue; }
+      ENV_MATS.add(m);
+      m.envMap = SHIP_ENV.tex;
+      m.envMapIntensity = SHIP_ENV.intensity;
+      // 有自发光的材质统一挂共享 uniform 缩放节点（外壳和内饰都走这里，基准 m.emissiveIntensity 保持不变）
+      const hasEmissiveColor = m.emissive ? (m.emissive.r + m.emissive.g + m.emissive.b) > 1e-4 : false;
+      if (m.emissiveMap || hasEmissiveColor) {
+        if (m.emissiveIntensity == null || m.emissiveIntensity <= 0) m.emissiveIntensity = 1;
+        m.emissiveNode = materialEmissive.mul(EMIS_SCALE_U);
+      }
+      m.needsUpdate = true;   // 只在首次挂载时标一次，之后拖滑块绝不重编
+    }
+  });
+}
 
 /** 采样 GLB 顶点（模型空间），供船头探测使用 */
 function samplePoints(root) {
@@ -104,23 +171,10 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   const hullBox = new Box3().setFromObject(ship);
   const hullWidth = hullBox.max.x - hullBox.min.x;
 
-  // 自发光：保留模型自带的 emissive / emissiveMap，只把强度统一到参考渲染的档位——
-  // 1.2 × 材质原本的 emissiveStrength（GLTFLoader 已把 KHR_materials_emissive_strength 写进 emissiveIntensity）。
-  // 这样银河级这类"蓝色发光条"才会以原本的颜色亮起来，而不是被底色顶掉。
-  ship.traverse((o) => {
-    if (!o.isMesh) return;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    for (const m of mats) {
-      if (!m?.isMeshStandardMaterial) continue;
-      const strength = Number.isFinite(m.emissiveIntensity) && m.emissiveIntensity > 0
-        ? m.emissiveIntensity
-        : 1;
-      m.emissiveIntensity = 1.2 * strength;
-    }
-  });
-
-  // 空间站没有自发光贴图，仍然用“内部灯光”兜底（整站微微自发光，避免一片死黑）
-  if (def.interior_lights && def.kind === 'station') {
+  // 自发光：m.emissiveIntensity 保留模型原始基准（只读不改），所有倍率缩放交给 m.emissiveNode 里的共享 uniform。
+  // 空间站内部灯光兜底在装节点前把基准固定为 0.55，之后倍率统一乘 EMIS_SCALE_U，不会出现基准被覆盖后回不去。
+  const stationOverride = !!(def.interior_lights && def.kind === 'station');
+  if (stationOverride) {
     ship.traverse((o) => {
       if (!o.isMesh) return;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -129,10 +183,12 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
         m.emissive.setHex(0xffffff);
         m.emissiveMap = m.map;
         m.emissiveIntensity = 0.55;
-        m.needsUpdate = true;
       }
     });
   }
+  // IBL 环境贴图：让舰壳在背光面也有星光/银河带可反射（金属感、暗部层次），暗面不再是一片平灰
+  applyShipEnv(ship);
+  applyShipSpec(ship);
 
   // --- 4. 船头调试轴线（200 m 红线；AI/编辑器可关） ---
   let axisLine = null;
@@ -212,6 +268,7 @@ export async function loadShipInterior(def) {
   if (!url) return null;
   const loader = registerGltfCompat(new GLTFLoader());
   const gltf = await loader.loadAsync(url);
+  applyShipEnv(gltf.scene);
   const group = new Group();
   group.name = 'bridgeInterior';
   group.applyMatrix4(interiorMatrix(def));

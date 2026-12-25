@@ -1,64 +1,83 @@
-// 云层：真实卫星云图（等距圆柱灰度图，白=云、黑=晴）贴在星球表面上方的一层球壳。
-// 受同一盏太阳光照射，因此昼夜/晨昏线、受光方向与地表完全一致。
+// 行星云层：薄壳球体 + 云层贴图遮罩（平滑过渡，硬阈值会切出硬边/斑块），受恒星方向控制明暗。
+// 仅用于有云层的天体（如地球）；火星等无 clouds 配置的天体不创建。
+// 方案 5（所有挂云星球共用）：云本身也浸在同一片大气里——叠加与地表同函数的
+// 路径内散射（pathAerial）与视线透过率，薄云边缘偏暖、厚云芯偏冷白，晨昏过渡放宽避免突然消隐一半。
 import {
-  Mesh, SphereGeometry, MeshStandardNodeMaterial, TextureLoader, Vector3,
-  RepeatWrapping, ClampToEdgeWrapping, SRGBColorSpace, DoubleSide,
+  Mesh, SphereGeometry, DoubleSide, TextureLoader,
+  RepeatWrapping, ClampToEdgeWrapping, SRGBColorSpace, Vector3,
 } from 'three';
-import { texture, uv, vec3, smoothstep, float, uniform, normalize, dot, positionWorld } from 'three/tsl';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import {
+  texture, uv, vec3, float, smoothstep, uniform, normalize, dot, positionWorld, length, max, min, mix, oneMinus,
+} from 'three/tsl';
+import { pathAerial, integrateViewColumn } from './atmosphereNodes.js';
 
-// 同一张云图只解码一次：地球与六星系行星复用同一份贴图，避免重复占显存
+// 模块级缓存 Promise：多颗有云星球若配置同一张云图也只解码一次，共享同一显存纹理
 const cloudTexCache = new Map();
 
-/** 载入云图（灰度，白=云、黑=晴） */
 export function loadCloudTexture(path) {
   let p = cloudTexCache.get(path);
   if (!p) {
-    p = new TextureLoader().loadAsync(path).then((tex) => {
-      tex.wrapS = RepeatWrapping;
-      tex.wrapT = ClampToEdgeWrapping;
-      tex.colorSpace = SRGBColorSpace;
-      tex.anisotropy = 8;
-      return tex;
+    p = new TextureLoader().loadAsync(path).then((t) => {
+      t.wrapS = RepeatWrapping;
+      t.wrapT = ClampToEdgeWrapping;
+      t.colorSpace = SRGBColorSpace;
+      t.anisotropy = 8;
+      t.needsUpdate = true;
+      return t;
     });
     cloudTexCache.set(path, p);
   }
   return p;
 }
 
-/**
- * 建立云层球壳。
- * cfg: { altitude_m, opacity, speed_rad_s, alphaMin, alphaMax }
- * sunU: 行星的太阳方向 uniform（与地表共用，保证昼夜分界一致）
- */
-export function createClouds({ R, cfg, tex, sunU = null }) {
+export function createClouds({ R, cfg, tex, sunU = null, atmo = null, camU = null }) {
+  const altitude = cfg.altitude_m ?? 11000;
   const mat = new MeshStandardNodeMaterial({
-    transparent: true,
-    depthWrite: false,
-    roughness: 1,
-    metalness: 0,
-    side: DoubleSide,
-    color: 0xffffff,
+    transparent: true, depthWrite: false, roughness: 1, metalness: 0,
+    side: DoubleSide, color: 0xffffff,
   });
-
-  // SphereGeometry 的 u 方向与修正后的地理经度一致（球面 u=0.25 在 +Z ↔ 经度 -90°），
-  // 直接用原生 uv 即可与地表对齐。
-  const cloudUV = uv();
-  const density = texture(tex, cloudUV).r;
-  // 灰度 → 云量：压掉薄雾，只留有厚度的云
+  const density = texture(tex, uv()).r;
   const cut = smoothstep(cfg.alphaMin ?? 0.05, cfg.alphaMax ?? 0.55, density);
-  // 云体反照率略高于 1：受光面更接近纯白，ACES 压缩后仍保持明亮的云层
-  mat.colorNode = vec3(1.25, 1.25, 1.25);
-  // 夜面云层消失：环境光/半球光/镜头补光不会把背对恒星的一侧云照亮
-  const uCenter = uniform(new Vector3(0, 0, 0));
-  const day = sunU
-    ? smoothstep(-0.02, 0.24, dot(normalize(positionWorld.sub(uCenter)), sunU))
-    : float(1);
-  mat.opacityNode = cut.mul(day).mul(float(cfg.opacity ?? 0.95));
+  // 薄云边缘偏暖乳白、厚云主体偏冷白，去掉"整块白贴纸"的单平板感
+  const edgeWarm = oneMinus(cut);
+  mat.colorNode = mix(vec3(1.24, 1.25, 1.28), vec3(1.34, 1.27, 1.14), edgeWarm.mul(0.7));
 
-  const mesh = new Mesh(new SphereGeometry(R + (cfg.altitude_m ?? 11000), 128, 64), mat);
-  mesh.name = 'clouds';
+  // 每帧由 planetSystem 把 uCenter 设为云球相对相机位置（与地形同一坐标约定）
+  const uCenter = uniform(new Vector3(1e12, 1e12, 1e12));
+  if (sunU) {
+    const sunDotC = dot(normalize(positionWorld.sub(uCenter)), sunU);
+    // 晨昏过渡放宽（原 -0.02~0.24 会让晨昏线附近云量突然减半）
+    const day = smoothstep(-0.12, 0.30, sunDotC);
+
+    // 云层的大气包裹（所有 profile.clouds 天体共用同一函数，参数取自 profile.atmo）
+    if (atmo && camU && (atmo.top_m ?? 0) > 0) {
+      const distC = length(positionWorld);
+      const rdC = normalize(positionWorld);
+      const aC = length(camU);
+      const bC = dot(camU, rdC);
+      const RTc2 = float((R + atmo.top_m) * (R + atmo.top_m));
+      const discC = bC.sub(aC).mul(bC.add(aC)).add(RTc2);
+      const sqrtC = max(discC, float(0)).sqrt();
+      const tEnterC = max(bC.negate().sub(sqrtC), float(0));
+      const tExitC = max(bC.negate().add(sqrtC), float(0));
+      const tEndC = max(min(distC, tExitC), tEnterC);
+      const colC = integrateViewColumn({ camU, rdN: rdC, tA: tEnterC, tB: tEndC, R, A: atmo });
+      const aerial = pathAerial({
+        odR: colC.odR, odM: colC.odM, meanAlt: colC.meanAlt,
+        midUp: normalize(colC.midVec), uSun: sunU, A: atmo,
+      });
+      mat.colorNode = mat.colorNode.mul(mix(vec3(1, 1, 1), aerial.trans, float(0.30)));
+      mat.emissiveNode = aerial.scatter.mul(float(atmo.cloudHazeK ?? 1));
+    }
+    mat.opacityNode = cut.mul(day).mul(float(cfg.opacity ?? 0.95));
+  } else {
+    mat.opacityNode = cut.mul(float(cfg.opacity ?? 0.95));
+  }
+
+  const mesh = new Mesh(new SphereGeometry(R + altitude, 128, 64), mat);
   mesh.frustumCulled = false;
-  // 在地形之后、天穹之前绘制：大气薄雾会给云再叠一层，符合"云被大气包裹"
   mesh.renderOrder = 0.5;
-  return { mesh, tex, mat, uCenter };
+  mesh.name = 'clouds';
+  return { mesh, mat, uCenter };
 }

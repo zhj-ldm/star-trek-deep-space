@@ -2,11 +2,11 @@
 import {
   Group, Mesh, BufferGeometry, BufferAttribute, MeshStandardMaterial, MeshBasicMaterial, DoubleSide, FrontSide,
   SphereGeometry, RingGeometry, PlaneGeometry, CanvasTexture, MeshBasicNodeMaterial, BackSide, AdditiveBlending, Vector3,
-  TextureLoader, RepeatWrapping, ClampToEdgeWrapping, SRGBColorSpace,
+  TextureLoader, RepeatWrapping, ClampToEdgeWrapping, SRGBColorSpace, DataTexture, Vector2,
 } from 'three';
 import {
   Fn, vec3, vec2, vec4, float, uniform, normalize, dot, max, min, exp, length, clamp, smoothstep,
-  positionWorld, mix, equirectUV, oneMinus, fwidth, normalMap, modelWorldMatrix,
+  positionWorld, mix, equirectUV, oneMinus, fwidth, normalMap, modelWorldMatrix, sqrt,
 } from 'three/tsl';
 import { selectChunks } from '../../shared/planet/lod.js';
 import { chunkKey } from '../../shared/planet/cubesphere.js';
@@ -17,9 +17,14 @@ import { texture, uv, attribute } from 'three/tsl';
 import { makeCraterTexture } from './proceduralTexture.js';
 import { createClouds, loadCloudTexture } from './clouds.js';
 import { ATMO_RIM_K } from '../../shared/planet/atmoPresets.js';
+import { sunTransmittance, pathAerial, integrateViewColumn, outerLimbGlow } from './atmosphereNodes.js';
 import { albedoGainOf } from '../../shared/planet/albedo.js';
 
 // 全局贴图缓存：同一张图（全球图 / 4K 细节 / 法线）只加载一次，多星球共享 → 省内存
+const EMPTY_CLOUD_TEX = new DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+EMPTY_CLOUD_TEX.wrapS = RepeatWrapping;
+EMPTY_CLOUD_TEX.needsUpdate = true;
+
 const SHARED_TEX = new Map();
 const sharedTexLoader = new TextureLoader();
 
@@ -150,8 +155,11 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     const tFar = hitGround.select(tGround.min(tExit), tExit);
     const tEnd = max(tFar.sub(tStart), 0.0);
     const steps = 20;
-    const ds = tEnd.div(steps);
-
+    // 非线性区间边界（近相机稠密气层加密）+ 指数密度精确区间平均：
+    // 前 30 km 稠密大气不会被大步长跳过，粗步长落在稠密段也不会把辐射亮度冲爆 ACES。
+    // 所有区间权重在 JS 构图期算成常量，GPU 每步仍只算一次新端点位置 + 2 个密度 exp（总 exp 数与原来相同）。
+    const N = 20;
+    const uEdge = (k) => Math.pow(k / N, 2.0);
     const cosT = dot(rd, uSun);
     const phaseR = cosT.mul(cosT).mul(3.0).add(3.0).mul(1.0 / (16 * Math.PI));
     const g = A.mieG;
@@ -162,45 +170,78 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     let acc = vec3(0, 0, 0);
     let odR = float(0);
     let odM = float(0);
+    const mieEV = A.mieSunExtK ?? 0.5;
+    const mieW = A.skyMieK ?? 0.03;
+    let tPrev = tStart;
+    const pPrev = ro.add(rd.mul(tPrev));
+    let hPrev = max(length(pPrev).sub(R), 0.0);
+    let rrPrev = exp(hPrev.div(-A.hR_m));
+    let rmPrev = exp(hPrev.div(-A.hM_m));
     for (let i = 0; i < steps; i++) {
-      const t = tStart.add(ds.mul(i + 0.5));
-      const p = ro.add(rd.mul(t));
-      const h = max(length(p).sub(R), 0.0);
-      const rhoR = exp(h.div(-A.hR_m));
-      const rhoM = exp(h.div(-A.hM_m));
-      // 相机 → 采样点 透过率
-      const trR = exp(odR.mul(-A.betaR[0]).sub(odM.mul(A.betaM)));
-      const trG = exp(odR.mul(-A.betaR[1]).sub(odM.mul(A.betaM)));
-      const trB = exp(odR.mul(-A.betaR[2]).sub(odM.mul(A.betaM)));
-      // 采样点 → 太阳（垂直近似 + 阴影）
-      const sunTauR = rhoR.mul(A.hR_m);
-      const sunTauM = rhoM.mul(A.hM_m);
-      const sunR = exp(sunTauR.mul(-A.betaR[0]).sub(sunTauM.mul(1.1 * A.betaM)));
-      const sunG = exp(sunTauR.mul(-A.betaR[1]).sub(sunTauM.mul(1.1 * A.betaM)));
-      const sunB = exp(sunTauR.mul(-A.betaR[2]).sub(sunTauM.mul(1.1 * A.betaM)));
-      // 行星阴影：用平滑过渡代替硬切，晨昏线附近形成柔和的分层
-      const dotSun = dot(normalize(p), uSun);
-      const shadow = smoothstep(-0.18, 0.24, dotSun);
-
-      const wr = rhoR.mul(A.betaR[0]).mul(phaseR).add(rhoM.mul(1.1 * A.betaM).mul(phaseM));
-      const wg = rhoR.mul(A.betaR[1]).mul(phaseR).add(rhoM.mul(1.1 * A.betaM).mul(phaseM));
-      const wb = rhoR.mul(A.betaR[2]).mul(phaseR).add(rhoM.mul(1.1 * A.betaM).mul(phaseM));
-
-      acc = acc.add(vec3(wr.mul(trR).mul(sunR), wg.mul(trG).mul(sunG), wb.mul(trB).mul(sunB)).mul(ds).mul(shadow));
-
-      odR = odR.add(rhoR.mul(ds));
-      odM = odM.add(rhoM.mul(ds));
+      const tNext = tStart.add(tEnd.mul(uEdge(i + 1)));
+      const ds = tNext.sub(tPrev);
+      const pNext = ro.add(rd.mul(tNext));
+      const hNext = max(length(pNext).sub(R), 0.0);
+      const rrNext = exp(hNext.div(-A.hR_m));
+      const rmNext = exp(hNext.div(-A.hM_m));
+      const dh = hNext.sub(hPrev);
+      const meanR = dh.greaterThan(1.0)
+        .select(rrPrev.sub(rrNext).div(max(dh, float(1.0)).div(A.hR_m)), rrPrev.add(rrNext).mul(0.5));
+      const meanM = dh.greaterThan(1.0)
+        .select(rmPrev.sub(rmNext).div(max(dh, float(1.0)).div(A.hM_m)), rmPrev.add(rmNext).mul(0.5));
+      const dOdR = meanR.mul(ds);
+      const dOdM = meanM.mul(ds);
+      // 相机 → 采样点 透过率（取区间中点光学厚度，平滑防条带）
+      const midOdR = odR.add(dOdR.mul(0.5));
+      const midOdM = odM.add(dOdM.mul(0.5));
+      const trR = exp(midOdR.mul(-A.betaR[0]).sub(midOdM.mul(A.betaM * mieEV)));
+      const trG = exp(midOdR.mul(-A.betaR[1]).sub(midOdM.mul(A.betaM * mieEV)));
+      const trB = exp(midOdR.mul(-A.betaR[2]).sub(midOdM.mul(A.betaM * mieEV)));
+      const trVec = vec3(trR, trG, trB);
+      // 采样点 → 太阳（区间中点位置求斜交太阳空气质量与透过率）
+      const tMid = tPrev.add(ds.mul(0.5));
+      const pMid = ro.add(rd.mul(tMid));
+      const upMid = normalize(pMid);
+      const sT = sunTransmittance(upMid, uSun, A, meanR, meanM)
+        .pow(A.skySunPow ?? 1.2);
+      const shadow = smoothstep(-0.14, 0.20, dot(upMid, uSun));
+      const rp = meanR.mul(phaseR);
+      const mp = meanM.mul(phaseM.mul(A.betaM * mieW));
+      const scatSpec = vec3(rp.mul(A.betaR[0]), rp.mul(A.betaR[1]), rp.mul(A.betaR[2])).add(vec3(mp));
+      acc.addAssign(scatSpec.mul(trVec).mul(sT).mul(ds).mul(shadow));
+      odR = odR.add(dOdR);
+      odM = odM.add(dOdM);
+      tPrev = tNext; hPrev = hNext; rrPrev = rrNext; rmPrev = rmNext;
     }
     // 命中地表的射线不在这里叠加（天穹是半径 200 km 的球，靠深度测试只覆盖远处，
     // 一旦对地表方向也加色，就会在地面上出现一个"200 km 圆"的硬边）。
     // 地表方向的薄膜完全由地形材质负责（见下面的 veilN），两处共用同一套大气参数。
     const skyCol = A.skyColor ?? [1, 1, 1];
-    return hitGround.select(
-      vec3(0, 0, 0),
-      acc.mul(A.sunIntensity * 0.22 * (A.skyGain ?? 1))
-        .mul(vec3(skyCol[0], skyCol[1], skyCol[2]))
-        .mul(uSkyK),
-    );
+    const baseSky = acc.mul(A.sunIntensity * 0.22 * (A.skyGainBoost ?? 1) * (A.skyGain ?? 1))
+      .mul(vec3(skyCol[0], skyCol[1], skyCol[2]));
+    // 多次散射天空环境项（方案 1 通用）：单次散射在太阳贴地平线时无法给中上层天空补蓝光，
+    // 这里按“视线仰角 + 当地太阳高度角”叠加瑞利多次散射近似——地平线 2° 内仍为纯橙红单散射，
+    // 往上平滑过渡粉紫与深蓝；日落后平滑归零，夜晚星空不被照亮。无大气星球 skyAmbK=0 完全跳过。
+    const skyAmbK = A.skyAmbK ?? 0;
+    let skyTotal = baseSky;
+    if (skyAmbK > 0) {
+      const upObs = normalize(ro);
+      const sinElObs = dot(upObs, uSun);
+      const lookUpSin = dot(rd, upObs);
+      // 瑞利蓝光光学厚度门限：未穿过稠密大气的太空射线不加天光环境色（防临边外太空泛蓝块）
+      const blueTau = odR.mul(A.betaR[2]);
+      const ambW = smoothstep(0.03, 0.24, lookUpSin).mul(smoothstep(-0.06, 0.22, sinElObs))
+        .mul(smoothstep(0.02, 0.16, blueTau));
+      // 纯天蓝环境项（低绿分量 (0.15,0.32,1.0)，早窗口起算）：既不混紫也不留黄绿过渡段
+      const ambTint = vec3(0.15, 0.32, 1.0);
+      skyTotal = baseSky.add(ambTint.mul(ambW.mul(skyAmbK)));
+    }
+    // 太空背景侧（未命中星球本体的射线）额外叠一条窄临边亮线；地表圆盘内气辉由地表材质负责，
+    // 仍不在天穹对地表方向加色，避免低飞时天穹球与地表深度交叉产生圆形硬边。
+    // 外圈临边亮线只给太空/高空俯瞰画：地面与低空（海拔 < 1.2 倍大气顶）严格为 0，杜绝地平线白带
+    const limbAltK = smoothstep(A.top_m * 1.2, A.top_m * 2.6, a.sub(R));
+    const limb = outerLimbGlow({ ro, rd, uSun, R, A }).mul(limbAltK);
+    return hitGround.select(vec3(0, 0, 0), skyTotal.add(limb).mul(uSkyK));
   })();
 
   // 天穹材质：几何体只负责铺满屏幕，颜色完全由 shader 的解析求交决定。
@@ -241,6 +282,13 @@ export class PlanetSystem {
     this.R = profile.radius_m;
     this.center = profile.orbitPos_m ?? [0, 0, 0];
     this.airless = (profile.atmo?.top_m ?? 0) <= 0;
+    // 地表与云层共用的相机相对 uniform（所有行星统一初始化，材质分支不再各建各的）
+    this.uCenter = uniform(new Vector3(1e12, 1e12, 1e12));
+    this.uNight = uniform(0);
+    this.uVeilK = uniform(1);
+    this.uAerialK = uniform(1); // 地表大气薄膜光学厚度倍率（贴地低雾、太空全强度）
+    this.uCloudCS = uniform(new Vector2(1, 0));
+    this.cloudTexShadow = null;
     // 恒星：不受场景灯光照射，本体自发光的亮球 + 一圈光晕（近景/远景同一套几何）
     this.isStar = profile.type === 'star';
     this.RT = this.R + (profile.atmo?.top_m ?? 0);
@@ -329,7 +377,7 @@ export class PlanetSystem {
         this.cloudsDone = true;
         try {
           const tex = await loadCloudTexture(cc.texture);
-          this.clouds = createClouds({ R: this.R, cfg: cc, tex, sunU: this.atmo.uSun });
+          this.clouds = createClouds({ R: this.R, cfg: cc, tex: this.cloudTexShadow ?? tex, sunU: this.atmo.uSun, atmo: this.profile.atmo, camU: this.atmo.uCam });
           // 云层和地表吃同一组灯：舰载补光同样不照云
           if (this.lights && this.clouds.mat) this.clouds.mat.lightsNode = new LightsNode().setLights(this.lights);
           this.root.add(this.clouds.mesh);
@@ -419,11 +467,15 @@ export class PlanetSystem {
       console.log('PLANET_STAR ' + this.key + ' (unlit)');
       return;
     }
+    // 有云配置的天体（地球与六星系类地行星等）：预先走同一缓存拿到云贴图，供地表投云影与云层共用
+    if (this.profile.clouds?.texture && !this.airless) {
+      this.cloudTexShadow = await loadCloudTexture(this.profile.clouds.texture).catch(() => null);
+    }
     const cfg = this.profile.textures;
     if (!cfg) {
-      // 无贴图的天体（月球等）：用节点材质 + 顶点色，保证与地球走同一条光照路径
+      // 无贴图的天体：用节点材质 + 顶点色，同样走共享的地表大气/海洋/云影代码
       const mat = new MeshStandardNodeMaterial({ roughness: 0.95, metalness: 0, side: DoubleSide });
-      mat.colorNode = attribute('color', 'vec3');
+      this._applySurfaceShading(mat, { albedo: attribute('color', 'vec3'), ocean: float(0) });
       attachMorph(mat);
       this.material = mat;
       console.log('PLANET_TEX none (vertex color only)');
@@ -476,8 +528,7 @@ export class PlanetSystem {
     const mat = new MeshStandardNodeMaterial({ roughness: 0.92, metalness: 0, side: DoubleSide });
     // 只让恒星/半球/环境光参与行星着色：舰载补光（cameraFill）不照星球
     if (this.lights) mat.lightsNode = new LightsNode().setLights(this.lights);
-    // 行星中心在"相机相对坐标"中的位置（= -cam），每帧更新；用于逐像素等距圆柱采样
-    this.uCenter = uniform(new Vector3(1e12, 1e12, 1e12));
+    // 行星中心在"相机相对坐标"中的位置（= -cam），uniform 已在构造器初始化
     const duv = uv();
     // 屏幕空间 UV 足迹：平铺细节贴图在远距离/掠射角会被严重缩小，
     // 采样混叠成来回闪的条带。按足迹把细节淡出到宏观贴图（全球图是逐像素采样，稳定）。
@@ -510,64 +561,10 @@ export class PlanetSystem {
     }
     // 反照率整体亮度归一化（见上面 albedoGainOf 的说明）
     if (this.uAlbedoGain) albedo = albedo.mul(this.uAlbedoGain);
-    mat.roughnessNode = mix(float(0.92), float(0.2), ocean);
-    mat.metalnessNode = ocean.mul(0.05);
-    // --- 空气透视：无大气天体（月球）跳过
-    let surf;
-    if (this.airless) {
-      surf = albedo;
-    } else {
-      const camU = this.atmo.uCam;
-      const A = this.profile.atmo;
-      const distN = length(positionWorld);
-      const rdN = normalize(positionWorld);
-      const aN = length(camU);
-      const bN = dot(camU, rdN);
-      // 判别式稳定写法（同 buildAtmosphere）：b² - (a² - Rt²) = (b-a)(b+a) + Rt²。
-      // 按 b²-a²+Rt² 直接算，相机离星球远时两个巨大的数相消成全 0，
-      // 光程就等于整段视距 → 薄膜雾直接铺满，整颗行星发白（飞远/缩放变白的根源）。
-      const discAN = bN.sub(aN).mul(bN.add(aN)).add(this.atmo.uRt2);
-      const tEnterN = max(bN.negate().sub(max(discAN, 0.0).sqrt()), 0.0);
-      const airPathN = max(distN.sub(tEnterN), 0.0);          // 大气层内的光程
-      const hgtN = max(length(positionWorld.add(camU)).sub(this.R), 0.0);
-      // 高度增益：贴地时只有薄薄一层（斜掠地表的长光程才看得出雾），
-      // 相机越高薄膜越厚，到大气层外达到满值 —— 全程 smoothstep，没有阈值、没有跳变。
-      // 系数与 atmoPresets.js 的 VEIL_GAIN_GROUND/VEIL_GAIN_SPACE 一致（0.28 → 1.75）。
-      const camAltN = max(length(camU).sub(this.R), 0.0);
-      const altK = smoothstep(A.top_m * 0.10, A.top_m * 1.60, camAltN);
-      const gainV = altK.mul(1.47).add(0.28);
-      // 1-exp(-τ)：薄光程淡、厚光程饱和，任何高度都不会出现"突然出现/硬切"
-      const tauN = airPathN.mul(exp(hgtN.div(-A.hR_m))).mul(A.veilBeta ?? 3e-6).mul(gainV);
-      const veilN = oneMinus(exp(tauN.negate()));
-      const hazeCol = A.hazeColor ?? [0.46, 0.64, 0.96];
-      // 淡蓝化：绕亮度放缩色度（1 = 行星预设本色，1.5 ≈ 明显偏蓝；不做白化，避免洗白地表）
-      const hazeLum = hazeCol[0] * 0.299 + hazeCol[1] * 0.587 + hazeCol[2] * 0.114;
-      const veilCol = vec3(hazeLum, hazeLum, hazeLum).add(
-        vec3(hazeCol[0] - hazeLum, hazeCol[1] - hazeLum, hazeCol[2] - hazeLum).mul(1.51),
-      );
-      // uVeilK：星球在画面里只剩几个像素时把薄膜雾淡出（由 update 按角尺寸写入），
-      // 保证"飞远"时看到的是干净的小圆盘，而不是一层糊住整颗的蓝白雾。
-      this.uVeilK = uniform(1);
-      surf = mix(albedo, veilCol, veilN.mul(this.uVeilK).mul(0.92));
-    }
-    // 夜面压暗：背对恒星的一侧只留一点点自发光级别的基础亮度，不是纯黑。
-    // 把向阳系数乘进反照率，半球光/环境光/镜头补光的漫反射会一起衰减（云层单独算）。
-    // uNight 由主循环按高度控制：轨道上=1 按恒星方向压到很低，贴地时淡出，
-    // 免得夜间地表一片漆黑没有参照。
-    // NIGHT_FLOOR：夜面残留反照率比例（0=全黑，0.15 约等于"白天亮度的 15%"）
-    const NIGHT_FLOOR = 0.15;
-    this.uNight = uniform(0);
-    const sunDot = dot(normalize(positionWorld.sub(this.uCenter)), this.atmo.uSun);
-    const dayMask = smoothstep(-0.02, 0.24, sunDot).mul(1 - NIGHT_FLOOR).add(NIGHT_FLOOR);
-    // 高光滚降：星球自转/公转把整面转到正对恒星时，漫反射 + 大气薄膜会超过 1，
-    // 直接截断就是"整颗均匀发白"（每次启动/每个时刻相位不同，白不白就不一样）。
-    // 只压 0.82 以上的部分，正常相位完全不受影响。
-    const lit = surf.mul(mix(float(1), dayMask, this.uNight));
-    mat.colorNode = lit.sub(max(lit.sub(0.82), 0).mul(0.55));
-
+    this._applySurfaceShading(mat, { albedo, ocean });
     if (nor) {
       // 法线扰动同样按足迹淡出：远距离/掠射角不参与高频光照，消除"亮暗条带闪"
-      const ns = float(cfg.normalScale ?? 0.8).mul(oneMinus(detailFade));
+      const ns = float(cfg.normalScale ?? 0.8).mul(oneMinus(detailFade)).mul(oneMinus(ocean.mul(0.85)));
       mat.normalNode = normalMap(texture(nor, duv), vec2(ns, ns));
     }
     attachMorph(mat);
@@ -578,6 +575,77 @@ export class PlanetSystem {
       normal: nor ? nor.image?.width + 'x' + nor.image?.height : 'none',
       tilesPerFace: cfg.tilesPerFace,
     }));
+  }
+
+  /** 统一的地表着色后段：海洋粗糙度 + 云影 + 大气空气透视（透过率）与圆盘内散射气辉。
+   *  所有类地/岩石行星（含无贴图顶点色分支）都调用这同一个函数，参数全来自 profile.atmo / profile.clouds。 */
+  _applySurfaceShading(mat, { albedo, ocean = float(0) }) {
+    const A = this.profile.atmo;
+    const R = this.R;
+    const uSun = this.atmo.uSun;
+    const dirW = normalize(positionWorld.sub(this.uCenter));   // 地表点相对行星中心的方向
+
+    // --- 云影（有云贴图与大气时计算）：沿太阳方向投射到云壳，UV 与云层球壳原生 uv + 自转精确对齐
+    let albedoS = albedo;
+    const ccfg = this.profile.clouds;
+    const cloudShadowK = (ccfg && this.cloudTexShadow && !this.airless) ? (A?.cloudShadowK ?? 0.48) : 0;
+    if (cloudShadowK > 0) {
+      const c = this.uCloudCS.x, s = this.uCloudCS.y;
+      // 相机相对世界方向 → 云壳本地方向（抵消云壳绕 Y 轴自转角）
+      const toCloudLocal = (v) => vec3(
+        v.x.mul(c).sub(v.z.mul(s)),
+        v.y,
+        v.x.mul(s).add(v.z.mul(c)),
+      );
+      const dirL = toCloudLocal(dirW);
+      const sunL = toCloudLocal(uSun);
+      const mu = dot(dirL, sunL);
+      // 无量纲射线与云壳球求交（单位=行星半径 R，避免大数 f32 精度损失）
+      const rcK = (R + (ccfg.altitude_m ?? 11000)) / R;
+      const tC = max(mu.negate().add(sqrt(max(mu.mul(mu).sub(float(1 - rcK * rcK)), float(0)))), float(0));
+      const hitL = normalize(dirL.add(sunL.mul(tC)));
+      // 与 SphereGeometry 原生 uv 一致的等距圆柱映射（equirectUV 已按本工程 y=北、-z 经度约定对齐）
+      const uvC = equirectUV(vec3(hitL.x, hitL.y, hitL.z.negate()));
+      const cden = texture(this.cloudTexShadow, uvC).r;
+      const ccut = smoothstep(float(ccfg.alphaMin ?? 0.05), float(ccfg.alphaMax ?? 0.55), cden);
+      const shadow = ccut.mul(smoothstep(float(0.0), float(0.2), mu)).mul(float(cloudShadowK));
+      albedoS = albedo.mul(oneMinus(shadow));
+    }
+
+    // 海洋粗糙度（原 0.2 把太阳耀光聚成硬白点；预设 oceanRoughness 把高光摊宽成柔和光带，无海洋区域 ocean=0 不变）
+    mat.roughnessNode = mix(float(0.92), float(A?.oceanRoughness ?? 0.92), ocean);
+    mat.metalnessNode = ocean.mul(0.05);
+
+    // --- 大气：空气透视透过率（乘反照率）+ 内散射气辉（emissive 通道光照后叠加，不压暗也不洗白中心圆盘）
+    const NIGHT_FLOOR = 0.15;
+    const sunDot = dot(dirW, uSun);
+    const dayMask = smoothstep(-0.02, 0.24, sunDot).mul(1 - NIGHT_FLOOR).add(NIGHT_FLOOR);
+    let surf = albedoS;
+    if (!this.airless && A) {
+      const camU = this.atmo.uCam;
+      const distN = length(positionWorld);
+      const rdN = normalize(positionWorld);
+      const aN = length(camU);
+      const bN = dot(camU, rdN);
+      // 物理大气壳顶 R+top_m（天穹动态放大壳只用于天穹本身）；稳定判别式防远距 f32 相消
+      const RTp2 = float((R + A.top_m) * (R + A.top_m));
+      const discAN = bN.sub(aN).mul(bN.add(aN)).add(RTp2);
+      const sqrtAN = max(discAN, float(0)).sqrt();
+      const tEnterN = max(bN.negate().sub(sqrtAN), float(0));
+      const tExitN = max(bN.negate().add(sqrtAN), float(0));
+      const tEndN = max(min(distN, tExitN), tEnterN);
+      const col = integrateViewColumn({ camU, rdN, tA: tEnterN, tB: tEndN, R, A });
+      // 地表大气薄膜光学厚度按观察者高度由 uAerialK 连续缩放（update 中每帧同步）：
+      // 贴地通透、太空看圆盘恢复全强度蓝色大气散射与白膜包裹感。
+      const aerial = pathAerial({
+        odR: col.odR.mul(this.uAerialK), odM: col.odM.mul(this.uAerialK), meanAlt: col.meanAlt,
+        midUp: normalize(col.midVec), uSun, A,
+      });
+      // 地表反照率不再乘视线 trans（trans 蓝通道小会滤掉海洋蓝、配合散射变暗黄）：
+      // 地表保持原贴图本色，只在 emissive 叠加物理蓝谱的大气散射薄膜（uAerialK 按高度缩放厚度：地面薄而通透、太空膜厚包裹）
+      mat.emissiveNode = aerial.scatter.mul(this.uVeilK);
+    }
+    mat.colorNode = surf.mul(mix(float(1), dayMask, this.uNight));
   }
 
   _request(chunk) {
@@ -859,6 +927,15 @@ export class PlanetSystem {
     // 大气壳半径：atmo.top_m × 描边厚度倍数（ATMO_RIM_K），逐帧同步到屏幕与地表雾
     if (!this.airless) {
       const altM = Math.max(0, dCam - this.R);
+      // 地表大气薄膜随高度平滑变厚：0.6×大气顶以下低雾通透，2.2×大气顶以上恢复 1.0 全强度太空大气膜
+      if (this.uAerialK) {
+        const topA = this.profile.atmo?.top_m || 80000;
+        const h0 = topA * 0.6, h1 = topA * 2.2;
+        const tH = Math.min(1, Math.max(0, (altM - h0) / Math.max(1, h1 - h0)));
+        const smH = tH * tH * (3 - 2 * tH);
+        const gk = this.profile.atmo?.groundHazeK ?? 0.28;
+        this.uAerialK.value = gk + (1 - gk) * smH;
+      }
       // 加宽的描边只在贴地/低轨有意义：高轨上这颗星球在画面里只剩几百像素，
       // 3 倍厚的大气壳会变成一圈比星球本体还显眼的白环（越飞越高越白就是这么来的）。
       // 这里按高度平滑回落到真实大气厚度，2 500 km 开始、12 000 km 落完，全程无跳变。
@@ -897,6 +974,9 @@ export class PlanetSystem {
       this._cloudT = tNow;
       this.clouds.mesh.rotation.y += cdt * (this.profile.clouds.speed_rad_s ?? 0);
     }
+    // 同步云壳自转角给地表云影采样（无云天体保持 0，CPU 算 sin/cos 不占 GPU 逐像素开销）
+    const cloudRotY = this.clouds?.mesh.rotation.y ?? 0;
+    this.uCloudCS.value.set(Math.cos(cloudRotY), Math.sin(cloudRotY));
 
     if (this.cache.size > (this.lodCfg.cacheMax ?? 1400)) this._evict(this.selection);
     // 低空/俯冲过程中旧高度留下的大量隐藏区块不再需要：定期淘汰，

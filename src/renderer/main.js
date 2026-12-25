@@ -4,19 +4,21 @@ import {
   DirectionalLight, HemisphereLight, AmbientLight, PointLight, ACESFilmicToneMapping,
   Mesh, SphereGeometry, BoxGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
 } from 'three';
-import { WebGPURenderer } from 'three/webgpu';
+import { WebGPURenderer, RenderPipeline, PMREMGenerator } from 'three/webgpu';
+import { pass } from 'three/tsl';
+import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { CONFIG, warpSpeed } from '../shared/config.js';
 import { FlightController } from '../shared/flightController.js';
 import { smoothTurnTowards } from '../shared/smoothTurn.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
-import { loadShip, loadShipInterior, buildCarvedHull } from './ship/shipModel.js';
+import { loadShip, loadShipInterior, buildCarvedHull, setShipEnvironment, setShipEnvIntensity, setEmissiveScale, getEmissiveScale, getShipEnvIntensity, setShipMinRoughness, getShipMinRoughness } from './ship/shipModel.js';
 import { ShipInstancer } from './ship/shipInstancing.js';
 import { PlanetSystem } from './planet/planetSystem.js';
 import { PlanetFlight } from '../shared/planet/flightEnv.js';
 import { R_PLANET, SUN_DIR, AIRLESS, PROFILE, PLANET_KEY } from '../shared/planet/constants.js';
 import { PROFILES } from '../shared/planet/profiles.js';
 import { terrainHeight } from '../shared/planet/terrain.js';
-import { createStarfieldTexture } from './space/starfield.js';
+import { createStarfieldTexture, createSpaceEnvTexture } from './space/starfield.js';
 import { galaxyProfileKey } from '../shared/galaxy/galaxyProfiles.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../shared/solar/solarBodies.js';
 import { WarpFx } from './effects/warpFx.js';
@@ -47,6 +49,7 @@ import { DockingSystem, dockingPose } from './docking.js';
 import { GalaxyMap, galaxyFmt } from './starmap/galaxyMap.js';
 import { GALAXY_SYSTEMS } from '../shared/galaxy/galaxyData.js';
 import { L } from '../shared/i18n.js';
+import { createLookPanel } from './lookPanel.js';
 import { runHugFlight } from './perf/hugFlight.js';
 import { runPhaserTest } from './perf/phaserTest.js';
 
@@ -158,8 +161,14 @@ const camera = new PerspectiveCamera(
 );
 
 // ---------------- 渲染器（WebGPU + reversedDepthBuffer）
+// 画面/布光总参数（见 config.js look）：曝光、IBL、补光缩放、轮廓光、主画面 Bloom 都从这里取
+const LOOK = CONFIG.look ?? {};
 let renderer;
 let fxLayer = null;              // 武器特效叠加层（单独渲染 + bloom，再加色合成回主画面）
+let renderPipeline = null;       // 主画面 HDR 管线：scenePass(HalfFloat) + Bloom，最终交给 ACES 输出
+let mainPassColor = null;        // 主画面离屏场景颜色节点（bloomStrength=0 时直接输出它，不跑 Bloom）
+let mainBloomOut = null;         // sceneColor + bloomNode（预建一次，切换时复用节点树，不重复编译）
+let mainBloomActive = false;     // 当前输出节点是否挂着 Bloom
 let backendName = 'unknown';
 async function createRenderer() {
   try {
@@ -221,7 +230,69 @@ async function createRenderer() {
     }
   };
   renderer.toneMapping = ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.0;
+  renderer.toneMappingExposure = LOOK.exposure ?? 1.0;
+}
+
+/**
+ * IBL 环境贴图：把低亮度深空等距图做 PMREM 预滤波后挂到 scene.environment。
+ * three 的 PBR 材质在没有任何环境贴图时，镜面反射只来自直射光的亮点 → 暗面只能靠 ambient 平光，
+ * 金属/光滑舰壳没有"暗面反射"，整船发平、发塑料。这一张图同时就是舰船唯一的全局环境补光。
+ * 只在启动时跑一次（~几十 ms），运行期没有额外渲染通道，只有材质里多一次环境采样。
+ */
+async function initEnvironmentLighting() {
+  try {
+    const t0 = performance.now();
+    const src = createSpaceEnvTexture(1024, 512);
+    const pmrem = new PMREMGenerator(renderer);
+    await pmrem.compileEquirectangularShader();
+    const rt = pmrem.fromEquirectangular(src);
+    // 只挂给舰船/站点/内饰材质（shipModel.setShipEnvironment），不设 scene.environment：
+    // 全局环境贴图会让 254 块行星地形区块的每个像素都多跑一遍 PMREM IBL 采样，实测整帧从 7ms 掉到 21ms；
+    // 行星的昼夜/大气观感本来也不靠它，所以 IBL 只给真正需要的舰船表面。
+    setShipEnvironment(rt.texture, LOOK.environmentIntensity ?? 1.5);
+    src.dispose();
+    pmrem.dispose();
+    window.__envRT = rt;
+    console.log('ENV_IBL_READY ' + JSON.stringify({ ms: Math.round(performance.now() - t0), intensity: LOOK.environmentIntensity ?? 1.5 }));
+  } catch (e) {
+    console.warn('ENV_IBL_FAIL ' + (e?.message || e));
+  }
+}
+
+/**
+ * 主画面 HDR 管线：场景先画进 HalfFloat 离屏目标，叠加 Bloom 后再由渲染器统一做 ACES + sRGB 输出。
+ * 性能：默认关闭场景 RT 的 MSAA（samples 0）——HalfFloat 多重采样在 Retina 全屏下带宽开销很大
+ * （实测 2x MSAA 会把 7ms 的帧拖到 22ms）；抗锯齿改由渲染器自身的像素比/画质档兜底。
+ * 任何环节创建失败都自动退回 renderer.render 直出，不影响可玩性。
+ */
+function createMainPipeline() {
+  if (LOOK.useMainPipeline === false) { console.log('MAIN_PIPELINE off (direct render)'); return; }
+  const b = LOOK.bloom ?? {};
+  try {
+    const rp = new RenderPipeline(renderer);
+    const samples = Math.max(0, b.samples ?? 0);
+    const scenePass = pass(scene, camera, { samples });
+    const sceneColor = scenePass.getTextureNode('output');
+    mainPassColor = sceneColor;
+    if (b.enabled === false) {
+      mainBloomOut = null;
+      mainBloomActive = false;
+      rp.outputNode = sceneColor;
+      console.log('MAIN_PIPELINE_READY (pass-through, bloom off) ' + JSON.stringify({ samples }));
+    } else {
+      const bloomNode = bloom(sceneColor, b.strength ?? 0.22, b.radius ?? 0.36, b.threshold ?? 1.5);
+      mainBloomOut = sceneColor.add(bloomNode);
+      mainBloomActive = (b.strength ?? 0.22) > 0.0005;
+      rp.outputNode = mainBloomActive ? mainBloomOut : mainPassColor;
+      window.__bloomNode = bloomNode;
+      console.log('MAIN_PIPELINE_READY ' + JSON.stringify({ samples, strength: b.strength, radius: b.radius, threshold: b.threshold, bloomActive: mainBloomActive }));
+    }
+    renderPipeline = rp;
+    window.__renderPipeline = rp;
+  } catch (e) {
+    console.warn('MAIN_PIPELINE_FAIL ' + (e?.message || e));
+    renderPipeline = null;
+  }
 }
 
 /**
@@ -249,6 +320,20 @@ async function warmupGpu() {
     console.warn('GPU_WARMUP_FAIL ' + (err?.message || err));
   } finally {
     for (const o of restore) o.frustumCulled = true;
+  }
+  // 主画面 HDR 管线（scenePass + Bloom）：先跑一帧把离屏 RT / Bloom mip 管线提前建好，避免首次进游戏时卡一下
+  if (renderPipeline) {
+    try {
+      renderPipeline.render();
+      if (mainBloomOut && mainPassColor) {
+        const cur = mainBloomActive ? mainBloomOut : mainPassColor;
+        const alt = mainBloomActive ? mainPassColor : mainBloomOut;
+        renderPipeline.outputNode = alt;
+        renderPipeline.render();
+        renderPipeline.outputNode = cur;
+        renderPipeline.render();
+      }
+    } catch (err) { console.warn('MAIN_PIPELINE_WARMUP_FAIL ' + (err?.message || err)); }
   }
   // 武器特效层：临时让所有特效对象参与编译（不画到主画面），
   // 再渲染一张空特效图，把 bloom / 合成分辨率目标与管线也提前建好
@@ -278,14 +363,24 @@ async function warmupGpu() {
 // ---------------- 光照（太阳方向与大气散射一致；强度可在 profile.lighting 覆盖）
 const sunDir = new Vector3(...SUN_DIR).normalize();
 const LIGHT = PROFILE.lighting ?? {};
-const sun = new DirectionalLight(0xfff4e0, LIGHT.sun ?? CONFIG.planetScene.sunIntensity);
+const SUN_I_INIT = LOOK.sunIntensity ?? (LIGHT.sun ?? CONFIG.planetScene.sunIntensity);
+const sun = new DirectionalLight(LOOK.sunColor ?? 0xfff4e0, SUN_I_INIT);
 sun.position.copy(sunDir).multiplyScalar(1e5);
 scene.add(sun);
 scene.add(sun.target);
 // 无大气天体：没有天空补光，环境光弱、反差硬（数值来自 profile）
-const hemi = new HemisphereLight(LIGHT.sky ?? 0x9fc4ff, LIGHT.ground ?? 0x1a2233, LIGHT.hemi ?? (AIRLESS ? 0.34 : 0.42));
+// 行星与舰船共用这组 hemi/ambient（行星 LightsNode 显式引用它们；必须 scene.add，
+// three 每帧只更新在场景里的灯，否则行星拿到 0 强度 → 地球全黑）。
+// 颜色/强度由 CONFIG.look 控制（可调面板实时改）。
+const SKY_COLOR = 0x9fc4ff;
+const GROUND_COLOR = 0x1a2233;
+const HEMI_I = LIGHT.hemi ?? (AIRLESS ? 0.34 : 0.42);
+const AMBIENT_I = LIGHT.ambient ?? (AIRLESS ? 0.28 : 0.30);
+const HEMI_I_BOOT = LOOK.hemiIntensity ?? (HEMI_I * (LOOK.hemiScale ?? 1));
+const hemi = new HemisphereLight(LOOK.hemiColor ?? 0xbfd0ea, LOOK.groundColor ?? 0x1e2530, HEMI_I_BOOT);
 scene.add(hemi);
-const ambient = new AmbientLight(LIGHT.ambientColor ?? (AIRLESS ? 0x2a2a2a : 0x223344), LIGHT.ambient ?? (AIRLESS ? 0.28 : 0.30));
+const AMB_I_BOOT = LOOK.ambientIntensity ?? (AMBIENT_I * (LOOK.ambientScale ?? 1));
+const ambient = new AmbientLight(LOOK.ambientColor ?? 0x2c3644, AMB_I_BOOT);
 scene.add(ambient);
 // 夜侧贴地补光：只进行星灯光列表（不加入场景，不照亮舰船），
 // 背光面贴地时地表吃不到太阳光、环境光又极暗，会黑成一片；
@@ -361,12 +456,141 @@ function syncPlanetSun(dir) {
 // ---------------- 飞船 / 行星物理
 const shipRoot = new Group();
 scene.add(shipRoot);
-// 镜头补光：一盏很弱的白光，方向永远是"从相机照向飞船"。
-// 渲染是相机在原点，所以灯放原点、target 指向 shipRoot 即可；只抬背光面，不改任何材质。
-const cameraFill = new DirectionalLight(0xffffff, 0.55);
+// 镜头补光：方向永远是"从相机照向飞船"。以前 0.55 等效头灯，会把背光面整面照亮（企业号底面一片奶白）；
+// 现在只留一点（LOOK.cameraFill）避免死黑，暗部提亮交给 IBL 反射和轮廓光。
+const cameraFill = new DirectionalLight(0xffffff, LOOK.cameraFill ?? 0.12);
 cameraFill.position.set(0, 0, 0);       // 相机在原点
 cameraFill.target = shipRoot;
 scene.add(cameraFill);
+// 轮廓光：挂在舰体上、从舰尾后上方打来的冷白逆光（船头 +Z，所以灯在 -Z 方向）。
+// 只出掠射角的边缘高光，把背光面轮廓从纯黑背景里勾出来——TNG/DS9 剧照布光的标志性一道亮边。
+// 以舰体局部坐标挂为 shipRoot 的子节点：方向随船走，不需要每帧更新。
+const rimLight = new DirectionalLight(LOOK.rimColor ?? 0xb8d0ff, LOOK.rimIntensity ?? 1.15);
+const rimOff = LOOK.rimLocalOffset ?? [-0.62, 0.5, -1.3];
+rimLight.position.set(rimOff[0] * 500, rimOff[1] * 500, rimOff[2] * 500);
+rimLight.target = shipRoot;
+shipRoot.add(rimLight);
+
+// ---------------- 布光/画面调参面板（按 ` 呼出；参数实时生效；可一键复制全部数据）
+// 面板显示/编辑的是一组"真实生效值"（不是倍率）：hemi/ambient 直接给绝对强度。
+const toHex6 = (v) => '#' + (v >>> 0).toString(16).padStart(6, '0');
+// 调校预设（当前 look-dev 方案，来自 CONFIG.look）
+const LOOK_TUNED = {
+  exposure: LOOK.exposure ?? 1.0,
+  sunIntensity: SUN_I_INIT,
+  sunColor: toHex6(LOOK.sunColor ?? 0xfff4e0),
+  hemiIntensity: HEMI_I_BOOT,
+  hemiColor: toHex6(LOOK.hemiColor ?? 0xbfd0ea),
+  groundColor: toHex6(LOOK.groundColor ?? 0x1e2530),
+  ambientIntensity: AMB_I_BOOT,
+  ambientColor: toHex6(LOOK.ambientColor ?? 0x2c3644),
+  cameraFill: LOOK.cameraFill ?? 0.10,
+  cameraFillColor: toHex6(LOOK.cameraFillColor ?? 0xffffff),
+  rimIntensity: LOOK.rimIntensity ?? 1.35,
+  rimColor: toHex6(LOOK.rimColor ?? 0xdce7ff),
+  rimX: rimOff[0], rimY: rimOff[1], rimZ: rimOff[2],
+  envIntensity: LOOK.environmentIntensity ?? 1.1,
+  emissiveScale: LOOK.emissiveScale ?? 1.35,
+  bloomStrength: LOOK.bloom?.strength ?? 0.22,
+  bloomRadius: LOOK.bloom?.radius ?? 0.36,
+  bloomThreshold: LOOK.bloom?.threshold ?? 1.5,
+  minRoughness: LOOK.minRoughness ?? 0,
+};
+// 原版默认（改造前的游戏原始布光）：重置按钮回到这里 —— 和原版观感逐项一致
+const LOOK_ORIGINAL = {
+  exposure: 1.0,
+  sunIntensity: LIGHT.sun ?? CONFIG.planetScene.sunIntensity,
+  sunColor: '#fff4e0',
+  hemiIntensity: HEMI_I,
+  hemiColor: toHex6(LIGHT.sky ?? 0x9fc4ff),
+  groundColor: toHex6(LIGHT.ground ?? 0x1a2233),
+  ambientIntensity: AMBIENT_I,
+  ambientColor: toHex6(LIGHT.ambientColor ?? (AIRLESS ? 0x2a2a2a : 0x223344)),
+  cameraFill: 0.55,
+  cameraFillColor: '#ffffff',
+  rimIntensity: 0,
+  rimColor: toHex6(LOOK.rimColor ?? 0xdce7ff),
+  rimX: rimOff[0], rimY: rimOff[1], rimZ: rimOff[2],
+  envIntensity: 0,
+  emissiveScale: 1.2,
+  bloomStrength: 0,
+  bloomRadius: LOOK.bloom?.radius ?? 0.36,
+  bloomThreshold: LOOK.bloom?.threshold ?? 1.5,
+  minRoughness: 0,
+};
+const toRuntimeParams = (preset) => {
+  const o = {};
+  for (const [k, v] of Object.entries(preset)) {
+    o[k] = typeof v === 'string' && v.startsWith('#') ? parseInt(v.slice(1), 16) : v;
+  }
+  return o;
+};
+const lookParams = toRuntimeParams(LOOK_TUNED);
+// 直接从场景里的真实对象读回当前布光状态（不经过任何中间预设表）：
+// “默认”按钮用的就是这份启动快照，保证“回到的值”和“启动时对象上的值”是同一来源。
+function readLookFromScene() {
+  const bn = window.__bloomNode;
+  const toHex = (c) => c.getHex();
+  return {
+    exposure: renderer.toneMappingExposure,
+    sunIntensity: sun.intensity,
+    sunColor: toHex(sun.color),
+    hemiIntensity: hemi.intensity,
+    hemiColor: toHex(hemi.color),
+    groundColor: toHex(hemi.groundColor),
+    ambientIntensity: ambient.intensity,
+    ambientColor: toHex(ambient.color),
+    cameraFill: cameraFill.intensity,
+    cameraFillColor: toHex(cameraFill.color),
+    rimIntensity: rimLight.intensity,
+    rimColor: toHex(rimLight.color),
+    rimX: rimLight.position.x / 500,
+    rimY: rimLight.position.y / 500,
+    rimZ: rimLight.position.z / 500,
+    envIntensity: getShipEnvIntensity(),
+    emissiveScale: getEmissiveScale(),
+    bloomStrength: bn ? bn.strength.value : (LOOK.bloom?.strength ?? 0),
+    bloomRadius: bn ? bn.radius.value : (LOOK.bloom?.radius ?? 0.36),
+    bloomThreshold: bn ? bn.threshold.value : (LOOK.bloom?.threshold ?? 1.5),
+    minRoughness: getShipMinRoughness(),
+  };
+}
+let bootLookSnapshot = null;
+const lookDefaults = toRuntimeParams(LOOK_ORIGINAL);
+function applyLook(p) {
+  if (renderer) renderer.toneMappingExposure = p.exposure;
+  sun.intensity = p.sunIntensity;
+  sun.color.setHex(p.sunColor);
+  hemi.intensity = p.hemiIntensity;
+  hemi.color.setHex(p.hemiColor);
+  hemi.groundColor.setHex(p.groundColor);
+  ambient.intensity = p.ambientIntensity;
+  ambient.color.setHex(p.ambientColor);
+  cameraFill.intensity = p.cameraFill;
+  cameraFill.color.setHex(p.cameraFillColor);
+  rimLight.intensity = p.rimIntensity;
+  rimLight.color.setHex(p.rimColor);
+  rimLight.position.set(p.rimX * 500, p.rimY * 500, p.rimZ * 500);
+  setShipEnvIntensity(p.envIntensity);
+  setEmissiveScale(p.emissiveScale);
+  setShipMinRoughness(p.minRoughness ?? 0);
+  const bn = window.__bloomNode;
+  if (bn) {
+    bn.strength.value = p.bloomStrength;
+    bn.radius.value = p.bloomRadius;
+    bn.threshold.value = p.bloomThreshold;
+  }
+  // bloomStrength = 0：直接旁路 Bloom 节点，省掉整套 Bloom mip 计算（只在跨过 0 阈值时切换一次输出节点）
+  if (renderPipeline && mainPassColor && mainBloomOut) {
+    const want = p.bloomStrength > 0.0005;
+    if (want !== mainBloomActive) {
+      renderPipeline.outputNode = want ? mainBloomOut : mainPassColor;
+      mainBloomActive = want;
+    }
+  }
+}
+let lookPanel = null;
+
 // 曲速表现层：视觉（不接管任何玩法状态，只读 env.warpActive）+ 音效
 const shipAudio = new ShipAudio(CONFIG.audio);
 shipAudio.init();
@@ -5222,7 +5446,7 @@ function frame(now) {
   window.__adaptQuality?.(raw);
   updateHud(fps);
   perfAccum(pAcc, 'fxHud');
-  renderer.render(scene, camera);
+  if (renderPipeline) renderPipeline.render(); else renderer.render(scene, camera);
   if (fxLayer && fxLayer.hasActiveContent()) fxLayer.render();
   perfAccum(pAcc, 'render');
   perfFinish(pAcc);
@@ -5411,7 +5635,17 @@ async function boot() {
   el.banner.textContent = `LOADING ${selected.shortName}…`;
 
   await createRenderer();
+  await initEnvironmentLighting();
+  // 面板行为约定："默认" = 启动时这套 CONFIG.look 调校值（与进游戏第一眼完全一致）；"原版" = 我改布光之前的老画面
+  applyLook(lookParams);
+  bootLookSnapshot = readLookFromScene();   // 先抓一版，船加载完后再抓一次最终版
+  lookPanel = createLookPanel({ params: lookParams, defaults: () => bootLookSnapshot, preset: lookDefaults, onChange: applyLook });
+  window.__lookPanel = lookPanel;
+  window.__applyLook = applyLook;
+  applyLook(lookParams);
   fxLayer = new FxLayer({ renderer, camera });
+  createMainPipeline();
+  applyLook(lookParams);   // createMainPipeline 可能刚建好 bloomNode，把面板当前值同步过去
   // planets 里的天体都早于 fxLayer 建好，补注册球形深度代理
   for (const ps of planets.values()) fxLayer.addSphereProxy(ps.root, ps.R, () => ps.camRel);
   placeCamera();
@@ -5424,6 +5658,8 @@ async function boot() {
   );
   shipRoot.add(group);
   playerGroup = group;
+  applyLook(lookParams);
+  bootLookSnapshot = readLookFromScene();
   // 舰桥内饰：配置了就加载 + 自动挖空（没配置的船 I 键不切室内）
   const wantInterior = new URLSearchParams(location.search).get('interior') === '1';
   void refreshPlayerInterior(group, selected).then(() => {

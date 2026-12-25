@@ -68,6 +68,53 @@ export const CONFIG = {
     maxOrbitPitch_deg: null,
   },
 
+  // 画面/布光（look-dev）总参数：所有"剧集感"相关的调解都集中在这里，方便单项回退
+  look: {
+    // 主画面 HDR 管线（离屏 HalfFloat + 可选 Bloom）：开启，strength=0 时会自动旁路 Bloom 计算
+    useMainPipeline: true,
+
+    // ACES 色调映射曝光（略低于 1，给太阳高光留出肩部余量，避免亮面顶白）
+    exposure: 0.95,
+
+    // 主光（太阳方向光）：强暖白主光拉开明暗对比
+    sunIntensity: 4.6,
+    sunColor: 0xfff5e8,
+
+    // 场景 hemi/ambient（行星与舰船共用）：压低补光让暗部深邃，色调用深空冷蓝
+    hemiIntensity: 0.16,
+    ambientIntensity: 0.10,
+    hemiColor: 0x8fb8ff,
+    groundColor: 0x0b1220,
+    ambientColor: 0x1c2a40,
+
+    // 从相机方向打向飞船的补光（只照舰船，不照地球）：压到很低避免“手电筒正光”抹平立体感
+    cameraFill: 0.08,
+    cameraFillColor: 0xffffff,
+
+    // 轮廓光（只照舰船）：一点冷蓝边缘光把暗面弧形从黑太空里勾出来
+    rimColor: 0xbcd6ff,
+    rimIntensity: 0.25,
+    rimLocalOffset: [0.55, 0.55, 1.4],     // 舰体局部方向
+
+    // IBL 环境贴图强度（只挂舰船/站点/内饰材质）：给暗面金属一点星光冷反射
+    environmentIntensity: 0.2,
+
+    // 自发光总倍率（乘模型原始 emissive 基准）：提亮窗灯与曲速格栅，形成“暗舰亮窗”
+    emissiveScale: 0.25,
+
+    // 舰体粗糙度下限：温和拆开尖锐点高光白斑，又保留金属光泽（0 = 不干预）
+    minRoughness: 0.45,
+
+    // 主画面 HDR Bloom：阈值 1.5 让普通舰面不进泛光，只有灯带/强高光轻微发光
+    bloom: {
+      enabled: true,
+      samples: 0,            // 场景离屏目标不开 MSAA
+      strength: 0.10,
+      radius: 0.30,
+      threshold: 1.5,
+    },
+  },
+
   throttle: {
     // 最高速度：12 km/s（≈ 逃逸速度量级；低轨速度 7.9 km/s 在 3/4 档 9 km/s 之上）
     Vmax_mps: 12000,

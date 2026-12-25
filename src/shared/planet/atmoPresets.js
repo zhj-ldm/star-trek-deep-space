@@ -84,6 +84,9 @@ function airlessPreset() {
     top_m: 0, hR_m: 8e3, hM_m: 1.2e3, betaR: [0, 0, 0], betaM: 0,
     mieG: 0.76, sunIntensity: 22.0, steps: 12,
     veilBeta: 0, hazeColor: [0.50, 0.60, 0.80], skyColor: [1, 1, 1], skyGain: 1,
+    sunAirMassD: 0.016, sunsetPow: 1.25, airGlowK: 0, rimLineK: 0, rimLineColor: [0, 0, 0],
+    oceanRoughness: 0.36, cloudShadowK: 0, cloudHazeK: 0,
+    sunExtTint: [1, 1, 1], mieSunExtK: 0.5, skyMieK: 0.03, skySunPow: 1.25, skyGainBoost: 2.0, skyAmbK: 0, sunTintMix: 0.45,
   };
 }
 
@@ -116,6 +119,29 @@ export function atmoPreset(kind, R, tint = null) {
     // 天穹颜色乘子（在 Rayleigh 蓝之上再染色：尘埃/氢氦天空不该是纯蓝）
     skyColor: p.haze ? [1, 1, 1] : base.map((c) => Math.min(1, c + (1 - c) * 0.45)),
     skyGain: p.skyGain ?? 1,
+    // --- 晨昏晚霞 / 圆盘内气辉 / 临边蓝线 / 海面与云影（全部预设通用，按各自密度与霾色自动适配）
+    sunAirMassD: 0.016,            // 斜交太阳空气质量拟合参数 d：am = 1.05/(max(sinElev,0)+d)
+    sunsetPow: 1.15,               // 地表/云气辉的日落色温强化指数
+    // 三通道太阳消光直接用物理 betaR（红<绿<蓝严格单调，exp 后天然 R>=G>=B 不可能出紫，也不人为多滤蓝光把地球照黄）
+    sunExtTint: [1.0, 1.0, 1.0],
+    sunTintMix: 0.45,              // 地表大气膜内散射混入阳光晚霞色的比例（0.45：白天纯蓝膜、晨昏线柔和暖边）
+    mieSunExtK: 0.35,              // 太阳路径 Mie 消光缩放（抑制奶白气溶胶霾盖过晚霞，又不把蓝天滤浑）
+    skyMieK: 0.015,                // 天穹内散射中 Mie 前向白散射权重（压低防地平线冲成奶白）
+    skySunPow: 1.2,                // 天穹单散射光源谱色温强化指数（作用于单调 sunT，不产生紫）
+    skyGainBoost: 3.2,             // 天穹散射亮度补偿系数
+    skyAmbK: +(0.75 * Math.min(1.2, p.densK)).toFixed(3), // 高空纯天蓝环境项（早窗口补蓝、彻底压掉低空黄绿过渡，纯蓝不含粉紫）
+    airGlowK: 0.44,                // 地表圆盘内大气散射（emissive 通道）增益（Rayleigh 蓝谱，圆盘中心薄蓝膜、往临边渐厚）
+    groundHazeK: 0.12,             // 贴地视角空气透视倍率（精确积分下 20km 蓝透过率 ~93%，地面通透）
+    rimLineK: 1.0,                 // 太空侧临边亮线强度（只画在星球轮廓外的背景光路上）
+    rimLineColor: (() => {
+      // 从霾色自动提高饱和度得到临边色（蓝霾出宝蓝边，尘埃/橙霾出暖色边，无需按星球特判）
+      const base = p.haze ?? p.ratio.map((r) => Math.min(1, r / 1.6));
+      const lum = base[0] * 0.299 + base[1] * 0.587 + base[2] * 0.114;
+      return base.map((c) => Math.max(0, Math.min(1, lum + (c - lum) * 3.0)));
+    })(),
+    oceanRoughness: 0.36,          // 海洋粗糙度（原 0.2 会把海面太阳反光聚成硬白点，抬宽成柔和光带）
+    cloudShadowK: 0.48,            // 云影最大遮光比例（只有 profile.clouds 提供云图时生效）
+    cloudHazeK: 0.6,               // 云层浸染大气散射色的强度
   };
 }
 

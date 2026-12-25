@@ -7,6 +7,7 @@
 import { SOLAR_BODIES, SOLAR_BY_KEY } from '../solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../galaxy/galaxyProfiles.js';
 import { atmoPreset } from './atmoPresets.js';
+import { surfaceDetailTextures, EARTH_DETAIL_PARAMS } from './surfaceDetail.js';
 
 export const PROFILES = {
   earth: {
@@ -42,20 +43,11 @@ export const PROFILES = {
       { h: 2600, rgb: [0.92, 0.86, 0.74] },   // 岩石
       { h: 1e9, rgb: [1.0, 1.0, 1.0] },       // 雪线以上
     ],
+    // 精细层（detail/normal/tilesPerFace 等）全游戏共用 EARTH_DETAIL_PARAMS，全球图各自独立
     textures: {
       global: 'app://bundle/assets/textures/earth_day_8k.jpg',
-      detail: 'app://bundle/assets/textures/terrain_diff_4k.jpg',
-      normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-      // 每面平铺次数（必须 2 的幂：区块 UV 块偏移需为整数瓦片才无缝）。
-      // 原为 2048：detail 贴图在 4K 屏幕上每像素要跨 4 个重复单元，纹理采样带宽大。
-      // 减半后同一张贴图覆盖面积 ×4、采样密度 ÷4（视觉上就是"四块合成一块放大"），
-      // 贴地飞行时明显更省，画质损失几乎看不出来。
-      tilesPerFace: 1024,
+      ...EARTH_DETAIL_PARAMS,
       globalUOffset: 0,            // 全球贴图不做经度偏移（保证大陆落在真实经纬度上）
-      detailContrast: 0.45,
-      detailBase: 0.78,
-      tintWeight: 0.12,
-      normalScale: 0.6,
     },
   },
 
@@ -90,16 +82,11 @@ export const PROFILES = {
       { h: 1e9, rgb: [0.76, 0.755, 0.74] },
     ],
     // 月面：8K 实拍反照率（SSC 等距圆柱）+ 程序化撞击坑细节 + 岩石法线
+    // 近景精细层与地球同步（8K 月面大图保留真实月海与环形山，近景叠地球同款 4K 细节与岩石法线）
     textures: {
       global: 'app://bundle/assets/textures/moon_day_8k.jpg',
-      detail: null,
-      normal: 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-      procedural: 'craters',
-      tilesPerFace: 512, // 2 的幂（同上）
-      detailContrast: 0.4,
-      detailBase: 0.8,
-      tintWeight: 0.85,
-      normalScale: 1.15,
+      ...surfaceDetailTextures(false),
+      globalUOffset: 0,
     },
   },
 };
@@ -156,15 +143,8 @@ function makeBodyProfile(b) {
     // 贴图：全球图（与 SolarView 共享）+ 4K 细节/法线（与地球共享，全局只加载一次）
     textures: b.texture ? {
       global: b.texture,
-      detail: isGas ? null : 'app://bundle/assets/textures/terrain_diff_4k.jpg',
-      normal: isGas ? null : 'app://bundle/assets/textures/terrain_nor_4k.jpg',
-      procedural: airlessRocky ? 'craters' : null,
-      tilesPerFace: 1024, // 2 的幂（同上）
+      ...surfaceDetailTextures(isGas),
       globalUOffset: 0,
-      detailContrast: 0.52,
-      detailBase: 0.76,
-      tintWeight: isGas ? 0 : 0.35,
-      normalScale: 0.75,
     } : undefined,
     // 光滑球面下几何只需解析球面曲率：level 8 的网格弦高已 < 0.1 m，
     // 再细没有视觉收益；区块数因此很小，不会截断 → 无兜底补丁闪烁

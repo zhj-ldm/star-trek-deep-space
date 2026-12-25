@@ -8,6 +8,7 @@
 import { GALAXY_SYSTEMS } from './galaxyData.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../solar/solarBodies.js';
 import { atmoPreset, atmoKindOf } from '../planet/atmoPresets.js';
+import { surfaceDetailTextures, SURFACE_DETAIL_DIFF } from '../planet/surfaceDetail.js';
 
 export const LY_m = 9.4607304725808e15;
 
@@ -89,7 +90,7 @@ function cloudCfg(cls, radius_m) {
 }
 
 // 星系行星近景细节贴图：与太阳系共用同一张无缝地形细节（见 planet/profiles.js 的 textures.detail）
-export const GALAXY_DETAIL_TEX = 'app://bundle/assets/textures/terrain_diff_4k.jpg';
+export const GALAXY_DETAIL_TEX = SURFACE_DETAIL_DIFF;
 
 // 主星半径按光谱型给个合理量级（米）；只影响飞近时的视觉，不影响星图坐标。
 const STAR_RADIUS = { G: 7.0e8, K: 5.2e8, F: 8.5e8, M: 3.0e8 };
@@ -170,6 +171,7 @@ export const GALAXY_PROFILES = (() => {
       const earthLike = EARTHLIKE_CLS.has(p.cls);
       // 大气：按 JSON 的 atmosphere 描述给厚度/散射/颜色（无大气 = top_m 0，不建天穹）
       const atmoKind = atmoKindOf(p.cls, p.atmosphere);
+      const gas = atmoKind === 'h2he' || p.cls === 'J' || p.cls === 'I';
       out[p.key] = {
         name: `${p.name}（${meta.name}）`,
         radius_m: p.radius,
@@ -190,17 +192,11 @@ export const GALAXY_PROFILES = (() => {
         palette: earthLike ? EARTH_PALETTE.map((v) => ({ ...v })) : paletteFromColor(p.color),
         mapColor: p.color,
         type: 'planet',
+        // 近景精细层（4K 细节 + 4K 岩石法线 + 参数）与地球/太阳系完全同步，只保留各星球自己的全球颜色大图
         textures: {
           global: `app://bundle/${p.tex}/albedo.webp`,
-          normal: `app://bundle/${p.tex}/normal.webp`,
-          detail: GALAXY_DETAIL_TEX,
-          // 与地球同档（1024）：detail 贴图覆盖面积 ×4、采样密度 ÷4，贴地更省。
-          tilesPerFace: 1024,
           globalUOffset: 0,
-          detailContrast: 0.45,
-          detailBase: 0.78,
-          tintWeight: 0.12,
-          normalScale: 0.6,
+          ...surfaceDetailTextures(gas),
         },
         solar: {
           key: p.key, name: p.name, radius_m: p.radius, mapColor: p.color, type: 'planet',
