@@ -484,7 +484,7 @@ export class WarpFlash extends Group {
         map: tex,
         color: hdr ? new Color(1, 1, 1).multiplyScalar(hdr) : new Color(color),
         blending: AdditiveBlending, transparent: true,
-        depthWrite: false, depthTest: false, opacity: 0, toneMapped: false,
+        depthWrite: false, depthTest: true, opacity: 0, toneMapped: false,
       }));
       this.add(sprite);
       return sprite;

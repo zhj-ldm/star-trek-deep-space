@@ -110,8 +110,10 @@ function beamMaterial(cfg) {
   // 远处（uLod→0）噪声混到常量，避免亚像素采样混叠成闪烁颗粒
   const n = mix(float(0.5), fbm(q.add(warp.mul(1.6)).sub(vec3(t.mul(0.35), 0, 0))), uLod);
 
-  // 前端推进遮罩（0 -> 1）
-  const headMask = float(1).sub(smoothstep(uHead.sub(0.05), uHead, uv().x));
+  // 前端推进遮罩（0 -> 1）：生长阶段保留 5% 软前沿；完全展开后撤掉末端渐隐，
+  // 否则光束命中舰船时最后 5% 长度会逐渐变暗，被 bloom 扩散后看起来末端收细。
+  const revealMask = float(1).sub(smoothstep(uHead.sub(0.05), uHead, uv().x));
+  const headMask = mix(revealMask, float(1), smoothstep(0.98, 1.0, uHead));
   // 体积感：视线穿过柱体中心的路程最长 -> 中心亮、轮廓淡
   const body = pow(clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1), uEdgePow);
   // 丝带状亮纹：核心层几乎不断，外层越碎

@@ -6,7 +6,7 @@ import {
 } from 'three';
 import {
   Fn, vec3, vec2, vec4, float, uniform, normalize, dot, max, min, exp, length, clamp, smoothstep,
-  positionWorld, mix, equirectUV, oneMinus, fwidth, normalMap, modelWorldMatrix, sqrt,
+  positionWorld, mix, equirectUV, oneMinus, fwidth, normalMap, modelWorldMatrix, sqrt, If, not,
 } from 'three/tsl';
 import { selectChunks } from '../../shared/planet/lod.js';
 import { chunkKey } from '../../shared/planet/cubesphere.js';
@@ -121,6 +121,24 @@ function attachMorph(mat) {
 
 // 反照率均值归一化（近景地表与远景轻量球共用同一个增益，见 shared/planet/albedo.js）
 
+// 保守视锥粗筛：以星球中心为球心、radius 为半径的包围球是否可能与相机视锥相交。
+// 相机在渲染坐标系原点、center 是星球中心相对相机的位置。用视锥对角线外接圆锥做判定，
+// 只剔除完全落在画面外/相机后方的球，不会裁掉镜头边缘仍可见的星球。
+function sphereMayBeVisible(center, radius, forward, camera) {
+  if (!forward || !camera) return true;
+  const dx = center[0], dy = center[1], dz = center[2];
+  const dist = Math.hypot(dx, dy, dz);
+  if (dist <= radius) return true;                 // 相机在包围球内（贴地/大气层内）
+  const depth = dx * forward[0] + dy * forward[1] + dz * forward[2];
+  if (depth + radius <= 0) return false;           // 整球在相机后方
+  const tanY = Math.tan((camera.fov ?? 60) * Math.PI / 360);
+  const tanX = tanY * (camera.aspect || 1);
+  const halfDiag = Math.atan(Math.hypot(tanX, tanY));
+  const ang = Math.asin(Math.min(1, radius / dist));
+  const cosA = Math.max(-1, Math.min(1, depth / dist));
+  return Math.acos(cosA) <= halfDiag + ang;
+}
+
 function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
   const uCam = uniform(new Vector3(0, R, 0));
   const uSun = uniform(new Vector3(...sunDir));
@@ -154,6 +172,10 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     const tStart = max(tEnter, 0.0);
     const tFar = hitGround.select(tGround.min(tExit), tExit);
     const tEnd = max(tFar.sub(tStart), 0.0);
+    const out = vec3(0, 0, 0).toVar();
+    // 只有"未命中地面且视线确实穿过大气壳"的像素才跑积分。背向星球/纯太空、以及被地表覆盖的像素
+    // 直接跳过 20 步循环（原来整屏无条件跑满，行星在镜头后方也会消耗整帧 20 步积分）。
+    If(tEnd.greaterThan(0.0).and(not(hitGround)), () => {
     const steps = 20;
     // 非线性区间边界（近相机稠密气层加密）+ 指数密度精确区间平均：
     // 前 30 km 稠密大气不会被大步长跳过，粗步长落在稠密段也不会把辐射亮度冲爆 ACES。
@@ -241,7 +263,9 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     // 外圈临边亮线只给太空/高空俯瞰画：地面与低空（海拔 < 1.2 倍大气顶）严格为 0，杜绝地平线白带
     const limbAltK = smoothstep(A.top_m * 1.2, A.top_m * 2.6, a.sub(R));
     const limb = outerLimbGlow({ ro, rd, uSun, R, A }).mul(limbAltK);
-    return hitGround.select(vec3(0, 0, 0), skyTotal.add(limb).mul(uSkyK));
+    out.assign(skyTotal.add(limb).mul(uSkyK));
+    });
+    return out;
   })();
 
   // 天穹材质：几何体只负责铺满屏幕，颜色完全由 shader 的解析求交决定。
@@ -945,7 +969,10 @@ export class PlanetSystem {
       this.atmo.uRt2.value = rt * rt;
       // 只有行星在画面里有明显视角尺寸时才画天穹：天穹是铺满全屏的 20 次采样光线步进，
       // 星球远到只剩几个像素时整屏计算全是浪费（曲速穿越多颗行星时帧率就是被它拖垮的）。
-      this.atmo.mesh.visible = farK > 0.002;
+      // 另外天穹是相机中心球壳、frustumCulled=false，必须再做一次视锥粗筛：
+      // 否则星球在镜头后方/画面外时仍会整屏渲染一次全屏光线步进。
+      const atmoBounds = rt + (this.profile.atmo?.top_m ?? 0) * 1.5;
+      this.atmo.mesh.visible = farK > 0.002 && sphereMayBeVisible(this.camRel, atmoBounds, camForward, this.camera);
     }
     if (this.uCenter) this.uCenter.value.set(-cam[0], -cam[1], -cam[2]);
 
@@ -967,6 +994,8 @@ export class PlanetSystem {
 
     // 云层：与地形同坐标系（相机相对），缓慢自转
     if (this.clouds) {
+      const cloudBounds = this.R + (this.profile.clouds?.altitude_m ?? 11000) + (this.profile.atmo?.top_m ?? 0) * 1.5;
+      this.clouds.mesh.visible = sphereMayBeVisible(this.camRel, cloudBounds, camForward, this.camera);
       this.clouds.mesh.position.set(-cam[0], -cam[1], -cam[2]);
       if (this.clouds.uCenter) this.clouds.uCenter.value.copy(this.clouds.mesh.position);
       const tNow = performance.now();

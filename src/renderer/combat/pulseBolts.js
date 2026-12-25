@@ -104,7 +104,7 @@ class Explosion extends Group {
     this.flash = new Sprite(new SpriteMaterial({
       map: tex, color: new Color(2.0, 0.95, 0.5),
       blending: AdditiveBlending, transparent: true,
-      depthWrite: false, depthTest: false, opacity: 0,
+      depthWrite: false, depthTest: true, opacity: 0,
     }));
     this.add(this.flash);
     this.sparks = new SparkSwarm({

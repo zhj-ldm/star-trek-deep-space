@@ -266,12 +266,18 @@ async function initEnvironmentLighting() {
  * 任何环节创建失败都自动退回 renderer.render 直出，不影响可玩性。
  */
 function createMainPipeline() {
-  if (LOOK.useMainPipeline === false) { console.log('MAIN_PIPELINE off (direct render)'); return; }
+  if (LOOK.useMainPipeline === false) {
+    console.log('MAIN_PIPELINE off (direct render)');
+    fxLayer?.setMainDepth(null);
+    return;
+  }
   const b = LOOK.bloom ?? {};
   try {
     const rp = new RenderPipeline(renderer);
     const samples = Math.max(0, b.samples ?? 0);
     const scenePass = pass(scene, camera, { samples });
+    // 武器特效层直接复用主场景真实深度做遮挡（所有主场景物体自动挡光束/鱼雷/爆炸）
+    fxLayer?.setMainDepth(scenePass.renderTarget.depthTexture ?? null);
     const sceneColor = scenePass.getTextureNode('output');
     mainPassColor = sceneColor;
     if (b.enabled === false) {
@@ -292,6 +298,7 @@ function createMainPipeline() {
   } catch (e) {
     console.warn('MAIN_PIPELINE_FAIL ' + (e?.message || e));
     renderPipeline = null;
+    fxLayer?.setMainDepth(null);
   }
 }
 
@@ -894,7 +901,7 @@ async function applyCampaignRuntime(id) {
     campaignRuntime.dispose();
     for (const s of [...aiShips]) {
       if (!s?.campaignSpawned) continue;
-      try { scene.remove(s.group); fxLayer?.removeHullProxy?.(s.group); } catch { /* 忽略 */ }
+      try { scene.remove(s.group); } catch { /* 忽略 */ }
       s.dead = true;
       const i = aiShips.indexOf(s);
       if (i >= 0) aiShips.splice(i, 1);
@@ -922,7 +929,7 @@ async function applyCampaignRuntime(id) {
       if (def.campaignShip?.replace) {
         const old = aiShips.find((s) => s.id === def.id && s.def?.role !== 'player');
         if (old) {
-          try { combat?.unregisterAiShip?.(old); scene.remove(old.group); fxLayer?.removeHullProxy?.(old.group); } catch { /* 忽略 */ }
+          try { combat?.unregisterAiShip?.(old); scene.remove(old.group); } catch { /* 忽略 */ }
           old.dead = true;
           const oi = aiShips.indexOf(old);
           if (oi >= 0) aiShips.splice(oi, 1);
@@ -937,7 +944,6 @@ async function applyCampaignRuntime(id) {
       }
       if (!ent) { skipped.push(def.classId || def.id); continue; }
       ent.campaignSpawned = true;
-      fxLayer?.addHullProxy?.(ent.group, true);
       ent.group.visible = false;
       ent.group.quaternion.copy(ent.quat);
       combat?.registerAiShip?.(ent);
@@ -1635,8 +1641,6 @@ function rebuildCombat() {
   const prevHealth = combat ? new Map([...combat.aiHealth].map(([s, h]) => [s, { ...h }])) : null;
   const prevMax = combat ? new Map(combat.aiMaxHealth) : null;
   combat?.dispose();
-  fxLayer?.clearHullProxies();
-  fxLayer?.addHullProxy(playerGroup);
   combat = new CombatSystem({
     scene, camera, shipRoot,
     fx: fxLayer,
@@ -1792,7 +1796,6 @@ function onPlayerShipDestroyed() {
 
   // 收起玩家舰的武器/护盾表现；AI 的血量与护盾状态保留，接管后继续
   combat?.onPlayerDied();
-  fxLayer?.clearHullProxies();
 
   // 本舰爆炸：拆成碎片散开
   if (playerGroup) {
@@ -2006,8 +2009,6 @@ function planetSystemOf(key) {
   if (!ps) {
     ps = new PlanetSystem({ scene, renderer, camera, profile: PROFILES[key], key, lights: PLANET_LIGHTS });
     planets.set(key, ps);
-    // 天体深度代理：让武器特效被行星/恒星挡住（fx 场景独立渲染）
-    fxLayer?.addSphereProxy(ps.root, ps.R, () => ps.camRel);
   }
   return ps;
 }
@@ -5646,8 +5647,6 @@ async function boot() {
   fxLayer = new FxLayer({ renderer, camera });
   createMainPipeline();
   applyLook(lookParams);   // createMainPipeline 可能刚建好 bloomNode，把面板当前值同步过去
-  // planets 里的天体都早于 fxLayer 建好，补注册球形深度代理
-  for (const ps of planets.values()) fxLayer.addSphereProxy(ps.root, ps.R, () => ps.camRel);
   placeCamera();
   renderer.setAnimationLoop(frame);
 
@@ -5679,15 +5678,6 @@ async function boot() {
   }
   // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
   shipInstancer.build(aiShips);
-  // 深度代理：舰级批次合并成一个代理；未实例化的舰/站点各建一份合并代理
-  const instancedGroups = new Set();
-  for (const b of shipInstancer.batches) {
-    for (const s of b.ships) instancedGroups.add(s.group);
-    fxLayer.addInstancedBatchProxy(b);
-  }
-  for (const s of aiShips) {
-    if (s?.group && !instancedGroups.has(s.group)) fxLayer.addHullProxy(s.group, true);
-  }
 
   // 巴久兰虫洞：Bajor 侧洞口紧贴 DS9（正典 15 km），另一端在 7 万光年外 Idran 星系的 New Bajor
   wormholeSystem = new BajoranWormholeSystem({
@@ -5724,7 +5714,6 @@ async function boot() {
     }
   }
 
-  fxLayer.addHullProxy(group);
   combat = new CombatSystem({
     scene, camera, shipRoot,
     fx: fxLayer,
@@ -5820,7 +5809,6 @@ async function boot() {
         const ent = createAiShipEntity(d, gm.g, gm.metrics, aiShips.length);
         if (ent) {
           ent.campaignSpawned = true;
-          fxLayer?.addHullProxy?.(ent.group, true);
           ent.group.visible = false;
           ent.group.quaternion.copy(ent.quat);
         }

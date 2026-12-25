@@ -87,8 +87,8 @@ export const CONFIG = {
     groundColor: 0x0b1220,
     ambientColor: 0x1c2a40,
 
-    // 从相机方向打向飞船的补光（只照舰船，不照地球）：压到很低避免“手电筒正光”抹平立体感
-    cameraFill: 0.08,
+    // 从相机方向打向飞船的补光（只照舰船，不照地球）：给暗面一点可读性，又不至于像“手电筒正光”抹平立体感
+    cameraFill: 0.4,
     cameraFillColor: 0xffffff,
 
     // 轮廓光（只照舰船）：一点冷蓝边缘光把暗面弧形从黑太空里勾出来
