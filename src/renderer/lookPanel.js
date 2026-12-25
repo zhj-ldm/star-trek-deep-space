@@ -2,6 +2,8 @@
 // 按 `（反引号）唤出/隐藏；所有参数实时生效；右上角"复制全部数据"把当前全部参数以 JSON 复制到剪贴板，
 // 方便直接粘回来固化为 CONFIG.look / 跑回归。
 
+export const LOOK_STORAGE_KEY = 'lookPanelParams.v1';
+
 const CSS = `
 #look-panel {
   position: fixed; top: 36px; right: 12px; width: 318px; max-height: calc(100vh - 56px);
@@ -12,7 +14,13 @@ const CSS = `
   user-select: none; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
 }
 #look-panel.open { display: block; }
-#look-panel h3 { margin: 0 0 6px; font-size: 12px; color: #7fc4ff; letter-spacing: .08em; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+#look-panel h3 { margin: 0 0 6px; font-size: 12px; color: #7fc4ff; letter-spacing: .08em; font-weight: 700; display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+#look-panel button.lp-mini { padding: 1px 5px; font-size: 10px; }
+#look-panel .lp-import { display: none; margin: 4px 0 6px; }
+#look-panel .lp-import.open { display: block; }
+#look-panel .lp-import textarea { width: 100%; height: 120px; box-sizing: border-box; resize: vertical; background: #0b1220; color: #cfe3f5; border: 1px solid rgba(255,184,107,0.45); border-radius: 4px; font: 10px/1.35 ui-monospace, Menlo, monospace; padding: 4px; }
+#look-panel .lp-import .lp-import-row { display: flex; gap: 6px; margin-top: 4px; align-items: center; }
+#look-panel .lp-import .lp-import-msg { font-size: 10px; color: #6f879e; flex: 1 1 auto; }
 #look-panel h3 .lp-sp { flex: 1; }
 #look-panel button {
   background: rgba(127, 196, 255, 0.12); color: #cfe3f5; border: 1px solid rgba(120, 170, 220, 0.35);
@@ -26,10 +34,61 @@ const CSS = `
 #look-panel input[type=range] { flex: 1 1 auto; min-width: 0; height: 14px; accent-color: #7fc4ff; }
 #look-panel input[type=number] { width: 54px; flex: none; background: #0b1220; color: #cfe3f5; border: 1px solid rgba(120, 170, 220, 0.3); border-radius: 3px; font: inherit; padding: 1px 3px; }
 #look-panel input[type=color] { width: 34px; height: 18px; padding: 0; border: 1px solid rgba(120, 170, 220, 0.35); border-radius: 3px; background: #0b1220; }
+#look-panel .lp-toggle { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+#look-panel .lp-toggle input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: #ffb86b; cursor: pointer; }
+#look-panel .lp-toggle span { color: #ffb86b; }
 #look-panel .lp-hint { color: #6f879e; font-size: 10px; margin-top: 6px; }
 #look-panel .lp-vec { display: flex; gap: 4px; flex: 1 1 auto; }
 #look-panel .lp-vec input { width: 100%; }
+#look-panel select.lp-select {
+  flex: 1 1 auto; min-width: 0; background: #0b1220; color: #ffd9a6;
+  border: 1px solid rgba(255, 184, 107, 0.45); border-radius: 3px; font: inherit; padding: 2px 4px; cursor: pointer;
+}
 `;
+
+// 船壳表面材质预设：选中即把 values 写进对应滑杆参数（之后可继续手动细调）
+export const HULL_PRESETS = [
+  {
+    id: 'matte', name: '军规哑光漆（默认）',
+    values: { hullMatte: 1, hullRoughPush: 0.85, hullRoughFlat: 0.3, hullRoughFloor: 0.9, hullMetalScale: 0.02, hullMetalCap: 0.05, hullSpecScale: 0.1, hullAlbedoScale: 0.92, hullTint: 0xffffff },
+  },
+  {
+    id: 'satin', name: '缎面半光漆',
+    values: { hullMatte: 1, hullRoughPush: 0.55, hullRoughFlat: 0.25, hullRoughFloor: 0.62, hullMetalScale: 0.06, hullMetalCap: 0.12, hullSpecScale: 0.32, hullAlbedoScale: 0.98, hullTint: 0xffffff },
+  },
+  {
+    id: 'gloss', name: '亮光烤漆',
+    values: { hullMatte: 1, hullRoughPush: 0, hullRoughFlat: 0.35, hullRoughFloor: 0.22, hullMetalScale: 0, hullMetalCap: 0, hullSpecScale: 0.8, hullAlbedoScale: 1, hullTint: 0xffffff },
+  },
+  {
+    id: 'brushed', name: '拉丝裸金属',
+    values: { hullMatte: 1, hullRoughPush: 0.25, hullRoughFlat: 0.35, hullRoughFloor: 0.38, hullMetalScale: 1, hullMetalCap: 1, hullSpecScale: 1, hullAlbedoScale: 1.1, hullTint: 0xe6ebf2 },
+  },
+  {
+    id: 'aged', name: '做旧旧漆',
+    values: { hullMatte: 1, hullRoughPush: 0.75, hullRoughFlat: 0, hullRoughFloor: 0.8, hullMetalScale: 0.03, hullMetalCap: 0.06, hullSpecScale: 0.08, hullAlbedoScale: 0.78, hullTint: 0xe9dcc4 },
+  },
+  {
+    id: 'graphite', name: '石墨吸光',
+    values: { hullMatte: 1, hullRoughPush: 0.95, hullRoughFlat: 0.85, hullRoughFloor: 0.95, hullMetalScale: 0, hullMetalCap: 0, hullSpecScale: 0.02, hullAlbedoScale: 0.32, hullTint: 0xb9c0cc },
+  },
+  {
+    id: 'ceramic', name: '陶瓷白釉',
+    values: { hullMatte: 1, hullRoughPush: 0.1, hullRoughFlat: 0.7, hullRoughFloor: 0.18, hullMetalScale: 0, hullMetalCap: 0, hullSpecScale: 0.9, hullAlbedoScale: 1.28, hullTint: 0xf3f5fa },
+  },
+  {
+    id: 'titan', name: '钛灰金属（半哑）',
+    values: { hullMatte: 1, hullRoughPush: 0.45, hullRoughFlat: 0.35, hullRoughFloor: 0.5, hullMetalScale: 0.8, hullMetalCap: 0.85, hullSpecScale: 0.55, hullAlbedoScale: 1.05, hullTint: 0xdfe6ee },
+  },
+  {
+    id: 'darkhull', name: '深色战舰漆',
+    values: { hullMatte: 1, hullRoughPush: 0.8, hullRoughFlat: 0.35, hullRoughFloor: 0.88, hullMetalScale: 0.03, hullMetalCap: 0.06, hullSpecScale: 0.12, hullAlbedoScale: 0.55, hullTint: 0xbfc6d2 },
+  },
+  {
+    id: 'legacy', name: '旧版船壳（改造前）',
+    values: { hullMatte: 0 },
+  },
+];
 
 const SCHEMA = [
   { group: '曝光 / 太阳主光' },
@@ -57,9 +116,24 @@ const SCHEMA = [
   { id: 'bloomThreshold', label: 'bloom 阈值', min: 0, max: 4, step: 0.01 },
   { group: '高光抑制（去局部白亮反光斑，只作用舰体）' },
   { id: 'minRoughness', label: '高光抑制(粗糙度下限)', min: 0, max: 1, step: 0.01 },
+  { group: '船壳表面材质（只作用船壳，不动模型文件）' },
+  { id: 'hullPreset', label: '材质预设', type: 'preset', options: HULL_PRESETS },
+  { id: 'hullMatte', label: '新材质 开/关', type: 'toggle', onLabel: '新材质', offLabel: '旧版船壳' },
+  { id: 'hullRoughPush', label: '粗糙度推高', min: 0, max: 1, step: 0.01 },
+  { id: 'hullRoughFlat', label: '粗糙度抹平(去纹理)', min: 0, max: 1, step: 0.01 },
+  { id: 'hullRoughFloor', label: '粗糙度下限', min: 0, max: 1, step: 0.01 },
+  { id: 'hullMetalScale', label: '金属度倍率', min: 0, max: 1.5, step: 0.01 },
+  { id: 'hullMetalCap', label: '金属度上限', min: 0, max: 1, step: 0.01 },
+  { id: 'hullSpecScale', label: '高光倍率(specular)', min: 0, max: 1.5, step: 0.01 },
+  { id: 'hullAlbedoScale', label: '明度倍率', min: 0, max: 1.6, step: 0.01 },
+  { id: 'hullTint', label: '色调乘色', type: 'color' },
+  { group: '表面调光（只压 飞船+空间站 表面，不动场景灯光/星空）' },
+  { id: 'surfaceDim', label: '表面调光 开/关', type: 'toggle', onLabel: '已压暗', offLabel: '正常' },
+  { id: 'surfaceExposure', label: '表面曝光倍率', min: 0, max: 1.5, step: 0.01 },
+  { id: 'surfaceLight', label: '表面光照强度倍率', min: 0, max: 1.5, step: 0.01 },
 ];
 
-export function createLookPanel({ params, onChange, defaults, preset }) {
+export function createLookPanel({ params, onChange: onChangeProp, defaults, preset }) {
   if (!document.getElementById('look-panel-style')) {
     const st = document.createElement('style');
     st.id = 'look-panel-style';
@@ -81,8 +155,36 @@ export function createLookPanel({ params, onChange, defaults, preset }) {
   const btnPreset = document.createElement('button');
   btnPreset.textContent = '原版';
   btnPreset.title = '改造前游戏的原始布光/曝光';
-  head.append(btnCopy, btnReset, btnPreset);
+  const btnImport = document.createElement('button');
+  btnImport.textContent = '导入数据';
+  btnImport.title = '把「复制全部数据」得到的 JSON 原样粘贴进来，直接套用（并永久保存）';
+  btnImport.className = 'lp-mini';
+  head.append(btnCopy, btnImport, btnReset, btnPreset);
   root.appendChild(head);
+
+  // 导入框：粘贴「复制全部数据」输出，原封不动套用
+  const importBox = document.createElement('div');
+  importBox.className = 'lp-import';
+  const importTa = document.createElement('textarea');
+  importTa.placeholder = '把「复制全部数据」复制的 JSON 原样粘贴到这里…';
+  importTa.spellcheck = false;
+  const importRow = document.createElement('div');
+  importRow.className = 'lp-import-row';
+  const btnImportApply = document.createElement('button');
+  btnImportApply.textContent = '应用导入';
+  const btnImportClose = document.createElement('button');
+  btnImportClose.textContent = '收起';
+  const importMsg = document.createElement('span');
+  importMsg.className = 'lp-import-msg';
+  importRow.append(btnImportApply, btnImportClose, importMsg);
+  importBox.append(importTa, importRow);
+  root.appendChild(importBox);
+
+  const onChangeRaw = onChangeProp;
+  const persist = () => {
+    try { localStorage.setItem(LOOK_STORAGE_KEY, JSON.stringify(params)); } catch (_) { /* 忽略存储异常 */ }
+  };
+  const onChange = (p) => { persist(); onChangeRaw(p); };
 
   const inputs = new Map();   // id -> (v) => 把值写回控件
   const vecInputs = new Map(); // 分量 key -> input（预设套用时刷值）
@@ -105,7 +207,62 @@ export function createLookPanel({ params, onChange, defaults, preset }) {
     lab.textContent = item.label;
     row.appendChild(lab);
 
-    if (item.type === 'color') {
+    if (item.type === 'preset') {
+      // 材质预设下拉：选中即把预设里的一组参数值写进 params 并刷新对应滑杆，之后仍可手动细调
+      const sel = document.createElement('select');
+      sel.className = 'lp-select';
+      for (const opt of item.options) {
+        const op = document.createElement('option');
+        op.value = opt.id; op.textContent = opt.name;
+        sel.appendChild(op);
+      }
+      const custom = document.createElement('option');
+      custom.value = '__custom'; custom.textContent = '自定义（保持当前值）';
+      sel.appendChild(custom);
+      const sameVal = (a, b) => (typeof b === 'number' && b > 1
+        ? toHex(a).toLowerCase() === toHex(b).toLowerCase()
+        : Math.abs(Number(a) - Number(b)) < 0.006);
+      const matchId = () => {
+        for (const opt of item.options) {
+          if (Object.keys(opt.values).every((k) => sameVal(params[k], opt.values[k]))) return opt.id;
+        }
+        return '__custom';
+      };
+      sel.addEventListener('change', () => {
+        const opt = item.options.find((o) => o.id === sel.value);
+        if (!opt) return;
+        for (const [k, v] of Object.entries(opt.values)) {
+          params[k] = v;
+          inputs.get(k)?.(v);
+        }
+        onChange(params);
+        sel.value = matchId();
+      });
+      inputs.set(item.id, () => { sel.value = matchId(); });
+      sel.value = matchId();
+      row.appendChild(sel);
+    } else if (item.type === 'toggle') {
+      // 开关：params[id] 存 0/1；实时推送 onChange，并在旁边显示当前档位文字
+      const wrap = document.createElement('label');
+      wrap.className = 'lp-toggle';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!Number(params[item.id]);
+      const stateTxt = document.createElement('span');
+      stateTxt.textContent = cb.checked ? (item.onLabel || '开') : (item.offLabel || '关');
+      cb.addEventListener('change', () => {
+        params[item.id] = cb.checked ? 1 : 0;
+        stateTxt.textContent = cb.checked ? (item.onLabel || '开') : (item.offLabel || '关');
+        onChange(params);
+      });
+      inputs.set(item.id, (v) => {
+        const on = !!Number(v);
+        cb.checked = on;
+        stateTxt.textContent = on ? (item.onLabel || '开') : (item.offLabel || '关');
+      });
+      wrap.append(cb, stateTxt);
+      row.appendChild(wrap);
+    } else if (item.type === 'color') {
       const inp = document.createElement('input');
       inp.type = 'color';
       inp.value = toHex(params[item.id]);
@@ -170,9 +327,10 @@ export function createLookPanel({ params, onChange, defaults, preset }) {
   const copyAll = async () => {
     const data = {};
     for (const item of SCHEMA) {
-      if (item.group) continue;
+      if (item.group || item.type === 'preset') continue;
       if (item.type === 'vec3') for (const k of item.keys) data[k] = +Number(params[k]).toFixed(3);
       else if (item.type === 'color') data[item.id] = toHex(params[item.id]);
+      else if (item.type === 'toggle') data[item.id] = Number(params[item.id]) ? 1 : 0;
       else data[item.id] = +Number(params[item.id]).toFixed(4);
     }
     const text = JSON.stringify(data, null, 2);
@@ -209,6 +367,37 @@ export function createLookPanel({ params, onChange, defaults, preset }) {
   btnCopy.addEventListener('click', copyAll);
   btnReset.addEventListener('click', () => applyPresetData(typeof defaults === 'function' ? defaults() : defaults));
   btnPreset.addEventListener('click', () => applyPresetData(preset));
+  btnImport.addEventListener('click', () => {
+    const open = !importBox.classList.contains('open');
+    importBox.classList.toggle('open', open);
+    if (open) { importMsg.textContent = ''; importTa.focus(); }
+  });
+  btnImportClose.addEventListener('click', () => importBox.classList.remove('open'));
+  btnImportApply.addEventListener('click', () => {
+    try {
+      const raw = importTa.value.trim();
+      if (!raw) { importMsg.textContent = '请先粘贴 JSON'; return; }
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) { importMsg.textContent = '不是 JSON 对象'; return; }
+      const merged = JSON.parse(JSON.stringify(params));
+      let n = 0;
+      for (const [k, v] of Object.entries(data)) {
+        if (typeof v === 'string' && v.trim().startsWith('#')) {
+          merged[k] = parseInt(v.trim().slice(1), 16);
+          n++;
+        } else if (typeof v === 'number' && Number.isFinite(v)) {
+          merged[k] = v;
+          n++;
+        }
+      }
+      if (!n) { importMsg.textContent = '没识别到数据'; return; }
+      applyPresetData(merged);
+      importMsg.textContent = `已导入 ${n} 项并保存`;
+      importBox.classList.remove('open');
+    } catch (e) {
+      importMsg.textContent = 'JSON 解析失败: ' + (e?.message || e);
+    }
+  });
 
   document.body.appendChild(root);
 

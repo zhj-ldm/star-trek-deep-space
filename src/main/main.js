@@ -7,6 +7,14 @@ import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.j
 import { GALAXY_REGISTRY } from '../shared/galaxy/galaxyData.js';
 import { L, setLang } from '../shared/i18n.js';
 
+// 父进程/调试终端关闭管道后继续 console.log 会抛 EPIPE 未捕获异常（主进程直接崩）；
+// 这里吞掉管道写错误，日志写不出去就算了，不影响游戏窗口。
+for (const stream of [process.stdout, process.stderr]) {
+  stream?.on?.('error', (err) => {
+    if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') return;
+  });
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
 const SMOKE = process.argv.includes('--smoke');

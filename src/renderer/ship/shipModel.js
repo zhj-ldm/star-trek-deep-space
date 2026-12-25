@@ -1,9 +1,9 @@
 // 飞船模型加载：自动缩放 / 自动识别船头 / 居中 / 调试轴线 / 碰撞代理可视化
 import {
   Group, Box3, Vector3, BufferGeometry, LineSegments, LineBasicMaterial, EdgesGeometry,
-  Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler,
+  Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler, Color,
 } from 'three';
-import { materialRoughness, uniform, max, materialEmissive, materialEnvIntensity } from 'three/tsl';
+import { materialRoughness, materialMetalness, materialSpecularIntensity, materialColor, materialEmissive, materialEnvIntensity, uniform, max, min, mix, vec3, vec4 } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
 import { CONFIG } from '../../shared/config.js';
@@ -40,19 +40,93 @@ export function getShipEnvIntensity() { return SHIP_ENV ? SHIP_ENV.intensity : 0
 export function setEmissiveScale(scale) { EMIS_SCALE_U.value = scale; }
 export function getEmissiveScale() { return EMIS_SCALE_U.value; }
 
-// ---------------- 舰体高光抑制（只挂舰船外壳：抬粗糙度下限，不碰灯表、不动 LightsNode）
+// ---------------- 船壳表面材质（开关 + 细调，全部走共享 UniformNode，面板上实时生效、不重编）
+// 开关关掉时节点计算结果与旧版逐项一致：push/flat=0、metalMul/specMul/albedoMul/tint=1、cap=1、floor=MIN_ROUGH_U
 const MIN_ROUGH_U = uniform(CONFIG.look?.minRoughness ?? 0);
+const CONFIG_LOOK = CONFIG.look ?? {};
+const HULL_MATTE_U = uniform(CONFIG_LOOK.hullMatte === false ? 0 : 1);
+const HULL_ROUGH_PUSH_U = uniform(CONFIG_LOOK.hullRoughPush ?? 0.85);     // 粗糙度往 1 推
+const HULL_ROUGH_FLAT_U = uniform(CONFIG_LOOK.hullRoughFlat ?? 0.3);      // 粗糙度抹平：贴图纹理向 0.5 收（0=保留纹理）
+const HULL_ROUGH_FLOOR_U = uniform(CONFIG_LOOK.hullRoughFloor ?? 0.9);    // 粗糙度下限
+const HULL_METAL_SCALE_U = uniform(CONFIG_LOOK.hullMetalScale ?? 0.02);   // 金属度倍率
+const HULL_METAL_CAP_U = uniform(CONFIG_LOOK.hullMetalCap ?? 0.05);       // 金属度上限
+const HULL_SPEC_SCALE_U = uniform(CONFIG_LOOK.hullSpecScale ?? 0.1);      // specular 扩展高光倍率（仅物理材质）
+const HULL_ALBEDO_SCALE_U = uniform(CONFIG_LOOK.hullAlbedoScale ?? 0.92); // 明度（反照率）倍率
+const HULL_TINT_U = uniform(new Vector3(1, 1, 1)); // 色调乘色（线性 RGB；面板传 hex，内部转）
+// 表面调光开关：单独压 飞船 + 空间站 模型表面的亮度和高光，不动场景灯光/行星/星空
+// 关掉时 = 1 倍，画面与上一版逐项一致
+const SURF_DIM_U = uniform(CONFIG_LOOK.surfaceDim ? 1 : 0);
+const SURF_EXPOSURE_U = uniform(CONFIG_LOOK.surfaceExposure ?? 0.7); // 表面曝光倍率
+const SURF_LIGHT_U = uniform(CONFIG_LOOK.surfaceLight ?? 0.7);       // 表面光照强度倍率
 const SPEC_MATS = new Set();   // 已安装节点的材质（只安装一次）
 export function setShipMinRoughness(v) { MIN_ROUGH_U.value = v; }
 export function getShipMinRoughness() { return MIN_ROUGH_U.value; }
+const _num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+export function setHullMatteParams(p = {}) {
+  if (p.hullMatte !== undefined) HULL_MATTE_U.value = p.hullMatte ? 1 : 0;
+  if (p.hullRoughPush !== undefined) HULL_ROUGH_PUSH_U.value = _num(p.hullRoughPush, 0.85);
+  if (p.hullRoughFlat !== undefined) HULL_ROUGH_FLAT_U.value = _num(p.hullRoughFlat, 0.3);
+  if (p.hullRoughFloor !== undefined) HULL_ROUGH_FLOOR_U.value = _num(p.hullRoughFloor, 0.9);
+  if (p.hullMetalScale !== undefined) HULL_METAL_SCALE_U.value = _num(p.hullMetalScale, 0.02);
+  if (p.hullMetalCap !== undefined) HULL_METAL_CAP_U.value = _num(p.hullMetalCap, 0.05);
+  if (p.hullSpecScale !== undefined) HULL_SPEC_SCALE_U.value = _num(p.hullSpecScale, 0.1);
+  if (p.hullAlbedoScale !== undefined) HULL_ALBEDO_SCALE_U.value = _num(p.hullAlbedoScale, 0.92);
+  if (p.hullTint !== undefined) {
+    const c = new Color(p.hullTint);
+    HULL_TINT_U.value.set(c.r, c.g, c.b);
+  }
+}
+export function getHullMatteParams() {
+  return {
+    hullMatte: HULL_MATTE_U.value ? 1 : 0,
+    hullRoughPush: HULL_ROUGH_PUSH_U.value,
+    hullRoughFlat: HULL_ROUGH_FLAT_U.value,
+    hullRoughFloor: HULL_ROUGH_FLOOR_U.value,
+    hullMetalScale: HULL_METAL_SCALE_U.value,
+    hullMetalCap: HULL_METAL_CAP_U.value,
+    hullSpecScale: HULL_SPEC_SCALE_U.value,
+    hullAlbedoScale: HULL_ALBEDO_SCALE_U.value,
+    hullTint: new Color().setRGB(HULL_TINT_U.value.x, HULL_TINT_U.value.y, HULL_TINT_U.value.z).getHex(),
+  };
+}
+export function setSurfaceDimParams(p = {}) {
+  if (p.surfaceDim !== undefined) SURF_DIM_U.value = p.surfaceDim ? 1 : 0;
+  if (p.surfaceExposure !== undefined) SURF_EXPOSURE_U.value = _num(p.surfaceExposure, 0.7);
+  if (p.surfaceLight !== undefined) SURF_LIGHT_U.value = _num(p.surfaceLight, 0.7);
+}
+export function getSurfaceDimParams() {
+  return {
+    surfaceDim: SURF_DIM_U.value ? 1 : 0,
+    surfaceExposure: SURF_EXPOSURE_U.value,
+    surfaceLight: SURF_LIGHT_U.value,
+  };
+}
 function applyShipSpec(root) {
   if (!root || !SHIP_ENV) return;
+  const on = HULL_MATTE_U;
+  const pushEff = HULL_ROUGH_PUSH_U.mul(on);
+  const flatEff = HULL_ROUGH_FLAT_U.mul(on);
+  const floorEff = max(MIN_ROUGH_U, HULL_ROUGH_FLOOR_U.mul(on));
+  const metalMul = mix(1.0, HULL_METAL_SCALE_U, on);
+  const metalCap = mix(1.0, HULL_METAL_CAP_U, on);
+  const specMul = mix(1.0, HULL_SPEC_SCALE_U, on);
+  const albedoMul = mix(1.0, HULL_ALBEDO_SCALE_U, on);
+  const tintMul = mix(vec3(1.0), HULL_TINT_U, on);
+  // 表面调光：漫反射/反照率 ×(曝光×光照)，物理材质高光强度 ×曝光；开关关掉 = 1
+  const dimAlbedo = mix(1.0, SURF_EXPOSURE_U.mul(SURF_LIGHT_U), SURF_DIM_U);
+  const dimSpec = mix(1.0, SURF_EXPOSURE_U, SURF_DIM_U);
   root.traverse((o) => {
     if (!o.isMesh) return;
     const mats = Array.isArray(o.material) ? o.material : [o.material];
     for (const m of mats) {
       if (!m?.isMeshStandardMaterial || SPEC_MATS.has(m)) continue;
-      m.roughnessNode = max(materialRoughness, MIN_ROUGH_U);
+      // 粗糙度：抹平贴图纹理 → 往 1 推 → 抬下限；金属度：乘倍率再封上限；物理材质压 specular 高光；反照率乘色调/明度/表面调光
+      m.roughnessNode = max(mix(mix(materialRoughness, 0.5, flatEff), 1.0, pushEff), floorEff);
+      m.metalnessNode = min(materialMetalness.mul(metalMul), metalCap);
+      // 只改 RGB、alpha 固定 1：不能用 materialColor 整体（带贴图 alpha 时会把船壳 alpha 拉低，
+      // 隐形装置舰（银河级等）材质是 transparent=true，会直接变成半透明）；透明度只交给材质 opacity / 隐形节点
+      m.colorNode = vec4(materialColor.rgb.mul(tintMul).mul(albedoMul).mul(dimAlbedo), 1.0);
+      if (m.isMeshPhysicalMaterial) m.specularIntensityNode = materialSpecularIntensity.mul(specMul).mul(dimSpec);
       SPEC_MATS.add(m);
       m.needsUpdate = true;
     }

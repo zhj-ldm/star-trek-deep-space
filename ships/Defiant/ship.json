@@ -121,7 +121,7 @@
         ]
       }
     ],
-    "color": "#f5e000",
+    "color": "#22e6ff",
     "reload_s": 8,
     "magazine": 5,
     "burstInterval_s": 1,
@@ -206,5 +206,6 @@
       "padding_m": 0.6
     }
   },
+  "attachments": [],
   "colliders": []
 }

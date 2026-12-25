@@ -67,6 +67,14 @@
   input::placeholder { color: var(--dim); }
   input[type="number"] { min-width: 0; }
   input[type="color"] { height: 26px; padding: 2px 3px; cursor: pointer; }
+  /* ST 武器常用色快速选择（默认红 / 黄 / 青 / 蓝 / 绿 / 紫） */
+  .color-swatches { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: -2px 0 6px 94px; }
+  .color-swatches button {
+    width: 18px; height: 18px; padding: 0; border-radius: 50%; cursor: pointer;
+    border: 2px solid rgba(255, 255, 255, 0.22); background-clip: padding-box;
+  }
+  .color-swatches button:hover { border-color: rgba(255, 255, 255, 0.75); transform: scale(1.12); }
+  .color-swatches button.active { border-color: #fff; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55); }
   .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .modes button { padding: 5px 0; text-align: center; }
   #nose-btns { grid-template-columns: repeat(4, 1fr); }

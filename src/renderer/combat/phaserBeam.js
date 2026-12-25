@@ -1,8 +1,8 @@
 // 相位光束：照 phaser-demo/PhaserBeam.js 移植到 WebGPU（TSL）。
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
-  Group, Mesh, TubeGeometry, LineCurve3,
-  Vector3, Quaternion, Color, AdditiveBlending,
+  Group, Mesh, TubeGeometry, LineCurve3, SphereGeometry,
+  Vector3, Quaternion, Color, AdditiveBlending, NormalBlending,
 } from 'three';
 import { NodeMaterial } from 'three/webgpu';
 import {
@@ -114,25 +114,52 @@ function beamMaterial(cfg) {
   // 否则光束命中舰船时最后 5% 长度会逐渐变暗，被 bloom 扩散后看起来末端收细。
   const revealMask = float(1).sub(smoothstep(uHead.sub(0.05), uHead, uv().x));
   const headMask = mix(revealMask, float(1), smoothstep(0.98, 1.0, uHead));
-  // 体积感：视线穿过柱体中心的路程最长 -> 中心亮、轮廓淡
-  const body = pow(clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1), uEdgePow);
-  // 丝带状亮纹：核心层几乎不断，外层越碎
+  // 【仅视觉】体积感：径向剖面更平（边缘到中心都有底光，像实心圆柱而不是一层薄亮壳）
+  const facing = clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1);
+  const body = mix(float(cfg.fill), float(1), pow(facing, uEdgePow));
+  // 丝带状亮纹：压得很低，让内部尽量均匀
   const band = mix(float(1), smoothstep(0.30, 0.78, n), uBandMix);
+  // 流动条纹只留极缓起伏，不闪
   const flow = mix(
-    float(0.72),
-    float(0.72).add(sin(uv().x.mul(13).sub(uTime.mul(9)).add(n.mul(3))).mul(0.28)),
+    float(0.90),
+    float(0.90).add(sin(uv().x.mul(13).sub(uTime.mul(9)).add(n.mul(3))).mul(0.10)),
     uLod,
   );
-  const a = body.mul(headMask).mul(float(0.34).add(band.mul(0.95))).mul(float(0.62).add(flow.mul(0.38)));
+  // 【仅视觉】颗粒漫反射：细胞状硬边颗粒（不是平滑渐变），两种颗粒尺度叠加，像磨砂/砂粒表面
+  const gc = floor(vec3(uv().x.mul(uNoiseScale).mul(15.0).sub(uTime.mul(4.5)), circ.x.mul(7.5), circ.y.mul(7.5)));
+  const gr1 = hash3(gc);
+  const gr2 = hash3(floor(gc.mul(1.9).add(vec3(3.1, 5.7, 1.9))));
+  const grain = mix(float(0.5), gr1.mul(0.62).add(gr2.mul(0.38)), uLod);
+  // 颗粒强度由层参数 grain 决定：实心层很强（亮度随颗粒大幅起伏），光晕层较轻
+  // 颗粒对比强，但上限压低：峰值不越过泛光阈值，离远看也不会变成一条刺眼的白亮线
+  // 实心芯的颗粒是「亮白颗粒」而不是黑斑：下限抬高，且亮颗粒额外混入近白光点
+  const grainMul = clamp(
+    float(1).add(grain.sub(float(0.5)).mul(float(1.45).mul(cfg.grain ?? 1)).mul(uLod)),
+    cfg.solid ? 0.58 : 0.22,
+    1.55,
+  );
+  // 整体更均匀、更暗，靠柔和底光 + 颗粒出质感，不靠白芯过曝
+  const a = body.mul(headMask).mul(float(0.62).add(band.mul(0.38))).mul(float(0.86).add(flow.mul(0.14)));
 
-  const col = mix(uColorB, uColorA, smoothstep(0.30, 0.95, n))
-    .mul(float(0.75).add(n.mul(0.95)))
+  const colBase = mix(uColorB, uColorA, smoothstep(0.30, 0.95, n))
+    .mul(float(0.90).add(n.mul(0.20)))
     .mul(float(1).add(uFlicker.mul(0.25)));
+  // 实心芯：高颗粒值处混入暖白色（白亮颗粒），光晕层不变
+  const col = cfg.solid
+    ? mix(colBase, vec3(1.0, 0.97, 0.88), smoothstep(0.42, 0.98, grain).mul(0.62))
+    : colBase;
 
-  material.colorNode = vec4(col.mul(uTint).mul(a).mul(uIntensity), 1);
-  material.transparent = true;
-  material.blending = AdditiveBlending;
-  material.depthWrite = false;
+  material.colorNode = vec4(col.mul(uTint).mul(a).mul(grainMul).mul(uIntensity), 1);
+  if (cfg.solid) {
+    // 实心层：不透明实体（非加法混合、写深度）——内部不透光，像一根有颗粒质感的实体光柱
+    material.transparent = false;
+    material.blending = NormalBlending;
+    material.depthWrite = true;
+  } else {
+    material.transparent = true;
+    material.blending = AdditiveBlending;
+    material.depthWrite = false;
+  }
 
   // 渲染每层光柱网格前，把该光束的逐帧状态写进共享 uniform
   uTime.onObjectUpdate((frame) => {
@@ -152,17 +179,47 @@ function beamMaterial(cfg) {
   return entry;
 }
 
-// 每层半径 = width * k；强度刻意压低，靠 bloom 出光，而不是自己糊成一片白
+// 每层半径 = width * k；【仅视觉】
+// 第 0 层是 solid 实体层：不透明、写深度、强颗粒漫反射（内部不透光、像实心光柱，不刺眼）；
+// 后面三层是围绕实体柱的柔和加法光晕，半径逐层放大、强度很低，让边缘光芒往外散。
 const LAYERS = [
-  { k: 0.10, a: '#fffdf6', b: '#ffe2a0', intensity: 1.45, noise: 28, speed: 2.4,
-    wobble: 0.008, edge: 0.80, bandMix: 0.10, radial: 8, seg: 150 },
-  { k: 0.26, a: '#ffe0a8', b: '#ffa634', intensity: 1.55, noise: 20, speed: 1.8,
-    wobble: 0.014, edge: 1.05, bandMix: 0.34, radial: 10, seg: 150 },
-  { k: 0.56, a: '#ffc468', b: '#ff8618', intensity: 0.50, noise: 13, speed: 1.2,
-    wobble: 0.022, edge: 1.45, bandMix: 0.70, radial: 12, seg: 130 },
-  { k: 1.00, a: '#ff9636', b: '#ff5a08', intensity: 0.06, noise: 8, speed: 0.8,
-    wobble: 0.034, edge: 2.40, bandMix: 0.88, radial: 14, seg: 110 },
+  // 实心芯：细而亮的实体圆柱（不透明、强颗粒漫反射），半径约占参照图光柱亮线的宽度
+  // 实心芯：哑光金黄的漫反射实体（不追白亮，峰值压在泛光阈值下，远看也不刺眼），强颗粒
+  { k: 0.11, solid: true, grain: 1.20, a: '#ffe2a0', b: '#b8781e', intensity: 0.94, noise: 26, speed: 1.6,
+    wobble: 0.004, edge: 1.10, fill: 0.55, bandMix: 0.10, radial: 14, seg: 150 },
+  // 外面按参照图做多层由亮到暗、逐层变宽的柔和光晕（金棕色，向外平滑淡出）
+  { k: 0.34, grain: 0.30, a: '#f0bc64', b: '#e09430', intensity: 0.20, noise: 16, speed: 1.2,
+    wobble: 0.012, edge: 1.55, fill: 0.0, bandMix: 0.25, radial: 12, seg: 130 },
+  { k: 0.56, grain: 0.25, a: '#d99436', b: '#a86c1c', intensity: 0.10, noise: 10, speed: 0.9,
+    wobble: 0.020, edge: 1.90, fill: 0.0, bandMix: 0.35, radial: 12, seg: 120 },
+  { k: 0.92, grain: 0.20, a: '#c28530', b: '#8a5c16', intensity: 0.045, noise: 8, speed: 0.7,
+    wobble: 0.026, edge: 2.30, fill: 0.0, bandMix: 0.40, radial: 12, seg: 110 },
+  { k: 1.45, grain: 0.15, a: '#a86e22', b: '#6e460e', intensity: 0.02, noise: 6, speed: 0.6,
+    wobble: 0.028, edge: 2.60, fill: 0.0, bandMix: 0.45, radial: 10, seg: 100 },
 ];
+
+// 发射端金球：半径与实心光柱层（LAYERS[CAP_LAYER_INDEX]）完全一致，位置直接跟随该层光柱的起点，
+// 只负责盖住圆柱在发射船上的开口断面；不参与任何发射/命中/坐标计算。
+const CAP_LAYER_INDEX = 0;
+const CAP_K = LAYERS[CAP_LAYER_INDEX].k;
+const _unitSphere = new SphereGeometry(1, 24, 16);
+const _capMat = (() => {
+  const uIntensity = uniform(0);
+  const uCenter = uniform(new Color('#ffe0a0'));
+  const uRim = uniform(new Color('#d98a22'));
+  const material = new NodeMaterial();
+  const facing = pow(clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1), 0.85);
+  const col = mix(uRim, uCenter, facing).mul(float(0.55).add(facing.mul(0.45)));
+  material.colorNode = vec4(col.mul(uIntensity), 1);
+  material.transparent = true;
+  material.blending = AdditiveBlending;
+  material.depthWrite = false;
+  uIntensity.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__beamCap;
+    if (st) uIntensity.value = st.intensity;
+  });
+  return material;
+})();
 
 // 视觉光束延伸用的临时量（避开逐帧分配）
 const _extDir = new Vector3();
@@ -244,6 +301,14 @@ export class PhaserBeam extends Group {
     };
     this._layers = LAYERS.map(mk);
     this._viewFocal = -1;
+
+    // 发射端金球（与主光柱同半径、同起点，由 _rebuild 一起摆放）
+    const capMesh = new Mesh(_unitSphere, _capMat);
+    capMesh.frustumCulled = false;
+    capMesh.visible = false;
+    capMesh.userData.__beamCap = { intensity: 0 };
+    this.add(capMesh);
+    this._cap = capMesh;
 
     this.visible = false;
     this._tint = new Color(1, 1, 1);
@@ -331,6 +396,12 @@ export class PhaserBeam extends Group {
       m.visible = true;
       l.state.wobble = (l.L.wobble * this._scale * lod) / r;
     }
+    // 金球：位置直接取主光柱层 mesh 的位置（同一 from、同一坐标系），半径 = 主光柱半径（含同样的 boost）
+    const ref = this._layers[CAP_LAYER_INDEX].mesh;
+    const capR = Math.max(1e-5, this.width * CAP_K * boost);
+    this._cap.position.copy(ref.position);
+    this._cap.scale.setScalar(capR);
+    this._cap.visible = true;
   }
 
   update(dt) {
@@ -372,6 +443,7 @@ export class PhaserBeam extends Group {
       s.lod = lod;
       s.wobble = (l.L.wobble * this._scale * lod) / r;
     }
+    this._cap.userData.__beamCap.intensity = env * boostGain;
 
     // 结束后自动隐藏（几何为共享实例，不销毁）
     if (t > this.duration + fade + 0.25) {
@@ -390,5 +462,6 @@ export class PhaserBeam extends Group {
 
   _hideLayers() {
     for (const l of this._layers) l.mesh.visible = false;
+    if (this._cap) this._cap.visible = false;
   }
 }

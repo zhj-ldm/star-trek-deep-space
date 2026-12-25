@@ -6,7 +6,9 @@
 // 战役只是“叠加层”：世界场景保持原样；引用的舰船类不存在则不加载该艘（战役照常运行）。
 import * as THREE from 'three/webgpu';
 import { mergeShipInstance } from '../../shared/ship/shipConfig.js';
-import { PhaserBeam } from '../combat/phaserBeam.js';
+import { PhaserBeam, extendBeamEnd } from '../combat/phaserBeam.js';
+import { closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
+import { getPhaserImpactFx } from '../combat/phaserImpactFx.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
 import { L } from '../../shared/i18n.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
@@ -18,6 +20,8 @@ const _upVec = new THREE.Vector3();
 const fwdVec = new THREE.Vector3();
 const _beamFrom = new THREE.Vector3();
 const _beamTo = new THREE.Vector3();
+const _beamHit = new THREE.Vector3();   // 命中表面点（护盾表面 / 舰体表面附近）
+const _beamImp = new THREE.Vector3();   // 命中爆炸落点
 
 /** 取飞船类原始配置：桌面版走 IPC，浏览器回退 fetch */
 async function readClassRaw(classId) {
@@ -251,6 +255,7 @@ export class CampaignRuntime {
     this.hooks = null;
     this.beams = new Map();          // beamKey -> PhaserBeam
     this.beamInfo = new Map();       // beamKey -> { ship, target }（世界坐标端点，每帧按当前相机重锚）
+    this.impactFx = null;            // 全局共享的相位炮命中爆炸池（延迟到 attach 拿到 fx）
     this.scriptErrors = 0;
   }
 
@@ -258,6 +263,7 @@ export class CampaignRuntime {
   attach({ aiShips, combat, fleetAI, audio, fx, getPlayer, camRenderRef, onBanner }) {
     this.aiShips = aiShips;
     this.hooks = { combat, fleetAI, audio, fx, getPlayer, camRenderRef, onBanner };
+    this.impactFx = fx ? getPhaserImpactFx(fx) : null;
     for (const s of aiShips) this.attachShip(s);
     // 舰队 HUD 覆盖 / 默认档
     if (fleetAI) {
@@ -445,10 +451,20 @@ export class CampaignRuntime {
           self.beams.set(beamKey, beam);
         }
         if (opts.color) beam.setColor(opts.color);
-        beam.fire(new THREE.Vector3(...from), new THREE.Vector3(...to), opts.duration ?? 1.15, cam);
+        // 瞄点：目标护盾椭球面上离发射点最近的点；护盾还在就停在护盾表面，护盾没了才延伸进舰体
+        const fromV = new THREE.Vector3(...from);
+        const toV = new THREE.Vector3(...to);
+        const eShield = Array.isArray(target) ? null : self._targetShieldCamRel(target, cam, player);
+        const phAim = eShield
+          ? closestPointOnEllipsoid(fromV, eShield.center, eShield.q, eShield.r, new THREE.Vector3())
+          : toV.clone();
+        const endV = new THREE.Vector3();
+        if (self._shieldAliveOf(target)) endV.copy(phAim);
+        else extendBeamEnd(fromV, phAim, eShield, endV);
+        beam.fire(fromV, endV, opts.duration ?? 1.15, phAim);
         // 记住世界坐标端点：之后每帧按当前相机重锚（与舰队/敌舰光束同一套做法），
         // 拖动视角/移动镜头时光束两端仍钉在发射舰与目标上，不会穿帮。
-        self.beamInfo.set(beamKey, { ship: s, target });
+        self.beamInfo.set(beamKey, { ship: s, target, impactAcc: 0 });
         const dmg = opts.damage ?? {};
         damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp, s);
         if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16, set: h2.audio?.combatSetFor?.(s.def) ?? null });
@@ -456,6 +472,33 @@ export class CampaignRuntime {
       },
     };
     return ctx;
+  }
+
+  /** 目标护盾椭球（相机相对坐标）；玩家目标用实时玩家姿态 */
+  _targetShieldCamRel(target, cam, playerOverride) {
+    const player = playerOverride ?? this.hooks?.getPlayer?.() ?? null;
+    const isPlayer = target?.type === 'player';
+    const pos = isPlayer ? player?.pos : target?.pos;
+    const quat = isPlayer ? player?.quat : target?.quat;
+    const def = isPlayer ? player?.def : target?.def;
+    if (!pos || !quat || !def || !cam) return null;
+    const center = new THREE.Vector3(
+      (pos[0] - cam.ax) - cam.x,
+      (pos[1] - cam.ay) - cam.y,
+      (pos[2] - cam.az) - cam.z,
+    );
+    const sc = new THREE.Vector3(...(def.shield?.center ?? [0, 0, 0])).applyQuaternion(quat);
+    center.add(sc);
+    return { center, q: quat, r: def.shield?.radius ?? [1, 1, 1] };
+  }
+
+  /** 目标护盾是否还在：护盾在时光束止于护盾表面，护盾归零后才延伸进舰体 */
+  _shieldAliveOf(target) {
+    const combat = this.hooks?.combat;
+    if (!combat) return false;
+    if (target?.type === 'player') return (combat.playerHealth?.shield ?? 0) > 0;
+    const ship = target?.ship ?? target;
+    return !!ship && (combat.aiHealth?.get(ship)?.shield ?? 0) > 0;
   }
 
   /** 每帧驱动战役脚本（在 npcCombat 之后、渲染位置写入之前调用） */
@@ -519,12 +562,51 @@ export class CampaignRuntime {
             (s.pos[1] - cam.ay) - cam.y,
             (s.pos[2] - cam.az) - cam.z,
           );
-          _beamTo.set(
-            (tp[0] - cam.ax) - cam.x,
-            (tp[1] - cam.ay) - cam.y,
-            (tp[2] - cam.az) - cam.z,
-          );
+          let shieldUp = false;
+          let eShield = null;
+          if (Array.isArray(target)) {
+            _beamHit.set(
+              (tp[0] - cam.ax) - cam.x,
+              (tp[1] - cam.ay) - cam.y,
+              (tp[2] - cam.az) - cam.z,
+            );
+            _beamTo.copy(_beamHit);
+          } else {
+            eShield = this._targetShieldCamRel(target, cam, playerNow);
+            if (eShield) {
+              closestPointOnEllipsoid(_beamFrom, eShield.center, eShield.q, eShield.r, _beamHit);
+            } else {
+              _beamHit.set(
+                (tp[0] - cam.ax) - cam.x,
+                (tp[1] - cam.ay) - cam.y,
+                (tp[2] - cam.az) - cam.z,
+              );
+            }
+            shieldUp = this._shieldAliveOf(target);
+            if (shieldUp || !eShield) _beamTo.copy(_beamHit);
+            else extendBeamEnd(_beamFrom, _beamHit, eShield, _beamTo);
+          }
           beam.setEndpoints(_beamFrom, _beamTo);
+          // 命中末端连续爆炸 + 浓烟（护盾在时落在护盾表面，护盾没了落在舰体表面附近）
+          info.impactAcc = (info.impactAcc ?? 0) + dt;
+          if (beam.active > 0.01 && info.impactAcc >= 0.11) {
+            info.impactAcc = 0;
+            _beamImp.copy(_beamHit);
+            if (!shieldUp && eShield) _beamImp.lerp(_beamTo, 0.35);
+            const bw = Math.max((s.def?.length_m ?? 300) * 0.014, 2.5);
+            const j = bw * 0.6;
+            _beamImp.x += (Math.random() - 0.5) * j;
+            _beamImp.y += (Math.random() - 0.5) * j;
+            _beamImp.z += (Math.random() - 0.5) * j;
+            const tv = Array.isArray(target)
+              ? null
+              : (target?.type === 'player'
+                ? (playerNow?.vel ?? null)
+                : (target?.ship?.fleetVel ?? target?.ship?.vel ?? target?.fleetVel ?? target?.vel ?? null));
+            (this.impactFx ?? getPhaserImpactFx(this.hooks.fx)).burst(
+              _beamImp, Math.max(2.4, bw * 1.05), [cam.x, cam.y, cam.z], tv,
+            );
+          }
         }
       }
       beam.update(dt);

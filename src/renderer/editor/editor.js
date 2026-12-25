@@ -14,7 +14,7 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { loadShip, loadShipAttachment, parseShipAttachment } from '../ship/shipModel.js';
 import { buildHullSurface, ringHullPoint } from '../ship/hullSurface.js';
 import {
-  normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii, shipFileUrl,
+  normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii, shipFileUrl, DEFAULT_TORPEDO_COLOR, DEFAULT_PHASER_COLOR,
 } from '../../shared/ship/shipConfig.js';
 import {
   interiorCameraPose, interiorBox, carvePrism, carveHull,
@@ -1727,7 +1727,7 @@ function syncEmitterFields() {
   if ($('phaser-mode')) $('phaser-mode').value = mode;
   $('emitter-tools')?.classList.toggle('hidden', mode !== 'points');
   for (const id of ['phaser-color', 'phaser-color2']) {
-    if ($(id)) $(id).value = state.def.phaser.color || '#ffd147';
+    if ($(id)) $(id).value = state.def.phaser.color || DEFAULT_PHASER_COLOR;
   }
   if ($('phaser-max-concurrent')) {
     $('phaser-max-concurrent').value = String(state.def.phaser.maxConcurrent ?? 1);
@@ -1773,7 +1773,7 @@ function syncClassFields() {
   $('torp-reserve').value = String(state.def.torpedo.reserve);
   if ($('torp-shield-dmg')) $('torp-shield-dmg').value = String(round(state.def.torpedo.shieldDamage, 0));
   if ($('torp-hull-dmg')) $('torp-hull-dmg').value = String(round(state.def.torpedo.hullDamage, 0));
-  if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || '#ff8a33';
+  if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || DEFAULT_TORPEDO_COLOR;
   syncEmitterFields();
   syncPulseFields();
 }
@@ -1878,9 +1878,51 @@ function bindClassFields() {
     markDirty();
   });
   $('torp-color')?.addEventListener('change', () => {
-    state.def.torpedo.color = $('torp-color').value || '#ff8a33';
+    state.def.torpedo.color = $('torp-color').value || DEFAULT_TORPEDO_COLOR;
     markDirty();
   });
+
+  // ST 武器常用色快速选择：给颜色输入框旁挂一排色点，点一下就设好颜色（不用每次开取色盘光谱）
+  const ST_WEAPON_COLORS = [
+    { name: '红', hex: '#ff490a' },
+    { name: '黄（默认）', hex: '#ffd147' },
+    { name: '青', hex: '#22e6ff' },
+    { name: '蓝', hex: '#4d8dff' },
+    { name: '绿', hex: '#1ed94a' },
+    { name: '紫', hex: '#8b3ffd' },
+  ];
+  const attachColorSwatches = (id) => {
+    const inp = $(id);
+    if (!inp || inp.dataset.swatches) return;
+    inp.dataset.swatches = '1';
+    const box = document.createElement('div');
+    box.className = 'color-swatches';
+    const btns = [];
+    const refresh = () => {
+      const v = String(inp.value || '').toLowerCase();
+      for (const b of btns) b.classList.toggle('active', b.dataset.hex === v);
+    };
+    for (const c of ST_WEAPON_COLORS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.title = `${c.name} ${c.hex}`;
+      b.dataset.hex = c.hex;
+      b.style.background = c.hex;
+      b.addEventListener('click', () => {
+        inp.value = c.hex;
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        refresh();
+      });
+      btns.push(b);
+      box.appendChild(b);
+    }
+    inp.addEventListener('input', refresh);
+    inp.addEventListener('change', refresh);
+    inp.closest('.prop-row')?.insertAdjacentElement('afterend', box);
+    refresh();
+  };
+  for (const id of ['phaser-color', 'phaser-color2', 'torp-color', 'pulse-color']) attachColorSwatches(id);
 
   // 相位发射方式 / 颜色 / 阵列生成
   $('phaser-mode')?.addEventListener('change', () => {
@@ -1896,7 +1938,7 @@ function bindClassFields() {
   });
   for (const id of ['phaser-color', 'phaser-color2']) {
     $(id)?.addEventListener('change', () => {
-      const v = $(id).value || '#ffd147';
+      const v = $(id).value || DEFAULT_PHASER_COLOR;
       state.def.phaser.color = v;
       state.def.phaser.ring.color = v;
       syncEmitterFields();
@@ -2402,7 +2444,7 @@ function bindNewClass() {
       model: 'model.glb', length_m,
       orientation: { nose: '+Z', up: '+Y' },
       warp: { nacelles: [] },
-      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: '#ffd147' }, reload_s: 2 },
+      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: DEFAULT_PHASER_COLOR }, reload_s: 2 },
       torpedo: { launchers: [], reload_s: 8, magazine: 5, burstInterval_s: 1, reserve: 100, speed_mps: 6000 },
       shield: { center: [0, 0, 0], radius: [255, 105, 348], color: '#4d8dff' },
       audio: {}, colliders: [],

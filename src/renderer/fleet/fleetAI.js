@@ -11,6 +11,7 @@ import { L } from '../../shared/i18n.js';
 import { PhaserBeam, extendBeamEnd } from '../combat/phaserBeam.js';
 import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
+import { getPhaserImpactFx } from '../combat/phaserImpactFx.js';
 import { WarpFx } from '../effects/warpFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
 import { SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
@@ -20,6 +21,7 @@ import {
 } from '../../shared/fleet/formation.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
 import { PhaserBalls } from '../combat/effects.js';
+import { DEFAULT_PHASER_COLOR } from '../../shared/ship/shipConfig.js';
 import {
   targetAngleOnRing, ringRadiusAt, halfSpreadAngle, slideAngle,
 } from '../combat/phaserRing.js';
@@ -32,6 +34,7 @@ const _q = new Quaternion();
 const _v = new Vector3();
 const _v2 = new Vector3();
 const _v3 = new Vector3();
+const _imp = new Vector3();      // 命中爆炸落点（复用，避免逐帧分配）
 const _offT = new Vector3();   // 目标偏移（相对指挥舰，小量，全精度）
 const _up = new Vector3();
 // 光束每帧重锚定用的临时向量
@@ -182,7 +185,7 @@ function attitude(forward, upHint, bank = 0) {
 export class FleetAI {
   constructor({
     scene, camera, fx, audio, aiShips, getPlayer, getPlayerRel, getPlayerLock, getCamRender, getSystemKey, getWarpState,
-    damageShip, damagePlayer, hitShield, onBanner, getEnvTime, spatialGrid, getBodies,
+    damageShip, damagePlayer, hitShield, onBanner, getEnvTime, spatialGrid, getBodies, shieldAlive,
   }) {
     this.scene = scene;
     this.camera = camera;
@@ -216,6 +219,10 @@ export class FleetAI {
     this.damageShip = damageShip || (() => {});
     this.damagePlayer = damagePlayer || (() => {});
     this.hitShield = hitShield || (() => {});
+    // 目标护盾是否还在（由主界面注入）：护盾在时光束止于护盾表面，护盾没了才延伸进舰体
+    this.shieldAlive = shieldAlive || null;
+    // 与玩家/敌舰同一套相位炮命中连续爆炸
+    this.impactFx = getPhaserImpactFx(fx);
     this.onBanner = onBanner || (() => {});
     this.states = new Map();
     this.controlled = new Set();
@@ -1052,7 +1059,7 @@ export class FleetAI {
     const ph = s.def?.phaser ?? {};
     const balls = new PhaserBalls({
       diameter: Math.max(6, len * 0.03),
-      color: ph.color ?? ph.ring?.color ?? '#ffd147',
+      color: ph.color ?? ph.ring?.color ?? DEFAULT_PHASER_COLOR,
     });
     balls.visible = false;
     this.scene.add(balls);
@@ -1781,6 +1788,11 @@ export class FleetAI {
    * 用高精度相对位置构造护盾中心，远星系不会抖。
    */
   /** 目标护盾椭球（相机相对坐标）：{ center, q, r }；无护盾/姿态时返回 null */
+  /** 目标护盾是否仍存在（缺省无回调时返回 false，保持旧行为） */
+  _shieldAliveOf(target) {
+    return this.shieldAlive ? !!this.shieldAlive(target) : false;
+  }
+
   _targetShieldEllipsoidCamRel(target, cam, player) {
     const isPlayer = target.kind === 'player';
     const def = isPlayer ? player?.def : target.ship?.def;
@@ -2042,8 +2054,10 @@ export class FleetAI {
       st.beamDir.copy(phAim).sub(fromPhaser);
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
-      // 视觉光柱从护盾瞄点继续延伸进舰体，由舰体模型深度遮挡截断
-      extendBeamEnd(fromPhaser, phAim, eShield, _bt);
+      // 护盾还在：光柱止于护盾表面；护盾没了才从瞄点继续延伸进舰体（由舰体深度遮挡截断）
+      if (this._shieldAliveOf(fireTarget)) _bt.copy(phAim);
+      else extendBeamEnd(fromPhaser, phAim, eShield, _bt);
+      st.impactAcc = 0;
       st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
       const pd = this._weaponDamage(s, 'phaser');
       applyDamage(pd.shield, pd.hull, phAim.clone());
@@ -2636,10 +2650,27 @@ export class FleetAI {
         sst.beamDir.copy(_slewDes);
         _bt.copy(_bf).addScaledVector(sst.beamDir, dist);
       }
-      // 视觉光柱沿射线从护盾瞄点继续延伸进舰体（深度遮挡截断），实际命中点仍在护盾表面
+      // 视觉光柱：目标护盾还在时止于护盾表面；护盾没了才沿射线延伸进舰体（深度遮挡截断）
       _btHit.copy(_bt);
-      extendBeamEnd(_bf, _btHit, eShield, _bt);
+      const shieldUp = this._shieldAliveOf(sst.aim);
+      if (!shieldUp) extendBeamEnd(_bf, _btHit, eShield, _bt);
       sst.beam.setEndpoints(_bf, _bt, _btHit);
+      // 命中末端连续爆炸 + 浓烟（护盾在时落在护盾表面，护盾没了落在舰体表面附近）
+      sst.impactAcc = (sst.impactAcc ?? 0) + dt;
+      if (sst.impactAcc >= 0.11) {
+        sst.impactAcc = 0;
+        _imp.copy(_btHit);
+        if (!shieldUp) _imp.lerp(_bt, 0.35);
+        const bw = Math.max((s.def?.length_m ?? 300) * 0.014, 2.5);
+        const j = bw * 0.6;
+        _imp.x += (Math.random() - 0.5) * j;
+        _imp.y += (Math.random() - 0.5) * j;
+        _imp.z += (Math.random() - 0.5) * j;
+        const tv = sst.aim.kind === 'player'
+          ? (player0?.vel ?? null)
+          : (sst.aim.ship?.fleetVel ?? sst.aim.ship?.vel ?? null);
+        this.impactFx.burst(_imp, Math.max(2.4, bw * 1.05), [cam.x, cam.y, cam.z], tv);
+      }
     }
     // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（不是绝对坐标：远星系量化为 64 m 台阶会抖）
     // 高速下必须传 physDt（= 本帧 physics 推进时间）：相机位移按它走，速度继承也必须按它走，
@@ -2754,7 +2785,7 @@ export class FleetAI {
     if (st) return st;
     const len = s.def?.length_m ?? 300;
     const beam = new PhaserBeam({ width: 8, duration: 1.15 });
-    beam.setColor(s.def?.phaser?.color ?? (s.def?.role === 'enemy' ? '#ff6b6b' : '#ffd147'));
+    beam.setColor(s.def?.phaser?.color ?? (s.def?.role === 'enemy' ? '#ff6b6b' : DEFAULT_PHASER_COLOR));
     this.fx?.scene?.add(beam);
     st = {
       owner: s,

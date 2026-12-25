@@ -6,6 +6,7 @@ import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
+import { getPhaserImpactFx } from './phaserImpactFx.js';
 import {
   addHullBurn, addHullScorch, clearHullBurns, updateHullBurns, setHullBurnDim,
 } from './hullBurn.js';
@@ -37,6 +38,7 @@ const _mat = new Matrix4();
 const _origin = new Vector3();  // 保留：部分共享路径使用
 const _aimDir = new Vector3();
 const _beamVisEnd = new Vector3();  // 视觉光束延伸终点（复用，避免逐帧分配）
+const _impactPos = new Vector3();
 const _anchor = new Vector3();
 // 鱼雷射界（船头/船尾锥形）判定用的临时量
 const _torpQ = new Quaternion();
@@ -145,6 +147,9 @@ export class CombatSystem {
     this.fx.scene.add(this.torpedoes);
     // 鱼雷/舰船共用的爆炸特效池（8 层粒子，尺寸/数量随倍率自适应，不用 group.scale）
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 10 });
+    // 相位炮命中末端：连续爆炸 + 浓烟（纯视觉，不参与伤害/命中判定）
+    this.impactFx = getPhaserImpactFx(this.fx);
+    this._impactAcc = 0;
     this.torpedoes.onBurst = (at, dir, vel) => {
       const cr = this.getCamRender?.();
       // 爆炸继承被命中舰的速度：目标高速航行时爆炸跟着舰走，不会留在原地被甩飞
@@ -771,6 +776,11 @@ export class CombatSystem {
       ship = this.lock;
     }
     const e = ship?.group ? this._shieldEllipsoid(ship) : null;
+    // 目标护盾还在：光柱止于护盾表面（fireTarget 即护盾表面瞄点），不再穿进舰体；
+    // 护盾打掉后恢复原逻辑，沿射线延伸进舰体、由舰体表面遮挡截断。
+    if (ship && this._shieldAlive(ship) && (this.lock === ship || this.manualAim)) {
+      return out.copy(this.fireTarget);
+    }
     return extendBeamEnd(origin, this.fireTarget, e, out);
   }
 
@@ -1020,6 +1030,7 @@ export class CombatSystem {
     for (const shot of this.shots) {
       if (shot.lit && shot.beam?.active > 0) { anyFiring = true; break; }
     }
+    if (!anyFiring) this._impactAcc = 0;
     if (anyFiring && (this.lock || this.manualAim)) {
       // 发射点已锁定在舰体局部坐标：这里按舰体当前姿态恢复场景坐标，再按转向限速追目标
       const live = this.shots.find((s) => s.lit && s.beam?.active > 0);
@@ -1031,6 +1042,7 @@ export class CombatSystem {
       this._slewBeamAim(dt);
     }
     let allDone = true;
+    let fxHit = null, fxShieldUp = false;
     for (const shot of this.shots) {
       const t = this.phaseT - shot.startT;
       if (t < chargeT) {
@@ -1074,8 +1086,15 @@ export class CombatSystem {
           hitShip = this.lock;
           if (hitShip && !this._beamHitsTarget(hitPoint, hitShip)) hitShip = null;
         }
-        if (hitShip && this._shieldAlive(hitShip)) {
+        const shieldUp = hitShip ? this._shieldAlive(hitShip) : false;
+        if (hitShip && shieldUp) {
           this.aiShields.get(hitShip)?.beamHit(hitPoint, 0.9);
+        }
+        // 记录本帧命中点，循环结束后统一按固定间隔喷一团命中爆炸（多束齐射不会成倍加速）
+        if (hitShip) {
+          fxHit = hitShip;
+          fxShieldUp = shieldUp;
+          _impactPos.copy(hitPoint);
         }
         // 伤害脉冲：每束独立 0.22 秒
         shot.pulseT = (shot.pulseT ?? 0) + dt;
@@ -1090,6 +1109,27 @@ export class CombatSystem {
       // 导致这一束的端点此后再不更新（拖视角时光束留在原地）、音效也被立刻切断。
       if (bt < beamDur || beam.active > 0) allDone = false;
       // 本束淡出结束后不 stopNow，由 PhaserBeam 自己收尾
+    }
+    // 相位炮命中末端：连续爆炸 + 浓烟（每帧最多按间隔喷一团；纯视觉，不参与伤害判定）
+    if (fxHit && !fxHit.dead && _impactPos.lengthSq() < 1e26) {
+      this._impactAcc += dt;
+      const bw = Math.max(this.def.length_m * 0.014, 2.5);
+      if (this._impactAcc >= 0.11) {
+        this._impactAcc = 0;
+        if (!fxShieldUp) {
+          _impactPos.x += (_beamVisEnd.x - _impactPos.x) * 0.35;
+          _impactPos.y += (_beamVisEnd.y - _impactPos.y) * 0.35;
+          _impactPos.z += (_beamVisEnd.z - _impactPos.z) * 0.35;
+        }
+        const j = bw * 0.6;
+        _impactPos.x += (Math.random() - 0.5) * j;
+        _impactPos.y += (Math.random() - 0.5) * j;
+        _impactPos.z += (Math.random() - 0.5) * j;
+        const cr = this.getCamRender?.();
+        this.impactFx.burst(_impactPos, Math.max(2.4, bw * 1.05), cr ? [cr.x, cr.y, cr.z] : null, fxHit.vel ?? fxHit.fleetVel ?? null);
+      }
+    } else {
+      this._impactAcc = 0;
     }
     this._updateSalvoBalls(chargeT);
     if (allDone && !this._audioStopped) {

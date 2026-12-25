@@ -80,8 +80,11 @@ export function closestPointOnEllipsoid(from, center, q, radii, out = new Vector
 
 // 示例尺寸 → 本实现：示例 4.8 单位的长光带 ≈ 旧星芒半径 0.66*size，取 0.14 保持整体观感大小
 const FX_SCALE = 0.14;
-// 旧默认色（红橙）视作“未改色”→ 播放示例默认橙，兼容旧 ship.json / 旧存档里的覆盖值
-const LEGACY_DEFAULT_COLOR = '#ff5a3c';
+// 旧默认色（示例橙 #ff8a33、更早的 #ff5a3c、上一版默认 #ff5c12）视作“未改色”→ 按当前默认色显示，兼容旧 ship.json / 旧存档里的覆盖值
+const LEGACY_DEFAULT_COLORS = new Set(['#ff8a33', '#ff5a3c', '#ff5c12']);
+// 默认鱼雷的 tint：乘在示例橙色底上（radial/streak 着色器配色保持不动），只压绿压蓝让默认弹体更偏红；
+// 改过色的船仍走 setColor 里的归一化公式，画面不受影响
+const DEFAULT_TINT = [1.0, 0.28, 0.10];
 
 // 放射光带：与示例命中爆点同款的长短与粗细（角度在相机屏幕平面内，从中心向外延伸）
 const TORP_RAY_DEFS = [
@@ -233,7 +236,7 @@ export class PhotonTorpedo extends Group {
     this.burstAt = -1;
     this.prevCam = null;     // 上一帧相机世界坐标（用于相机位移补偿）
 
-    // 颜色：默认 = 示例默认橙（tint 1,1,1 时完全照示例着色）；改色时由 setColor 写入 tint
+    // 颜色：默认 = 偏红默认橙（tint 按 DEFAULT_TINT 乘示例配色）；改色时由 setColor 写入 tint
     this.tint = new Color(1, 1, 1);
     this.colorHex = DEFAULT_TORPEDO_COLOR;
 
@@ -282,16 +285,16 @@ export class PhotonTorpedo extends Group {
   /** 按飞船配置切换鱼雷颜色（池内复用：每次发射前调用，各枚互不影响） */
   setColor(color = DEFAULT_TORPEDO_COLOR) {
     let hex = String(color || DEFAULT_TORPEDO_COLOR).trim().toLowerCase();
-    // 旧默认红橙 = 从未改过颜色（旧配置/旧存档里的值）→ 按默认色显示示例橙
-    if (hex === LEGACY_DEFAULT_COLOR) hex = DEFAULT_TORPEDO_COLOR;
+    // 旧默认色 = 从未改过颜色（旧配置/旧存档里的值）→ 按当前默认色显示
+    if (LEGACY_DEFAULT_COLORS.has(hex)) hex = DEFAULT_TORPEDO_COLOR;
     const base = new Color(DEFAULT_TORPEDO_COLOR);
     const c = new Color(hex);
     const isDefault = Math.abs(c.r - base.r) < 1e-4
       && Math.abs(c.g - base.g) < 1e-4
       && Math.abs(c.b - base.b) < 1e-4;
     if (isDefault) {
-      // 默认色：不改示例配色（tint=1），画面与示例完全一致
-      this.tint.set(1, 1, 1);
+      // 默认色：套用偏红默认 tint（着色器配色不动，所以其他改过色的船完全不受影响）
+      this.tint.set(DEFAULT_TINT[0], DEFAULT_TINT[1], DEFAULT_TINT[2]);
     } else {
       // 配置色按主通道归一后提亮一点：色相准确、各色亮度接近（最终乘到示例配色上）
       const m = Math.max(c.r, c.g, c.b, 1e-4);

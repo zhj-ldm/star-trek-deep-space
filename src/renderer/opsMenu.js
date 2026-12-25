@@ -360,7 +360,7 @@ export class OpsMenu {
           { k: '3', label: L(`碰撞代理 ${s.colliders ? '开' : '关'}`, `Colliders ${s.colliders ? 'on' : 'off'}`), on: s.colliders, run: () => this.actions.colliders() },
           { k: '4', label: L(`船头轴线 ${s.noseAxis ? '开' : '关'}（G）`, `Nose axis ${s.noseAxis ? 'on' : 'off'} (G)`), on: s.noseAxis, run: () => this.actions.noseAxis() },
           { k: '5', label: L(`按键音效 ${s.soundOn ? '开' : '关'}`, `Key sounds ${s.soundOn ? 'on' : 'off'}`), on: s.soundOn, run: () => this.actions.sound() },
-          { k: '6', label: L(`视角 · ${s.cameraMode === 'lag' ? '柔性跟随' : '刚性跟随'}`, `Camera · ${s.cameraMode === 'lag' ? 'Lag follow' : 'Rigid follow'}`), on: s.cameraMode === 'lag', run: () => this.actions.cameraMode() },
+          { k: '6', label: L(`视角 · ${s.cameraMode === 'lag' ? '柔性跟随' : s.cameraMode === 'free' ? '不跟随姿态' : '刚性跟随'}`, `Camera · ${s.cameraMode === 'lag' ? 'Lag follow' : s.cameraMode === 'free' ? 'No attitude follow' : 'Rigid follow'}`), on: s.cameraMode === 'lag', run: () => this.actions.cameraMode() },
           {
             k: '7',
             label: s.interior?.available

@@ -11,7 +11,7 @@ import { CONFIG, warpSpeed } from '../shared/config.js';
 import { FlightController } from '../shared/flightController.js';
 import { smoothTurnTowards } from '../shared/smoothTurn.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
-import { loadShip, loadShipInterior, buildCarvedHull, setShipEnvironment, setShipEnvIntensity, setEmissiveScale, getEmissiveScale, getShipEnvIntensity, setShipMinRoughness, getShipMinRoughness } from './ship/shipModel.js';
+import { loadShip, loadShipInterior, buildCarvedHull, setShipEnvironment, setShipEnvIntensity, setEmissiveScale, getEmissiveScale, getShipEnvIntensity, setShipMinRoughness, getShipMinRoughness, setHullMatteParams, getHullMatteParams, setSurfaceDimParams, getSurfaceDimParams } from './ship/shipModel.js';
 import { ShipInstancer } from './ship/shipInstancing.js';
 import { PlanetSystem } from './planet/planetSystem.js';
 import { PlanetFlight } from '../shared/planet/flightEnv.js';
@@ -38,6 +38,7 @@ import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { SpatialGrid } from './combat/spatialGrid.js';
 import { ShipExplosion } from './combat/shipExplosion.js';
+import { updatePhaserImpactFx } from './combat/phaserImpactFx.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
 import { interiorCameraPose } from '../shared/ship/interiorView.js';
 import {
@@ -49,7 +50,7 @@ import { DockingSystem, dockingPose } from './docking.js';
 import { GalaxyMap, galaxyFmt } from './starmap/galaxyMap.js';
 import { GALAXY_SYSTEMS } from '../shared/galaxy/galaxyData.js';
 import { L } from '../shared/i18n.js';
-import { createLookPanel } from './lookPanel.js';
+import { createLookPanel, LOOK_STORAGE_KEY } from './lookPanel.js';
 import { runHugFlight } from './perf/hugFlight.js';
 import { runPhaserTest } from './perf/phaserTest.js';
 import {
@@ -88,10 +89,10 @@ let activeWorldSnapshot = null;
 let worldSaveBusy = false;
 let saveConfirmUntil = 0;
 let saveConfirmTimer = 0;
-let cameraMode = 'rigid';               // rigid = 旧/默认刚性跟随；lag = 相机姿态慢半拍
+let cameraMode = 'rigid';               // rigid = 默认刚性跟随；lag = 相机姿态慢半拍（柔性跟随）；free = 不跟随姿态（跟位置不跟旋转）
 try {
   const savedCamMode = localStorage.getItem('cameraMode');
-  if (savedCamMode === 'lag' || savedCamMode === 'rigid') cameraMode = savedCamMode;
+  if (savedCamMode === 'lag' || savedCamMode === 'rigid' || savedCamMode === 'free') cameraMode = savedCamMode;
 } catch { /* localStorage 不可用时保持默认 */ }
 
 // ---------------- 性能采样（仅 ?perf=1 开启，不影响正常游戏）
@@ -512,6 +513,18 @@ const LOOK_TUNED = {
   bloomRadius: LOOK.bloom?.radius ?? 0.36,
   bloomThreshold: LOOK.bloom?.threshold ?? 1.5,
   minRoughness: LOOK.minRoughness ?? 0,
+  hullMatte: LOOK.hullMatte === false ? 0 : 1,
+  hullRoughPush: LOOK.hullRoughPush ?? 0.85,
+  hullRoughFlat: LOOK.hullRoughFlat ?? 0.3,
+  hullRoughFloor: LOOK.hullRoughFloor ?? 0.9,
+  hullMetalScale: LOOK.hullMetalScale ?? 0.02,
+  hullMetalCap: LOOK.hullMetalCap ?? 0.05,
+  hullSpecScale: LOOK.hullSpecScale ?? 0.1,
+  hullAlbedoScale: LOOK.hullAlbedoScale ?? 0.92,
+  hullTint: LOOK.hullTint ?? 0xffffff,
+  surfaceDim: LOOK.surfaceDim ? 1 : 0,
+  surfaceExposure: LOOK.surfaceExposure ?? 0.7,
+  surfaceLight: LOOK.surfaceLight ?? 0.7,
 };
 // 原版默认（改造前的游戏原始布光）：重置按钮回到这里 —— 和原版观感逐项一致
 const LOOK_ORIGINAL = {
@@ -534,6 +547,18 @@ const LOOK_ORIGINAL = {
   bloomRadius: LOOK.bloom?.radius ?? 0.36,
   bloomThreshold: LOOK.bloom?.threshold ?? 1.5,
   minRoughness: 0,
+  hullMatte: 0,
+  hullRoughPush: LOOK.hullRoughPush ?? 0.85,
+  hullRoughFlat: LOOK.hullRoughFlat ?? 0.3,
+  hullRoughFloor: LOOK.hullRoughFloor ?? 0.9,
+  hullMetalScale: LOOK.hullMetalScale ?? 0.02,
+  hullMetalCap: LOOK.hullMetalCap ?? 0.05,
+  hullSpecScale: LOOK.hullSpecScale ?? 0.1,
+  hullAlbedoScale: LOOK.hullAlbedoScale ?? 0.92,
+  hullTint: LOOK.hullTint ?? 0xffffff,
+  surfaceDim: 0,
+  surfaceExposure: LOOK.surfaceExposure ?? 0.7,
+  surfaceLight: LOOK.surfaceLight ?? 0.7,
 };
 const toRuntimeParams = (preset) => {
   const o = {};
@@ -543,6 +568,16 @@ const toRuntimeParams = (preset) => {
   return o;
 };
 const lookParams = toRuntimeParams(LOOK_TUNED);
+// 面板永久保存：启动时把上次调好并自动保存的参数（localStorage）覆盖到 CONFIG.look 默认值上
+try {
+  const saved = JSON.parse(localStorage.getItem(LOOK_STORAGE_KEY) || 'null');
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+    for (const [k, v] of Object.entries(saved)) {
+      if (typeof v === 'string' && v.trim().startsWith('#')) lookParams[k] = parseInt(v.trim().slice(1), 16);
+      else if (typeof v === 'number' && Number.isFinite(v)) lookParams[k] = v;
+    }
+  }
+} catch (_) { /* 无保存或解析失败：用 CONFIG 默认 */ }
 // 直接从场景里的真实对象读回当前布光状态（不经过任何中间预设表）：
 // “默认”按钮用的就是这份启动快照，保证“回到的值”和“启动时对象上的值”是同一来源。
 function readLookFromScene() {
@@ -570,6 +605,8 @@ function readLookFromScene() {
     bloomRadius: bn ? bn.radius.value : (LOOK.bloom?.radius ?? 0.36),
     bloomThreshold: bn ? bn.threshold.value : (LOOK.bloom?.threshold ?? 1.5),
     minRoughness: getShipMinRoughness(),
+    ...getHullMatteParams(),
+    ...getSurfaceDimParams(),
   };
 }
 let bootLookSnapshot = null;
@@ -591,6 +628,8 @@ function applyLook(p) {
   setShipEnvIntensity(p.envIntensity);
   setEmissiveScale(p.emissiveScale);
   setShipMinRoughness(p.minRoughness ?? 0);
+  setHullMatteParams(p);
+  setSurfaceDimParams(p);
   const bn = window.__bloomNode;
   if (bn) {
     bn.strength.value = p.bloomStrength;
@@ -4215,7 +4254,7 @@ opsMenu = new OpsMenu({
     fleetRally: (n) => { fleetAI?.autoRally(n); },
     fleetDisband: () => { fleetAI?.disband(); },
     time: (v) => setTimeScale(v),
-    camReset: () => rig.reset(),
+    camReset: () => resetCameraView(),
     cameraMode: () => toggleCameraMode(),
     interiorView: () => toggleInteriorView(),
     colliders: () => { if (colliderGroup) colliderGroup.visible = !colliderGroup.visible; },
@@ -4619,7 +4658,7 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'arrowright') { e.preventDefault(); keys.rcsRight = true; }
   else if (k === '[' || e.code === 'BracketLeft') { e.preventDefault(); keys.rcsFwd = true; }
   else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
-  else if (k === '/' || e.code === 'Slash') rig.reset();
+  else if (k === '/' || e.code === 'Slash') resetCameraView();
   else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'i') {
     // 室内 / 室外视角切换（曲速中也可直接切，不会打断曲速；停曲速用 Z）
@@ -4780,6 +4819,28 @@ const shakeQ = new Quaternion();
 const shakeAxis = new Vector3();
 const camFollowQ = new Quaternion();    // 延迟跟随模式下的相机姿态
 let camFollowInit = false;
+// 不跟随姿态：和刚性跟随同一套绕船环绕（拖拽绕船转、永远看向飞船、跟船平移），
+// 但环绕参考姿态 freeOrbitQ 在切入瞬间冻结，飞船转动/滚转/翻转时它不跟着乘飞船四元数 → 镜头不跟船转。
+// 拖拽增量单独按「飞船当前姿态的轴」（船体 up/right）去旋转 freeOrbitQ → 船转 90°/180° 后左右拖拽方向依然正确。
+let freeOrbitQ = null;
+let freeLastYaw = 0;
+let freeLastPitch = 0;
+const _axisX = new Vector3(1, 0, 0);
+const _axisY = new Vector3(0, 1, 0);
+const _freeQA = new Quaternion();
+const _freeQB = new Quaternion();
+const _freeUp = new Vector3();
+const _freeRight = new Vector3();
+const _freeViewDir = new Vector3();
+const _freeLocalFrame = { dir: new Vector3(0, 0, -1), up: new Vector3(0, 1, 0) };
+/** 切入不跟随姿态：把当前「船姿 × 当前 yaw/pitch」冻结成环绕基准（与刚性画面完全一致） */
+function initFreeOrbit(shipQ) {
+  _freeQA.setFromAxisAngle(_axisY, rig.yaw);
+  _freeQB.setFromAxisAngle(_axisX, rig.pitch);
+  freeOrbitQ = (freeOrbitQ || new Quaternion()).copy(shipQ).multiply(_freeQA).multiply(_freeQB);
+  freeLastYaw = rig.yaw;
+  freeLastPitch = rig.pitch;
+}
 let camGroundT = 1;                     // 相机贴地夹取比例（1 = 不夹；收紧立即、放松平滑）
 let camFovDeg = CONFIG.camera.fovDeg;
 const _camTmp = new Vector3();
@@ -4975,20 +5036,45 @@ function placeCamera(dt = 0, groundLift = null) {
   // 刚性追尾：相机位置/朝向由飞船四元数直接驱动，滚转、俯仰、翻转都会连续跟随。
   // 延迟跟随：相机姿态用四元数 slerp 慢慢追飞船，转弯时能看到飞船在画面里先转过去。
   const shipQ = controller.quaternion;
-  if (!camFollowInit) { camFollowQ.copy(shipQ); camFollowInit = true; }
-  if (cameraMode === 'lag' && dt > 0) {
-    const tau = Math.max(0.05, CONFIG.camera.followLagTau_s ?? 0.5);
-    camFollowQ.slerp(shipQ, 1 - Math.exp(-dt / tau));
+  let camQ;
+  if (cameraMode === 'free') {
+    // 不跟随姿态：环绕基准不乘飞船当前四元数（船转镜头不转）；
+    // 但拖拽增量按飞船当前姿态的轴（船体 up 做左右环绕、船体 right 做上下俯仰），保证拖拽方向随船姿同步不反
+    if (!freeOrbitQ) initFreeOrbit(shipQ);
+    const dyaw = rig.yaw - freeLastYaw;
+    const dpitch = rig.pitch - freeLastPitch;
+    freeLastYaw = rig.yaw;
+    freeLastPitch = rig.pitch;
+    if (Math.abs(dyaw) > 1e-9 || Math.abs(dpitch) > 1e-9) {
+      _freeUp.copy(_axisY).applyQuaternion(shipQ).normalize();
+      _freeRight.copy(_axisX).applyQuaternion(shipQ).normalize();
+      if (Math.abs(dyaw) > 1e-9) {
+        _freeQA.setFromAxisAngle(_freeUp, dyaw);
+        freeOrbitQ.premultiply(_freeQA);
+      }
+      if (Math.abs(dpitch) > 1e-9) {
+        _freeQB.setFromAxisAngle(_freeRight, dpitch);
+        freeOrbitQ.premultiply(_freeQB);
+      }
+    }
+    camQ = freeOrbitQ;
   } else {
-    camFollowQ.copy(shipQ);
+    if (!camFollowInit) { camFollowQ.copy(shipQ); camFollowInit = true; }
+    if (cameraMode === 'lag' && dt > 0) {
+      const tau = Math.max(0.05, CONFIG.camera.followLagTau_s ?? 0.5);
+      camFollowQ.slerp(shipQ, 1 - Math.exp(-dt / tau));
+    } else {
+      camFollowQ.copy(shipQ);
+    }
+    camQ = camFollowQ;
   }
-  const camQ = camFollowQ;
 
   // 相机偏移全程在「飞船相对空间」里算（小量，f64 全精度），最后才合成 camWorld 供逻辑用。
   // 若先合成 camWorld 再反推偏移，1e18 m 处 ULP≈128 m 会把偏移量化成台阶 → 拖动视角抖闪。
   let ox = 0, oy = 0, oz = 0;
   const build = () => {
-    const local = rig.getLocalFrame();
+    // 不跟随姿态：rig 的 yaw/pitch 已经按增量转进 freeOrbitQ，这里用零角度的基准框架
+    const local = cameraMode === 'free' ? _freeLocalFrame : rig.getLocalFrame();
     const off = _camTmp.copy(local.dir).applyQuaternion(camQ).multiplyScalar(rig.distance);
     ox = off.x; oy = off.y; oz = off.z;
     camUpW.copy(local.up).applyQuaternion(camQ).normalize();
@@ -5069,6 +5155,13 @@ function placeCamera(dt = 0, groundLift = null) {
   camera.position.set(0, 0, 0);
   _lookFrom.set(0, 0, 0);
   _lookTo.set(-ox, -oy, -oz);
+  if (cameraMode === 'free') {
+    // 不跟随姿态：机位方位不跟船转，但相机 up 跟着飞船横滚走（取飞船当前 up，去掉沿视线分量，避免俯仰/偏航顺带把画面歪了）
+    _freeViewDir.copy(_lookTo).sub(_lookFrom).normalize();
+    _freeUp.copy(_axisY).applyQuaternion(shipQ);
+    _freeUp.addScaledVector(_freeViewDir, -_freeUp.dot(_freeViewDir));
+    if (_freeUp.lengthSq() > 1e-6) camUpW.copy(_freeUp.normalize());
+  }
   lookMat.lookAt(_lookFrom, _lookTo, camUpW);
   camera.quaternion.setFromRotationMatrix(lookMat);
   camera.updateMatrixWorld();
@@ -5111,19 +5204,30 @@ function placeCamera(dt = 0, groundLift = null) {
   }
 }
 
-/** 视角模式：rigid = 旧/默认刚性跟随；lag = 相机姿态延迟跟随 */
+/** 视角模式：rigid = 默认刚性跟随；lag = 相机姿态延迟跟随（柔性跟随）；free = 不跟随姿态（相机跟位置、不跟船旋转） */
 function setCameraMode(mode) {
-  cameraMode = mode === 'lag' ? 'lag' : 'rigid';
+  cameraMode = mode === 'lag' ? 'lag' : (mode === 'free' ? 'free' : 'rigid');
   try { localStorage.setItem('cameraMode', cameraMode); } catch { /* 忽略存储失败 */ }
   camFollowQ.copy(controller.quaternion);
   camFollowInit = true;
+  freeOrbitQ = null;
+  if (cameraMode === 'free') initFreeOrbit(controller.quaternion);   // 切入：冻结当前环绕基准；切出清掉
   flashBanner(cameraMode === 'lag'
     ? L('视角模式 · 柔性跟随', 'Camera mode · lag follow')
-    : L('视角模式 · 刚性跟随', 'Camera mode · rigid follow'));
+    : cameraMode === 'free'
+      ? L('视角模式 · 不跟随姿态（跟位置不跟旋转）', 'Camera mode · no attitude follow')
+      : L('视角模式 · 刚性跟随', 'Camera mode · rigid follow'));
   opsMenu?.render();
 }
+/** 视角模式按钮：每点一次切换一次（刚性 → 柔性 → 不跟随 → 刚性） */
 function toggleCameraMode() {
-  setCameraMode(cameraMode === 'lag' ? 'rigid' : 'lag');
+  const order = ['rigid', 'lag', 'free'];
+  setCameraMode(order[(order.indexOf(cameraMode) + 1) % order.length]);
+}
+/** 相机复位：不跟随姿态下把环绕基准对齐到当前船姿并回正环视角度（和刚性复位同款） */
+function resetCameraView() {
+  rig.reset();
+  if (cameraMode === 'free') initFreeOrbit(controller.quaternion);
 }
 
 // ---------------- 出舱步行：简单小人模型 + WASD 移动 + 靠近飞船登舰（数字键 / F）
@@ -5708,7 +5812,7 @@ function frame(now) {
   else placeCamera(raw, groundLift);
   // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）。
   // 室内视角不接管：人坐在舰桥里，镜头必须跟着座舱，不能被拉出去看飞走的船。
-  if (!interiorOn && !onFoot && warpFx.holdCamera(camRender, camera)) {
+  if (!interiorOn && !onFoot && cameraMode !== 'free' && warpFx.holdCamera(camRender, camera)) {
     // 镜头导演接管：机位已在「天体中心 + 高精度小量」空间里冻结好，
     // 这里只按冻结值重算渲染偏移（绝对不能拿绝对坐标相减：远域星系 ULP 上百公里）
     camWorld.set(camRender.ax + camRender.x, camRender.ay + camRender.y, camRender.az + camRender.z);
@@ -5750,6 +5854,8 @@ function frame(now) {
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
   combat?.update(raw, simDt);
+  // 相位炮命中爆炸全局共享池：玩家 / 单舰 AI / 编队 AI / 战役光束统一在这里推进一次
+  updatePhaserImpactFx(raw, [camRender.x, camRender.y, camRender.z], simDt);
   // 本舰被摧毁：爆炸碎片；10 秒安静期结束后才弹出死亡/接管界面
   for (let i = deathExplosions.length - 1; i >= 0; i--) {
     if (!deathExplosions[i].update(raw, camRender)) deathExplosions.splice(i, 1);
@@ -6147,6 +6253,10 @@ async function boot() {
     damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
+    // 目标护盾是否还在：护盾在时 AI 光束止于护盾表面，护盾归零后才延伸进舰体
+    shieldAlive: (t) => (t?.type === 'player'
+      ? (combat?.playerHealth?.shield ?? 0) > 0
+      : !!t?.ship && (combat?.aiHealth?.get(t.ship)?.shield ?? 0) > 0),
     onBanner: (msg) => flashBanner(msg),
   });
   window.__aiShips = aiShips;
@@ -6180,6 +6290,10 @@ async function boot() {
     damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
+    // 目标护盾是否还在：护盾在时编队光束止于护盾表面，护盾归零后才延伸进舰体
+    shieldAlive: (t) => (t?.kind === 'player'
+      ? (combat?.playerHealth?.shield ?? 0) > 0
+      : !!t?.ship && (combat?.aiHealth?.get(t.ship)?.shield ?? 0) > 0),
     onBanner: (msg) => flashBanner(msg),
   });
   window.__fleetAI = fleetAI;

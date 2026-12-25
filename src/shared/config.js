@@ -105,6 +105,23 @@ export const CONFIG = {
     // 舰体粗糙度下限：温和拆开尖锐点高光白斑，又保留金属光泽（0 = 不干预）
     minRoughness: 0.45,
 
+    // 船壳表面材质（总开关 + 预设 + 细调；默认值 = "军规哑光漆" 预设）
+    // true = 新材质（按下面参数算）；false = 旧版船壳（金属度/高光/颜色贴图照旧，只保留上面的粗糙度下限）
+    hullMatte: true,
+    hullRoughPush: 0.85,       // 粗糙度往 1 推（0=保留贴图原样，1=全推成 1）
+    hullRoughFlat: 0.3,        // 粗糙度抹平：贴图纹理向 0.5 收（0=保留纹理，1=全抹平）
+    hullRoughFloor: 0.9,       // 粗糙度下限（仅新材质开时生效）
+    hullMetalScale: 0.02,      // 金属度倍率：乘到材质/贴图原有金属度上
+    hullMetalCap: 0.05,        // 金属度上限：封顶值（金属类材质可调到 1）
+    hullSpecScale: 0.1,        // KHR_materials_specular 高光强度倍率（仅带该扩展的 MeshPhysicalMaterial）
+    hullAlbedoScale: 0.92,     // 明度（反照率）倍率：<1 压暗，>1 提亮
+    hullTint: 0xffffff,        // 色调乘色（hex）
+
+    // 表面调光开关（只压飞船 + 空间站模型表面，不影响场景灯光/行星/星空）
+    surfaceDim: false,         // 开关：true = 按下面两个倍率压暗表面
+    surfaceExposure: 0.7,      // 表面曝光倍率（0..1.5；同时压漫反射和高光）
+    surfaceLight: 0.7,         // 表面光照强度倍率（0..1.5；压表面受光后的亮度）
+
     // 主画面 HDR Bloom：阈值 1.5 让普通舰面不进泛光，只有灯带/强高光轻微发光
     bloom: {
       enabled: true,

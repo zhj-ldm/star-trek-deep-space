@@ -16,8 +16,10 @@ import { normalizeFleet } from '../fleet/formation.js';
 
 export const SHIP_SCHEMA_VERSION = 1;
 
-// 光子鱼雷默认颜色（与《光子鱼雷.html》示例的橙色调一致）
-export const DEFAULT_TORPEDO_COLOR = '#ff8a33';
+// 光子鱼雷默认颜色（比最初的示例橙 #ff8a33 更偏红；旧默认值在 photonTorpedo.setColor 里按“未改色”兼容）
+export const DEFAULT_TORPEDO_COLOR = '#ff490a';
+// 相位光束默认颜色：黄色（改过色的舰仍用各自 ship.json 里的颜色）
+export const DEFAULT_PHASER_COLOR = '#ffd147';
 
 export const DEFAULT_AUDIO_URLS = {
   phaser: 'app://bundle/assets/audio/PhaserFire.mp3',
@@ -222,14 +224,14 @@ export function normalizeShipDef(raw = {}) {
       emitters: (Array.isArray(phaser.emitters) ? phaser.emitters : [])
         .map((p) => vec3(p, [0, 0, 0])),
       // 武器颜色（光束 / 汇聚球），默认黄色
-      color: String(phaser.color ?? phaser.ring?.color ?? '#ffd147'),
+      color: String(phaser.color ?? phaser.ring?.color ?? DEFAULT_PHASER_COLOR),
       // 发射阵列：一个完整的环面网格，躺在自己的本地 XY 平面，法线是本地 Z 轴
       ring: {
         center: vec3(phaser.ring?.center, [0, 0, 0]),
         rotation_deg: vec3(phaser.ring?.rotation_deg, [-90, 0, 0]),
         radius_m: ringRadii(phaser.ring?.radius_m),
         tube_m: Math.max(0.2, num(phaser.ring?.tube_m, 2.4)),
-        color: String(phaser.ring?.color ?? phaser.color ?? '#ffd147'),
+        color: String(phaser.ring?.color ?? phaser.color ?? DEFAULT_PHASER_COLOR),
       },
       reload_s: Math.max(0.05, num(phaser.reload_s, 2.0)),
       // 相位炮每次脉冲命中的固定伤害（绝对值 HP，与最大血量无关）
