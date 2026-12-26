@@ -54,13 +54,25 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
+      - name: Inspect packaged files
+        shell: pwsh
+        run: |
+          '--- resources/app' 
+          Get-ChildItem 'dist/win-unpacked/resources/app' | Select-Object Name, Length
+          '--- resources/app/src/renderer/index.html'
+          Test-Path 'dist/win-unpacked/resources/app/src/renderer/index.html'
+          '--- resources/app/src/main/preload.cjs'
+          Test-Path 'dist/win-unpacked/resources/app/src/main/preload.cjs'
+
       # 云端实机测试 2：启动打出来的 Windows 可执行文件（win-unpacked），验证打包产物本身可运行
       - name: Packaged exe smoke test
         shell: pwsh
         run: |
           $exe = Resolve-Path 'dist/win-unpacked/Enterprise-D Flight.exe'
           $env:ENTERPRISE_SHIPS_DIR = (Resolve-Path 'ships').Path
-          $p = Start-Process -FilePath $exe -ArgumentList '--smoke','--nocloud','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu-sandbox' -PassThru -Wait
+          $p = Start-Process -FilePath $exe -ArgumentList '--smoke','--nocloud','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu-sandbox' -PassThru -Wait -RedirectStandardOutput 'packaged_stdout.txt' -RedirectStandardError 'packaged_stderr.txt'
+          if (Test-Path 'packaged_stdout.txt') { '--- packaged stdout (tail)'; Get-Content 'packaged_stdout.txt' -Tail 80 }
+          if (Test-Path 'packaged_stderr.txt') { '--- packaged stderr (tail)'; Get-Content 'packaged_stderr.txt' -Tail 80 }
           if ($p.ExitCode -ne 0) { throw "packaged smoke exited with $($p.ExitCode)" }
           $shot = 'dist/win-unpacked/resources/app/tests/output/smoke.png'
           if (!(Test-Path $shot)) { throw "$shot not produced" }
@@ -77,6 +89,9 @@ jobs:
             tests/output/smoke_log.txt
             dist/win-unpacked/resources/app/tests/output/smoke.png
             dist/win-unpacked/resources/app/tests/output/smoke_log.txt
+            dist/win-unpacked/resources/app/tests/output/smoke_timeout.png
+            packaged_stdout.txt
+            packaged_stderr.txt
           if-no-files-found: ignore
           retention-days: 14
 

@@ -3749,6 +3749,12 @@ async function createWindow() {
     console.error('RENDER_GONE', JSON.stringify(d));
     if (SMOKE) app.exit(2);
   });
+  win.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    console.error('DID_FAIL_LOAD', JSON.stringify({ code, desc, url, isMainFrame }));
+  });
+  win.webContents.on('preload-error', (_e, preloadPath, err) => {
+    console.error('PRELOAD_ERROR', preloadPath, err?.stack || String(err));
+  });
 
   // --planet=moon 选择星球（默认地球）
   const planetArg = (process.argv.find((a) => a.startsWith('--planet=')) || '').split('=')[1];
@@ -3776,11 +3782,25 @@ async function createWindow() {
   if (campaignArg) q.push('campaign=' + encodeURIComponent(campaignArg));
   await win.loadURL('app://bundle/src/renderer/index.html' + (q.length ? '?' + q.join('&') : ''));
   if (SMOKE) {
-    // 兜底：20 s 未就绪则失败退出
-    setTimeout(() => {
+    // 兜底：90 s 未就绪则失败退出（附带页面诊断，方便云端排查）
+    setTimeout(async () => {
       console.error('SMOKE_TIMEOUT');
-      fs.mkdirSync(path.join(ROOT, 'tests/output'), { recursive: true });
-      fs.writeFileSync(path.join(ROOT, 'tests/output/smoke_log.txt'), logs.join('\n'));
+      const dir = path.join(ROOT, 'tests/output');
+      try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+      try {
+        const diag = await win.webContents.executeJavaScript(
+          `JSON.stringify({ href: location.href, title: document.title, ready: document.readyState, text: (document.body && document.body.innerText || '').slice(0, 500), shipAPI: !!window.shipAPI, scripts: [...document.scripts].map(s => s.src).slice(0, 10) })`
+        ).catch((e) => 'EXEC_FAIL ' + (e?.message || e));
+        console.error('SMOKE_TIMEOUT_DIAG', diag);
+        try {
+          const img = await win.webContents.capturePage();
+          fs.writeFileSync(path.join(dir, 'smoke_timeout.png'), img.toPNG());
+        } catch { /* ignore */ }
+        fs.writeFileSync(path.join(dir, 'smoke_log.txt'), logs.join('\n') + '\n---DIAG---\n' + diag + '\n');
+      } catch (e) {
+        console.error('SMOKE_TIMEOUT_DIAG_FAIL', e?.stack || e);
+        try { fs.writeFileSync(path.join(dir, 'smoke_log.txt'), logs.join('\n')); } catch { /* ignore */ }
+      }
       app.exit(3);
     }, 90000);
   }
