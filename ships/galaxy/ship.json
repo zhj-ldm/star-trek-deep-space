@@ -1,0 +1,294 @@
+{
+  "schemaVersion": 1,
+  "id": "galaxy",
+  "classId": "galaxy",
+  "name": "银河级 Galaxy",
+  "shortName": "银河级",
+  "aliases": [],
+  "class": "Galaxy 银河级",
+  "faction": "federation",
+  "role": "friendly",
+  "aiMode": "fixed",
+  "playable": true,
+  "sceneDefault": true,
+  "kind": "ship",
+  "interior_lights": true,
+  "cloak": {
+    "capable": true
+  },
+  "model": "galaxy_class_fixed.glb",
+  "length_m": 641,
+  "orientation": {
+    "nose": "+Z",
+    "up": "+Y"
+  },
+  "model_rotation_deg": [
+    0,
+    0,
+    0
+  ],
+  "dockingPorts": [
+    {
+      "position": [
+        0,
+        45,
+        300
+      ],
+      "direction": [
+        0,
+        0,
+        1
+      ],
+      "radius_m": 8
+    },
+    {
+      "position": [
+        0,
+        42.8,
+        12.22
+      ],
+      "direction": [
+        0,
+        0,
+        1
+      ],
+      "radius_m": 8
+    }
+  ],
+  "defense": null,
+  "dockedTo": null,
+  "fleet": null,
+  "placement": "orbit",
+  "orbit": null,
+  "fixed": null,
+  "patrol": null,
+  "warp": {
+    "nacelles": [
+      {
+        "position": [
+          -104.2,
+          4.7,
+          -253
+        ],
+        "radius_m": 28.845,
+        "color": "#6fb6ff"
+      },
+      {
+        "position": [
+          107,
+          4.7,
+          -253
+        ],
+        "radius_m": 28.845,
+        "color": "#6fb6ff"
+      }
+    ]
+  },
+  "phaser": {
+    "emitter_mode": "ring",
+    "emitters": [],
+    "color": "#ffd147",
+    "ring": {
+      "center": [
+        1.1,
+        41.9,
+        127.31
+      ],
+      "rotation_deg": [
+        -90,
+        0,
+        0
+      ],
+      "radius_m": [
+        163.95,
+        128.7
+      ],
+      "tube_m": 2.4,
+      "color": "#ffd147"
+    },
+    "reload_s": 2,
+    "duration_s": 3.5,
+    "prepare_s": 0.6,
+    "shieldDamage": 40,
+    "hullDamage": 60,
+    "aimSlewDeg_s": 90,
+    "maxConcurrent": 3,
+    "concurrentGap_s": 0.5
+  },
+  "torpedo": {
+    "launchers": [
+      {
+        "position": [
+          0.1,
+          -35.9,
+          -222.7
+        ],
+        "direction": [
+          0,
+          0.978,
+          -0.21
+        ]
+      },
+      {
+        "position": [
+          0,
+          11.2,
+          186
+        ],
+        "direction": [
+          -0.009,
+          -0.993,
+          0.118
+        ]
+      }
+    ],
+    "color": "#ff490a",
+    "reload_s": 6,
+    "magazine": 5,
+    "burstInterval_s": 1,
+    "reserve": 100,
+    "speed_mps": 6000,
+    "shieldDamage": 350,
+    "hullDamage": 500
+  },
+  "shield": {
+    "center": [
+      0,
+      0,
+      0.1
+    ],
+    "radius": [
+      289.42190638087243,
+      109.2,
+      392.0159116411365
+    ],
+    "color": "#4d8dff"
+  },
+  "health": {
+    "shield": 10000,
+    "hull": 10000
+  },
+  "pulse": {
+    "pairs": [],
+    "spacing_m": 0.8,
+    "color": "#ffd66b",
+    "size_m": 3,
+    "speed_mps": 1500,
+    "damage": 50,
+    "shieldDamage": 50,
+    "hullDamage": 50,
+    "interval_s": 0.2,
+    "cooldown_s": 4,
+    "energyPerShot": 1,
+    "energyMax": 100,
+    "energyRegen": 5,
+    "duration_s": 1.28
+  },
+  "audio": {
+    "phaser": "audio/PhaserFire_20s.wav",
+    "torpedoLaunch": "audio/TorpedoLaunch.mp3",
+    "torpedoHit": "audio/TorpedoHit.mp3",
+    "pulse": ""
+  },
+  "interior": {
+    "configured": true,
+    "model": "DBridge.glb",
+    "position": [
+      -0.16,
+      64.388,
+      119.363
+    ],
+    "rotation_deg": [
+      0,
+      0,
+      0
+    ],
+    "scale": 0.04,
+    "camera": {
+      "position": [
+        0,
+        42.2,
+        -81.4
+      ],
+      "yaw_deg": 0,
+      "pitch_deg": 0
+    },
+    "carve": {
+      "enabled": true,
+      "forward_m": 3000,
+      "padding_m": 0.6
+    }
+  },
+  "attachments": [],
+  "colliders": [
+    {
+      "type": "obb",
+      "center": [
+        0,
+        44,
+        169.5
+      ],
+      "halfExtents": [
+        230,
+        30,
+        150
+      ]
+    },
+    {
+      "type": "obb",
+      "center": [
+        0,
+        -13,
+        -150
+      ],
+      "halfExtents": [
+        68,
+        59,
+        90
+      ]
+    },
+    {
+      "type": "capsule",
+      "a": [
+        0,
+        10,
+        55
+      ],
+      "b": [
+        0,
+        -20,
+        -70
+      ],
+      "radius": 46,
+      "orientation": "y"
+    },
+    {
+      "type": "capsule",
+      "a": [
+        -96,
+        -26,
+        -116
+      ],
+      "b": [
+        -96,
+        -26,
+        -286
+      ],
+      "radius": 34
+    },
+    {
+      "type": "capsule",
+      "a": [
+        96,
+        -26,
+        -116
+      ],
+      "b": [
+        96,
+        -26,
+        -286
+      ],
+      "radius": 34
+    }
+  ]
+}

@@ -3,7 +3,7 @@
 //   - 主菜单按大类分组，数字进入；任意子级按 0 返回上一级。
 //   - 数值项：按对应数字进入输入状态，直接敲数字；第一位后自动带小数点（decimal 模式）。
 //     退格删除，Enter 确认，Esc 取消。输入状态下 0 也是数字。Z 只做标准曲速开关，不参与菜单。
-//   - 档位类（脉冲 1–6、倒档、曲速 1–9）直接输入对应数字。
+//   - 档位类（脉冲 1–7、倒档 1–7 子页、曲速 1–9）直接输入对应数字。
 //   - 按键音效由调用方在 keydown 统一播放（每按一次一次）。
 import { CONFIG, warpSpeed } from '../shared/config.js';
 import { L } from '../shared/i18n.js';
@@ -163,7 +163,7 @@ export class OpsMenu {
     const gear = s.impulseLevel;
     const levelText = gear === 0
       ? L('停档', 'All stop')
-      : (gear < 0 ? L('倒档', 'Reverse') : L(`第 ${gear} 档`, `Gear ${gear}`));
+      : (gear < 0 ? L(`倒档第 ${-gear} 档`, `Reverse gear ${-gear}`) : L(`第 ${gear} 档`, `Gear ${gear}`));
     const rcsText = s.rcsGear > 0 ? L(`前进 ${s.rcsGear} 档`, `Ahead ${s.rcsGear}`)
       : (s.rcsGear < 0 ? L(`后退 ${-s.rcsGear} 档`, `Astern ${-s.rcsGear}`) : L('0 档 · 保持', 'Gear 0 · Hold'));
     const engineNow = s.warpActive
@@ -267,16 +267,29 @@ export class OpsMenu {
       },
       impulse: {
         title: L('高速脉冲', 'High Impulse'),
-        note: L(`当前：${levelText}${s.braking ? '（制动中）' : ''} · O 加 / L 减`,
-          `Current: ${levelText}${s.braking ? ' (braking)' : ''} · O up / L down`),
+        note: L(`当前：${levelText}${s.braking ? '（制动中）' : ''} · 1–7 前进档 · 8 倒档 · 9 停档 · O 加 / L 减`,
+          `Current: ${levelText}${s.braking ? ' (braking)' : ''} · 1–7 ahead · 8 reverse · 9 stop · O up / L down`),
         items: [
-          ...[1, 2, 3, 4, 5, 6].map((n) => ({
+          ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({
             k: String(n), label: L(`第 ${n} 档`, `Gear ${n}`),
             on: s.impulseMode === 'high' && s.impulseActive && gear === n,
             run: () => this.actions.gear(n),
           })),
-          { k: '7', label: L('倒档', 'Reverse'), on: s.impulseMode === 'high' && s.impulseActive && gear === -1, run: () => this.actions.gear(-1) },
-          { k: '8', label: L('停档 / 制动', 'All stop / brake'), on: s.impulseMode === 'high' && gear === 0, run: () => this.actions.gear(0) },
+          { k: '8', label: L('倒档（1–7 档对称）', 'Reverse (gears 1–7)'), to: 'impulseRev' },
+          { k: '9', label: L('停档 / 制动', 'All stop / brake'), on: s.impulseMode === 'high' && gear === 0, run: () => this.actions.gear(0) },
+        ],
+      },
+      impulseRev: {
+        title: L('高速脉冲 · 倒档', 'High Impulse · Reverse'),
+        note: L(`当前：${levelText}${s.braking ? '（制动中）' : ''} · 与前进 1–7 档同速反向 · O 加 / L 减`,
+          `Current: ${levelText}${s.braking ? ' (braking)' : ''} · same speed as ahead 1–7, reversed · O up / L down`),
+        items: [
+          ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({
+            k: String(n), label: L(`倒档第 ${n} 档`, `Reverse gear ${n}`),
+            on: s.impulseMode === 'high' && s.impulseActive && gear === -n,
+            run: () => this.actions.gear(-n),
+          })),
+          { k: '9', label: L('停档 / 制动', 'All stop / brake'), on: s.impulseMode === 'high' && gear === 0, run: () => this.actions.gear(0) },
         ],
       },
       warp: {

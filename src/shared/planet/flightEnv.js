@@ -70,14 +70,14 @@ export class PlanetFlight {
     this.navTargetPos = null;
     this.navArrive = Infinity;
     this.navReached = false;
-    // 高速脉冲（6 档，最高 = 半个地球直径/秒）
+    // 高速脉冲（7 档，最高 = 半个地球直径/秒；倒档 -1..-7 与前进对称）
     this.impulseActive = false;
     this.impulseLevel = 0;
     // 停档制动：高速模式下按固定时长（太空 4s / 地面 10s）平滑刹到 0
     this.impulseBraking = false;
     this.brakeTime = 4;
     this.brakeSpeed0 = 0;
-    // 脉冲引擎模式：high = 高速 6 档；normal = 低速 RCS 档位推进（↑/↓ 锁存档）
+    // 脉冲引擎模式：high = 高速 7 档；normal = 低速 RCS 档位推进（↑/↓ 锁存档）
     this.impulseMode = 'normal';
     this.thrustInput = 0;       // 保留字段：历史 O/L 按住推力（现已由 rcsGear 接管）
     this.rcsInput = [0, 0, 0];  // [右, 上, 前] RCS 平移（-1..1，按住生效）
@@ -95,6 +95,7 @@ export class PlanetFlight {
       const r = c.type === 'obb' ? 0 : (c.radius ?? 0);
       return colliderSamplePoints(c).map((p) => ({ p, r }));
     });
+    this._colliderSpan = this._colliderPts.reduce((m, it) => Math.max(m, Math.hypot(it.p.x, it.p.y, it.p.z) + it.r), 0);
 
     // 多天体：所有星球同时存在，p 是"星系世界坐标"（地球中心 = 原点）
     this.bodies = Object.keys(PROFILES).map((key) => {
@@ -203,10 +204,11 @@ export class PlanetFlight {
 
   get up() { return n3(this.nearestBody().offset); }
 
-  /** 高度 h：船体最低点相对当地地表（停放时 = 0） */
+  /** 高度 h：船体最低点相对当地地表（含预烘焙地形；停放时 = 0） */
   get altitude() {
-    const { body, dist } = this.nearestBody();
-    return dist - body.R - this.restHeight;
+    const { body, dist, offset } = this.nearestBody();
+    const dir = n3(offset);
+    return dist - this.surfaceRadiusOf(body, dir) - this.restHeight;
   }
 
   get centerClearance() { const { body, dist } = this.nearestBody(); return dist - body.R; }
@@ -222,25 +224,34 @@ export class PlanetFlight {
     return this._impulseCmd();
   }
 
-  /** 档位 → 沿船头速度指令；-1 为倒档（第 6 档的一半，反向） */
+  /** 档位 → 沿船头速度指令；正档 1..L 前进，负档 -1..-L 倒档（与前进同速反向） */
   _impulseCmd() {
     const ip = this.cfg.impulse ?? {};
-    const L = ip.levels ?? 6;
-    const f = this.impulseLevel < 0 ? -(ip.reverseFraction ?? 0.5) : this.impulseLevel / L;
-    // 卡门线以下：所有档位按同一比例降速（默认最高档降到 1/4）；
-    // 边界用 5% 高度带平滑过渡，避免贴线飞行时速度来回跳。
+    const L = Math.max(2, ip.levels ?? 7);
+    const lv = this.impulseLevel;
+    if (!lv) return 0;
+    const n = Math.min(L, Math.max(1, Math.abs(Math.round(lv))));
+    const Vmax = ip.Vmax_mps ?? 400e3;
+    // 卡门线以下：所有档位按同一比例降速（默认降到 1/4）；边界 5% 高度带平滑过渡。
     const near = this.nearestBody();
     const karman = karmanAltitudeOf(near.body.profile);
+    const low = Math.max(0.01, Math.min(1, ip.karmanSpeedScale ?? 0.25));
     let scale = 1;
     if (karman > 0) {
       const alt = near.dist - near.body.R;
       const lo = karman * 0.95;
       const hi = karman * 1.05;
       const t = Math.min(1, Math.max(0, (alt - lo) / (hi - lo)));
-      const low = Math.max(0.01, Math.min(1, ip.karmanSpeedScale ?? 0.25));
       scale = low + (1 - low) * t;
     }
-    return f * (ip.Vmax_mps ?? 6371e3) * scale;
+    // 第 2..L 档 = 原 1..6 档：(n-1)/(L-1) × Vmax。
+    // 第 1 档：卡门线以下 = 标准第一宇宙速度；按同一比例系数换算，卡门线外/太空中
+    // 等比放大为 firstCosmic / low（默认 ×4 = 31.6 km/s），且硬性不超过第 2 档线外速度。
+    const stepBase = Vmax / (L - 1);
+    const base = n === 1
+      ? Math.min(stepBase, (ip.firstCosmic_mps ?? 7900) / low)
+      : (n - 1) * stepBase;
+    return (lv < 0 ? -1 : 1) * base * scale;
   }
 
   /** 初始姿态：船头沿东向水平，up=当地径向 */
@@ -252,10 +263,23 @@ export class PlanetFlight {
     if (!Number.isFinite(east[0]) || mag(east) < 0.5) east = n3([0, 0, 1]);
     this.controller.setAttitude(new Vector3(...east), new Vector3(...up), 0);
     this.initialEast = east.slice();
-    // 停放：船体最低点正好贴地（代理体联合 AABB 最低点 = restHeight）
+    // 停放：船体最低点正好贴地（代理体联合 AABB 最低点 = restHeight）。
+    // 有预烘焙地形时按各碰撞采样点脚下的真实地形取最高需求，避免机翼/机腹埋进山坡。
     const c = this.primary.center;
-    const surfR = this.surfaceRadiusOf(this.primary, up);
-    this.p = add(scale(up, surfR + this.restHeight), c);
+    let cR = this.surfaceRadiusOf(this.primary, up) + this.restHeight;
+    if (this.primary.profile?.__terrainMap) {
+      const R = this.primary.R;
+      const q = this.controller.quaternion;
+      for (const it of this._colliderPts) {
+        _cp.copy(it.p).applyQuaternion(q);
+        const dx = up[0] * R + _cp.x, dy = up[1] * R + _cp.y, dz = up[2] * R + _cp.z;
+        const d = Math.hypot(dx, dy, dz) || 1;
+        const sr = R + terrainHeight(dx / d, dy / d, dz / d, this.primary.profile, R);
+        const need = sr + it.r - (_cp.x * up[0] + _cp.y * up[1] + _cp.z * up[2]);
+        if (need > cR) cR = need;
+      }
+    }
+    this.p = add(scale(up, cR), c);
     this.v = [0, 0, 0];
     this.controller.position.set(this.p[0], this.p[1], this.p[2]);
   }
@@ -641,23 +665,51 @@ export class PlanetFlight {
     //      - 垂直速度不得为负；离地必须靠抬头让推力产生向上分量
     const groundBody = this.nearestBody();
     const upNow = n3(groundBody.offset);
+    const gProf = groundBody.body.profile;
+    const gMap = gProf?.__terrainMap || null;
     const surfaceR = this.surfaceRadiusOf(groundBody.body, upNow);
     const centerR = groundBody.dist;
     const minCenterR = surfaceR + this.restHeight;
     const wasOnGround = this.groundContact;
     this.groundContact = false;
-    if (!this.warpActive && centerR <= minCenterR + 1e-6) {
+    // 有预烘焙地形的星球：只在接近地表的高度带内，用船体碰撞代理多点（OBB 角点/胶囊端点 + 半径）
+    // 沿各自径向查地表高度，取最大穿透量把船体中心沿当地 up 顶出 —— 山头/斜坡/姿态倾斜都能正确落点。
+    let contactPen = -1e9; // 无地形/远高于地形带：不接触
+    let contactDir = upNow;
+    if (gMap) {
+      const band = gMap.maxH + this._colliderSpan + this.restHeight + 80;
+      if (centerR - groundBody.body.R <= band) {
+        const q = this.controller.quaternion;
+        const cRel = groundBody.body === this.relBase ? rel : sub(this.p, groundBody.body.center);
+        const R = groundBody.body.R;
+        let worst = -1e9;
+        for (const it of this._colliderPts) {
+          _cp.copy(it.p).applyQuaternion(q);
+          const wx = cRel[0] + _cp.x, wy = cRel[1] + _cp.y, wz = cRel[2] + _cp.z;
+          const d = Math.hypot(wx, wy, wz) || 1;
+          const dx = wx / d, dy = wy / d, dz = wz / d;
+          const sr = R + terrainHeight(dx, dy, dz, gProf, R);
+          const pen = sr + it.r - d;
+          if (pen > worst) { worst = pen; contactDir = [dx, dy, dz]; }
+        }
+        contactPen = worst;
+      }
+    } else {
+      contactPen = minCenterR - centerR;
+    }
+    if (!this.warpActive && contactPen >= -1e-4) {
+      const lift = contactPen > 0 ? contactPen / Math.max(0.5, dot(contactDir, upNow)) : 0;
       // 贴地：只修正径向，保留本步的切向位移。
       // 旧实现把位置直接重置成「纯径向 × 地表半径」，贴地时每帧都把切向位移抹掉，
       // 于是发动机再推也走不动（远域星系绝对坐标量化还会让它上下弹一个台阶后定住）。
       if (groundBody.body === this.relBase) {
-        rel = add(rel, scale(upNow, minCenterR - centerR));
+        rel = add(rel, scale(upNow, lift));
         applyRel();
       } else {
         // 贴到别的天体：把基准切到它，之后 rel 直接是高精度小量
         this.relBase = groundBody.body;
         base = groundBody.body.center;
-        rel = scale(upNow, minCenterR);
+        rel = scale(upNow, centerR + lift);
         applyRel();
       }
       const vUp = dot(this.v, upNow);
@@ -763,10 +815,10 @@ export class PlanetFlight {
     }
   }
 
-  /** 高速脉冲开关 / 档位（1..6；-1 = 倒档；0 = 关） */
+  /** 高速脉冲开关 / 档位（1..7 前进；-1..-7 倒档；0 = 关） */
   setImpulse(active, level = this.impulseLevel) {
-    const max = this.cfg.impulse?.levels ?? 6;
-    this.impulseLevel = Math.max(-1, Math.min(max, Math.round(level)));
+    const max = this.cfg.impulse?.levels ?? 7;
+    this.impulseLevel = Math.max(-max, Math.min(max, Math.round(level)));
     this.impulseActive = !!active && this.impulseLevel !== 0 && !this.warpActive;
     this.impulseBraking = false;
     if (this.impulseActive) {
@@ -796,7 +848,7 @@ export class PlanetFlight {
     }
   }
 
-  /** 脉冲引擎模式：'high'（高速 6 档）/ 'normal'（常规脉冲：O/L 全推力） */
+  /** 脉冲引擎模式：'high'（高速 7 档）/ 'normal'（常规脉冲：O/L 全推力） */
   setImpulseMode(mode) {
     this.impulseMode = mode === 'high' ? 'high' : 'normal';
     if (this.impulseMode === 'high') this.thrustInput = 0;
@@ -812,6 +864,7 @@ export class PlanetFlight {
       const r = c.type === 'obb' ? 0 : (c.radius ?? 0);
       return colliderSamplePoints(c).map((p) => ({ p, r }));
     });
+    this._colliderSpan = this._colliderPts.reduce((m, it) => Math.max(m, Math.hypot(it.p.x, it.p.y, it.p.z) + it.r), 0);
   }
 
   /**

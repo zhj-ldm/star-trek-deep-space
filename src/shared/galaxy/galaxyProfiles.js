@@ -178,10 +178,12 @@ export const GALAXY_PROFILES = (() => {
         gravity_surface: g,
         mu: g * p.radius * p.radius,
         startAltitude_m: 0,
+        // 所有非气态行星（类地 + 岩石/荒漠）加载时按自身贴图预烘焙地形高度图
+        terrainable: !gas,
         // 类地：地球的氮氧大气（不掺行星主色，否则霾色发灰发白）
         atmo: earthLike ? atmoPreset('n2o2', p.radius) : atmoPreset(atmoKind, p.radius, p.color),
-        // 卡门线只影响脉冲档位降速：这里显式关掉，让六星系飞行手感与原来一致
-        karman_m: 0,
+        // 卡门线不写死：由 karmanAltitudeOf 按各自大气顶派生（固态行星才有，气态/无大气为 0），
+        // 与太阳系保持同一套比例；原先六个星系统一写 0 导致近地降速规则与太阳系不一致。
         lighting: earthLike ? { ...EARTH_LIGHTING } : lightingFor(atmoKind),
         sunDir: [0, 1, 0],
         orbitPos_m: p.pos.slice(),

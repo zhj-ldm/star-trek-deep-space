@@ -13,11 +13,12 @@ import { smoothTurnTowards } from '../shared/smoothTurn.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
 import { loadShip, loadShipInterior, buildCarvedHull, setShipEnvironment, setShipEnvIntensity, setEmissiveScale, getEmissiveScale, getShipEnvIntensity, setShipMinRoughness, getShipMinRoughness, setHullMatteParams, getHullMatteParams, setSurfaceDimParams, getSurfaceDimParams } from './ship/shipModel.js';
 import { ShipInstancer } from './ship/shipInstancing.js';
-import { PlanetSystem } from './planet/planetSystem.js';
+import { PlanetSystem, setPlanetTerrainMode } from './planet/planetSystem.js';
+import { ensurePlanetTerrainMap } from './planet/terrainBakeClient.js';
 import { PlanetFlight } from '../shared/planet/flightEnv.js';
 import { R_PLANET, SUN_DIR, AIRLESS, PROFILE, PLANET_KEY } from '../shared/planet/constants.js';
 import { PROFILES } from '../shared/planet/profiles.js';
-import { terrainHeight } from '../shared/planet/terrain.js';
+import { terrainHeight, readTerrainEnabled, isTerrainEnabled } from '../shared/planet/terrain.js';
 import { createStarfieldTexture, createSpaceEnvTexture } from './space/starfield.js';
 import { galaxyProfileKey } from '../shared/galaxy/galaxyProfiles.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../shared/solar/solarBodies.js';
@@ -56,6 +57,12 @@ import { runPhaserTest } from './perf/phaserTest.js';
 import {
   captureRuntimeScene, applyAiRuntimeSnapshot, applyPlayerRuntimeSnapshot, applySnapshotHealth, getShipActualPose,
 } from './sceneSnapshot.js';
+
+// 星球表面地形总开关：开始界面永久设置，默认关闭（关=只画 6 块低模光滑球面，不烘焙地形）
+setPlanetTerrainMode(readTerrainEnabled());
+window.addEventListener('planet-terrain-toggle', (e) => {
+  setPlanetTerrainMode(!!e.detail);
+});
 
 const canvas = document.getElementById('view');
 const el = {
@@ -3804,9 +3811,16 @@ function toggleWarp() {
 
 // ---------------- 高速脉冲 / 地球轨道 / 拦截
 function impulseSpeedOf(lv) {
-  const maxLv = CONFIG.impulse.levels;
-  const f = lv < 0 ? -CONFIG.impulse.reverseFraction : lv / maxLv;
-  return Math.abs(f) * CONFIG.impulse.Vmax_mps;
+  const ip = CONFIG.impulse;
+  const maxLv = ip.levels;
+  const n = Math.min(maxLv, Math.max(0, Math.abs(Math.round(lv))));
+  if (!n) return 0;
+  if (n === 1) {
+    const stepBase = ip.Vmax_mps / Math.max(1, maxLv - 1);
+    const low = Math.max(0.01, Math.min(1, ip.karmanSpeedScale ?? 0.25));
+    return Math.min(stepBase, (ip.firstCosmic_mps ?? 7900) / low);
+  }
+  return ((n - 1) / Math.max(1, maxLv - 1)) * ip.Vmax_mps;
 }
 function setImpulseLevel(level) {
   if (isPinnedHold()) {
@@ -3814,7 +3828,7 @@ function setImpulseLevel(level) {
     return;
   }
   const maxLv = CONFIG.impulse.levels;
-  const l = Math.max(-1, Math.min(maxLv, Math.round(level)));
+  const l = Math.max(-maxLv, Math.min(maxLv, Math.round(level)));
   if (l === 0) {
     if (env.impulseMode === 'high') {
       env.stopImpulse();       // 停档：短时间刹到 0
@@ -3830,13 +3844,13 @@ function setImpulseLevel(level) {
   }
   opsMenu?.render();
 }
-/** 高速脉冲档位阶梯：6…1 → 停档 → 倒档，O 加 / L 减 */
+/** 高速脉冲档位阶梯：7…1 → 停档 → 倒档 1…7，O 加 / L 减 */
 function stepImpulse(d) {
   const maxLv = CONFIG.impulse.levels;
   const lv = env.impulseMode === 'high' ? env.impulseLevel : 0;
-  setImpulseLevel(Math.max(-1, Math.min(maxLv, lv + d)));
+  setImpulseLevel(Math.max(-maxLv, Math.min(maxLv, lv + d)));
 }
-/** B / 菜单：常规脉冲（O/L 全推力）↔ 高速脉冲（1–6 档）；默认常规 */
+/** B / 菜单：常规脉冲（O/L 全推力）↔ 高速脉冲（1–7 档 + 对称倒档）；默认常规 */
 function setImpulseMode(mode) {
   if (isPinnedHold()) {
     flashBanner(L('定点锚泊中 · 无法切换推进模式', 'Pinned in place · cannot change drive mode'));
@@ -5657,7 +5671,11 @@ function updateHud() {
     : velHold
       ? L(`随动 ${velHold.name}`, `Hold ${velHold.name}`)
       : (env.impulseMode === 'high'
-      ? (env.impulseActive ? L(`高速 ${env.impulseLevel}`, `High ${env.impulseLevel}`) : L('高速 0', 'High 0'))
+      ? (env.impulseActive
+        ? (env.impulseLevel < 0
+          ? L(`高速 倒${-env.impulseLevel}`, `High R${-env.impulseLevel}`)
+          : L(`高速 ${env.impulseLevel}`, `High ${env.impulseLevel}`))
+        : L('高速 0', 'High 0'))
       : (rcsGear > 0 ? L(`低速 +${rcsGear}`, `Low +${rcsGear}`) : (rcsGear < 0 ? L(`低速 ${rcsGear}`, `Low ${rcsGear}`) : L('低速 0', 'Low 0')))));
   setText(el.speed, fmtSpeed(env.speed));
   setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
@@ -6153,6 +6171,10 @@ async function boot() {
   }
   playerDef = selected;
   env.applyColliders(selected.colliders);
+  // 开局天体先把高度图烘好再落地停放，避免出生点按光滑海平面算完才被 15 km 山脉埋住
+  if (isTerrainEnabled() && PROFILES[PLANET_KEY]?.terrainable) {
+    await ensurePlanetTerrainMap(PLANET_KEY, PROFILES[PLANET_KEY]);
+  }
   env.initParked();
   // 场景编辑器里配置了轨道/定点/巡逻的舰船：直接在该位置开局，而不是地面
   spawnPlayerFromScenario(selected);

@@ -46,7 +46,7 @@ Get the builds from the GitHub **Releases** page:
 
 ### 2. Ships
 
-The installer and the repository **ship with exactly one example ship** (the Defiant-class) for demo and testing. No third-party ship models are distributed — see [Ship assets & copyright](#ship-assets--copyright).
+The installer and the repository **ship with exactly one example ship** (the Galaxy-class) for demo and testing. No third-party ship models are distributed — see [Ship assets & copyright](#ship-assets--copyright).
 
 To add more ships: open the start screen → **Open Ships Folder**, drop a ship class folder in, or build one in the editor and click **Save Class Folder**, then **Refresh List**.
 
@@ -65,9 +65,11 @@ The folder should look like:
 ```
 ships/
   index.json          # ship instances placed in the current world
-  Defiant/            # the single bundled example ship
+  galaxy/             # the single bundled example ship: Galaxy-class
     ship.json
-    star_trek_defiant_class.glb
+    galaxy_class_fixed.glb
+    DBridge.glb       # bridge interior model
+    audio/
 ```
 
 ---
@@ -139,7 +141,7 @@ Recommended way to create a ship: start screen → **+ New Ship** → import the
 
 ## Ship assets & copyright
 
-**To avoid copyright risk, neither the repository nor the installer distributes any third-party ship 3D models.** The repository keeps a single example ship (Defiant-class) for demo and testing; all other models, including their history in this repository, have been removed.
+**To avoid copyright risk, neither the repository nor the installer distributes any third-party ship 3D models.** The repository keeps a single example ship (Galaxy-class) for demo and testing; all other models, including their history in this repository, have been removed.
 
 Making more ships is easy with the built-in editor — no code changes required:
 

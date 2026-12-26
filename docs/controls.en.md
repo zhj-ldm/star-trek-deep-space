@@ -7,8 +7,10 @@ English quick reference. The long-form Chinese guide (with every menu page and e
 ## 1. First run
 
 1. Install the app (see the [README](../README.en.md)).
-2. Launch it. If the start screen says **No ships found**, that is expected for a fresh install: the repository/installer bundles exactly one example ship (Defiant-class) and nothing else.
-3. Pick the Defiant and click **Enter Bridge**.
+2. Launch it. If the start screen says **No ships found**, that is expected for a fresh install: the repository/installer bundles exactly one example ship (Galaxy-class) and nothing else.
+3. Pick the Galaxy-class and click **Enter Bridge**.
+
+> **Planet surface terrain** toggle (start screen, off by default and persisted): leave it off on low-end PCs — planets render as six smooth low-poly faces without heightmap baking; turn it on to bake 0–15 km relief from each planet's texture.
 
 Ship folder locations:
 

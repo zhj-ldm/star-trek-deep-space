@@ -4,6 +4,7 @@ import { placementOf, defaultOrbitKm, nearestBodyKeyHelio } from '../shared/scen
 import { SOLAR_BY_KEY } from '../shared/solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../shared/galaxy/galaxyProfiles.js';
 import { L, isEn, onLangChange, toggleLang } from '../shared/i18n.js';
+import { readTerrainEnabled, writeTerrainEnabled, setTerrainEnabled } from '../shared/planet/terrain.js';
 
 // 阵营名做成中英两套，使用时再按当前语言取（切换语言后重渲染即生效）
 const FACTION_LABEL = {
@@ -694,6 +695,30 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
       updateCampaignInfo();
     });
+    // 星球表面地形开关：永久保存（默认关闭）。关闭=不烘焙高度图、只画最粗 6 块光滑球面，低配电脑不卡；
+    // 开启=按各星球贴图预烘焙 0~15 km 地形并流式细分。点击后同步通知主线程（见 main.js 的 planet-terrain-toggle 监听）。
+    const terrainBtn = document.getElementById('ss-terrain-toggle');
+    let terrainOn = readTerrainEnabled();
+    const syncTerrainBtn = () => {
+      if (!terrainBtn) return;
+      terrainBtn.classList.toggle('on', terrainOn);
+      terrainBtn.setAttribute('aria-pressed', String(terrainOn));
+      terrainBtn.textContent = terrainOn
+        ? L('星球表面地形：开启', 'Planet surface terrain: ON')
+        : L('星球表面地形：关闭（默认）', 'Planet surface terrain: OFF (default)');
+      terrainBtn.title = terrainOn
+        ? L('当前开启：按星球贴图烘焙山地起伏；低配电脑如果卡顿/黑屏，请关闭', 'ON: terrain relief is baked from each planet map; turn off on low-end PCs')
+        : L('当前关闭：只画光滑低模球面，不烘焙地形，最省性能；开启后进入舰桥生效', 'OFF: smooth low-poly planets only, no terrain baking; turn on before entering the bridge');
+    };
+    syncTerrainBtn();
+    terrainBtn?.addEventListener('click', () => {
+      terrainOn = !terrainOn;
+      setTerrainEnabled(terrainOn);
+      writeTerrainEnabled(terrainOn);
+      syncTerrainBtn();
+      window.dispatchEvent(new CustomEvent('planet-terrain-toggle', { detail: terrainOn }));
+    });
+
     // 帧率上限（120 / 60 / 30）：存 localStorage，并通知主循环即时生效（见 main.js 的 fpscap 监听）
     const fpsCapSelect = document.getElementById('ss-fps-cap');
     if (fpsCapSelect) {
@@ -748,6 +773,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     if (langBtn) langBtn.addEventListener('click', () => toggleLang());
     onLangChange(() => {
       syncLangBtn();
+      syncTerrainBtn();
       render();
       refreshWorlds();
       refreshManager();

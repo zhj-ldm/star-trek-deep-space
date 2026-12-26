@@ -16,6 +16,9 @@ import { MeshStandardNodeMaterial, LightsNode } from 'three/webgpu';
 import { texture, uv, attribute } from 'three/tsl';
 import { makeCraterTexture } from './proceduralTexture.js';
 import { createClouds, loadCloudTexture } from './clouds.js';
+import { ensurePlanetTerrainMap } from './terrainBakeClient.js';
+import { isTerrainEnabled, setTerrainEnabled } from '../../shared/planet/terrain.js';
+import { spaceViewAltFor } from '../../shared/planet/terrainScale.js';
 import { ATMO_RIM_K } from '../../shared/planet/atmoPresets.js';
 import { sunTransmittance, pathAerial, integrateViewColumn, outerLimbGlow } from './atmosphereNodes.js';
 import { albedoGainOf } from '../../shared/planet/albedo.js';
@@ -45,9 +48,19 @@ function loadSharedTexture(url) {
 const SYSTEMS = new Map();      // key -> PlanetSystem（worker 响应路由表）
 const WORKER_POOL = { list: [], next: 0 };
 
+/** 全局应用地形开关：同步主线程/Worker 标志，并更新已创建的所有行星系统 */
+export function setPlanetTerrainMode(on) {
+  on = !!on;
+  setTerrainEnabled(on);
+  for (const w of WORKER_POOL.list) w.postMessage({ type: 'terrainEnabled', enabled: on });
+  for (const ps of SYSTEMS.values()) ps.setTerrainSetting?.(on);
+}
+
 function workerPool() {
   if (WORKER_POOL.list.length) return WORKER_POOL.list;
-  const n = Math.max(1, CONFIG.planetLod.workers ?? 4);
+  // 关闭地形时只需要生成 6 块低模球面，保留 1~2 个 Worker 足够，进一步照顾低配电脑
+  const want = CONFIG.planetLod.workers ?? 4;
+  const n = Math.max(1, isTerrainEnabled() ? want : Math.min(2, want));
   for (let i = 0; i < n; i++) {
     const w = new Worker(new URL('./terrainWorker.js', import.meta.url), { type: 'module' });
     w.onmessage = (e) => {
@@ -113,7 +126,9 @@ function makeRingMesh(inner, outer, tex, color) {
 // 层级切换瞬间子块表面已完全等于父块表面 → 无跳动；层级边界高度连续 → 无台阶。
 function attachMorph(mat) {
   const pos = attribute('position', 'vec3');
-  const dist = length(modelWorldMatrix.mul(vec4(pos, 1.0)).xyz);
+  // 用整块统一的"区块中心到相机距离"（局部原点经模型矩阵平移即中心），
+  // 逐顶点 dist 会让同块近/远顶点形变进度不同，在 LOD 切换边界对不上父块 → 黑缝。
+  const dist = length(modelWorldMatrix.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz);
   const range = attribute('morphRange', 'vec2');
   const m = smoothstep(range.x, range.y, dist);
   mat.positionNode = mix(pos, attribute('morphPos', 'vec3'), m);
@@ -284,13 +299,16 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
   mat.colorNode = colorNode;
   mat.fog = false;
 
-  // 天穹半径：200 km。既能让近处地形/飞船正确遮挡大气，
-  // 又能在高空俯瞰时叠加空气透视（比 150 km 壳更厚，视觉上"大气感"更明显）。
+  // 天穹基础半径 200 km；实际渲染时每帧把整球放大到"相机到本星球最远几何之外"
+  // （见 update 里的 domeScale），保证所有地形/星环/飞船都写深度并挡住天穹，
+  // 天穹只铺在没有几何的背景像素上。若天穹离相机太近（固定 200 km），
+  // 超出地平线但高于参考球面的山体会被天穹球面挡在身后 → 天空色盖在山体上形成亮带/硬边。
   const DOME_R = 200e3;
   const mesh = new Mesh(new SphereGeometry(DOME_R, 48, 24), mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = 1;       // 在太阳之后：地平线处大气会遮住太阳
   mesh.name = 'atmosphere';
+  mesh.userData.domeR = DOME_R;
   return { mesh, uCam, uSun, uRt2, uSkyK };
 }
 
@@ -345,6 +363,17 @@ export class PlanetSystem {
     this.perfDrainMax = 0;
     this.atmo = buildAtmosphere({ R: this.R, A: profile.atmo, sunDir: SUN_DIR });
     this.planetName = key;
+    this.terrainMap = null;
+    // 视角模式：'space' = 太空整球原子渲染（整片可见球冠一次建齐再整组切换，不逐块拼）；
+    // 'surface' = 近地流式 LOD。切换时先预热目标集，建齐后原子交接。
+    this.viewMode = null;
+    this._frontier = new Set();   // space 模式当前正在显示的完整区块集
+    this._frontierReady = false;
+    this._warmSel = null;         // 预热中的下一模式区块集（Set）
+    this._warmChunks = null;      // 预热区块列表（含 face/level/ix/iy，用于请求）
+    this._warmT = 0;
+    this._spaceAltPrev = null;    // 上一帧相机高度（检测快速缩放，缩放中推迟重选，避免整组重建反复作废）
+    this._spaceZoomT = 0;         // 最近一次检测到"正在快速缩放"的时刻
     // 无大气天体（月球等）：不加天穹，天空直接是星空
     if (!this.airless) this.root.add(this.atmo.mesh);
 
@@ -373,13 +402,50 @@ export class PlanetSystem {
     this.ringPivot = null;
 
     // 性能/内存：每颗天体可覆盖 LOD 参数（远景天体基础层更粗、区块上限更小）
-    this.lodCfg = { ...CONFIG.planetLod, ...(profile.lod ?? {}) };
+    // 地形开关（开始界面永久设置，默认关闭）：关闭时只用 level 0 六块低模球面，
+    // 不烘焙高度图、不流式细分，低配电脑也能稳定渲染。
+    this.terrainOn = isTerrainEnabled();
+    this.lodCfg = this._lodCfgFor(this.terrainOn);
     this.started = false;      // 区块流式是否已启动（远离时挂起）
     this.starting = false;
     this.texLoaded = false;
     this.texPromise = null;
     this.cloudsDone = false;
     this.ringDone = false;
+  }
+
+  /** 按地形开关派生 LOD 配置：关闭时锁定最粗的 6 块（光滑球面），不再细分/流式请求 */
+  _lodCfgFor(on) {
+    const base = { ...CONFIG.planetLod, ...(this.profile.lod ?? {}) };
+    if (on) return base;
+    return {
+      ...base,
+      maxLevel: 0,
+      maxChunks: 12,
+      baseLevel: 0,
+      cacheMax: 64,
+      maxPending: 8,
+      chunkRevealPerFrame: 12,
+      chunkBudgetPerFrame: 12,
+    };
+  }
+
+  /** 运行期切换地形开关（开始界面点击后立即生效；进入游戏前只改配置，已启动则重建区块） */
+  setTerrainSetting(on) {
+    on = !!on;
+    if (this.terrainOn === on) return;
+    this.terrainOn = on;
+    if (!on) {
+      if (this.profile?.__terrainMap) delete this.profile.__terrainMap;
+      this.terrainMap = null;
+    }
+    this.lodCfg = this._lodCfgFor(on);
+    if (this.started || this.starting) {
+      this.suspend();
+      this._sel = null;
+      this.maxLevel = 0;
+      this.chunkCount = 0;
+    }
   }
 
   async init(workerCount = 3) {
@@ -426,6 +492,21 @@ export class PlanetSystem {
       // 所有天体共用全局 worker 池（见 workerPool），这里只确保池已创建
       workerPool();
       this.nextWorker = 0;
+      // 可地形行星（地球/月球/类地与岩石行星）：按自身全球贴图预烘焙一次高度图，
+      // 主线程 + 所有地形 Worker 共用，渲染顶点 / 法线 / 碰撞都查同一张图。
+      // 地形关闭时不烘焙高度图：所有天体按光滑球面渲染（高度场 0），碰撞也按光滑球面
+      for (const w of workerPool()) w.postMessage({ type: 'terrainEnabled', enabled: !!this.terrainOn });
+      if (this.terrainOn && this.profile.terrainable) {
+        this.terrainMap = await ensurePlanetTerrainMap(this.key, this.profile);
+        if (this.terrainMap) {
+          const tm = this.terrainMap;
+          const payload = {
+            w: tm.w, h: tm.h, maxH: tm.maxH, gamma: tm.gamma ?? 0.72,
+            data: tm.data, key: this.key, stats: tm.stats || null,
+          };
+          for (const w of workerPool()) w.postMessage({ type: 'terrainMap', key: this.key, map: payload });
+        }
+      }
       // 常驻基础覆盖层：所有面的最粗区块，内缩后长期可见，保证 LOD 缺口不会露出天空。
       // 用 level 0（六块）而不是 level 1/2：全近景后每颗天体都要常驻一层，
       // 24/96 块的基础层乘上上百颗天体就是几 GB 显存。
@@ -475,6 +556,13 @@ export class PlanetSystem {
     this.baseReady = false;
     this.selection.clear();
     this._sel = null;
+    this.viewMode = null;
+    this._frontier.clear();
+    this._frontierReady = false;
+    this._warmSel = null;
+    this._warmChunks = null;
+    this._spaceAltPrev = null;
+    this._spaceZoomT = 0;
     this.root.visible = false;
     this.started = false;
   }
@@ -688,16 +776,24 @@ export class PlanetSystem {
       uvTiles: this.profile.textures?.tilesPerFace ?? 2048,
       uvOffsetU: this.profile.textures?.globalUOffset ?? 0,
       planet: this.planetName ?? 'earth',
-      // 基础层内缩量（沿用旧版公式：保持地球原来的地表观感与流式表现）
-      baseDrop: this.baseKeys.has(chunk.key)
-        ? Math.max(60, this.R * 1.4e-4) : 0,
+      lodThreshold: this.lodCfg.threshold ?? 0.5,
+      // 基础层不再人为下沉：它只在新细节集尚未建齐时单独显示（整球兜底），
+      // 或本身被选中时显示；与细节块不再重叠，因此不会从山里穿出来也不会露出深色缝。
+      baseDrop: 0,
     });
+  }
+
+  _chunkNeeded(key) {
+    return this.baseKeys.has(key)
+      || (this.selection && this.selection.has(key))
+      || this._frontier.has(key)
+      || (this._warmSel && this._warmSel.has(key));
   }
 
   _onChunk(data) {
     // 响应回来时区块可能已不在当前选择里（快速绕飞/转向）：直接丢弃并清占位，
     // 避免队列积压、建出无用隐藏网格；后续若再需要会重新请求
-    if (!this.baseKeys.has(data.key) && !this.selection.has(data.key)) {
+    if (!this._chunkNeeded(data.key)) {
       this.pending.delete(data.key);
       this.pendingAt.delete(data.key);
       return;
@@ -712,7 +808,7 @@ export class PlanetSystem {
     // 重发请求后旧响应可能姗姗来迟：同一 key 只保留第一个网格，否则会重叠 z-fighting
     if (this.cache.has(data.key)) return;
     // 排队期间选择已变化：不再需要的块不建网格，避免缓存膨胀与反复驱逐
-    if (!this.baseKeys.has(data.key) && !this.selection.has(data.key)) return;
+    if (!this._chunkNeeded(data.key)) return;
     const geo = new BufferGeometry();
     geo.setAttribute('position', new BufferAttribute(data.positions, 3));
     geo.setAttribute('normal', new BufferAttribute(data.normals, 3));
@@ -724,7 +820,9 @@ export class PlanetSystem {
     geo.setIndex(new BufferAttribute(data.indices, 1));
     geo.computeBoundingSphere();
     const mesh = new Mesh(geo, this.material);
-    mesh.matrixAutoUpdate = true;
+    // 位置由 update 手动写入并 updateMatrix()，关掉每帧自动 compose：
+    // 缓存里上千块（大量隐藏）时不再每帧重算所有矩阵。
+    mesh.matrixAutoUpdate = false;
     mesh.userData.origin = data.origin;
     mesh.userData.minH = data.minH;
     mesh.userData.maxH = data.maxH;
@@ -764,7 +862,7 @@ export class PlanetSystem {
       this.pendingAt.delete(key);
       this.pending.delete(key);
       if (this.cache.has(key)) continue;
-      if (!(this.baseKeys.has(key) || this.selection?.has(key))) continue;
+      if (!this._chunkNeeded(key)) continue;
       const [f, l, ix, iy] = key.split('_').map(Number);
       if (![f, l, ix, iy].every(Number.isFinite)) continue;
       this._request({ key, face: f, level: l, ix, iy });
@@ -774,11 +872,37 @@ export class PlanetSystem {
 
   _evict(selected) {
     for (const [key, mesh] of this.cache) {
-      if (selected.has(key) || this.baseKeys.has(key)) continue;
+      if (selected.has(key) || this.baseKeys.has(key) || this._frontier.has(key)
+        || (this._warmSel && this._warmSel.has(key))) continue;
       this._releaseChunk(mesh);
       this.cache.delete(key);
       this.stats.evicted++;
     }
+  }
+
+  _buildAnc(chunks) {
+    const anc = new Map();
+    for (const c of chunks) {
+      const ks = [];
+      for (let l = c.level - 1; l >= 0; l--) {
+        const d = c.level - l;
+        ks.push(chunkKey(c.face, l, c.ix >> d, c.iy >> d));
+      }
+      anc.set(c.key, ks);
+    }
+    return anc;
+  }
+
+  _spaceSel(cam, camForward) {
+    return selectChunks(cam, camForward, {
+      maxLevel: this.lodCfg.maxLevel,
+      threshold: this.lodCfg.threshold,
+      // 太空整球要一次覆盖整个可见球冠（含镜头后方那部分），上限放宽避免截断留洞
+      maxChunks: Math.max(this.lodCfg.maxChunks ?? 900, 1400),
+      radius: this.R,
+      // 太空整球模式：按相机位置选整个可见球冠（与镜头朝向无关），转视角不换块
+      backfaceCull: false,
+    });
   }
 
   /** 每帧：LOD 选择 + 流式请求 + 相机相对定位 */
@@ -804,133 +928,280 @@ export class PlanetSystem {
     const tDrain = performance.now();
     this._drainQueue(this.lodCfg.chunkBuildMsPerFrame ?? 3.5, 10);
     this.perfDrainMax = Math.max(this.perfDrainMax, performance.now() - tDrain);
-    // LOD 选择限频（约 8 次/秒）：每帧重选会在缩放/移动时触发大量区块增删 → 卡顿
+    // ---------------- 视角模式与目标区块集 ----------------
+    const camAlt = dCam - this.R;
+    const spaceAlt = spaceViewAltFor(this.profile, this.terrainMap?.maxH ?? null);
+    if (!this.viewMode) this.viewMode = camAlt >= spaceAlt ? 'space' : 'surface';
     const nowSel = performance.now();
-    let sel = this._sel;
-    if (!sel || nowSel - (this._selT ?? 0) > 120) {
+    const place = (mesh) => {
+      const o = mesh.userData.origin;
+      mesh.position.set(o[0] - cam[0], o[1] - cam[1], o[2] - cam[2]);
+      mesh.updateMatrix();
+    };
+    // 先把上一帧可见区块同步到相机相对位置（后面判断旧块是否仍在镜头前方要用当前位置）；
+    // 隐藏块跳过：它们真正显示时再 place，缓存很大时省掉大量无效矩阵计算。
+    for (const mesh of this.cache.values()) if (mesh.visible) place(mesh);
+
+    const rebuild = (makeSel) => {
       const tSel = performance.now();
-      sel = selectChunks(cam, camForward, {
-        maxLevel: this.lodCfg.maxLevel,
-        threshold: this.lodCfg.threshold,
-        maxChunks: this.lodCfg.maxChunks,
-        radius: this.R,
-      });
+      const sel = makeSel();
       this.perfSelMax = Math.max(this.perfSelMax, performance.now() - tSel);
       this._sel = sel;
       this._selT = nowSel;
       this.maxLevel = sel.maxLevel;
       this.selection = new Set(sel.chunks.map(c => c.key));
       this.chunkCount = sel.chunks.length;
-      // 预计算每个选中区块的祖先 key 链（分组就绪/覆盖判断每帧复用，避免每帧大量字符串分配）
-      this._anc = new Map();
-      for (const c of sel.chunks) {
-        const ks = [];
-        for (let l = c.level - 1; l >= 0; l--) {
-          const d = c.level - l;
-          ks.push(chunkKey(c.face, l, c.ix >> d, c.iy >> d));
-        }
-        this._anc.set(c.key, ks);
+      this._anc = this._buildAnc(sel.chunks);
+    };
+
+    if (this.viewMode === 'space') {
+      // 太空：按相机位置选整个可见球冠（与镜头朝向无关，转视角不换块）；
+      // 缩放/移动后新集在后台建，旧整球继续显示，建齐才原子替换。
+      // 连续快速缩放时推迟重选：否则每 120 ms 换一整套区块，旧 worker 结果全作废 → 卡顿。
+      const dAltFrame = this._spaceAltPrev == null ? 0 : Math.abs(camAlt - this._spaceAltPrev);
+      this._spaceAltPrev = camAlt;
+      if (dAltFrame > Math.max(80, Math.abs(camAlt) * 0.008)) this._spaceZoomT = nowSel;
+      const zoomBusy = nowSel - (this._spaceZoomT ?? 0) < 140;
+      if (camAlt >= spaceAlt * 0.5
+        && (!this._sel || (!zoomBusy && nowSel - (this._selT ?? 0) > 120))) {
+        rebuild(() => this._spaceSel(cam, camForward));
+        this._spaceZoomT = nowSel;
+      }
+    } else if (!this._sel || nowSel - (this._selT ?? 0) > 120) {
+      rebuild(() => selectChunks(cam, camForward, {
+        maxLevel: this.lodCfg.maxLevel,
+        threshold: this.lodCfg.threshold,
+        maxChunks: this.lodCfg.maxChunks,
+        radius: this.R,
+      }));
+    }
+    const sel = this._sel;
+
+    // 请求缺失区块（带全局在途上限：快速缩放/飞行时不会把几百个即将废弃的区块灌满 worker 队列）
+    const maxPending = this.lodCfg.maxPending ?? 64;
+    const requestMissing = (chunks, cap) => {
+      if (!chunks) return 0;
+      let left = Math.min(cap, Math.max(0, maxPending - this.pending.size));
+      if (left <= 0) return 0;
+      const missing = [];
+      for (const c of chunks) if (!this.cache.has(c.key) && !this.pending.has(c.key)) missing.push(c);
+      if (!missing.length) return left;
+      missing.sort((a, b) => (a.dist ?? 0) - (b.dist ?? 0));
+      for (const c of missing) {
+        if (left-- <= 0) break;
+        this._request(c);
+      }
+      return Math.max(0, left);
+    };
+    requestMissing(sel.chunks, Math.min(40, this.lodCfg.chunkBudgetPerFrame ?? 48));
+
+    // 预热下一模式：太空下降时预热近地流式集；近地上升时预热太空整球集。
+    // 预热块只建不显示，整集就绪后原子接管，切换过程不露半成品。
+    let warmWanted = false;
+    if (this.viewMode === 'space') {
+      warmWanted = camAlt < spaceAlt * 1.8;
+      if (warmWanted && (!this._warmSel || nowSel - this._warmT > 250)) {
+        const ws = selectChunks(cam, camForward, {
+          maxLevel: this.lodCfg.maxLevel,
+          threshold: this.lodCfg.threshold,
+          maxChunks: this.lodCfg.maxChunks,
+          radius: this.R,
+        });
+        this._warmChunks = ws.chunks;
+        this._warmSel = new Set(ws.chunks.map(c => c.key));
+        this._warmT = nowSel;
+      }
+    } else {
+      warmWanted = camAlt > spaceAlt * 1.35;
+      if (warmWanted && (!this._warmSel || nowSel - this._warmT > 250)) {
+        const ws = this._spaceSel(cam, camForward);
+        this._warmChunks = ws.chunks;
+        this._warmSel = new Set(ws.chunks.map(c => c.key));
+        this._warmT = nowSel;
       }
     }
-
-    // 请求缺失区块（限频选择后配额可小一些，避免单帧生成过多区块造成卡顿）
-    let budget = this.lodCfg.chunkBudgetPerFrame ?? 48;
-    const missing = sel.chunks
-      .filter(c => !this.cache.has(c.key) && !this.pending.has(c.key))
-      .sort((a, b) => (a.dist ?? 0) - (b.dist ?? 0));
-    for (const c of missing) {
-      if (budget-- <= 0) break;
-      this._request(c);
-    }
-
-    // 定位（相机相对）：所有缓存区块都要更新位置，否则过渡期保留的旧区块会随相机漂移
-    for (const mesh of this.cache.values()) {
-      const o = mesh.userData.origin;
-      mesh.position.set(o[0] - cam[0], o[1] - cam[1], o[2] - cam[2]);
-    }
+    if (!warmWanted) { this._warmSel = null; this._warmChunks = null; }
+    if (this._warmSel && this._warmChunks) requestMissing(this._warmChunks, 16);
 
     const now = performance.now();
     const staleMs = this.lodCfg.staleKeep_ms ?? 1200;
-    // 四叉树分组就绪：新细节块必须等"父级区域下所有选中块都建好"才整组显现，
-    // 与旧父块同帧交接 → 既不重叠（z-fighting 闪烁）也不留洞。
-    const total = new Map();    // 祖先 key -> 其下选中叶子数
-    const ready = new Map();    // 祖先 key -> 其中已建好的数量
-    const visUnder = new Map(); // 祖先 key -> 其中已可见的数量
-    const anc = this._anc ?? new Map();
-    for (const c of sel.chunks) {
-      const has = this.cache.has(c.key);
-      for (const ak of anc.get(c.key) ?? []) {
-        total.set(ak, (total.get(ak) ?? 0) + 1);
-        if (has) ready.set(ak, (ready.get(ak) ?? 0) + 1);
-      }
-    }
-    // 新显现区块限量：已经可见的不变；本帧只让少量新块首次渲染（GPU 上传分摊到多帧）
-    let revealBudget = this.lodCfg.chunkRevealPerFrame ?? 24;
-    const visSel = new Set();
-    for (const c of sel.chunks) {
-      const mesh = this.cache.get(c.key);
-      if (!mesh) continue;
-      if (!mesh.visible) {
-        const pk = c.level > 0 ? chunkKey(c.face, c.level - 1, c.ix >> 1, c.iy >> 1) : null;
-        const groupReady = !pk || (ready.get(pk) ?? 0) === (total.get(pk) ?? 0);
-        if (!groupReady || revealBudget <= 0) continue;
-        revealBudget--;
-        mesh.visible = true;
-      }
-      if (mesh.visible) {
-        visSel.add(c.key);
-        for (const ak of anc.get(c.key) ?? []) visUnder.set(ak, (visUnder.get(ak) ?? 0) + 1);
-      }
-      mesh.userData.keepUntil = now + staleMs; // 过渡期：被替换后仍保留，填补 LOD 缺口
-    }
-    // 隐藏被新块覆盖的旧块（基础覆盖层除外）：
-    // 1) 祖先块：其下所有选中叶子都已可见 → 整组交接完成，隐藏它
-    // 2) 后代块：某个已可见的选中祖先覆盖了它 → 隐藏（远离时粗块接手）
-    for (const [key, mesh] of this.cache) {
-      if (this.baseKeys.has(key) || !mesh.visible || this.selection.has(key)) continue;
-      const t = total.get(key) ?? 0;
-      if (t > 0 && (visUnder.get(key) ?? 0) === t) { mesh.visible = false; continue; }
-      const ud = mesh.userData;
-      for (let l = ud.level - 1; l >= 0; l--) {
-        const d = ud.level - l;
-        if (visSel.has(chunkKey(ud.face, l, ud.ix >> d, ud.iy >> d))) { mesh.visible = false; break; }
-      }
-    }
-    // 基础覆盖层只作为"兜底"：细节区块齐了（无缺失/无排队/未截断）就整体隐藏，
-    // 避免粗基础层与细节层在同片地表上重叠 z-fighting（贴地时来回闪的根源之一）。
-    let baseNeeded = this.pending.size > 0 || this.inQueue.length > 0
-      || sel.chunks.length >= (this.lodCfg.maxChunks ?? 880);
-    if (!baseNeeded) {
-      for (const c of sel.chunks) {
-        // 基础层区块被选中时由下方强制可见（它就是该区域的兜底覆盖），不算缺口
-        if (this.baseKeys.has(c.key)) continue;
-        const m = this.cache.get(c.key);
-        if (!m || !m.visible) { baseNeeded = true; break; }
-      }
-    }
-    for (const key of this.baseKeys) {
-      const mesh = this.cache.get(key);
-      if (!mesh) continue;
-      if (this.selection.has(key)) {
-        // 该粗块同时是当前选中块：恒可见，不能随兜底层开关，
-        // 否则"隐藏→判定缺口→再显示"每帧自激振荡 → 地表来回闪。
-        mesh.visible = true;
-        mesh.userData.keepUntil = now + staleMs;
-        continue;
-      }
-      mesh.visible = baseNeeded;
-      mesh.userData.keepUntil = baseNeeded ? now + 1e9 : 0;
-    }
-    // 非选中区块：过渡期内继续显示，超时隐藏（避免长期叠加）
-    for (const [key, mesh] of this.cache) {
-      if (this.baseKeys.has(key)) continue;
-      if (!this.selection.has(key) && mesh.visible && (mesh.userData.keepUntil ?? 0) <= now) {
+    const allCached = (set) => {
+      if (!set || !set.size) return false;
+      for (const k of set) if (!this.cache.has(k)) return false;
+      return true;
+    };
+    const sameSet = (a, b) => {
+      if (!a || !b || a.size !== b.size) return false;
+      for (const k of a) if (!b.has(k)) return false;
+      return true;
+    };
+    const show = (mesh, on) => {
+      if (on) {
+        if (!mesh.visible) { mesh.visible = true; place(mesh); }
+      } else if (mesh.visible) {
         mesh.visible = false;
+      }
+    };
+
+    if (this.viewMode === 'space') {
+      // 太空整球：整片可见球冠全部建好才一次性显示；切换前旧整球保持不动（不露半成品/拼块）
+      if (allCached(this.selection) && (!this._frontierReady || !sameSet(this.selection, this._frontier))) {
+        const keep = this.selection;
+        for (const [key, mesh] of this.cache) {
+          show(mesh, keep.has(key));
+          mesh.userData.keepUntil = mesh.visible ? now + 1e9 : 0;
+        }
+        this._frontier = new Set(keep);
+        this._frontierReady = true;
+        // 旧整球里没被新集用到的块释放掉，避免缓存越积越多
+        for (const [key, mesh] of [...this.cache]) {
+          if (keep.has(key) || this.baseKeys.has(key)) continue;
+          this._releaseChunk(mesh);
+          this.cache.delete(key);
+          this.stats.evicted++;
+        }
+      } else if (!this._frontierReady) {
+        // 首次进入太空：整球细节还没建齐，先只显示基础粗球兜底（真高度，不和细节重叠）
+        for (const [key, mesh] of this.cache) show(mesh, this.baseKeys.has(key));
+      } else {
+        // 新集还在建：旧 frontier 保持可见，半成品目标块全部隐藏
+        for (const [key, mesh] of this.cache) {
+          if (this._frontier.has(key)) {
+            show(mesh, true);
+            mesh.userData.keepUntil = now + 1e9;
+          } else {
+            show(mesh, false);
+          }
+        }
+      }
+      // 降入大气层：预热好的近地集全部就绪 → 原子切换到 surface
+      if (camAlt < spaceAlt && allCached(this._warmSel)) {
+        const keep = this._warmSel;
+        for (const [key, mesh] of this.cache) {
+          const on = keep.has(key);
+          show(mesh, on);
+          mesh.userData.keepUntil = on ? now + staleMs : 0;
+        }
+        this.viewMode = 'surface';
+        this._frontier.clear();
+        this._frontierReady = false;
+        this._spaceAltPrev = null;
+        this._spaceZoomT = 0;
+        this._sel = { chunks: this._warmChunks, maxLevel: this.maxLevel };
+        this._selT = nowSel;
+        this.selection = new Set(keep);
+        this.chunkCount = this._warmChunks.length;
+        this._anc = this._buildAnc(this._warmChunks);
+        this._warmSel = null;
+        this._warmChunks = null;
+        this._warmT = 0;
+      }
+    } else {
+      // ---------- 近地流式：按四叉树分组逐步显现/交接 ----------
+      const total = new Map();    // 祖先 key -> 其下选中叶子数
+      const ready = new Map();    // 祖先 key -> 其中已建好的数量
+      const visUnder = new Map(); // 祖先 key -> 其中已可见的数量
+      const anc = this._anc ?? new Map();
+      for (const c of sel.chunks) {
+        const has = this.cache.has(c.key);
+        for (const ak of anc.get(c.key) ?? []) {
+          total.set(ak, (total.get(ak) ?? 0) + 1);
+          if (has) ready.set(ak, (ready.get(ak) ?? 0) + 1);
+        }
+      }
+      let revealBudget = this.lodCfg.chunkRevealPerFrame ?? 24;
+      const visSel = new Set();
+      for (const c of sel.chunks) {
+        const mesh = this.cache.get(c.key);
+        if (!mesh) continue;
+        if (!mesh.visible) {
+          const pk = c.level > 0 ? chunkKey(c.face, c.level - 1, c.ix >> 1, c.iy >> 1) : null;
+          const groupReady = !pk || (ready.get(pk) ?? 0) === (total.get(pk) ?? 0);
+          if (!groupReady || revealBudget <= 0) continue;
+          revealBudget--;
+          show(mesh, true);
+        }
+        if (mesh.visible) {
+          visSel.add(c.key);
+          for (const ak of anc.get(c.key) ?? []) visUnder.set(ak, (visUnder.get(ak) ?? 0) + 1);
+        }
+        mesh.userData.keepUntil = now + staleMs;
+      }
+      // 隐藏被新块覆盖的旧块（基础覆盖层除外）：
+      // 旧父块要等它下面的选中子块全部可见才隐藏；旧细块一旦有新的可见祖先也立刻隐藏。
+      for (const [key, mesh] of this.cache) {
+        if (this.baseKeys.has(key) || !mesh.visible || this.selection.has(key)) continue;
+        const t = total.get(key) ?? 0;
+        if (t > 0 && (visUnder.get(key) ?? 0) === t) { mesh.visible = false; continue; }
+        const ud = mesh.userData;
+        for (let l = ud.level - 1; l >= 0; l--) {
+          const d = ud.level - l;
+          if (visSel.has(chunkKey(ud.face, l, ud.ix >> d, ud.iy >> d))) { mesh.visible = false; break; }
+        }
+      }
+      // 还没被新块覆盖的旧块：只要仍可能出现在镜头前方就继续保留作过渡覆盖，
+      // 不再按 staleKeep 时间硬隐藏（旧逻辑超时直接隐藏 → 新块还没建好时露出一块黑洞，
+      // 几秒后新块齐了才恢复；这就是"飞着飞着一块黑掉、过几秒正常"的根因）。
+      // 已经转到镜头身后的旧块才过期满隐藏并被淘汰，避免越积越多。
+      const fwLen = camForward ? Math.hypot(camForward[0], camForward[1], camForward[2]) || 1 : 1;
+      const fwx = camForward ? camForward[0] / fwLen : 0;
+      const fwy = camForward ? camForward[1] / fwLen : 0;
+      const fwz = camForward ? camForward[2] / fwLen : 0;
+      for (const [key, mesh] of this.cache) {
+        if (this.baseKeys.has(key) || this.selection.has(key) || !mesh.visible) continue;
+        let inFront = true;
+        if (camForward) {
+          const p = mesh.position;
+          const dd = Math.hypot(p.x, p.y, p.z) || 1;
+          const bs = mesh.geometry.boundingSphere;
+          const rr = bs ? bs.radius : 0;
+          const dotF = (p.x * fwx + p.y * fwy + p.z * fwz) / dd;
+          inFront = dotF > -(Math.min(1, rr / dd) + 0.05);
+        }
+        if (inFront) {
+          mesh.userData.keepUntil = now + staleMs;
+          continue;
+        }
+        if ((mesh.userData.keepUntil ?? 0) <= now) mesh.visible = false;
+      }
+      // 基础层只在"选中的就是基础块"或"还没有任何细节块（首次加载）"时显示；
+      // 不再拿它当流式过渡补丁，避免和细节层重叠造成穿山/黑缝/一块块变。
+      let anyDetailVisible = false;
+      for (const [key, mesh] of this.cache) {
+        if (!this.baseKeys.has(key) && mesh.visible) { anyDetailVisible = true; break; }
+      }
+      for (const key of this.baseKeys) {
+        const mesh = this.cache.get(key);
+        if (!mesh) continue;
+        const inSel = this.selection.has(key);
+        show(mesh, inSel || !anyDetailVisible);
+        mesh.userData.keepUntil = mesh.visible ? now + (inSel ? staleMs : 1e9) : 0;
+      }
+      // 升入太空：太空整球集预热完成 → 原子切换到 space
+      if (camAlt > spaceAlt * 1.35 && allCached(this._warmSel)) {
+        const keep = this._warmSel;
+        for (const [key, mesh] of this.cache) {
+          const on = keep.has(key);
+          show(mesh, on);
+          mesh.userData.keepUntil = on ? now + 1e9 : 0;
+        }
+        this.viewMode = 'space';
+        this._spaceAltPrev = null;
+        this._spaceZoomT = nowSel;
+        this.selection = new Set(keep);
+        this._frontier = new Set(keep);
+        this._frontierReady = true;
+        this._sel = { chunks: this._warmChunks, maxLevel: this.maxLevel };
+        this._selT = nowSel;
+        this.chunkCount = this._warmChunks.length;
+        this._anc = this._buildAnc(this._warmChunks);
+        this._warmSel = null;
+        this._warmChunks = null;
+        this._warmT = 0;
       }
     }
 
-    // 基础覆盖层是否已全部建好：粗块覆盖整颗星球，一旦齐了就能安全接管，
-    // 否则"选中数 > 0 但区块还没建"时切走轻量球，行星会整颗消失一下（远近交替闪）
+    // 基础覆盖层是否已全部建好（保留字段兼容旧日志/巡检）
     let builtBase = 0;
     for (const key of this.baseKeys) if (this.cache.has(key)) builtBase++;
     this.baseReady = this.baseKeys.size > 0 && builtBase === this.baseKeys.size;
@@ -940,7 +1211,14 @@ export class PlanetSystem {
     // 因此不存在任何高度阈值上的"咔嚓"跳变。
     // 天穹是"以相机为中心的 200 km 壳"（BackSide 铺满屏幕），颜色由 shader
     // 对相机与星球球体解析求交算出来 —— 所以几何体必须固定在相机原点。
-    if (!this.airless) this.atmo.mesh.position.set(0, 0, 0);
+    if (!this.airless) {
+      // 天穹球半径必须大于当前相机到该星球任意几何（地表/山体/星环/云）的距离，
+      // 它才会被这些几何用深度测试正确遮住；固定 200 km 时，远处高出参考球面的
+      // 山体会跑到天穹球后面，天穹的加色天空直接盖在山体上 → 地平线亮带/球壳挡地。
+      this.atmo.mesh.position.set(0, 0, 0);
+      const domeR = Math.max(200e3, dCam + this.R * 4 + (this.profile.atmo?.top_m ?? 0));
+      this.atmo.mesh.scale.setScalar(domeR / (this.atmo.mesh.userData.domeR || 200e3));
+    }
     this.atmo.uCam.value.set(cam[0], cam[1], cam[2]);
     // 距离淡出系数：60R 之外开始淡、200R 收干净（那时星球在画面里只剩十几像素）。
     // 天穹和地表薄膜共用它，保证"飞远"时既不会留一圈白环，也不会整颗糊成蓝白。
@@ -1016,7 +1294,8 @@ export class PlanetSystem {
       let remove = this.cache.size - Math.max(320, this.selection.size * 2 + 80);
       for (const [key, mesh] of this.cache) {
         if (remove <= 0) break;
-        if (this.selection.has(key) || this.baseKeys.has(key)) continue;
+        if (this.selection.has(key) || this.baseKeys.has(key) || this._frontier.has(key)
+          || (this._warmSel && this._warmSel.has(key))) continue;
         if (mesh.visible && (mesh.userData.keepUntil ?? 0) > now) continue;
         this._releaseChunk(mesh);
         this.cache.delete(key);

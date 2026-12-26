@@ -1041,6 +1041,14 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
   border-radius:2px 10px 10px 2px; font:italic 600 13.5px/1 var(--font); letter-spacing:.3px; outline:none;
 }
 #start-screen #ss-fps-cap{ border-left-color:#f7d480; }
+#start-screen #ss-terrain-toggle{
+  width:100%; min-width:0; height:28px; padding:0 9px; text-align:left; cursor:pointer;
+  color:#f2ead5; background:#0a0d16; border:1px solid rgba(179,163,125,.55); border-left:5px solid #7f84d6;
+  border-radius:2px 10px 10px 2px; font:italic 600 13.5px/1 var(--font); letter-spacing:.3px; outline:none;
+}
+#start-screen #ss-terrain-toggle:hover{ filter:brightness(1.15); }
+#start-screen #ss-terrain-toggle.on{ border-left-color:#69c993; color:#c8f6d9; background:rgba(48,110,74,.22); }
+#start-screen #ss-terrain-toggle:focus{ outline:1px solid rgba(247,212,128,.55); }
 #start-screen #ss-campaign-select{ border-left-color:#69c993; }
 #start-screen select option{ background:#0a0d16; color:#f2ead5; }
 #start-screen #ss-world-select:focus, #start-screen #ss-fps-cap:focus, #start-screen #ss-campaign-select:focus{
@@ -1428,6 +1436,10 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
                     <option value="60">60 FPS</option>
                     <option value="30">30 FPS</option>
                   </select>
+                </div>
+                <div class="ss-world">
+                  <span class="ss-world-label" data-en="PLANET TERRAIN">星球表面地形</span>
+                  <button id="ss-terrain-toggle" type="button" aria-pressed="false" title="关闭时只渲染低模光滑球面，不烘焙地形；开启后按星球贴图生成地形起伏">星球表面地形：关闭（默认）</button>
                 </div>
                 <div class="ss-world-create hidden" id="ss-world-create">
                   <input id="ss-world-name" type="text" maxlength="24" placeholder="世界名称，例如：世界二 · 联邦边境" data-en-placeholder="World name, e.g. World 2 · Federation Border" />

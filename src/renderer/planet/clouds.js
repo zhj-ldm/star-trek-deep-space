@@ -75,7 +75,8 @@ export function createClouds({ R, cfg, tex, sunU = null, atmo = null, camU = nul
     mat.opacityNode = cut.mul(float(cfg.opacity ?? 0.95));
   }
 
-  const mesh = new Mesh(new SphereGeometry(R + altitude, 128, 64), mat);
+  // 192×96：降低低模球壳的弦高下沉（128×64 在两极/中纬可下沉数公里，会贴到山顶上）
+  const mesh = new Mesh(new SphereGeometry(R + altitude, 192, 96), mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = 0.5;
   mesh.name = 'clouds';

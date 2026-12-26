@@ -8,10 +8,12 @@ import { SOLAR_BODIES, SOLAR_BY_KEY } from '../solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../galaxy/galaxyProfiles.js';
 import { atmoPreset } from './atmoPresets.js';
 import { surfaceDetailTextures, EARTH_DETAIL_PARAMS } from './surfaceDetail.js';
+import { cloudAltitudeFor } from './terrainScale.js';
 
 export const PROFILES = {
   earth: {
     name: '地球 Earth',
+    terrainable: true,
     radius_m: 6371e3,
     gravity_surface: 9.81,
     mu: 3.986004418e14,
@@ -53,6 +55,7 @@ export const PROFILES = {
 
   moon: {
     name: '月球 Moon',
+    terrainable: true,
     radius_m: 1737.4e3,
     gravity_surface: 1.62,
     mu: 4.9048695e12,
@@ -126,6 +129,7 @@ function makeBodyProfile(b) {
   return {
     name: b.name,
     type: b.type,
+    terrainable: b.type !== 'star' && !isGas,
     radius_m: b.radius_m,
     gravity_surface: b.gravity_surface,
     mu: b.gravity_surface * b.radius_m * b.radius_m,
@@ -174,28 +178,25 @@ for (const b of SOLAR_BODIES) {
 // key 统一为 gx:<星系>:<行星>，主星为 gx:<星系>:star。
 Object.assign(PROFILES, GALAXY_PROFILES);
 
+// 云层高度统一按地形上限抬高：有 15 km 山脉的星球，云壳必须稳稳在山顶之上（含低模球弦高余量）。
+for (const p of Object.values(PROFILES)) {
+  if (p.clouds && p.terrainable) p.clouds.altitude_m = cloudAltitudeFor(p, p.clouds.altitude_m ?? 11000);
+}
+
 export function getProfile(name) {
   return PROFILES[name] || PROFILES.earth;
 }
 
-// 各天体的卡门线（米）：有大气才有限制，气态巨行星没有固体表面不限制。
-// 地球按大气标高 12.5 倍算得 100 km；火星/金星取公认近似值。
-const KARMAN_BY_KEY = {
-  earth: 100e3,
-  mars: 100e3,
-  venus: 250e3,
-};
-
-/** 该天体自己的卡门线高度（米）；0 = 无大气 / 不做限制 */
+// 卡门线（太空分界）统一按视觉大气顶的 2/3 派生：地球 150 km → 约 100 km，与真实值一致；
+// 火星/金星等也随各自大气厚度等比缩放，不再出现"分界线高过大气顶"的比例倒挂。
+// 气态巨行星/恒星没有固体表面 → 不做近地减速限制；六星系显式 karman_m = 0 保持原手感。
 export function karmanAltitudeOf(profile) {
   if (!profile) return 0;
   if (Number.isFinite(profile.karman_m)) return Math.max(0, profile.karman_m);
-  const key = profile.solar?.key;
-  if (key && Object.hasOwn(KARMAN_BY_KEY, key)) return KARMAN_BY_KEY[key];
   const top = profile.atmo?.top_m ?? 0;
   if (top <= 0) return 0;
-  const hR = profile.atmo?.hR_m ?? 8e3;
-  return Math.min(top, Math.max(20e3, hR * 12.5));
+  if (profile.type === 'star' || !profile.terrainable) return 0;
+  return Math.max(20e3, Math.min(top * 0.82, top * 0.667));
 }/** 渲染层读 ?planet=xxx；Node 侧读 PLANET=moon 环境变量；默认地球 */
 export function resolveProfileName() {
   try {

@@ -4,19 +4,85 @@
 import { R_PLANET, PAD, PROFILE } from './constants.js';
 import { fbm } from './noise.js';
 
+// 星球表面地形总开关（开始界面可永久设置，默认关闭；由渲染层入口按设置写入，Worker 通过消息同步）。
+// 关闭时所有高度场查询直接返回 0（光滑球面），不烘焙高度图、不生成山地。
+export const TERRAIN_ENABLED_KEY = 'planetTerrainEnabled';
+let terrainEnabled = true;
+export function isTerrainEnabled() { return terrainEnabled; }
+export function setTerrainEnabled(on) { terrainEnabled = !!on; }
+/** 读取永久设置：只有明确存过 '1' 才开启，其余（含首次启动）一律默认关闭。 */
+export function readTerrainEnabled() {
+  try { return typeof localStorage !== 'undefined' && localStorage.getItem(TERRAIN_ENABLED_KEY) === '1'; }
+  catch { return false; }
+}
+export function writeTerrainEnabled(on) {
+  try { if (typeof localStorage !== 'undefined') localStorage.setItem(TERRAIN_ENABLED_KEY, on ? '1' : '0'); }
+  catch { /* localStorage 不可用时只在本局生效 */ }
+}
+
 const smoothstep = (a, b, x) => {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
 };
 
-// 光滑球面判定：所有振幅为 0 → 高度恒 0，省掉全部噪声采样（Worker 吞吐大幅提升）
-const isFlat = (t) => !(t.continentAmp ?? 1600) && !(t.mountainAmp ?? 7200)
+// 光滑球面判定：没有预烘焙高度图，且所有振幅为 0 → 高度恒 0，省掉全部噪声采样（Worker 吞吐大幅提升）
+const isFlat = (t, prof) => !prof?.__terrainMap && !(t.continentAmp ?? 1600) && !(t.mountainAmp ?? 7200)
   && !(t.detailAmp ?? 90) && !(t.craterAmp ?? 0) && PAD.radius_m <= 0;
 
-/** 单位方向 (x,y,z) -> 高度（米）。振幅/种子/撞击坑都由 profile 决定。 */
+/** 给 profile 安装预烘焙高度图（主线程/Worker 各装一份，渲染顶点与碰撞共用同一张图）。 */
+export function installTerrainMap(prof, map) {
+  if (!prof || !map || !map.data || !map.w || !map.h) return null;
+  const lut = new Float32Array(256);
+  const maxH = map.maxH ?? 15000;
+  const invGamma = 1 / (map.gamma ?? 0.72);
+  for (let i = 0; i < 256; i++) lut[i] = maxH * Math.pow(i / 255, invGamma);
+  const tm = {
+    w: map.w | 0,
+    h: map.h | 0,
+    maxH,
+    data: map.data,
+    lut,
+    stats: map.stats || null,
+    key: map.key || '',
+  };
+  prof.__terrainMap = tm;
+  return tm;
+}
+
+export function terrainMapOf(prof = PROFILE) {
+  return prof?.__terrainMap || null;
+}
+
+/** 等距圆柱高度图双线性采样（u 环绕，v 极点夹紧）；与全球贴图 equirectUV(-z) 同向。 */
+function sampleTerrainMap(tm, x, y, z) {
+  const { w, h, data, lut } = tm;
+  const u = Math.atan2(-z, x) / (2 * Math.PI) + 0.5;
+  const v = Math.asin(Math.max(-1, Math.min(1, y))) / Math.PI + 0.5;
+  let fx = u * w - 0.5;
+  fx -= Math.floor(fx / w) * w;
+  let fy = (1 - v) * h - 0.5;
+  if (fy < 0) fy = 0;
+  else if (fy > h - 1) fy = h - 1;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy);
+  const tx = fx - x0, ty = fy - y0;
+  const x1 = x0 + 1 >= w ? 0 : x0 + 1;
+  const y1 = y0 + 1 >= h ? h - 1 : y0 + 1;
+  const r0 = y0 * w, r1 = y1 * w;
+  const v00 = lut[data[r0 + x0]], v10 = lut[data[r0 + x1]];
+  const v01 = lut[data[r1 + x0]], v11 = lut[data[r1 + x1]];
+  const a = v00 + (v10 - v00) * tx;
+  const b = v01 + (v11 - v01) * tx;
+  const out = a + (b - a) * ty;
+  return Number.isFinite(out) ? out : 0;
+}
+
+/** 单位方向 (x,y,z) -> 高度（米）。优先查预烘焙高度图；没有图时走旧解析噪声。 */
 export function terrainHeight(x, y, z, prof = PROFILE, R = prof.radius_m ?? R_PLANET) {
+  if (!terrainEnabled) return 0;
+  const tm = prof?.__terrainMap;
+  if (tm) return sampleTerrainMap(tm, x, y, z);
   const t = prof.terrain ?? {};
-  if (isFlat(t)) return 0;
+  if (isFlat(t, prof)) return 0;
   const s = t.seed ?? 0;
   const ampC = t.continentAmp ?? 1600;
   const ampM = t.mountainAmp ?? 7200;
@@ -49,7 +115,7 @@ export function terrainHeight(x, y, z, prof = PROFILE, R = prof.radius_m ?? R_PL
 
 /** 解析法线：在球面切平面上做中心差分，返回单位外法向 */
 export function terrainNormal(x, y, z, eps = 1e-3, prof = PROFILE, R = prof.radius_m ?? R_PLANET) {
-  if (isFlat(prof.terrain ?? {})) return [x, y, z]; // 光滑球面：法线即径向
+  if (!terrainEnabled || isFlat(prof.terrain ?? {}, prof)) return [x, y, z]; // 光滑球面：法线即径向
   // 选一个不与该点径向平行的辅助轴，构造切向基
   const ax = Math.abs(y) < 0.9 ? [0, 1, 0] : [1, 0, 0];
   let t1 = [

@@ -8,13 +8,11 @@ ships/worlds/
 backups/
 
 # 第三方飞船模型一律不入库（版权风险）：仓库只保留一艘示例船用于演示与测试
+# 示例船只随仓库分发银河级（ships/galaxy/）；挑战级等其它船包只保留在本地，不入库
 /ships/*
 !/ships/index.json
-!/ships/Defiant/
+!/ships/galaxy/
 /assets/enterprise_ncc_1701_d.glb
-
-# 示例船目录里未被 ship.json 引用的旧模型也不入库（本地保留）
-/ships/Defiant/Defiant_class.glb
 
 # 背景音乐：默认两首入库，用户自己添加的曲目不入库
 /music/*

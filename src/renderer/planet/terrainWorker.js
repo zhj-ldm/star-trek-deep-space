@@ -1,10 +1,23 @@
 // 地形区块生成 Worker：cube-sphere 区块 → 顶点/索引/法线/颜色（区块局部 f32，原点 f64 单独返回）
-import { terrainHeight, terrainNormal } from '../../shared/planet/terrain.js';
+import { terrainHeight, terrainNormal, installTerrainMap, setTerrainEnabled } from '../../shared/planet/terrain.js';
 import { faceDir } from '../../shared/planet/cubesphere.js';
 import { getProfile, paletteColor } from '../../shared/planet/profiles.js';
 
 self.onmessage = (e) => {
-  const { sys, id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth' } = e.data;
+  const msg = e.data || {};
+  // 地形总开关（开始界面设置；Worker 独立作用域，必须由主线程广播同步）
+  if (msg.type === 'terrainEnabled') {
+    setTerrainEnabled(!!msg.enabled);
+    return;
+  }
+  // 预烘焙高度图注册/释放（主线程在 PlanetSystem.init 时广播一次）
+  if (msg.type === 'terrainMap') {
+    const prof = getProfile(msg.key);
+    if (msg.map) installTerrainMap(prof, msg.map);
+    else if (prof?.__terrainMap?.key === msg.key) delete prof.__terrainMap;
+    return;
+  }
+  const { sys, id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth', lodThreshold = 0.5 } = msg;
   const prof = getProfile(planet);
   const R = prof.radius_m;
   const n = 2 ** level;
@@ -30,24 +43,34 @@ self.onmessage = (e) => {
   const morphPos = new Float32Array(N * N * 3);
   const morphRange = new Float32Array(N * N * 2);
 
-  // 本区块恰好落在一个父级区块cell内：父级 4 角高度只算一次，块内双线性插值
+  // CDLOD 形变目标 = 父块（L-1）真实网格表面：父块自己也是 grid×grid 的细分网格，
+  // 不能只拿父块 4 个角做双线性（15 km 地形下会和父块实际三角面差出巨大高差 → LOD 交界黑缝）。
+  // 这里把父块 (grid+1)×(grid+1) 个顶点高度采样一次，子块顶点按父块同样三角剖分插值。
   const ds = s1 - s0;
   const pds = level > 0 ? ds * 2 : 2;
   const ps0 = level > 0 ? -1 + (ix >> 1) * pds : -1;
   const pt0 = level > 0 ? -1 + (iy >> 1) * pds : -1;
-  const cornerH = (cs, ct) => {
-    const cd2 = faceDir(face, cs, ct);
-    return terrainHeight(cd2[0], cd2[1], cd2[2], prof, R);
-  };
-  const h00 = cornerH(ps0, pt0);
-  const h10 = cornerH(ps0 + pds, pt0);
-  const h01 = cornerH(ps0, pt0 + pds);
-  const h11 = cornerH(ps0 + pds, pt0 + pds);
-  // 渐变区间（按顶点到相机距离，threshold=0.85）：本层级区块在 centerDist≈1.68S
-  // 起被选中、≈3.35S 时被父级替换；2.75S 前渐变到 1，保证父级接手时表面完全一致。
+  const PG = grid + 1;
+  let parentH = null;
+  if (level > 0) {
+    parentH = new Float32Array(PG * PG);
+    for (let pj = 0; pj < PG; pj++) {
+      const pt = pt0 + pds * (pj / grid);
+      for (let pi = 0; pi < PG; pi++) {
+        const ps = ps0 + pds * (pi / grid);
+        const pd = faceDir(face, ps, pt);
+        parentH[pj * PG + pi] = terrainHeight(pd[0], pd[1], pd[2], prof, R);
+      }
+    }
+  }
+  // 渐变区间按"区块中心到相机距离 c"（着色器里用整块统一的 c，而不是逐顶点距离）：
+  // selectChunks 用 nearest=c-0.5S 判叶：本级区块显示区间为 c∈[S/thr+0.5S, 2S/thr+S]，
+  // 近边界应 0（全细节）、远边界切回父级的瞬间应 1（完全贴合父级真实网格表面）；
+  // 父级在该远边界 c 恰好等于它自己的近边界、形变量为 0 → 切换点逐顶点严格重合，无黑缝。
   const S = ds * R * 1.35;
-  const mStart = level > 0 ? 1.9 * S : 1e12;
-  const mEnd = level > 0 ? 2.75 * S : 1e13;
+  const thr = Math.max(0.05, Math.min(2, lodThreshold || 0.5));
+  const mStart = level > 0 ? S * (1 / thr + 0.5) : 1e12;
+  const mEnd = level > 0 ? 2 * mStart : 1e13;
 
   // 全球等距圆柱 UV 的 u 以区块中心为基准展开，避免块内跨越 ±180° 接缝时出现拉伸条纹
   const centerU = Math.atan2(cd[2], cd[0]) / (2 * Math.PI) + 0.5;
@@ -62,10 +85,20 @@ self.onmessage = (e) => {
       const t = t0 + (t1 - t0) * tv;
       const d = faceDir(face, s, t);
       let h = terrainHeight(d[0], d[1], d[2], prof, R);
-      // 父级插值高度：与相邻粗区块在同一边界上的采样完全一致 → 层级边界无台阶
-      const fu = Math.max(0, Math.min(1, (s - ps0) / pds));
-      const fv = Math.max(0, Math.min(1, (t - pt0) / pds));
-      let hp = (h00 * (1 - fu) + h10 * fu) * (1 - fv) + (h01 * (1 - fu) + h11 * fu) * fv;
+      // 父块表面高度：在父块 grid×grid 网格里定位、按与父块相同的三角剖分（对角线 b-c）插值
+      let hp = h;
+      if (parentH) {
+        const uu = Math.max(0, Math.min(1, (s - ps0) / pds)) * grid;
+        const vv = Math.max(0, Math.min(1, (t - pt0) / pds)) * grid;
+        const pi0 = Math.min(grid - 1, Math.floor(uu));
+        const pj0 = Math.min(grid - 1, Math.floor(vv));
+        const pu = uu - pi0, pv = vv - pj0;
+        const r0 = pj0 * PG, r1 = (pj0 + 1) * PG;
+        const p00 = parentH[r0 + pi0], p10 = parentH[r0 + pi0 + 1];
+        const p01 = parentH[r1 + pi0], p11 = parentH[r1 + pi0 + 1];
+        if (pu + pv <= 1) hp = p00 + (p10 - p00) * pu + (p01 - p00) * pv;
+        else hp = p11 + (p01 - p11) * (1 - pu) + (p10 - p11) * (1 - pv);
+      }
       const border = i === 0 || i === N - 1 || j === 0 || j === N - 1;
       // 裙边固定深度（与区块尺寸无关）：大区块的裙边不能按比例放大
       const drop = (border ? Math.max(30, Math.min(sizeApprox * 0.02, 500)) : 0) + baseDrop;
@@ -98,7 +131,9 @@ self.onmessage = (e) => {
       // 解析法线：与区块绕序无关，保证相邻区块光照一致。
       // 步长统一用"父级网格间距"：同一点在不同 LOD 层级算出的法线完全相同，
       // 层级边界不会出现光照接缝（细节光照由法线贴图补足）。
-      const nn = terrainNormal(d[0], d[1], d[2], Math.max(1e-6, (2 * ds) / grid), prof);
+      // 法线差分步长固定为高度图半个纹素的角度（2048 等距圆柱）：所有 LOD 层级在同一位置
+      // 得到完全相同的法线 → 层级交界不出现明暗/发黑接缝。
+      const nn = terrainNormal(d[0], d[1], d[2], 0.0026, prof, R);
       normals[idx] = nn[0]; normals[idx + 1] = nn[1]; normals[idx + 2] = nn[2];
       // 颜色：高度分带（来自 profile 的调色板），作为贴图的色调乘子（沿用旧观感）
       const slope = Math.min(1, sizeApprox / 12000);
