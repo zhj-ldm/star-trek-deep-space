@@ -28,7 +28,8 @@
   },
   "dependencies": {
     "three": "^0.187.0",
-    "three-bvh-csg": "^0.0.19"
+    "three-bvh-csg": "^0.0.19",
+    "three-mesh-bvh": "^0.10.1"
   },
   "devDependencies": {
     "electron": "^33.2.0",

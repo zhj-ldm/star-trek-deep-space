@@ -65,6 +65,9 @@ jobs:
           Test-Path 'dist/win-unpacked/resources/app/src/main/preload.cjs'
           '--- resources/app/vendor/three/examples/jsm/tsl/display/BloomNode.js'
           if (!(Test-Path 'dist/win-unpacked/resources/app/vendor/three/examples/jsm/tsl/display/BloomNode.js')) { throw 'three addons missing from package' }
+          foreach ($p in @('node_modules/three/build/three.webgpu.js','node_modules/three-bvh-csg/src/index.js','node_modules/three-mesh-bvh/src/index.js')) {
+            if (!(Test-Path "dist/win-unpacked/resources/app/$p")) { throw "missing runtime dependency: $p" }
+          }
           '--- resources/app/node_modules'
           Get-ChildItem 'dist/win-unpacked/resources/app/node_modules' | Select-Object Name
 
