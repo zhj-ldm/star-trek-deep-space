@@ -8,6 +8,8 @@ const DEFAULTS = {
   threshold: 0.7,    // 区块角尺寸 (size/dist) 阈值，越小越细
   maxChunks: 700,
   backfaceCull: true,
+  // 整体预载：不做背面/地平线剔除，全球（含背阳面）一次选齐，近处仍细分到最细层级
+  fullSphere: false,
   radius: R_PLANET,  // 天体半径：火星/月球等必须传自身半径，否则近地 LOD 会停在很粗的层级
 };
 
@@ -46,7 +48,7 @@ export function selectChunks(camPos, camForward = null, opts = {}) {
     // 背面剔除：只剔除"整体远离且明显在身后"的区块。
     // 不能只看中心方向——相机贴地并沿切向看时，脚下的区块中心可能在身后，
     // 之前会因此把整个面剔除，拖动视角就露出蓝色/黑色圆洞。
-    if (cfg.backfaceCull && camForward) {
+    if (cfg.backfaceCull && !cfg.fullSphere && camForward) {
       const dot = (dx * camForward[0] + dy * camForward[1] + dz * camForward[2]) / Math.max(centerDist, 1);
       if (dot < -0.85 && dist > size * 1.5) continue;
     }
@@ -55,7 +57,7 @@ export function selectChunks(camPos, camForward = null, opts = {}) {
     // 最近点都超过地平线距离 → 整块都在可见帽之外，无论区块大小都可剔除。
     // （旧写法只在 size < horizon 时生效，低空时细区块比地平线还大、整颗星球
     //   背面的粗区块又比地平线大得多 → 几乎不剔除，低空平白多画几百个区块。）
-    if (horizon > 0 && centerDist - size * 0.75 > horizon) continue;
+    if (!cfg.fullSphere && horizon > 0 && centerDist - size * 0.75 > horizon) continue;
 
     const ratio = size / dist;
     if (node.level < cfg.maxLevel && ratio > cfg.threshold) {

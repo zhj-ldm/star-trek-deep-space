@@ -2338,6 +2338,25 @@ function updatePlanetStreaming(camWorld) {
   }
 }
 
+// 地形整体预载：玩家飞船进入某天体中心 6×直径范围内，该天体地形全球建齐常显（含背阳面，
+// 细化到近地最细层级，不再流式隐藏/淘汰）；离开 6.5×直径才恢复流式（滞回防边界抖动）。
+// 通用规则：按各天体自身半径自动生效，不针对任何具体星球。
+const TERRAIN_FULL_PIN_ENTER_DIAM = 6;
+const TERRAIN_FULL_PIN_EXIT_DIAM = 6.5;
+function updateTerrainFullPin() {
+  const p = env.p;
+  if (!p) return;
+  for (const [key, ps] of planets) {
+    const prof = PROFILES[key];
+    const c = prof?.orbitPos_m;
+    if (!c) { ps.setFullPin(false); continue; }
+    const d = Math.hypot(c[0] - p[0], c[1] - p[1], c[2] - p[2]);
+    const diam = (prof.radius_m ?? 1) * 2;
+    const lim = ps._fullPin ? TERRAIN_FULL_PIN_EXIT_DIAM : TERRAIN_FULL_PIN_ENTER_DIAM;
+    ps.setFullPin(d < diam * lim);
+  }
+}
+
 let shipReady = false;
 let axisLine = null;
 let colliderGroup = null;
@@ -5950,6 +5969,7 @@ function frame(now) {
     updateAiShips(camRender);
     shipInstancer.update(camera);
     _camFwdArr[0] = camForward.x; _camFwdArr[1] = camForward.y; _camFwdArr[2] = camForward.z;
+    updateTerrainFullPin();
     for (const p of planets.values()) p.update(camRender, _camFwdArr);
     updateStarVisibility();
     updateSunDirection();
@@ -6116,6 +6136,7 @@ function frame(now) {
       'Choose a ship to continue in this world (progress preserved), or exit to the main menu');
   }
   _camFwdArr[0] = camForward.x; _camFwdArr[1] = camForward.y; _camFwdArr[2] = camForward.z;
+  updateTerrainFullPin();
   for (const p of planets.values()) p.update(camRender, _camFwdArr);
   updatePlanetStreaming(camWorld);
   // 巴久兰虫洞：摆位 / 开合 / 穿越（必须在 placeCamera 之后，用 camRender 的相对坐标）
