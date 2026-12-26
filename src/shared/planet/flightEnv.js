@@ -244,13 +244,11 @@ export class PlanetFlight {
       const t = Math.min(1, Math.max(0, (alt - lo) / (hi - lo)));
       scale = low + (1 - low) * t;
     }
-    // 第 2..L 档 = 原 1..6 档：(n-1)/(L-1) × Vmax。
-    // 第 1 档：卡门线以下 = 标准第一宇宙速度；按同一比例系数换算，卡门线外/太空中
-    // 等比放大为 firstCosmic / low（默认 ×4 = 31.6 km/s），且硬性不超过第 2 档线外速度。
+    // 第 1 档：定死为标准第一宇宙速度 7.9 km/s，不随卡门线/高度做任何缩放。
+    if (n === 1) return (lv < 0 ? -1 : 1) * (ip.firstCosmic_mps ?? 7900);
+    // 第 2..L 档 = 原 1..6 档：(n-1)/(L-1) × Vmax，卡门线以下按 scale 统一降速。
     const stepBase = Vmax / (L - 1);
-    const base = n === 1
-      ? Math.min(stepBase, (ip.firstCosmic_mps ?? 7900) / low)
-      : (n - 1) * stepBase;
+    const base = (n - 1) * stepBase;
     return (lv < 0 ? -1 : 1) * base * scale;
   }
 

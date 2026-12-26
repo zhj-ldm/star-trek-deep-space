@@ -38,6 +38,7 @@ const _v2 = new Vector3();
 const _v3 = new Vector3();
 const _imp = new Vector3();      // 命中爆炸落点（复用，避免逐帧分配）
 const _offT = new Vector3();   // 目标偏移（相对指挥舰，小量，全精度）
+const _aimDirTmp = [0, 0, 0];   // 本舰→目标的相机相对方向（小量，全精度）
 const _up = new Vector3();
 // 光束每帧重锚定用的临时向量
 const _bp = new Vector3();
@@ -236,7 +237,9 @@ export class FleetAI {
     this.targetQuota = new Map();      // T4 目标配额：shipId -> 在锁攻击者数（npcCombat 共享读取）
     this.fleetSmoothQuat = new Map();  // T5 各编队参考姿态低通（fleetId -> Quaternion）
     this.fleetTurnState = new Map();   // T5 领航过弯检测（fleetId -> { prev, t, on }）
-    this.slotAssign = new Map();   // fleetId -> 有序 shipId 列表（固定号位）
+    this.slotAssign = new Map();   // fleetId -> 有序 shipId 列表（固定号位，阵亡不移除）
+    this.slotTables = new Map();   // fleetId -> { count, sig, baseLen, slots, slotRadius }（只建一次，阵亡不重建）
+    this.leaderRef = new Map();    // fleetId -> 上一 tick 的指挥舰（用于无跳变交接）
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
     this.time = 0;
@@ -502,6 +505,8 @@ export class FleetAI {
     this.time += dt;
     const player = this.getPlayer();
     this._rebuildFleets(player);
+    // 指挥舰阵亡/更换交接必须在状态清理前做：旧指挥舰的高精度 homeRel/off 还在 states 里
+    for (const fleet of this.fleets) this._handoffLeader(fleet);
 
     for (const s of [...this.states.keys()]) {
       if (!this.aiShips.includes(s) || s.dead) this._disposeState(s);
@@ -684,6 +689,10 @@ export class FleetAI {
       const cfg = s.def?.fleet ?? null;
       const inPlayer = s.playerFleet === true || cfg?.id === 'player';
       if (!inPlayer && !cfg?.id) continue;
+      // 自主 AI 模式（缠斗 dogfight / 战斗机 fighter）必须交给 npcCombat 驱动：
+      // 若仍纳入编队伺服，fleetCtl 会让 npcCombat 直接跳过这艘船，实际永远不会进入缠斗/战斗机逻辑。
+      // 实例仍可保留 fleet 字段用于阵营/编队标记，只是不参与编队槽位与阵型移动。
+      if (!inPlayer && (s.def?.aiMode === 'dogfight' || s.def?.aiMode === 'fighter')) continue;
       // 战役脚本接管的舰由脚本驱动；被玩家集结收编（playerFleet）后交回编队 AI
       if (s.campaignScripted && !s.playerFleet) continue;
       const id = inPlayer ? 'player' : cfg.id;
@@ -701,29 +710,122 @@ export class FleetAI {
       f.leaderId = f.leaderId ?? f.ships[0]?.id ?? null;
       f.leaderShip = f.ships.find((s) => s.id === f.leaderId) ?? f.ships[0] ?? null;
       const isPlayer = f.id === 'player';
-      const count = f.ships.length + (isPlayer ? 1 : 0);
-      // 间距基准取全队最大舰长：否则小艇的间距塞不下银河级，阵型会互相穿插
-      let baseLen = isPlayer ? (player?.def?.length_m ?? 300) : 0;
-      for (const s of f.ships) baseLen = Math.max(baseLen, s.def?.length_m ?? 300);
-      // 玩家编队：厚度/宽度由面板滑块调；成员槽位带 ±50 m 左右随机偏移（固定种子，不抖动）
-      f.slots = isPlayer
-        ? formationSlots(count, Math.max(60, baseLen), this.playerFleet.leaderPos,
-          this.playerFleet.rows, this.playerFleet.cols, (i) => this._slotRand(f.id, i + 1))
-        : formationSlots(count, Math.max(60, baseLen), (f.cfg.leaderPos ?? 0.5));
-      // 槽位固定分配：成员只占自己的号位，新舰加入拿空槽，
-      // 不会因为 id 排序变化让全队换位（换位会让阵型看起来乱成一团）。
+      // 槽位固定分配：阵亡/离队舰的号位保留、不再从列表里删掉。
+      // 以前删掉会让后面的幸存舰整体移号 + 按剩余数量重建槽位（跨过列数阈值还会整队换阵），
+      // 表现就是「击毁一艘后整支编队位置突然变了一次」。现在槽位表整个舰队生命周期只建一次。
       let order = this.slotAssign.get(f.id);
+      const firstBuild = !order;
       if (!order) { order = []; this.slotAssign.set(f.id, order); }
-      const ids = new Set(f.ships.map((x) => x.id));
-      for (let i = order.length - 1; i >= 0; i--) if (!ids.has(order[i])) order.splice(i, 1);
       for (const s of f.ships) if (!order.includes(s.id)) order.push(s.id);
-      // 槽位 0 固定留给指挥舰（阵型以它为原点），否则首帧排阵时指挥舰会被挪走
-      const li = f.leaderId ? order.indexOf(f.leaderId) : -1;
-      if (li > 0) { order.splice(li, 1); order.unshift(f.leaderId); }
+      // 首次建表：槽位 0 固定留给初始指挥舰（阵型以它为原点）
+      if (firstBuild && !isPlayer) {
+        const li = f.leaderId ? order.indexOf(f.leaderId) : -1;
+        if (li > 0) { order.splice(li, 1); order.unshift(f.leaderId); }
+      }
+      const count = order.length + (isPlayer ? 1 : 0);
+      const sig = isPlayer
+        ? `${this.playerFleet.rows}|${this.playerFleet.cols}|${this.playerFleet.leaderPos}|${this._slotRandSeed}`
+        : '';
+      let table = this.slotTables.get(f.id);
+      if (!table || table.count !== count || table.sig !== sig) {
+        // 间距基准取全队最大舰长（玩家滑块改阵型时随当前成员重算；敌方只建一次，之后不因舰只阵亡收缩间距）
+        let baseLen = table?.baseLen ?? (isPlayer ? (player?.def?.length_m ?? 300) : 0);
+        for (const s of f.ships) baseLen = Math.max(baseLen, s.def?.length_m ?? 300);
+        let slots;
+        if (isPlayer) {
+          slots = formationSlots(count, Math.max(60, baseLen), this.playerFleet.leaderPos,
+            this.playerFleet.rows, this.playerFleet.cols, (i) => this._slotRand(f.id, i + 1));
+        } else {
+          // 敌方编队支持在 fleet 配置里指定列数/层数/整体间距倍率（默认沿用标准长方体阵型）
+          const ls = Math.max(1, Math.round(f.cfg.layers ?? 2));
+          const cs = Math.max(1, Math.round(f.cfg.cols ?? 3));
+          const sp = Number.isFinite(f.cfg.spacing) && f.cfg.spacing > 0 ? f.cfg.spacing : 1;
+          slots = formationSlots(count, Math.max(60, baseLen), (f.cfg.leaderPos ?? 0.5), ls, cs);
+          if (sp !== 1) for (const sl of slots) { sl.x *= sp; sl.y *= sp; sl.z *= sp; }
+        }
+        // 阵型外缘半径：指挥舰在限定活动范围内移动时要扣掉这块，保证整支编队不越界
+        let slotRadius = 0;
+        for (const sl of slots) slotRadius = Math.max(slotRadius, Math.hypot(sl.x, sl.y, sl.z));
+        table = { count, sig, baseLen, slots, slotRadius };
+        this.slotTables.set(f.id, table);
+      }
+      f.slots = table.slots;
+      f.slotRadius = table.slotRadius;
       f.slotOf = new Map(order.map((id, i) => [id, i]));
+      // 当前指挥舰在槽位表里的号位（换指挥舰时成员槽位相对它平移，不重排槽位表）
+      f.leaderSlot = isPlayer ? 0 : Math.max(0, order.indexOf(f.leaderId));
       out.push(f);
     }
     this.fleets = out;
+  }
+
+  /**
+   * 指挥舰阵亡/更换时的无跳变交接：
+   * 新指挥舰原地接任（homeRel = 旧指挥舰高精度位置 + 它在阵中的槽位偏移），
+   * 其余成员 off 同步平移，交接瞬间所有舰的世界位置保持不变；之后才平滑伺服回各自槽位。
+   */
+  _handoffLeader(fleet) {
+    if (fleet.id === 'player') return;
+    const prev = this.leaderRef.get(fleet.id) ?? null;
+    const next = fleet.leaderShip ?? null;
+    this.leaderRef.set(fleet.id, next);
+    if (!prev || !next || prev === next) return;
+    const nst = this.states.get(next);
+    if (!nst) return;
+    const pst = this.states.get(prev);
+    // 新指挥舰旧槽位偏移（= 它相对旧指挥舰的位置）
+    const d = nst.off;
+    const dx = d ? d.x : 0, dy = d ? d.y : 0, dz = d ? d.z : 0;
+    if (pst?.homeRel && pst.off) {
+      nst.homeRel = new Vector3(
+        pst.homeRel.x + pst.off.x + dx,
+        pst.homeRel.y + pst.off.y + dy,
+        pst.homeRel.z + pst.off.z + dz,
+      );
+    } else if (!nst.homeRel) {
+      nst.homeRel = next.relBody
+        ? new Vector3(next.relBody[0], next.relBody[1], next.relBody[2])
+        : (next.center
+          ? new Vector3(next.pos[0] - next.center[0], next.pos[1] - next.center[1], next.pos[2] - next.center[2])
+          : new Vector3(0, 0, 0));
+    }
+    nst.home = next.pos.slice();
+    if (!nst.off) nst.off = new Vector3();
+    nst.off.set(0, 0, 0);
+    if (!nst.prevOff) nst.prevOff = new Vector3();
+    nst.prevOff.set(0, 0, 0);
+    nst.vel.set(0, 0, 0);
+    nst.wander = null;
+    nst.wanderT = 0;
+    nst.prevLead = null;
+    nst.prevOk = false;
+    nst.quatDelay = 0;
+    nst.quatHoldQuat = null;
+    for (const s of fleet.ships) {
+      if (s === next) continue;
+      const st = this.states.get(s);
+      if (!st) continue;
+      if (st.off) {
+        st.off.x -= dx; st.off.y -= dy; st.off.z -= dz;
+        if (!st.prevOff) st.prevOff = new Vector3();
+        st.prevOff.copy(st.off);
+        st.vel.set(0, 0, 0);
+      }
+      st.prevLead = null;
+      st.prevOk = false;
+      st.quatDelay = 0;
+      st.quatHoldQuat = null;
+    }
+  }
+
+  /** 槽位偏移（相对当前指挥舰所在槽位，小量）：换指挥舰后阵型整体平移而不重排 */
+  _slotOffset(fleet, slotIdx, out) {
+    const slots = fleet.slots;
+    const sl = slots?.[slotIdx] ?? slots?.[slots.length - 1];
+    const ls = fleet.leaderSlot != null ? (slots?.[fleet.leaderSlot] ?? null) : null;
+    if (!sl) { out.set(0, 0, 0); return out; }
+    out.set(sl.x - (ls?.x ?? 0), sl.y - (ls?.y ?? 0), sl.z - (ls?.z ?? 0));
+    return out;
   }
 
   _leaderPose(fleet, player) {
@@ -814,7 +916,9 @@ export class FleetAI {
     if (attack !== ATTACK_MODE.ORBIT) st.orbit = null;   // 切出环绕：清空车道状态
     st.attackMode = attack;                              // 供开火闸门判断（环绕模式放宽船头对准要求）
     const range = isPlayerFleet ? this.playerFleet.range_m : (fleet.cfg.range_m ?? 0);
-    const maxSpeed = this._maxSpeed();
+    // 编队专属速度上限（fleet.speed_mps）：0/缺省沿用默认，否则压低全队巡航/伺服速度
+    const fleetSpeed = Number(fleet.cfg?.speed_mps) || 0;
+    const maxSpeed = fleetSpeed > 0 ? Math.min(this._maxSpeed(), fleetSpeed) : this._maxSpeed();
 
     st.phaserCd -= dt;
     st.torpCd -= dt;
@@ -893,19 +997,23 @@ export class FleetAI {
         else if (attack === ATTACK_MODE.AIM) aimPos = tp;
       }
     }
+    // 远星系绝对坐标 ULP > 100 m：aimPos − s.pos 会被量化成台阶，转向一顿一顿。
+    // 改用相机相对小量算方向（全精度），朝向目标连续平滑。
+    let aimDir = null;
+    if (aimPos && this._aimDirCamRel(s, st.target, camRender, player, _aimDirTmp)) aimDir = _aimDirTmp;
 
     if (attack === ATTACK_MODE.PURSUE && st.target && this._targetPos(st.target, player)) {
       // 高速机动：用本舰在编队里的槽位当「进攻阵面偏移」——各舰从不同方向包抄，
       // 而不是全部扑向目标同一点（那会挤成一团）。偏移量做上限收缩，避免太散。
       let appOff = null;
       if (!isLeader) {
-        const slot = fleet.slots[slotIdx] ?? fleet.slots[fleet.slots.length - 1];
-        _v.set(slot.x, slot.y, slot.z).applyQuaternion(fleet.formQuat ?? lead.quat);
+        this._slotOffset(fleet, slotIdx, _offT).applyQuaternion(fleet.formQuat ?? lead.quat);
+        _v.copy(_offT);
         const m = _v.length();
         const ks = m > 2500 ? 2500 / m : 1;
         appOff = [_v.x * ks, _v.y * ks, _v.z * ks];
       }
-      this._pursue(s, st, dt, player, lead, appOff);
+      this._pursue(s, st, dt, player, lead, appOff, aimDir);
     } else if (attack === ATTACK_MODE.ORBIT && st.target && this._targetPos(st.target, player)) {
       // 环绕攻击：围绕目标平滑「俯仰 + 横滚 + 偏航」绕飞，边绕边打
       this._orbit(s, st, dt, fleet, slotIdx, lead, player);
@@ -926,9 +1034,13 @@ export class FleetAI {
       const stretch = (drive === DRIVE_MODE.FOLLOW && lv > this._cruiseSpeed())
         ? 1 + Math.min(1, lv / Math.max(1, maxSpeed)) * 0.3 : 1;
       // 目标偏移在小量空间里算好再传下去：远星系用绝对坐标相减会被量化成百公里台阶
-      _offT.set(slot.x, slot.y, slot.z * stretch).applyQuaternion(formQuat);
+      // 槽位减去当前指挥舰所在槽位：指挥舰阵亡换人后阵型整体平移、不重排
+      this._slotOffset(fleet, slotIdx, _offT);
+      _offT.z *= stretch;
+      _offT.applyQuaternion(formQuat);
       const target = [lead.pos[0] + _offT.x, lead.pos[1] + _offT.y, lead.pos[2] + _offT.z];
-      this._servo(s, st, dt, target, lead, maxSpeed, aimPos, fullAim, formQuat, _offT);
+      this._servo(s, st, dt, target, lead, maxSpeed, aimPos, fullAim, formQuat, _offT,
+        aimDir ? { aimDir } : null);
     } else if (isLeader) {
       // 敌方/独立编队的指挥舰：围绕自己的活动区自主巡航（锚点固定，不会一路漂走）
       if (!st.home) {
@@ -948,18 +1060,23 @@ export class FleetAI {
         if (st.off) st.off.set(0, 0, 0);
         st.prevLead = [s.pos[0], s.pos[1], s.pos[2]];
         if (aimPos) {
-          _v3.set(aimPos[0] - s.pos[0], aimPos[1] - s.pos[1], aimPos[2] - s.pos[2]);
+          if (aimDir) _v3.set(aimDir[0], aimDir[1], aimDir[2]);
+          else _v3.set(aimPos[0] - s.pos[0], aimPos[1] - s.pos[1], aimPos[2] - s.pos[2]);
           if (_v3.lengthSq() > 1e-6) {
             s.quat.rotateTowards(attitude(_v3.normalize(), this._upOf(s.quat), 0), TURN_RATE * dt);
           }
         }
       } else {
         const self = { pos: st.home, vel: [0, 0, 0], quat: s.quat, up: this._upOf(s.quat) };
-        this._freeFly(s, st, dt, self, range, maxSpeed, aimPos, fullAim);
+        // 编队活动范围按整队算：指挥舰的游走半径 = 总范围 − 阵型外缘半径，整队都留在 30 km 内
+        const leadRange = (!isPlayerFleet && range > 0)
+          ? Math.max(5000, range - (fleet.slotRadius ?? 0))
+          : range;
+        this._freeFly(s, st, dt, self, leadRange, maxSpeed, aimPos, fullAim, aimDir);
       }
     } else {
       // 自由飞行
-      this._freeFly(s, st, dt, lead, range, maxSpeed, aimPos, fullAim);
+      this._freeFly(s, st, dt, lead, range, maxSpeed, aimPos, fullAim, aimDir);
     }
 
     // 是否希望开火（真正放行由 _dispatchFire 统一调度：错开 220 ms、轮转）
@@ -992,7 +1109,11 @@ export class FleetAI {
       if (st.attackMode !== ATTACK_MODE.ORBIT) {
         // 环绕铁律：船头始终沿航向（侧对目标），不要求机头对准，直接允许开火
         _f.set(0, 0, 1).applyQuaternion(s.quat);
-        _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]).normalize();
+        if (this._aimDirCamRel(s, st.target, camRender, player, _aimDirTmp)) {
+          _v.set(_aimDirTmp[0], _aimDirTmp[1], _aimDirTmp[2]).normalize();
+        } else {
+          _v.set(tp[0] - s.pos[0], tp[1] - s.pos[1], tp[2] - s.pos[2]).normalize();
+        }
         if (_v.dot(_f) < AIM_DOT) continue;               // 还没对准
       }
       ready.push({ s, st });
@@ -1291,7 +1412,9 @@ export class FleetAI {
 
     // 固守 / 随队瞄准：船头指向目标，但上方向仍用编队上方向（不歪、不翻滚）
     if (aimPos) {
-      _v3.set(aimPos[0] - s.pos[0], aimPos[1] - s.pos[1], aimPos[2] - s.pos[2]).normalize();
+      if (opts?.aimDir) _v3.set(opts.aimDir[0], opts.aimDir[1], opts.aimDir[2]);
+      else _v3.set(aimPos[0] - s.pos[0], aimPos[1] - s.pos[1], aimPos[2] - s.pos[2]);
+      _v3.normalize();
       if (!fullAim) {
         // 随队瞄准：相对编队前向最多偏转约 25°
         const ang = Math.acos(clamp(fwdRef.dot(_v3), -1, 1));
@@ -1386,7 +1509,7 @@ export class FleetAI {
     return out;
   }
 
-  _freeFly(s, st, dt, lead, range, maxSpeed, aimPos, fullAim = false) {
+  _freeFly(s, st, dt, lead, range, maxSpeed, aimPos, fullAim = false, aimDir = null) {
     st.wanderT -= dt;
     const cruise = Math.min(maxSpeed, this._cruiseSpeed());
     // 活动区（相对锚点的偏移）：限定范围时以指挥舰为中心，否则围绕 0（自己的活动区）
@@ -1408,11 +1531,12 @@ export class FleetAI {
     // 超出活动范围就回到中心附近
     if (range > 0 && off.length() > range * 1.02) st.wander.set(0, 0, 0);
     const goal = [lead.pos[0] + st.wander.x, lead.pos[1] + st.wander.y, lead.pos[2] + st.wander.z];
-    this._servo(s, st, dt, goal, lead, cruise, aimPos, fullAim, null, st.wander);
+    this._servo(s, st, dt, goal, lead, cruise, aimPos, fullAim, null, st.wander,
+      aimDir ? { aimDir } : null);
   }
 
   /** 脱离追击：标准追击机动作战（分散接近 → 开火 → 脱离 → 再进攻） */
-  _pursue(s, st, dt, player, lead, appOff = null) {
+  _pursue(s, st, dt, player, lead, appOff = null, aimDir = null) {
     const tp = this._targetPos(st.target, player);
     if (!tp) return;
     st.pursueT = (st.pursueT ?? 0) + dt;
@@ -1445,7 +1569,8 @@ export class FleetAI {
         st.pursueT = 0;
       }
     }
-    this._servo(s, st, dt, goal, lead, this._maxSpeed(), aim, true);
+    this._servo(s, st, dt, goal, lead, this._maxSpeed(), aim, true, null, null,
+      aim === tp && aimDir ? { aimDir } : null);
   }
 
   /**
@@ -1854,6 +1979,46 @@ export class FleetAI {
       (s.pos[1] - cam.ay) - cam.y,
       (s.pos[2] - cam.az) - cam.z,
     );
+  }
+
+  /**
+   * 本舰 → 目标的相机相对方向（写入 out，返回是否有效）。
+   * 两边都取「相机相对小量」（编队舰 renderRel / 玩家 env.rel），
+   * 避免远星系 1e17 坐标 ULP 台阶导致瞄准方向一跳一跳、转向一卡一卡。
+   */
+  _aimDirCamRel(s, target, cam, player, out) {
+    if (!s || !target || !cam) return false;
+    let tx, ty, tz;
+    if (target.kind === 'player') {
+      const r = this.getPlayerRel?.();
+      if (r) {
+        tx = r[0] - cam.x; ty = r[1] - cam.y; tz = r[2] - cam.z;
+      } else {
+        const p = player?.pos;
+        if (!p) return false;
+        tx = (p[0] - cam.ax) - cam.x; ty = (p[1] - cam.ay) - cam.y; tz = (p[2] - cam.az) - cam.z;
+      }
+    } else {
+      const sh = target.ship;
+      if (!sh?.pos) return false;
+      if (sh.renderRel) {
+        tx = sh.renderRel[0] - cam.x; ty = sh.renderRel[1] - cam.y; tz = sh.renderRel[2] - cam.z;
+      } else if (sh.renderCamRel) {
+        tx = sh.renderCamRel[0]; ty = sh.renderCamRel[1]; tz = sh.renderCamRel[2];
+      } else {
+        tx = (sh.pos[0] - cam.ax) - cam.x; ty = (sh.pos[1] - cam.ay) - cam.y; tz = (sh.pos[2] - cam.az) - cam.z;
+      }
+    }
+    let sx, sy, sz;
+    if (s.renderRel) {
+      sx = s.renderRel[0] - cam.x; sy = s.renderRel[1] - cam.y; sz = s.renderRel[2] - cam.z;
+    } else if (s.renderCamRel) {
+      sx = s.renderCamRel[0]; sy = s.renderCamRel[1]; sz = s.renderCamRel[2];
+    } else {
+      sx = (s.pos[0] - cam.ax) - cam.x; sy = (s.pos[1] - cam.ay) - cam.y; sz = (s.pos[2] - cam.az) - cam.z;
+    }
+    out[0] = tx - sx; out[1] = ty - sy; out[2] = tz - sz;
+    return (out[0] * out[0] + out[1] * out[1] + out[2] * out[2]) > 1e-8;
   }
 
   _shipShieldCamRel(s, shooterPos) {

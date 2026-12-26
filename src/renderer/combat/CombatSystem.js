@@ -53,6 +53,11 @@ const _sD = new Vector3();
 // AI 舰受击方位记录（环绕规避用）：受击点相对舰体的方向（舰体局部系）
 const _hitLocal = new Vector3();
 const _hitQ = new Quaternion();
+// 脉冲弹命中检测复用（原先每帧为每艘 AI 舰 new Matrix4 求逆、为每颗光弹 new 位置/局部向量）
+const _pulsePos = new Vector3();
+const _pulseLocal = new Vector3();
+const _pulseShieldCache = [];
+const _pulseCamArr = [0, 0, 0];
 
 export class CombatSystem {
   constructor(opts) {
@@ -1593,7 +1598,11 @@ export class CombatSystem {
   _updateBurnFx() {
     if (!this._burning.size) return;
     const cr = this.getCamRender?.();
-    const cam = cr ? [cr.x, cr.y, cr.z] : null;
+    let cam = null;
+    if (cr) {
+      _pulseCamArr[0] = cr.x; _pulseCamArr[1] = cr.y; _pulseCamArr[2] = cr.z;
+      cam = _pulseCamArr;
+    }
     for (const [frame, info] of this._burning) {
       const patches = getHullBurnPatches(frame);
       if (!patches || !patches.length) {
@@ -1998,45 +2007,59 @@ export class CombatSystem {
 
     const cam = this.getCamRender();
     this.pulseBolts.update(dt, cam);
-    // 脉冲炮命中判定：编辑器标定的护盾椭球就是命中体（护盾打掉后不变）
-    const shields = [];
+    // 没有光弹在飞时直接退出：原先这里每帧仍会给全部 AI 舰构建护盾命中体、逐艘对矩阵求逆
+    let anyFlying = false;
+    for (const b of this.pulseBolts.units) {
+      if (b.state === 'flying') { anyFlying = true; break; }
+    }
+    if (!anyFlying) return;
+
+    // 脉冲炮命中判定：编辑器标定的护盾椭球就是命中体（护盾打掉后不变）。
+    // 缓存对象按帧原地覆盖，不新分配 Matrix4 / 数组。
+    const shields = _pulseShieldCache;
+    let nShields = 0;
     for (const s of this.aiShips) {
       if (!s?.group || !s.def?.shield) continue;
       // 只判定视野内的舰：远处被隐藏的舰组位置可能是上一站的真实坐标（极大值），
       // 也可能是尚未更新的坐标，参与判定就会出现"打空气/打中看不见的东西"
       if (!s.group.visible || s.dead) continue;
       s.group.updateWorldMatrix(true, false);
-      shields.push({
-        s,
-        inv: new Matrix4().copy(s.group.matrixWorld).invert(),
-        center: s.def.shield.center ?? [0, 0, 0],
-        radius: s.def.shield.radius ?? [1, 1, 1],
-      });
+      let e = shields[nShields];
+      if (!e) e = shields[nShields] = { s: null, inv: new Matrix4(), center: null, radius: null };
+      e.s = s;
+      e.inv.copy(s.group.matrixWorld).invert();
+      e.center = s.def.shield.center ?? [0, 0, 0];
+      e.radius = s.def.shield.radius ?? [1, 1, 1];
+      nShields++;
     }
-    for (const b of this.pulseBolts.flying) {
+    shields.length = nShields;
+
+    for (const b of this.pulseBolts.units) {
+      if (b.state !== 'flying') continue;
       // 两段精确减法换算场景坐标（命中判定/爆炸定位共用）
-      const scenePos = new Vector3(
+      _pulsePos.set(
         (b.anchor[0] - cam.ax) + (b.rel[0] - cam.x),
         (b.anchor[1] - cam.ay) + (b.rel[1] - cam.y),
         (b.anchor[2] - cam.az) + (b.rel[2] - cam.z));
       let hit = null;
-      for (const e of shields) {
-        const local = scenePos.clone().applyMatrix4(e.inv);
-        const nx = (local.x - e.center[0]) / Math.max(1e-6, e.radius[0]);
-        const ny = (local.y - e.center[1]) / Math.max(1e-6, e.radius[1]);
-        const nz = (local.z - e.center[2]) / Math.max(1e-6, e.radius[2]);
+      for (let i = 0; i < shields.length; i++) {
+        const e = shields[i];
+        _pulseLocal.copy(_pulsePos).applyMatrix4(e.inv);
+        const nx = (_pulseLocal.x - e.center[0]) / Math.max(1e-6, e.radius[0]);
+        const ny = (_pulseLocal.y - e.center[1]) / Math.max(1e-6, e.radius[1]);
+        const nz = (_pulseLocal.z - e.center[2]) / Math.max(1e-6, e.radius[2]);
         if (nx * nx + ny * ny + nz * nz <= 1) { hit = e.s; break; }
       }
       if (!hit) continue;
       b.kill();
-      this.pulseBolts.explode(scenePos);
+      this.pulseBolts.explode(_pulsePos);
       // 脉冲炮命中：与鱼雷同一套爆炸特效，但口径小得多（约 1/3 鱼雷）
-      const pcr = this.getCamRender?.();
-      this.boomFx.burst(scenePos, 8, pcr ? [pcr.x, pcr.y, pcr.z] : null, hit.fleetVel ?? hit.vel ?? null);
-      this.aiShields.get(hit)?.impact(scenePos, 0.85);
+      if (cam) { _pulseCamArr[0] = cam.x; _pulseCamArr[1] = cam.y; _pulseCamArr[2] = cam.z; }
+      this.boomFx.burst(_pulsePos, 8, cam ? _pulseCamArr : null, hit.fleetVel ?? hit.vel ?? null);
+      this.aiShields.get(hit)?.impact(_pulsePos, 0.85);
       this.impacts.push({ t: 0 });
       if (this.impacts.length > 8) this.impacts.shift();
-      this._damage(hit, c.shieldDamage, c.hullDamage, scenePos);
+      this._damage(hit, c.shieldDamage, c.hullDamage, _pulsePos);
     }
   }
 
@@ -2053,8 +2076,9 @@ export class CombatSystem {
     // 传「相机相对锚点的高精度偏移」而不是绝对世界坐标：后者在远星系(1e17 m)会被量化成
     // 64 m 台阶，鱼雷做相机位移补偿时会跟着一抖一抖。锚点在同一星系内不变，偏移增量即真实位移。
     const cr = this.getCamRender?.();
-    this.torpedoes.update(dt, this.camera, cr ? [cr.x, cr.y, cr.z] : null, physDt);
-    this.boomFx.update(dt, cr ? [cr.x, cr.y, cr.z] : null, physDt);
+    if (cr) { _pulseCamArr[0] = cr.x; _pulseCamArr[1] = cr.y; _pulseCamArr[2] = cr.z; }
+    this.torpedoes.update(dt, this.camera, cr ? _pulseCamArr : null, physDt);
+    this.boomFx.update(dt, cr ? _pulseCamArr : null, physDt);
     // 火斑/焦痕寿命与生长：5 分钟后淡去（舰体被击毁时由 clearHullBurns 统一清理）
     updateHullBurns(dt);
     // 舰体燃烧点持续喷发燃烧爆炸（LOD + 共享池上限）

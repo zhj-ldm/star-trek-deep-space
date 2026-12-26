@@ -183,7 +183,9 @@ export class ExplosionPool {
     group.visible = false;
     return {
       group, state, systems,
-      age: 1e3, totalLife: 0, alive: false, prevCam: null,
+      age: 1e3, totalLife: 0, alive: false,
+      // 相机位移补偿用标量保存上一帧偏移，避免每帧给每个存活爆炸 new 一个数组
+      prevCamX: 0, prevCamY: 0, prevCamZ: 0, hasPrevCam: false,
       pos: new Vector3(),
       vel: null,      // 继承被命中舰的世界速度 [x,y,z]（m/s）：爆点随舰一起飞，不被甩在原地
     };
@@ -196,7 +198,7 @@ export class ExplosionPool {
       u.age = 1e3;
       u.totalLife = 0;
       u.state.age = 1e3;
-      u.prevCam = null;
+      u.hasPrevCam = false;
       u.vel = null;
       u.group.visible = false;
     }
@@ -227,7 +229,8 @@ export class ExplosionPool {
     unit.totalLife = 3.2;
     unit.alive = true;
     unit.pos.copy(position);
-    unit.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+    if (cam) { unit.prevCamX = cam[0]; unit.prevCamY = cam[1]; unit.prevCamZ = cam[2]; unit.hasPrevCam = true; }
+    else unit.hasPrevCam = false;
     unit.vel = vel
       ? [Number(vel[0]) || 0, Number(vel[1]) || 0, Number(vel[2]) || 0]
       : null;
@@ -255,12 +258,12 @@ export class ExplosionPool {
     for (const u of this.units) {
       if (!u.alive) continue;
       any = true;
-      const moved = !!(cam && u.prevCam) || !!(u.vel && physDt);
+      const moved = !!(cam && u.hasPrevCam) || !!(u.vel && physDt);
       // 相机位移补偿：爆点在世界里随被命中舰移动，场景坐标要反向平移相机位移
-      if (cam && u.prevCam) {
-        u.pos.x -= cam[0] - u.prevCam[0];
-        u.pos.y -= cam[1] - u.prevCam[1];
-        u.pos.z -= cam[2] - u.prevCam[2];
+      if (cam && u.hasPrevCam) {
+        u.pos.x -= cam[0] - u.prevCamX;
+        u.pos.y -= cam[1] - u.prevCamY;
+        u.pos.z -= cam[2] - u.prevCamZ;
       }
       // 继承被命中舰的世界速度：舰高速飞行时爆炸跟着舰走，不会打上去就留在原地被甩飞
       if (u.vel && physDt) {
@@ -269,7 +272,8 @@ export class ExplosionPool {
         u.pos.z += u.vel[2] * physDt;
       }
       if (moved) u.group.position.copy(u.pos);
-      u.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+      if (cam) { u.prevCamX = cam[0]; u.prevCamY = cam[1]; u.prevCamZ = cam[2]; u.hasPrevCam = true; }
+      else u.hasPrevCam = false;
       u.age += dt;
       u.state.age = u.age;
       if (u.age > u.totalLife) {

@@ -2,24 +2,29 @@
   "schemaVersion": 1,
   "ships": [
     {
-      "id": "Defiant",
-      "classId": "Defiant",
-      "name": "挑战级 · Defiant（示例船）",
-      "shortName": "Defiant",
-      "role": "friendly",
-      "kind": "ship",
+      "id": "enterprise-d",
+      "classId": "galaxy",
+      "name": "联邦星舰 企业号-D",
+      "shortName": "企业号",
+      "aliases": [
+        "enterprise",
+        "企业号",
+        "NCC-1701-D"
+      ],
+      "role": "player",
+      "playable": true,
       "placement": "orbit",
+      "kind": "ship",
       "orbit": {
-        "bodyKey": "gx:bajor:bajor",
-        "alt_m": 418000,
+        "bodyKey": "earth",
+        "alt_m": 1200000,
         "inc_deg": 28,
         "node_deg": 20,
-        "phase": 4.950444078461242,
+        "phase": 0,
         "direction": "prograde",
         "aboveStart": false,
         "lateral_m": 0
-      },
-      "playable": true
+      }
     }
   ]
 }

@@ -43,6 +43,48 @@ const vec3 = (v, d) => (Array.isArray(v) && v.length === 3
   ? v.map((x, i) => num(x, d[i]))
   : d.slice());
 
+
+/** 单舰光照特调（只列对「单艘船的材质/发光」有意义的布光参数；场景级灯光/曝光/Bloom 不在其中）。
+ *  未写的键 = 跟随游戏里布光面板（场景）当前值；写了 = 这艘船固定用这个数，不受场景布光改动影响。 */
+export const SHIP_LIGHTING_RANGES = {
+  envIntensity: [0, 30],
+  emissiveScale: [0, 4],
+  minRoughness: [0, 1],
+  hullMatte: [0, 1],
+  hullRoughPush: [0, 1],
+  hullRoughFlat: [0, 1],
+  hullRoughFloor: [0, 1],
+  hullMetalScale: [0, 1.5],
+  hullMetalCap: [0, 1],
+  hullSpecScale: [0, 1.5],
+  hullAlbedoScale: [0, 1.6],
+  surfaceDim: [0, 1],
+  surfaceDimLevel: [0, 1.5],
+  surfaceExposure: [0, 1.5],
+  surfaceLight: [0, 1.5],
+};
+export const SHIP_LIGHTING_COLOR_KEYS = ['hullTint'];
+
+export function normalizeShipLighting(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, [lo, hi]] of Object.entries(SHIP_LIGHTING_RANGES)) {
+    if (raw[k] === undefined || raw[k] === null) continue;
+    let v = Number(raw[k]);
+    if (!Number.isFinite(v)) continue;
+    if (k === 'hullMatte' || k === 'surfaceDim') v = v ? 1 : 0;
+    else v = Math.min(hi, Math.max(lo, v));
+    out[k] = v;
+  }
+  for (const k of SHIP_LIGHTING_COLOR_KEYS) {
+    if (raw[k] === undefined || raw[k] === null) continue;
+    const v = String(raw[k]).trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(v)) out[k] = v.toLowerCase();
+    else if (/^[0-9a-fA-F]{6}$/.test(v)) out[k] = ('#' + v).toLowerCase();
+  }
+  return out;
+}
+
 /** 舰桥内饰：模型文件 + 相对舰体的摆放 + 第一人称相机 + 自动挖空参数 */
 function normalizeInterior(raw) {
   const it = raw && typeof raw === 'object' ? raw : {};
@@ -152,6 +194,8 @@ export function normalizeShipDef(raw = {}) {
     sceneDefault: def.sceneDefault !== false,
     kind: def.kind === 'station' ? 'station' : 'ship',   // ship | station
     interior_lights: def.interior_lights === true,        // 编辑器里打开内部补光（随配置保存）
+    // 单舰光照特调：只存覆盖过的键（空对象 = 完全跟随场景布光）
+    lighting: normalizeShipLighting(def.lighting),
     // 隐形装置：编辑器里勾选后，游戏里这艘船可按 X 开关隐形
     cloak: { capable: def.cloak?.capable === true },
     model: String(def.model ?? ''),

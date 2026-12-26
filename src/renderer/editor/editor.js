@@ -304,6 +304,8 @@ async function openClass(classId) {
     $('new-class-form').classList.add('hidden');
     $('hull-section').classList.remove('hidden');
     syncClassFields();
+    syncLightingFields();
+    applyLightingPreview();
     updateModelLabel();
     renderAudioFields();
     renderInstanceSelect();
@@ -340,6 +342,7 @@ async function loadModel() {
   state.bbox.setFromObject(group);
   buildNavLabels();
   resetCamera();
+  applyLightingPreview();
 }
 
 /** 舰体页显示当前使用的模型文件名 */
@@ -1154,6 +1157,11 @@ const PAGES = {
     sub: ['这一类飞船用的音效。', 'Sound effects used by this ship class.'],
     mode: 'view',
   },
+  lighting: {
+    title: ['光照（单舰特调）', 'Per-Ship Lighting'],
+    sub: ['只列单舰相关的材质/发光参数；不勾选跟随场景布光，勾选后这艘船固定用自己的值。', 'Only per-ship material / glow parameters; unchecked follows the scene look, checked locks this ship to its own value.'],
+    mode: 'view',
+  },
 };
 
 /** 3D 视口只显示当前这一页要编辑的辅助物体，其余的收起来，避免全叠在舰体上 */
@@ -1167,8 +1175,8 @@ function applyPageVisibility() {
   if (state.shieldProxy) state.shieldProxy.visible = show.shield;
   if (state.bowGroup) state.bowGroup.visible = page === 'ship';
   if (state.interiorGroup) state.interiorGroup.visible = page === 'interior';
-  // 附加模型是舰体外观的一部分：船体总览页和附加模型页显示，标点页收起来免得挡视线
-  if (state.attachGroup) state.attachGroup.visible = page === 'ship' || page === 'attach';
+  // 附加模型是舰体外观的一部分：船体总览/附加模型/光照页显示，标点页收起来免得挡视线
+  if (state.attachGroup) state.attachGroup.visible = page === 'ship' || page === 'attach' || page === 'lighting';
   refreshHullVisibility();
 }
 
@@ -1212,6 +1220,10 @@ function setPage(page) {
       '附加模型：点“导入模型…”添加机库等外部模型，用手柄摆好位置 / 角度 / 大小，保存类文件夹后进游戏生效',
       'Attached models: click "Import Model…" to add a hangar or any other model, place / rotate / scale it with the gizmo, then save the class folder',
     ));
+  }
+  if (page === 'lighting') {
+    syncLightingFields();
+    applyLightingPreview();
   }
   renderMarkerLists();
 }
@@ -1780,6 +1792,237 @@ function syncClassFields() {
   syncPulseFields();
 }
 
+/* ---------------------------------------------------------------- 单舰光照特调 */
+// 只列单舰材质/发光相关的布光参数；sun/hemi/ambient/cameraFill/rim/exposure/bloom 等场景级参数不在这里。
+const LIGHTING_FIELDS = [
+  { key: 'emissiveScale', zh: '自发光倍率', en: 'Emissive scale', min: 0, max: 4, step: 0.01, def: 1.35 },
+  { key: 'envIntensity', zh: '环境反射强度', en: 'IBL env intensity', min: 0, max: 30, step: 0.05, def: 1.1 },
+  { key: 'minRoughness', zh: '高光抑制(粗糙度下限)', en: 'Min roughness', min: 0, max: 1, step: 0.01, def: 0 },
+  { key: 'surfaceDim', zh: '表面调光', en: 'Surface dim', type: 'toggle', def: 0, off: '正常', on: '已压暗' },
+  { key: 'surfaceDimLevel', zh: '压暗亮度(1=原亮度)', en: 'Dim brightness (1=normal)', min: 0, max: 1.5, step: 0.01, def: 0.49 },
+  { key: 'surfaceExposure', zh: '表面曝光倍率', en: 'Surface exposure', min: 0, max: 1.5, step: 0.01, def: 0.7 },
+  { key: 'surfaceLight', zh: '表面光照倍率', en: 'Surface light', min: 0, max: 1.5, step: 0.01, def: 0.7 },
+  { key: 'hullMatte', zh: '新材质船壳', en: 'New hull material', type: 'toggle', def: 1, off: '旧版船壳', on: '新材质' },
+  { key: 'hullRoughPush', zh: '粗糙度推高', en: 'Roughness push', min: 0, max: 1, step: 0.01, def: 0.85 },
+  { key: 'hullRoughFlat', zh: '粗糙度抹平', en: 'Roughness flatten', min: 0, max: 1, step: 0.01, def: 0.3 },
+  { key: 'hullRoughFloor', zh: '粗糙度下限', en: 'Roughness floor', min: 0, max: 1, step: 0.01, def: 0.9 },
+  { key: 'hullMetalScale', zh: '金属度倍率', en: 'Metalness scale', min: 0, max: 1.5, step: 0.01, def: 0.02 },
+  { key: 'hullMetalCap', zh: '金属度上限', en: 'Metalness cap', min: 0, max: 1, step: 0.01, def: 0.05 },
+  { key: 'hullSpecScale', zh: '高光倍率(specular)', en: 'Specular scale', min: 0, max: 1.5, step: 0.01, def: 0.1 },
+  { key: 'hullAlbedoScale', zh: '明度倍率', en: 'Albedo scale', min: 0, max: 1.6, step: 0.01, def: 0.92 },
+  { key: 'hullTint', zh: '色调乘色', en: 'Hull tint', type: 'color', def: '#ffffff' },
+];
+
+function syncLightingFields() {
+  const box = $('lighting-fields');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!state.def) {
+    box.innerHTML = '<div class="hint tight">' + L('先选择一艘飞船类。', 'Pick a ship class first.') + '</div>';
+    return;
+  }
+  state.def.lighting ??= {};
+  const ov = state.def.lighting;
+  for (const f of LIGHTING_FIELDS) {
+    const active = Object.prototype.hasOwnProperty.call(ov, f.key);
+    const row = document.createElement('div');
+    row.className = 'lit-row ' + (active ? 'on' : 'off');
+    row.dataset.key = f.key;
+
+    const head = document.createElement('label');
+    head.className = 'lit-head';
+    const use = document.createElement('input');
+    use.type = 'checkbox';
+    use.className = 'lit-use';
+    use.checked = active;
+    use.title = L('勾上=这艘船固定用自己的值；不勾=跟随场景布光', 'Checked = lock this ship to its own value; unchecked = follow scene lighting');
+    const name = document.createElement('span');
+    name.className = 'lit-name';
+    name.textContent = L(f.zh, f.en);
+    head.append(use, name);
+
+    const ctl = document.createElement('div');
+    ctl.className = 'lit-ctl';
+    const cur = active ? ov[f.key] : f.def;
+    let getVal = () => cur;
+    let setCtlVal = () => {};
+    if (f.type === 'toggle') {
+      const sel = document.createElement('select');
+      for (const [v, label] of [['0', f.off], ['1', f.on]]) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = L(label, label);
+        sel.appendChild(o);
+      }
+      sel.value = String(Number(cur) ? 1 : 0);
+      sel.disabled = !active;
+      sel.addEventListener('change', () => {
+        if (!Object.prototype.hasOwnProperty.call(ov, f.key)) return;
+        ov[f.key] = sel.value === '1' ? 1 : 0;
+        // 选了「已压暗」而还没设压暗亮度：自动把亮度滑块一起启用，直接可精调
+        if (f.key === 'surfaceDim' && ov.surfaceDim === 1 && ov.surfaceDimLevel === undefined) {
+          const fromScene = (ov.surfaceExposure !== undefined ? ov.surfaceExposure : 0.7)
+            * (ov.surfaceLight !== undefined ? ov.surfaceLight : 0.7);
+          ov.surfaceDimLevel = Math.round(clamp(fromScene, 0, 1.5) * 100) / 100;
+          markDirty();
+          syncLightingFields();
+          applyLightingPreview();
+          return;
+        }
+        markDirty();
+        applyLightingPreview();
+      });
+      getVal = () => (sel.value === '1' ? 1 : 0);
+      ctl.appendChild(sel);
+    } else if (f.type === 'color') {
+      const inp = document.createElement('input');
+      inp.type = 'color';
+      inp.value = /^#[0-9a-fA-F]{6}$/.test(String(cur)) ? cur : f.def;
+      inp.disabled = !active;
+      inp.addEventListener('input', () => {
+        if (!Object.prototype.hasOwnProperty.call(ov, f.key)) return;
+        ov[f.key] = inp.value.toLowerCase();
+        markDirty();
+        applyLightingPreview();
+      });
+      getVal = () => inp.value.toLowerCase();
+      setCtlVal = (v) => { inp.value = v; };
+      ctl.appendChild(inp);
+    } else {
+      const rng = document.createElement('input');
+      rng.type = 'range';
+      rng.min = String(f.min); rng.max = String(f.max); rng.step = String(f.step);
+      const num = document.createElement('input');
+      num.type = 'number';
+      num.min = String(f.min); num.max = String(f.max); num.step = String(f.step);
+      const pretty = (v) => String(round(Number(v)));
+      rng.value = pretty(cur);
+      num.value = pretty(cur);
+      rng.disabled = !active;
+      num.disabled = !active;
+      const commit = (v) => {
+        if (!Number.isFinite(v)) return;
+        const val = clamp(v, f.min, f.max);
+        rng.value = pretty(val);
+        num.value = pretty(val);
+        if (!Object.prototype.hasOwnProperty.call(ov, f.key)) return;
+        ov[f.key] = val;
+        markDirty();
+        applyLightingPreview();
+      };
+      rng.addEventListener('input', () => commit(Number(rng.value)));
+      num.addEventListener('change', () => commit(Number(num.value)));
+      getVal = () => clamp(Number(num.value), f.min, f.max);
+      setCtlVal = (v) => { rng.value = pretty(v); num.value = pretty(v); };
+      ctl.append(rng, num);
+    }
+
+    const st = document.createElement('div');
+    st.className = 'lit-state';
+    st.textContent = active
+      ? L('已特调：这艘船固定用此值（不随场景布光变化）', 'Overridden: locked for this ship (ignores scene lighting changes)')
+      : L('跟随场景布光', 'Following scene lighting');
+    use.addEventListener('change', () => {
+      if (use.checked) {
+        const v = getVal();
+        ov[f.key] = f.type === 'color' ? v : (f.type === 'toggle' ? (Number(v) ? 1 : 0) : Number(v));
+      } else {
+        delete ov[f.key];
+      }
+      markDirty();
+      syncLightingFields();
+      applyLightingPreview();
+    });
+    row.append(head, ctl, st);
+    box.appendChild(row);
+  }
+}
+
+function bindLightingUI() {
+  $('lit-clear')?.addEventListener('click', () => {
+    if (!state.def) return;
+    state.def.lighting = {};
+    markDirty();
+    syncLightingFields();
+    applyLightingPreview();
+    setStatus(L('已清除单舰光照特调：这艘船恢复为跟随场景布光', 'Cleared per-ship lighting overrides: this ship follows scene lighting again'));
+  });
+}
+
+/**
+ * 编辑器预览用的近似光照特调（主游戏走 shipModel.js 的 TSL 节点，是精确值）。
+ * 只动被勾选覆盖的项，其余保持编辑器默认观感；改参数实时刷新。
+ */
+function applyLightingPreview() {
+  const ov = state.def?.lighting;
+  if (!ov || typeof ov !== 'object') return;
+  const targets = [state.modelGroup, state.attachGroup, state.carvedHull, state.interiorGroup].filter(Boolean);
+  const n = (k) => (ov[k] !== undefined && Number.isFinite(Number(ov[k])) ? Number(ov[k]) : undefined);
+  const emisK = n('emissiveScale');
+  const minR = n('minRoughness');
+  const matteOv = n('hullMatte');
+  const matteOn = matteOv === undefined ? true : !!matteOv;
+  const flat = n('hullRoughFlat');
+  const push = n('hullRoughPush');
+  const floor = n('hullRoughFloor');
+  const metalK = n('hullMetalScale');
+  const metalCap = n('hullMetalCap');
+  const albedoK = n('hullAlbedoScale');
+  const sDim = n('surfaceDim');
+  const sLevel = n('surfaceDimLevel');
+  const sExp = n('surfaceExposure');
+  const sLight = n('surfaceLight');
+  const tintHex = (typeof ov.hullTint === 'string' && /^#[0-9a-fA-F]{6}$/.test(ov.hullTint)) ? ov.hullTint : null;
+  const tint = tintHex ? new THREE.Color(tintHex) : null;
+  for (const root of targets) {
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || !(m.isMeshStandardMaterial || m.isMeshPhysicalMaterial)) continue;
+        if (!m.userData.__litBase) {
+          m.userData.__litBase = {
+            emissiveIntensity: m.emissiveIntensity ?? 1,
+            roughness: m.roughness ?? 1,
+            metalness: m.metalness ?? 0,
+            color: m.color ? m.color.clone() : null,
+          };
+        }
+        const b = m.userData.__litBase;
+        if (m.emissiveIntensity !== undefined) {
+          m.emissiveIntensity = b.emissiveIntensity * (emisK !== undefined ? emisK : 1);
+        }
+        let rough = b.roughness;
+        if (matteOn) {
+          if (flat !== undefined) rough = rough + (0.5 - rough) * flat;
+          if (push !== undefined) rough = rough + (1 - rough) * push;
+          if (floor !== undefined) rough = Math.max(rough, floor);
+        }
+        if (minR !== undefined) rough = Math.max(rough, minR);
+        m.roughness = clamp(rough, 0.02, 1);
+        let mt = b.metalness;
+        if (matteOn && (metalK !== undefined || metalCap !== undefined)) {
+          mt *= metalK !== undefined ? metalK : 1;
+          if (metalCap !== undefined) mt = Math.min(mt, metalCap);
+        }
+        m.metalness = clamp(mt, 0, 1);
+        if (b.color && m.color) {
+          let k = 1;
+          if (matteOn && albedoK !== undefined) k *= albedoK;
+          if (sDim !== undefined) {
+            k *= Number(sDim) ? (sLevel !== undefined ? sLevel : ((sExp ?? 0.7) * (sLight ?? 0.7))) : 1;
+          }
+          m.color.setRGB(
+            b.color.r * k * (matteOn && tint ? tint.r : 1),
+            b.color.g * k * (matteOn && tint ? tint.g : 1),
+            b.color.b * k * (matteOn && tint ? tint.b : 1),
+          );
+        }
+      }
+    });
+  }
+}
+
 function bindClassFields() {
   $('btn-replace-model')?.addEventListener('click', replaceModel);
   $('ship-length').addEventListener('change', async () => {
@@ -2302,6 +2545,8 @@ async function saveClass() {
   if (hasPendingAttach) await loadAttachments();
   else renderMarkerLists();
   setPage(state.page);
+  syncLightingFields();
+  applyLightingPreview();
   setStatus(L(
     `已保存 <b>ships/${state.classId}/ship.json</b>（模型与音效已复制进文件夹）`,
     `Saved <b>ships/${state.classId}/ship.json</b> (model and audio copied into the folder)`,
@@ -2579,6 +2824,7 @@ async function loadAttachments() {
   }
   if (failed) setStatus(L(`有 ${failed} 个附加模型加载失败（文件可能已被删除）`, `${failed} attached model(s) failed to load (file may be missing)`), false);
   applyPageVisibility();
+  applyLightingPreview();
   renderMarkerLists();
   // 选中的附加模型保持选中，手柄重新挂到新的对象上
   if (state.selected?.kind === 'attach') {
@@ -3136,13 +3382,17 @@ function bindUI() {
   const langBtn = $('btn-lang');
   const syncLangBtn = () => { if (langBtn) langBtn.textContent = isEn() ? '中文' : 'EN'; };
   langBtn?.addEventListener('click', () => toggleLang());
-  onLangChange(syncLangBtn);
+  onLangChange(() => {
+    syncLangBtn();
+    if (state.page === 'lighting') syncLightingFields();
+  });
   syncLangBtn();
 
   bindClassFields();
   bindNewClass();
   bindInteriorUI();
   bindAttachUI();
+  bindLightingUI();
   renderAudioFields();
 }
 

@@ -164,7 +164,8 @@ export class PhaserImpactFx {
     group.visible = false;
     return {
       group, state, layers,
-      age: 1e3, alive: false, prevCam: null,
+      age: 1e3, alive: false,
+      prevCamX: 0, prevCamY: 0, prevCamZ: 0, hasPrevCam: false,
       pos: new Vector3(),
       vel: null,
     };
@@ -175,7 +176,7 @@ export class PhaserImpactFx {
       u.alive = false;
       u.age = 1e3;
       u.state.age = 1e3;
-      u.prevCam = null;
+      u.hasPrevCam = false;
       u.vel = null;
       u.group.visible = false;
     }
@@ -200,7 +201,8 @@ export class PhaserImpactFx {
     unit.age = 0;
     unit.alive = true;
     unit.pos.copy(position);
-    unit.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+    if (cam) { unit.prevCamX = cam[0]; unit.prevCamY = cam[1]; unit.prevCamZ = cam[2]; unit.hasPrevCam = true; }
+    else unit.hasPrevCam = false;
     unit.vel = vel
       ? [Number(vel[0]) || 0, Number(vel[1]) || 0, Number(vel[2]) || 0]
       : null;
@@ -223,11 +225,11 @@ export class PhaserImpactFx {
     for (const u of this.units) {
       if (!u.alive) continue;
       any = true;
-      const moved = !!(cam && u.prevCam) || !!(u.vel && physDt);
-      if (cam && u.prevCam) {
-        u.pos.x -= cam[0] - u.prevCam[0];
-        u.pos.y -= cam[1] - u.prevCam[1];
-        u.pos.z -= cam[2] - u.prevCam[2];
+      const moved = !!(cam && u.hasPrevCam) || !!(u.vel && physDt);
+      if (cam && u.hasPrevCam) {
+        u.pos.x -= cam[0] - u.prevCamX;
+        u.pos.y -= cam[1] - u.prevCamY;
+        u.pos.z -= cam[2] - u.prevCamZ;
       }
       if (u.vel && physDt) {
         u.pos.x += u.vel[0] * physDt;
@@ -235,7 +237,8 @@ export class PhaserImpactFx {
         u.pos.z += u.vel[2] * physDt;
       }
       if (moved) u.group.position.copy(u.pos);
-      u.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+      if (cam) { u.prevCamX = cam[0]; u.prevCamY = cam[1]; u.prevCamZ = cam[2]; u.hasPrevCam = true; }
+      else u.hasPrevCam = false;
       u.age += dt;
       u.state.age = u.age;
       if (u.age > TOTAL_LIFE) {
@@ -260,6 +263,7 @@ export class PhaserImpactFx {
 
 let _flashMat = null;
 const _flashColor = new Color('#ffd66b');
+const _flashColorCache = new Map();   // 光束颜色字符串 → 已解析的 Color，避免每帧每束重复解析
 
 function hitFlashMaterial() {
   if (_flashMat) return _flashMat;
@@ -344,7 +348,8 @@ export class PhaserHitFlashFx {
       this.units.push({
         key: null, sprite, state,
         active: false, seenFrame: -1,
-        age: 0, strength: 0, prevCam: null,
+        age: 0, strength: 0,
+        prevCamX: 0, prevCamY: 0, prevCamZ: 0, hasPrevCam: false,
         pos: new Vector3(),
         vel: null,
       });
@@ -358,7 +363,7 @@ export class PhaserHitFlashFx {
       u.seenFrame = -1;
       u.age = 0;
       u.strength = 0;
-      u.prevCam = null;
+      u.hasPrevCam = false;
       u.vel = null;
       u.state.power = 0;
       u.state.age = 0;
@@ -380,7 +385,14 @@ export class PhaserHitFlashFx {
    */
   hold(key, position, k = 5, beamColor = null, cam = null, vel = null) {
     if (key == null) key = this._fallbackKey;
-    _flashColor.set(beamColor ?? '#ffd66b');
+    const colorKey = beamColor ?? '#ffd66b';
+    let cachedCol = _flashColorCache.get(colorKey);
+    if (!cachedCol) {
+      cachedCol = new Color(colorKey);
+      if (_flashColorCache.size > 64) _flashColorCache.clear();
+      _flashColorCache.set(colorKey, cachedCol);
+    }
+    _flashColor.copy(cachedCol);
     let u = this._byKey.get(key);
     if (!u || !u.active) {
       u = this._pick();
@@ -403,7 +415,8 @@ export class PhaserHitFlashFx {
     u.state.col[1] = _flashColor.g;
     u.state.col[2] = _flashColor.b;
     u.pos.copy(position);
-    u.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+    if (cam) { u.prevCamX = cam[0]; u.prevCamY = cam[1]; u.prevCamZ = cam[2]; u.hasPrevCam = true; }
+    else u.hasPrevCam = false;
     u.vel = vel
       ? [Number(vel[0]) || 0, Number(vel[1]) || 0, Number(vel[2]) || 0]
       : null;
@@ -433,17 +446,18 @@ export class PhaserHitFlashFx {
         u.strength = Math.min(1, u.strength + dt * 16);
       } else {
         // 光束结束/不再命中：保留最后位置随相机与舰速移动，平滑渐隐约 0.34 秒
-        if (cam && u.prevCam) {
-          u.pos.x -= cam[0] - u.prevCam[0];
-          u.pos.y -= cam[1] - u.prevCam[1];
-          u.pos.z -= cam[2] - u.prevCam[2];
+        if (cam && u.hasPrevCam) {
+          u.pos.x -= cam[0] - u.prevCamX;
+          u.pos.y -= cam[1] - u.prevCamY;
+          u.pos.z -= cam[2] - u.prevCamZ;
         }
         if (u.vel && physDt) {
           u.pos.x += u.vel[0] * physDt;
           u.pos.y += u.vel[1] * physDt;
           u.pos.z += u.vel[2] * physDt;
         }
-        u.prevCam = cam ? [cam[0], cam[1], cam[2]] : null;
+        if (cam) { u.prevCamX = cam[0]; u.prevCamY = cam[1]; u.prevCamZ = cam[2]; u.hasPrevCam = true; }
+        else u.hasPrevCam = false;
         u.age += dt;
         u.strength -= dt / 0.34;
         if (u.strength <= 0) {

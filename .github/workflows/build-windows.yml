@@ -31,13 +31,54 @@ jobs:
       - name: Syntax check
         run: npm run check
 
-      - name: Run Node acceptance test
-        run: npm run test:phase1
+      - name: Node unit tests
+        shell: pwsh
+        run: |
+          node tests/phaser_ring.mjs
+          node tests/hull_surface.mjs
+
+      # 云端实机测试 1：源码版 Electron 启动 → 选示例船 → 进入世界 → 截图
+      # windows-latest 没有硬件 GPU，用 SwiftShader 软件渲染（WebGPU 不可用时游戏自动回退 WebGL2）
+      - name: Source smoke test (Electron)
+        shell: pwsh
+        run: |
+          $args = @('.', '--smoke', '--nocloud', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-sandbox')
+          npx electron @args
+          if ($LASTEXITCODE -ne 0) { throw "electron smoke exited with $LASTEXITCODE" }
+          if (!(Test-Path 'tests/output/smoke.png')) { throw 'tests/output/smoke.png not produced' }
+          if ((Get-Item 'tests/output/smoke.png').Length -lt 1024) { throw 'smoke.png is empty' }
+          Write-Host 'SOURCE_SMOKE_OK'
 
       - name: Build Windows NSIS installer
         run: npx electron-builder --win nsis --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      # 云端实机测试 2：启动打出来的 Windows 可执行文件（win-unpacked），验证打包产物本身可运行
+      - name: Packaged exe smoke test
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path 'dist/win-unpacked/Enterprise-D Flight.exe'
+          $env:ENTERPRISE_SHIPS_DIR = (Resolve-Path 'ships').Path
+          $p = Start-Process -FilePath $exe -ArgumentList '--smoke','--nocloud','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu-sandbox' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "packaged smoke exited with $($p.ExitCode)" }
+          $shot = 'dist/win-unpacked/resources/app/tests/output/smoke.png'
+          if (!(Test-Path $shot)) { throw "$shot not produced" }
+          if ((Get-Item $shot).Length -lt 1024) { throw 'packaged smoke.png is empty' }
+          Write-Host 'PACKAGED_SMOKE_OK'
+
+      - name: Upload test screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke-test-output
+          path: |
+            tests/output/smoke.png
+            tests/output/smoke_log.txt
+            dist/win-unpacked/resources/app/tests/output/smoke.png
+            dist/win-unpacked/resources/app/tests/output/smoke_log.txt
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

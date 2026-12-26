@@ -88,16 +88,21 @@ export function createStarfieldTexture(w = 2048, h = 1024) {
   }
 
   // 4. 全天散布的恒星：按亮度分三档，少量大亮星 + 多小星
-  const count = cfg.count ?? 9000;
+  //    用分层采样（经度 × cos 纬度 分格抖动）而不是纯随机：既不增加密度，又不会出现大片空白区。
+  const count = cfg.count ?? 18000;
+  const cols = Math.max(1, Math.ceil(Math.sqrt(count * 2)));
+  const rows = Math.max(1, Math.ceil(count / cols));
   for (let i = 0; i < count; i++) {
-    const x = rand(seed) * w;
+    const c = i % cols;
+    const rr = Math.floor(i / cols) % rows;
+    const x = ((c + rand(seed)) / cols) * w;
     // 纬度按 sin 分布，让球面分布均匀（避免两极聚集）
-    const y = (Math.acos(1 - 2 * rand(seed)) / Math.PI) * h;
+    const y = (Math.acos(1 - 2 * ((rr + rand(seed)) / rows)) / Math.PI) * h;
     const m = rand(seed);
     let r, a;
     if (m > 0.985) { r = 0.58 + rand(seed) * 0.3; a = 0.95; }
-    else if (m > 0.9) { r = 0.34 + rand(seed) * 0.2; a = 0.5 + rand(seed) * 0.3; }
-    else { r = 0.2 + rand(seed) * 0.16; a = 0.18 + rand(seed) * 0.34; }
+    else if (m > 0.89) { r = 0.34 + rand(seed) * 0.2; a = 0.5 + rand(seed) * 0.3; }
+    else { r = 0.2 + rand(seed) * 0.16; a = 0.2 + rand(seed) * 0.34; }
     const warm = rand(seed);
     const color = warm > 0.86 ? '255,206,158' : warm > 0.62 ? '255,244,224' : '206,224,255';
     drawStar(x, y, r, a, color);

@@ -2,7 +2,7 @@
 // ------------------------------------------------------------------
 // 正典位置：虫洞在 Bajor 星系（B'hava'el）的 Denorios 带，另一端在 7 万光年外
 // Gamma 象限的 Idran 星系。工程里 bajor / idran 两个星系的数据都已存在，本模块只负责：
-//   1) 把 demo 的虫洞特效摆到两端（Bajor 侧在 DS9 外侧 180 km，留出转向/看开启动画的距离）；
+//   1) 把 demo 的虫洞特效摆到两端（Bajor 侧在 DS9 旁约 40 km、略高于空间站（约 +3 km））；
 //   2) 开合状态机：有船靠近才打开，飞出后一段时间自动关闭；
 //   3) 穿越判定与跨星系传送（带高精度相对坐标落位，不走绝对坐标）。
 //
@@ -11,6 +11,7 @@
 // 本模块所有位置一律存「相对某个基准天体的偏移」，渲染与判定都用 camRender / env.rel 的相对量。
 import { Vector3 } from 'three';
 import { BajoranWormhole } from '../effects/bajoranWormhole.js';
+import { helioToGame } from '../../shared/scenario/scenario.js';
 
 const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -33,7 +34,8 @@ const KEEP_RANGE = 25e3;                    // 离开 25 km 后才开始计时�
 const CLOSE_DELAY = 8;                      // 飞出后多少秒关闭
 const MENU_RANGE = 1200e3;                  // 顶部栏出现虫洞条目的距离：很远就能识别并导航过去
 const ORBIT_M = 12e6;                       // 洞口距母星中心约 12000 km（Bajor 半径 5223 km）
-const DS9_GAP = 180e3;                      // DS9 与洞口的距离：留足转向与看开启动画的时间
+const DS9_GAP = 40e3;                       // DS9 与洞口的水平距离：约 40 km，按用户手动摆放的 DS9 位置定位
+const DS9_LIFT = 3e3;                       // 洞口比 DS9 略高：沿世界 +Y 抬高约 3 km（DS9 本体长约 1.5 km）
 const REARM_DIST = 20e3;                    // 刚出洞后离洞口这么远之前不再判定进洞（防引力拽回去来回穿）
 const AUTO_CLOSE_S = 12;                    // 穿出后多少秒开始关合（"飞一段再关"）
 const AUTO_CLOSE_DIST = 25e3;               // 关合时船必须已经离开这么远（25 km 外才关）
@@ -48,12 +50,13 @@ const CAPTURE_ALIGN = 0.9;                  // 横向收敛速率（1/s）
 const FLASH_DUR = 0.9;                      // 跨星系白光过场时长（s）
 
 export class BajoranWormholeSystem {
-  constructor({ scene, camera, env, controller, ships, onBanner, onEnter, onPass }) {
+  constructor({ scene, camera, env, controller, ships, ds9Def, onBanner, onEnter, onPass }) {
     this.scene = scene;
     this.camera = camera;
     this.env = env;
     this.controller = controller;
     this.ships = ships ?? [];
+    this.ds9Def = ds9Def ?? null;   // 玩家选 DS9 开局时 DS9 不在 aiShips 里，用场景定义兜底定位虫洞
     this.onBanner = onBanner;
     this.onEnter = onEnter;     // 钻进洞口（自动驾驶在这里交还）
     this.onPass = onPass;       // 已抵达另一端
@@ -79,10 +82,14 @@ export class BajoranWormholeSystem {
 
     // Bajor 侧：以 DS9 为锚，洞口摆在 DS9 之外 DS9_GAP 处；没有 DS9 实体时退回固定方位
     const ds9 = this.ships.find((s) => s.id === 'ds9-bajor');
+    let ds9Pos = ds9?.pos ?? null;
+    if (!ds9Pos && this.ds9Def?.fixed && !this.ds9Def.fixed.bodyKey && this.ds9Def.fixed.position_helio_m) {
+      ds9Pos = helioToGame(this.ds9Def.fixed.position_helio_m);
+    }
     let offA;
-    if (ds9) {
-      const rel = sub(ds9.pos, bajor.center);
-      offA = add(rel, scale(n3(rel), DS9_GAP));
+    if (ds9Pos) {
+      const rel = sub(ds9Pos, bajor.center);
+      offA = add(add(rel, scale(n3(rel), DS9_GAP)), [0, DS9_LIFT, 0]);
     } else {
       offA = scale(n3([0.42, 0.16, -0.89]), ORBIT_M);
     }

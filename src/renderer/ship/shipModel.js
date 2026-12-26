@@ -102,20 +102,54 @@ export function getSurfaceDimParams() {
     surfaceLight: SURF_LIGHT_U.value,
   };
 }
-function applyShipSpec(root) {
+function applyShipSpec(root, { lighting = null } = {}) {
   if (!root || !SHIP_ENV) return;
-  const on = HULL_MATTE_U;
-  const pushEff = HULL_ROUGH_PUSH_U.mul(on);
-  const flatEff = HULL_ROUGH_FLAT_U.mul(on);
-  const floorEff = max(MIN_ROUGH_U, HULL_ROUGH_FLOOR_U.mul(on));
-  const metalMul = mix(1.0, HULL_METAL_SCALE_U, on);
-  const metalCap = mix(1.0, HULL_METAL_CAP_U, on);
-  const specMul = mix(1.0, HULL_SPEC_SCALE_U, on);
-  const albedoMul = mix(1.0, HULL_ALBEDO_SCALE_U, on);
-  const tintMul = mix(vec3(1.0), HULL_TINT_U, on);
-  // 表面调光：漫反射/反照率 ×(曝光×光照)，物理材质高光强度 ×曝光；开关关掉 = 1
-  const dimAlbedo = mix(1.0, SURF_EXPOSURE_U.mul(SURF_LIGHT_U), SURF_DIM_U);
-  const dimSpec = mix(1.0, SURF_EXPOSURE_U, SURF_DIM_U);
+  const ov = lighting && typeof lighting === 'object' ? lighting : {};
+  const numOv = (k) => (ov[k] !== undefined && ov[k] !== null && Number.isFinite(Number(ov[k])) ? Number(ov[k]) : null);
+  // 单舰光照特调：某键有覆盖值 → 用该船自己的常量 uniform（不随场景布光面板改动）；
+  // 没覆盖 → 继续引用全局共享 uniform（跟随场景布光实时变化）。
+  const pickU = (globalU, key) => {
+    const v = numOv(key);
+    return v !== null ? uniform(v) : globalU;
+  };
+  const minRoughU = pickU(MIN_ROUGH_U, 'minRoughness');
+  const hullMatte = numOv('hullMatte');
+  const matteU = hullMatte !== null ? uniform(hullMatte ? 1 : 0) : HULL_MATTE_U;
+  const hullRoughPushU = pickU(HULL_ROUGH_PUSH_U, 'hullRoughPush');
+  const hullRoughFlatU = pickU(HULL_ROUGH_FLAT_U, 'hullRoughFlat');
+  const hullRoughFloorU = pickU(HULL_ROUGH_FLOOR_U, 'hullRoughFloor');
+  const hullMetalScaleU = pickU(HULL_METAL_SCALE_U, 'hullMetalScale');
+  const hullMetalCapU = pickU(HULL_METAL_CAP_U, 'hullMetalCap');
+  const hullSpecScaleU = pickU(HULL_SPEC_SCALE_U, 'hullSpecScale');
+  const hullAlbedoScaleU = pickU(HULL_ALBEDO_SCALE_U, 'hullAlbedoScale');
+  let hullTintU = HULL_TINT_U;
+  if (typeof ov.hullTint === 'string' && /^#[0-9a-fA-F]{6}$/.test(ov.hullTint)) {
+    const tc = new Color(ov.hullTint);
+    hullTintU = uniform(new Vector3(tc.r, tc.g, tc.b));
+  }
+  const surfaceDimU = pickU(SURF_DIM_U, 'surfaceDim');
+  const surfaceExposureU = pickU(SURF_EXPOSURE_U, 'surfaceExposure');
+  const surfaceLightU = pickU(SURF_LIGHT_U, 'surfaceLight');
+  const surfaceDimLevelOv = numOv('surfaceDimLevel');
+  const surfaceDimLevelU = surfaceDimLevelOv !== null ? uniform(surfaceDimLevelOv) : null;
+
+  const on = matteU;
+  const pushEff = hullRoughPushU.mul(on);
+  const flatEff = hullRoughFlatU.mul(on);
+  const floorEff = max(minRoughU, hullRoughFloorU.mul(on));
+  const metalMul = mix(1.0, hullMetalScaleU, on);
+  const metalCap = mix(1.0, hullMetalCapU, on);
+  const specMul = mix(1.0, hullSpecScaleU, on);
+  const albedoMul = mix(1.0, hullAlbedoScaleU, on);
+  const tintMul = mix(vec3(1.0), hullTintU, on);
+  // 表面调光：默认 漫反射/反照率 ×(曝光×光照)，物理材质高光强度 ×曝光；
+  // 单舰可另设「压暗亮度」surfaceDimLevel（1=原亮度，越小越暗），设了就按它统一压暗。
+  const dimAlbedo = surfaceDimLevelU
+    ? mix(1.0, surfaceDimLevelU, surfaceDimU)
+    : mix(1.0, surfaceExposureU.mul(surfaceLightU), surfaceDimU);
+  const dimSpec = surfaceDimLevelU
+    ? mix(1.0, surfaceDimLevelU, surfaceDimU)
+    : mix(1.0, surfaceExposureU, surfaceDimU);
   root.traverse((o) => {
     if (!o.isMesh) return;
     const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -133,22 +167,29 @@ function applyShipSpec(root) {
     }
   });
 }
-function applyShipEnv(root, { lights = true } = {}) {
+function applyShipEnv(root, { lighting = null } = {}) {
   if (!root || !SHIP_ENV) return;
+  const ov = lighting && typeof lighting === 'object' ? lighting : {};
+  const envOv = (ov.envIntensity !== undefined && Number.isFinite(Number(ov.envIntensity)))
+    ? Number(ov.envIntensity) : null;
+  const emisOv = (ov.emissiveScale !== undefined && Number.isFinite(Number(ov.emissiveScale)))
+    ? Number(ov.emissiveScale) : null;
+  const emisNode = emisOv !== null ? uniform(emisOv) : EMIS_SCALE_U;
   root.traverse((o) => {
     if (!o.isMesh) return;
     const mats = Array.isArray(o.material) ? o.material : [o.material];
     for (const m of mats) {
       if (!m?.isMeshStandardMaterial) continue;
-      if (ENV_MATS.has(m)) { m.envMapIntensity = SHIP_ENV.intensity; continue; }
-      ENV_MATS.add(m);
+      if (ENV_MATS.has(m)) { if (envOv === null) m.envMapIntensity = SHIP_ENV.intensity; continue; }
+      // envIntensity 有单舰特调时：不加入 ENV_MATS，避免场景布光滑杆把它一起改掉
+      if (envOv === null) ENV_MATS.add(m);
       m.envMap = SHIP_ENV.tex;
-      m.envMapIntensity = SHIP_ENV.intensity;
-      // 有自发光的材质统一挂共享 uniform 缩放节点（外壳和内饰都走这里，基准 m.emissiveIntensity 保持不变）
+      m.envMapIntensity = envOv !== null ? envOv : SHIP_ENV.intensity;
+      // 有自发光的材质统一挂缩放节点（单舰特调 → 该船自己的常量；否则 → 全局共享 uniform）
       const hasEmissiveColor = m.emissive ? (m.emissive.r + m.emissive.g + m.emissive.b) > 1e-4 : false;
       if (m.emissiveMap || hasEmissiveColor) {
         if (m.emissiveIntensity == null || m.emissiveIntensity <= 0) m.emissiveIntensity = 1;
-        m.emissiveNode = materialEmissive.mul(EMIS_SCALE_U);
+        m.emissiveNode = materialEmissive.mul(emisNode);
       }
       m.needsUpdate = true;   // 只在首次挂载时标一次，之后拖滑块绝不重编
     }
@@ -266,8 +307,10 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
     });
   }
   // IBL 环境贴图：让舰壳在背光面也有星光/银河带可反射（金属感、暗部层次），暗面不再是一片平灰
-  applyShipEnv(ship);
-  applyShipSpec(ship);
+  // def.lighting = 单舰光照特调（只覆盖写了的键，其余继续跟随场景布光）
+  const lighting = def?.lighting ?? null;
+  applyShipEnv(ship, { lighting });
+  applyShipSpec(ship, { lighting });
 
   // --- 4. 船头调试轴线（200 m 红线；AI/编辑器可关） ---
   let axisLine = null;
@@ -382,7 +425,7 @@ export async function loadShipInterior(def) {
   const loader = registerGltfCompat(new GLTFLoader());
   const gltf = await loader.loadAsync(url);
   gradeInteriorMaterials(gltf.scene);
-  applyShipEnv(gltf.scene);
+  applyShipEnv(gltf.scene, { lighting: def?.lighting ?? null });
   const group = new Group();
   group.name = 'bridgeInterior';
   group.applyMatrix4(interiorMatrix(def));
@@ -415,7 +458,7 @@ export function buildCarvedHull(shipGroup, interiorGroup, def) {
 const ATT_D2R = Math.PI / 180;
 
 /** 把解析出来的附加模型包成“包围盒中心 = 原点”的组，并挂上与舰体一致的 IBL/自发光材质节点 */
-function wrapAttachmentScene(scene3d) {
+function wrapAttachmentScene(scene3d, lighting = null) {
   scene3d.updateMatrixWorld(true);
   const box = new Box3().setFromObject(scene3d);
   const center = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
@@ -424,21 +467,21 @@ function wrapAttachmentScene(scene3d) {
   wrap.name = 'attachmentObject';
   wrap.add(scene3d);
   wrap.updateMatrixWorld(true);
-  applyShipEnv(wrap);
-  applyShipSpec(wrap);
+  applyShipEnv(wrap, { lighting });
+  applyShipSpec(wrap, { lighting });
   return wrap;
 }
 
 /** 从 URL（类文件夹里的 GLB）加载一个附加模型，返回已居中的组 */
-export async function loadShipAttachment(url) {
+export async function loadShipAttachment(url, lighting = null) {
   const gltf = await registerGltfCompat(new GLTFLoader()).loadAsync(url);
-  return wrapAttachmentScene(gltf.scene);
+  return wrapAttachmentScene(gltf.scene, lighting);
 }
 
 /** 从内存里的 GLB 二进制解析一个附加模型（编辑器导入/转换后预览用） */
-export async function parseShipAttachment(buffer) {
+export async function parseShipAttachment(buffer, lighting = null) {
   const gltf = await registerGltfCompat(new GLTFLoader()).parseAsync(buffer, '');
-  return wrapAttachmentScene(gltf.scene);
+  return wrapAttachmentScene(gltf.scene, lighting);
 }
 
 /**
@@ -456,7 +499,7 @@ export async function loadShipAttachments(def) {
     const url = resolveShipAttachmentUrl(def, a);
     if (!url) continue;
     try {
-      const obj = await loadShipAttachment(url);
+      const obj = await loadShipAttachment(url, def?.lighting ?? null);
       const holder = new Group();
       holder.name = `attachment_${i}`;
       const p = a.position ?? [0, 0, 0];

@@ -39,6 +39,14 @@ export function normalizeFleet(raw) {
   if (!id) return null;
   const rangeKm = Number(f.range_km ?? f.rangeKm ?? 0);
   const lp = Number(f.leaderPos ?? f.leader_pos);
+  const layers = Math.min(FORM_LAYERS_MAX, Math.max(1, Math.round(Number(f.layers) || FORMATION_SPEC.rows)));
+  const cols = Math.min(FORM_COLS_MAX, Math.max(1, Math.round(Number(f.cols) || FORMATION_SPEC.cols)));
+  // 阵型间距倍率：1 = 默认（舰长基准），>1 则横向/层间/纵深一起放大
+  const spacingRaw = Number(f.spacing);
+  const spacing = Number.isFinite(spacingRaw) && spacingRaw > 0 ? Math.min(8, Math.max(0.5, spacingRaw)) : 1;
+  // 编队巡航速度上限（m/s）：0/缺省 = 沿用默认低速脉冲巡航档（600 m/s）
+  const speedRaw = Number(f.speed_mps ?? f.speedMps ?? 0);
+  const speed_mps = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.min(1000, Math.max(10, speedRaw)) : 0;
   return {
     id,
     leader: f.leader === true,
@@ -47,8 +55,10 @@ export function normalizeFleet(raw) {
     driveMode: f.driveMode === DRIVE_MODE.FREE ? DRIVE_MODE.FREE
       : (f.driveMode === DRIVE_MODE.HOLD ? DRIVE_MODE.HOLD : DRIVE_MODE.FOLLOW),
     attackMode: ATTACK_MODE_LIST.includes(f.attackMode) ? f.attackMode : ATTACK_MODE.GUARD,
+    layers, cols, spacing,
     // 活动范围：0 = 无限制；>0 = 限定半径（米）
     range_m: Number.isFinite(rangeKm) && rangeKm > 0 ? rangeKm * 1000 : 0,
+    speed_mps,
   };
 }
 

@@ -77,14 +77,30 @@ export function bodyGamePos(bodyKey) {
     ?? [0, 0, 0]).slice();
 }
 
-/** 日心坐标里离它最近的星球 key（巡逻/深空单位用于星图归类） */
-export function nearestBodyKeyHelio(p) {
-  let best = 'earth', bestD = Infinity;
+// 星图归类候选：太阳系行星/卫星 + 各星系行星（都换算成日心坐标），统一参与“最近天体”比较。
+// 深空定点单位无论落在哪个星系附近，都必须归到离它最近的那颗天体，不能漏归类。
+const NEAREST_BODY_POS = (() => {
+  const list = [];
   for (const b of Object.values(SOLAR_BY_KEY)) {
-    if (b.key === 'sun') continue;   // 星图归类只认行星/卫星，深空单位不归到太阳
-    const q = b.helioPos_m;
-    if (!q) continue;
-    const d = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+    if (!b || b.key === 'sun' || !b.helioPos_m) continue;
+    list.push({ key: b.key, pos: b.helioPos_m });
+  }
+  for (const [key, b] of Object.entries(GALAXY_PROFILES)) {
+    if (!b || !b.orbitPos_m || b.type === 'star' || key.endsWith(':star')) continue;
+    list.push({ key, pos: gameToHelio(b.orbitPos_m) });
+  }
+  return list;
+})();
+
+/** 日心坐标里离它最近的星球 key（巡逻/深空单位用于星图归类；覆盖太阳系 + 各星系天体） */
+export function nearestBodyKeyHelio(p) {
+  const x = p?.[0] ?? 0, y = p?.[1] ?? 0, z = p?.[2] ?? 0;
+  let best = 'earth', bestD = Infinity;
+  for (const b of NEAREST_BODY_POS) {
+    const q = b.pos;
+    const dx = x - q[0], dy = y - q[1], dz = z - q[2];
+    // 远域量级 ~1e20 m，按相对差用 hypot 比较距离即可
+    const d = Math.hypot(dx, dy, dz);
     if (d < bestD) { bestD = d; best = b.key; }
   }
   return best;

@@ -38,7 +38,7 @@ import { NpcCombat } from './combat/npcCombat.js';
 import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { SpatialGrid } from './combat/spatialGrid.js';
-import { ShipExplosion } from './combat/shipExplosion.js';
+import { ShipExplosion, buildExplosionWarmupGroup } from './combat/shipExplosion.js';
 import { updatePhaserImpactFx, updatePhaserHitFlashFx } from './combat/phaserImpactFx.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
 import { interiorCameraPose } from '../shared/ship/interiorView.js';
@@ -50,7 +50,7 @@ import { OpsMenu } from './opsMenu.js';
 import { DockingSystem, dockingPose } from './docking.js';
 import { GalaxyMap, galaxyFmt } from './starmap/galaxyMap.js';
 import { GALAXY_SYSTEMS } from '../shared/galaxy/galaxyData.js';
-import { L } from '../shared/i18n.js';
+import { L, onLangChange } from '../shared/i18n.js';
 import { createLookPanel, LOOK_STORAGE_KEY } from './lookPanel.js';
 import { runHugFlight } from './perf/hugFlight.js';
 import { runPhaserTest } from './perf/phaserTest.js';
@@ -75,6 +75,9 @@ const el = {
   time: document.getElementById('hud-time'),
   fps: document.getElementById('hud-fps'),
   banner: document.getElementById('hud-msg'),
+  interiorLampBtn: document.getElementById('btn-interior-lamp'),
+  interiorLampK: document.getElementById('hud-interior-lamp-k'),
+  interiorLampV: document.getElementById('hud-interior-lamp-v'),
 };
 // ---------------- 本舰被摧毁：爆炸 → 10 秒后接管其他飞船（保留当前世界）或退出
 const deathEl = {
@@ -352,6 +355,15 @@ async function warmupGpu() {
     console.warn('GPU_WARMUP_FAIL ' + (err?.message || err));
   } finally {
     for (const o of restore) o.frustumCulled = true;
+  }
+  // 舰船爆炸碎片透明材质预热：提前编译透明管线，避免首次击毁敌舰时现场编译卡顿
+  try {
+    const exGroups = [playerGroup];
+    for (const s of aiShips) if (s?.group) exGroups.push(s.group);
+    const exWarm = buildExplosionWarmupGroup(exGroups);
+    if (exWarm.children.length) await renderer.compileAsync(exWarm, camera);
+  } catch (err) {
+    console.warn('EXPLOSION_WARMUP_FAIL ' + (err?.message || err));
   }
   // 主画面 HDR 管线（scenePass + Bloom）：先跑一帧把离屏 RT / Bloom mip 管线提前建好，避免首次进游戏时卡一下
   if (renderPipeline) {
@@ -718,6 +730,11 @@ let shiftHeld = false;          // 全局 Shift 状态（驾驶舱移动加速�
 const interiorCabLight = new PointLight(0xdfe9ff, 0, 45, 2);
 scene.add(interiorCabLight);
 const INTERIOR_CAB_LIGHT_INTENSITY = 2.2;
+// 暖黄色室内灯：左侧栏按钮开关，只在室内视角生效；挂在玩家舰体上（米制局部坐标），
+// 位置由内饰相机位姿通用推算，不按具体舰名写特判。关灯 = 强度 0，不影响室外。
+const interiorWarmLight = new PointLight(0xffbf6e, 0, 240, 1.3);
+const INTERIOR_WARM_LAMP_INTENSITY = 14;
+let interiorWarmLampOn = false;
 
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
@@ -3815,11 +3832,7 @@ function impulseSpeedOf(lv) {
   const maxLv = ip.levels;
   const n = Math.min(maxLv, Math.max(0, Math.abs(Math.round(lv))));
   if (!n) return 0;
-  if (n === 1) {
-    const stepBase = ip.Vmax_mps / Math.max(1, maxLv - 1);
-    const low = Math.max(0.01, Math.min(1, ip.karmanSpeedScale ?? 0.25));
-    return Math.min(stepBase, (ip.firstCosmic_mps ?? 7900) / low);
-  }
+  if (n === 1) return ip.firstCosmic_mps ?? 7900;   // 第 1 档定死 7.9 km/s，不随卡门线变化
   return ((n - 1) / Math.max(1, maxLv - 1)) * ip.Vmax_mps;
 }
 function setImpulseLevel(level) {
@@ -4890,6 +4903,8 @@ let camGroundT = 1;                     // 旧版相机贴地夹取比例（保�
 let camGroundLastH = [0, 0, 1];         // 相机贴地限位用的上一水平方位（极端正下方时兜底）
 let camFovDeg = CONFIG.camera.fovDeg;
 const _camTmp = new Vector3();
+const _camRelArr = [0, 0, 0];          // 复用：相机相对偏移（避免每帧 new 数组）
+const _camFwdArr = [0, 0, 0];          // 复用：相机视线方向
 
 // ---------------- 舰桥内饰 / 室内视角（I 键切换）
 const _interiorQ = new Quaternion();
@@ -4936,6 +4951,57 @@ function ensureInteriorCarve() {
   return true;
 }
 
+/** 暖灯位置：内饰相机在舰体局部坐标（米），灯放在镜头上方偏前一点的舱顶位置 */
+function placeInteriorWarmLamp() {
+  if (!playerDef) return;
+  // 内饰相机位姿在舰体局部坐标（米），灯放在镜头上方偏前一点的舱顶位置
+  const pose = interiorCameraPose(playerDef);
+  interiorWarmLight.position.copy(pose.position);
+  interiorWarmLight.position.y += 1.15;
+  interiorWarmLight.position.z += 0.35;
+}
+
+/** 室内补光 / 暖灯强度与按钮显示统一刷新：按钮只在室内视角且该船有内饰时显示 */
+function syncInteriorLampUi() {
+  const btn = el.interiorLampBtn;
+  if (!btn) return;
+  const show = interiorOn && interiorAvailable();
+  const lit = show && interiorWarmLampOn;
+  btn.hidden = !show;
+  btn.classList.toggle('on', lit);
+  btn.setAttribute('aria-pressed', lit ? 'true' : 'false');
+  if (el.interiorLampK) setText(el.interiorLampK, L('室内灯', 'Lamp'));
+  if (el.interiorLampV) setText(el.interiorLampV, lit ? L('开', 'On') : L('关', 'Off'));
+  const title = L('开启 / 关闭暖黄色室内灯（仅室内视角）', 'Toggle warm interior lamp (interior view only)');
+  if (btn.title !== title) btn.title = title;
+}
+
+function applyInteriorLampState() {
+  const lit = interiorOn && interiorWarmLampOn;
+  interiorWarmLight.intensity = lit ? INTERIOR_WARM_LAMP_INTENSITY : 0;
+  // 暖灯开启时把冷白补光压低一些，让暖黄色更明显；关灯恢复原补光
+  interiorCabLight.intensity = interiorOn
+    ? (lit ? INTERIOR_CAB_LIGHT_INTENSITY * 0.65 : INTERIOR_CAB_LIGHT_INTENSITY)
+    : 0;
+  syncInteriorLampUi();
+}
+
+function toggleInteriorWarmLamp() {
+  if (!interiorOn || !interiorAvailable()) return false;
+  interiorWarmLampOn = !interiorWarmLampOn;
+  applyInteriorLampState();
+  return interiorWarmLampOn;
+}
+
+el.interiorLampBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleInteriorWarmLamp();
+  el.interiorLampBtn.blur();          // 避免之后按空格/回车误触
+});
+el.interiorLampBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+onLangChange(() => syncInteriorLampUi());
+syncInteriorLampUi();
+
 /** I 键：室内 / 室外。没有内饰配置的飞船不允许切室内 */
 function toggleInteriorView(force) {
   const want = force === undefined ? !interiorOn : !!force;
@@ -4948,6 +5014,7 @@ function toggleInteriorView(force) {
   interiorMove.held.clear();
   interiorMove.active = false;
   interiorUCount = 0;
+  interiorWarmLampOn = false;         // 每次进出室内都从关灯开始，离开室内必关
   if (want) {
     interiorLook.yaw = 0;
     interiorLook.pitch = 0;
@@ -4959,14 +5026,15 @@ function toggleInteriorView(force) {
     ensureInteriorCarve();          // 第一次切室内才挖，室外视角保持原样
     applyInteriorScene(true);
     warpFx?.setInteriorMode?.(true);   // 室内曲速：拉丝只从窗户看见，启动改成慢慢拉长
-    interiorCabLight.intensity = INTERIOR_CAB_LIGHT_INTENSITY;   // 舱内补光（不改模型材质）
+    placeInteriorWarmLamp();
+    applyInteriorLampState();          // 舱内补光（不改模型材质）+ 暖灯初始关闭 + 按钮显示
     camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
     flashBanner(L('室内视角 · 拖动鼠标环视 · U 解锁移动 · 方向键/N/M 移动 · Shift 加速 · 三按 U 复位 · I 切回室外', 'Interior view · drag to look · U unlock move · arrows/N-M move · Shift fast · triple U resets · I exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);
-    interiorCabLight.intensity = 0;
+    applyInteriorLampState();          // 退出室内：补光与暖灯归零、按钮隐藏
     camera.near = CONFIG.camera.near;
     camera.updateProjectionMatrix();
     camFollowInit = false;          // 回到室外后重新对齐，不会从舱内姿态甩一下
@@ -4982,21 +5050,27 @@ function toggleInteriorView(force) {
  */
 async function refreshPlayerInterior(group, def) {
   if (interiorOn) toggleInteriorView(false);
+  interiorWarmLampOn = false;
+  interiorWarmLight.intensity = 0;
+  interiorWarmLight.parent?.remove(interiorWarmLight);
   if (interiorGroup) { interiorGroup.parent?.remove(interiorGroup); interiorGroup = null; }
   if (interiorCarved) { interiorCarved.parent?.remove(interiorCarved); interiorCarved = null; }
   const modelRot = hullModelRoot(group);
   if (modelRot) modelRot.visible = true;
-  if (!group || def?.interior?.configured !== true) return;
+  if (!group || def?.interior?.configured !== true) { syncInteriorLampUi(); return; }
   try {
     const it = await loadShipInterior(def);
-    if (!it) return;
+    if (!it) { syncInteriorLampUi(); return; }
     it.visible = false;             // 室外视角不显示内饰
     group.add(it);
     interiorGroup = it;
+    placeInteriorWarmLamp();
+    group.add(interiorWarmLight);    // 暖灯随舰体一起移动，室内关闭时强度为 0
     console.log('INTERIOR_READY ' + (def.classId ?? def.id));
   } catch (e) {
     console.warn('INTERIOR_LOAD_FAIL ' + (e?.message || e));
   }
+  syncInteriorLampUi();
 }
 
 /** 室内定点视角：相机固定在舰体局部点，朝向由鼠标环视给出；无柔性跟随、无延迟、无抖动
@@ -5759,7 +5833,8 @@ function frame(now) {
     shipRoot.quaternion.copy(controller.quaternion);
     updateAiShips(camRender);
     shipInstancer.update(camera);
-    for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
+    _camFwdArr[0] = camForward.x; _camFwdArr[1] = camForward.y; _camFwdArr[2] = camForward.z;
+    for (const p of planets.values()) p.update(camRender, _camFwdArr);
     updateStarVisibility();
     updateSunDirection();
     if (renderPipeline) renderPipeline.render(); else renderer.render(scene, camera);
@@ -5910,8 +5985,9 @@ function frame(now) {
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
   combat?.update(raw, simDt);
   // 相位炮特效全局共享池：命中爆闪 + 舰体燃烧爆炸，玩家 / AI / 编队 / 战役统一在这里推进一次
-  updatePhaserHitFlashFx(raw, [camRender.x, camRender.y, camRender.z], simDt);
-  updatePhaserImpactFx(raw, [camRender.x, camRender.y, camRender.z], simDt);
+  _camRelArr[0] = camRender.x; _camRelArr[1] = camRender.y; _camRelArr[2] = camRender.z;
+  updatePhaserHitFlashFx(raw, _camRelArr, simDt);
+  updatePhaserImpactFx(raw, _camRelArr, simDt);
   // 本舰被摧毁：爆炸碎片；10 秒安静期结束后才弹出死亡/接管界面
   for (let i = deathExplosions.length - 1; i >= 0; i--) {
     if (!deathExplosions[i].update(raw, camRender)) deathExplosions.splice(i, 1);
@@ -5923,7 +5999,8 @@ function frame(now) {
     if (deathEl.hint) deathEl.hint.textContent = L('选择一艘飞船继续当前世界（当前进度保留），或退出到主界面',
       'Choose a ship to continue in this world (progress preserved), or exit to the main menu');
   }
-  for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
+  _camFwdArr[0] = camForward.x; _camFwdArr[1] = camForward.y; _camFwdArr[2] = camForward.z;
+  for (const p of planets.values()) p.update(camRender, _camFwdArr);
   updatePlanetStreaming(camWorld);
   // 巴久兰虫洞：摆位 / 开合 / 穿越（必须在 placeCamera 之后，用 camRender 的相对坐标）
   wormholeSystem?.update(raw, camRender, camera);
@@ -6231,10 +6308,11 @@ async function boot() {
   // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
   shipInstancer.build(aiShips);
 
-  // 巴久兰虫洞：Bajor 侧洞口紧贴 DS9（正典 15 km），另一端在 7 万光年外 Idran 星系的 New Bajor
+  // 巴久兰虫洞：Bajor 侧洞口在 DS9 旁约 40 km、比 DS9 略高约 3 km（按场景里手动摆放的 DS9 位置），另一端在 7 万光年外 Idran 星系的 New Bajor
   wormholeSystem = new BajoranWormholeSystem({
     scene, camera, env, controller,
     ships: aiShips,
+    ds9Def: (worldCatalogDefs || []).find((d) => d.id === 'ds9-bajor') ?? null,
     onBanner: (msg) => flashBanner(msg),
     // 进洞前清掉随动保持/速度同步：否则出洞后它们每帧改写 autoVel，会把船拉回旧目标
     onEnter: () => {
@@ -6500,6 +6578,8 @@ async function boot() {
   // 舰桥内饰：自动化自检入口
   window.__interior = {
     toggle: (v) => toggleInteriorView(v),
+    toggleLamp: () => toggleInteriorWarmLamp(),
+    get lamp() { return { on: interiorWarmLampOn, intensity: interiorWarmLight.intensity, parent: interiorWarmLight.parent?.name || null }; },
     look: (yaw, pitch) => { interiorLook.yaw = yaw; interiorLook.pitch = pitch; },
     get offset() { return interiorMove.offset.toArray(); },
     setOffset: (x, y, z) => { interiorMove.offset.set(x, y, z); },

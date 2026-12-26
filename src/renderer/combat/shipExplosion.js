@@ -2,9 +2,57 @@
 // 火光/烟尘不在这里画——由 ExplosionPool（与 TorpedoExplosion 同一套 8 层特效）负责。
 // 碎片保留原始材质与几何（只克隆网格节点与材质）。位置用 anchor(f64 锚点)+rel(相对锚点小量)
 // 双数组保存，积分在 rel 空间做，渲染时两段精确减法换算成相机相对坐标（1e18 m 处不失真）。
-import { Group, Vector3, Quaternion, Matrix4 } from 'three';
+import { Group, Mesh, Vector3, Quaternion, Matrix4 } from 'three';
 
 const _tmp = new Vector3();
+const _spinQ = new Quaternion();
+const _matTmp = new Matrix4();
+
+// 透明淡出材质缓存：同一源材质全生命周期只克隆一份（transparent=true 会改变渲染管线缓存键，
+// 以前每次击毁都新克隆再 dispose，导致每次爆炸都重新同步编译着色器管线 → 卡死约 1 秒）。
+// 多场爆炸同时使用同一材质时，取最小 fade 作为共享透明度，结束后保留材质不再 dispose。
+const _fadeMatCache = new WeakMap();   // srcMat -> { mat, base, users: Map<explosion, fade> }
+function _fadeEntryOf(src) {
+  let e = _fadeMatCache.get(src);
+  if (!e) {
+    const mat = src.clone();
+    mat.transparent = true;
+    mat.opacity = src.opacity ?? 1;
+    mat.needsUpdate = true;
+    e = { mat, base: mat.opacity, users: new Map() };
+    _fadeMatCache.set(src, e);
+  }
+  return e;
+}
+
+/**
+ * 预取所有舰船爆炸淡出材质并生成一个临时预热组：
+ * 供渲染器在加载阶段 compileAsync 一次，避免首次击毁敌舰时才编译透明管线卡顿。
+ * @param {Iterable<import('three').Object3D>} groups 场景中所有舰船根组
+ * @returns {import('three').Group}
+ */
+export function buildExplosionWarmupGroup(groups) {
+  const root = new Group();
+  const seen = new Map();   // srcMat -> { entry, geo }
+  for (const g of groups) {
+    if (!g) continue;
+    g.traverse((o) => {
+      if (!o.isMesh || !o.material || !o.geometry) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || seen.has(m)) continue;
+        const entry = _fadeEntryOf(m);
+        seen.set(m, { entry, geo: o.geometry });
+      }
+    });
+  }
+  for (const { entry, geo } of seen.values()) {
+    const mesh = new Mesh(geo, entry.mat);
+    mesh.matrixAutoUpdate = false;   // 不参与渲染，仅用于编译管线
+    root.add(mesh);
+  }
+  return root;
+}
 
 export class ShipExplosion {
   /**
@@ -27,6 +75,7 @@ export class ShipExplosion {
     this.dead = false;
     this.roots = [];
     this.frags = [];
+    this.fadeEntries = [];    // 本次爆炸用到的共享淡出材质条目（不 dispose，跨爆炸复用）
     this.vel0 = new Vector3(worldVel[0] ?? 0, worldVel[1] ?? 0, worldVel[2] ?? 0);
 
     // 舰体所在场景坐标：玩家舰挂在 shipRoot 下，不能直接用 group.position（局部原点）
@@ -88,6 +137,22 @@ export class ShipExplosion {
 
     // 爆开前的火光/烟尘由 ExplosionPool（TorpedoExplosion 同一套 8 层特效）负责，
     // 这里只负责把模型拆成碎片，避免出现两套爆炸叠在一起。
+    //
+    // 材质优化：原先每个簇里的每个网格都 mat.clone() 一份（16 簇 × 十几份材质 = 数百份
+    // 透明材质/RenderObject，舰毁瞬间明显卡一下）。同一源材质跨所有簇只克隆一份、
+    // 共用同一份透明材质，统一淡出，材质数降到该舰本身的唯一材质数。
+    const matClones = new Map();
+    const cloneFadeMat = (mat) => {
+      let c = matClones.get(mat);
+      if (!c) {
+        const e = _fadeEntryOf(mat);
+        e.users.set(this, 1);
+        this.fadeEntries.push(e);
+        matClones.set(mat, e.mat);
+        c = e.mat;
+      }
+      return c;
+    };
 
     for (const cluster of clusters) {
       if (!cluster.length) continue;
@@ -107,22 +172,16 @@ export class ShipExplosion {
       root.position.copy(sceneCenter);
       root.quaternion.copy(shipQuat);
       root.scale.copy(shipScale);
-      const mats = [];
+      _matTmp.makeTranslation(-center.x, -center.y, -center.z);
       for (const m of cluster) {
         const clone = m.mesh.clone(false);
         clone.matrixAutoUpdate = false;
-        clone.matrix.copy(new Matrix4().makeTranslation(-center.x, -center.y, -center.z).multiply(m.local));
+        clone.matrix.copy(_matTmp).multiply(m.local);
         clone.matrixWorldNeedsUpdate = true;
-        // 克隆材质，最后让整块碎片整体淡出，而不是缩小消失
+        // 克隆材质（同源共享一份），最后让整块碎片整体淡出，而不是缩小消失
         const src = Array.isArray(clone.material) ? clone.material : [clone.material];
-        const cloned = src.map((mat) => {
-          const c = mat.clone();
-          c.transparent = true;
-          c.opacity = mat.opacity ?? 1;
-          return c;
-        });
+        const cloned = src.map(cloneFadeMat);
         clone.material = Array.isArray(clone.material) ? cloned : cloned[0];
-        mats.push({ list: cloned, base: cloned.map((c) => c.opacity) });
         root.add(clone);
       }
       scene.add(root);
@@ -152,7 +211,6 @@ export class ShipExplosion {
       relCenter[2] += jitter.z;
       this.frags.push({
         root,
-        mats,
         rel: relCenter,
         worldQuat: shipQuat.clone(),
         vel,
@@ -177,7 +235,8 @@ export class ShipExplosion {
         f.rel[0] += f.vel.x * dt;
         f.rel[1] += f.vel.y * dt;
         f.rel[2] += f.vel.z * dt;
-        f.worldQuat.multiply(new Quaternion().setFromAxisAngle(f.axis, f.spin * dt));
+        _spinQ.setFromAxisAngle(f.axis, f.spin * dt);
+        f.worldQuat.multiply(_spinQ);
       }
       // 两段精确减法：先减锚点得小量，再减相机小偏移
       f.root.position.set(
@@ -186,9 +245,13 @@ export class ShipExplosion {
         (this.anchor[2] - cam.az) + (f.rel[2] - cam.z),
       );
       f.root.quaternion.copy(f.worldQuat);
-      for (const m of f.mats) {
-        for (let i = 0; i < m.list.length; i++) m.list[i].opacity = m.base[i] * fade;
-      }
+    }
+    // 共享材质按材质写一次透明度；同材质有多场爆炸同时淡出时取最小 fade
+    for (const e of this.fadeEntries) {
+      e.users.set(this, fade);
+      let mn = 1;
+      for (const v of e.users.values()) if (v < mn) mn = v;
+      e.mat.opacity = e.base * mn;
     }
 
     const t = this.time;
@@ -205,9 +268,11 @@ export class ShipExplosion {
     this.dead = true;
     for (const r of this.roots) this.scene.remove(r);
     this.roots.length = 0;
-    for (const f of this.frags) {
-      for (const m of f.mats) for (const mat of m.list) mat.dispose();
+    for (const e of this.fadeEntries) {
+      e.users.delete(this);
+      if (!e.users.size) e.mat.opacity = e.base;
     }
+    this.fadeEntries.length = 0;
     this.frags.length = 0;
   }
 }

@@ -802,6 +802,22 @@
 }
 .lcars-row .lr-k{ flex:none; opacity:.82; }
 .lcars-row .lr-v{ flex:1 1 auto; text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+.lcars-row[hidden]{ display:none !important; }
+/* 室内视角专属：暖黄色室内灯开关（伪按钮行，仅在室内视角显示） */
+.lcars-row.interior-lamp-btn{
+  appearance:none; -webkit-appearance:none; background:none; border:0; padding:0; margin:0;
+  font:inherit; color:inherit; text-align:left; cursor:pointer; outline:none;
+  -webkit-tap-highlight-color:transparent;
+}
+.lcars-row.interior-lamp-btn:hover .btn-main,
+.lcars-row.interior-lamp-btn:hover .btn-cap{ filter:brightness(1.07); }
+.lcars-row.interior-lamp-btn:active{ transform:translateY(1px); }
+.lcars-row.interior-lamp-btn:focus-visible{ outline:1px solid #ffd77a; outline-offset:1px; border-radius:0 9px 9px 0; }
+.lcars-row.interior-lamp-btn.on .btn-main{
+  --b-grad:linear-gradient(180deg,#fbe29e 0%, #f8d783 18%, #f7d480 66%, #d6b060 100%);
+  --b-text:#3b2409;
+}
+.lcars-row.interior-lamp-btn.on .btn-cap{ --c-hi:#fbe29e; --c:#f7d480; --c-lo:#d2ac5c; }
 #wp-state.on{ color:#ffd77a; }
 /* 护盾/舰体：整个主块本身就是进度条，填充宽度随数值变化，底块保持灰色轨道 */
 #ops-info .hud-meter .btn-main{ position:relative; }
@@ -1288,6 +1304,7 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
             <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">脉冲</span><span class="lr-v" id="hud-pulse">就绪</span></span></div></div>
             <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">时间</span><span class="lr-v" id="hud-time">1×</span></span></div></div>
             <div class="lcars-row" id="hud-fps-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">帧率</span><span class="lr-v" id="hud-fps">—</span></span></div></div>
+            <button class="lcars-row interior-lamp-btn" id="btn-interior-lamp" type="button" hidden aria-pressed="false"><span class="btn-cap cap-gray"></span><span class="btn-spacer a"></span><span class="btn-spacer b"></span><span class="btn-main th-gray"><span class="btn-text"><span class="lr-k" id="hud-interior-lamp-k">室内灯</span><span class="lr-v" id="hud-interior-lamp-v">关</span></span></span></button>
           </div>
         </div>
       </div>

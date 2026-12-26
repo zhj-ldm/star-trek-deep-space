@@ -78,6 +78,17 @@
   .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .modes button { padding: 5px 0; text-align: center; }
   #nose-btns { grid-template-columns: repeat(4, 1fr); }
+  .lit-row { display: grid; grid-template-columns: 118px 1fr; column-gap: 6px; row-gap: 2px; align-items: center; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--line); }
+  .lit-row .lit-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .lit-row .lit-head input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--accent); }
+  .lit-row .lit-name { font-size: 12px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lit-row .lit-ctl { display: flex; gap: 5px; align-items: center; min-width: 0; }
+  .lit-row .lit-ctl input[type="range"] { flex: 1 1 auto; min-width: 0; padding: 0; }
+  .lit-row .lit-ctl input[type="number"] { width: 58px; flex: none; }
+  .lit-row .lit-ctl input[type="color"] { width: 52px; flex: 1 1 auto; }
+  .lit-row.off .lit-ctl { opacity: .42; }
+  .lit-row .lit-state { grid-column: 2; font-size: 11px; color: var(--dim); }
+  .lit-row.on .lit-state { color: var(--good); }
   .hint { margin-top: 8px; color: var(--dim); font-size: 12px; line-height: 1.65; }
   .hint.tight { margin-top: 0; }
   .prop-row { display: grid; grid-template-columns: 88px 1fr; gap: 6px; align-items: center; margin-bottom: 6px; }
@@ -171,6 +182,7 @@
     <button data-page="instance" data-en="Sister Ships">同级舰实例</button>
     <button data-page="interior" data-en="Bridge Interior / Interior View">舰桥内饰 / 室内视角</button>
     <button data-page="attach" data-en="Attached Models (Hangars…)">附加模型（机库等）</button>
+    <button data-page="lighting" data-en="Per-Ship Lighting">光照（单舰特调）</button>
   </div>
   <div class="nav-group">
     <div class="sec-title" data-en="Helpers">辅助</div>
@@ -478,6 +490,19 @@
     <div class="section">
       <div id="audio-fields"></div>
       <div class="hint" data-en="Leave blank to use the default assets. Saving the class folder copies the chosen audio into ships/&lt;classId&gt;/audio/.">留空时用默认资源。保存类文件夹时会把选中的音频复制进 ships/&lt;classId&gt;/audio/。</div>
+    </div>
+  </section>
+
+  <!-- 单舰光照特调 -->
+  <section class="page" data-page="lighting">
+    <div class="section">
+      <div class="hint tight" data-en="Only per-ship material / glow parameters are listed here (scene sun, ambient fill, exposure and bloom stay global). Unchecked = follow the in-game LOOK panel (scene) live; checked = this ship always uses its own fixed value, no matter how the scene lighting changes.">这里只列对单艘船材质/发光有意义的参数（场景太阳、补光、曝光、Bloom 仍由全局布光控制）。不勾 = 实时跟随游戏里布光面板的场景值；勾上 = 这艘船固定用自己的数，场景布光怎么改都不影响它。</div>
+      <div class="row" style="margin:8px 0 4px">
+        <button id="lit-clear" data-en="Clear All Overrides (Follow Scene)">全部清除（跟随场景布光）</button>
+      </div>
+    </div>
+    <div class="section">
+      <div id="lighting-fields"></div>
     </div>
   </section>
 

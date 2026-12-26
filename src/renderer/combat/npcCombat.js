@@ -79,6 +79,7 @@ export class NpcCombat {
     this.fx = fx;
     this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
+    this._spreadAutonomous = new Set();       // 已散开的自主舰队 key（dogfight/fighter 不吃编队阵列，必须自行铺开）
     this.spatialGrid = spatialGrid ?? null;   // 共享空间网格（同阵营软分离用，可缺省）
     this.getPlayer = getPlayer || (() => null);
     this.getCamWorld = getCamWorld || (() => ({ x: 0, y: 0, z: 0 }));
@@ -522,6 +523,76 @@ export class NpcCombat {
   // 铁律：船头即航向——机头限速转向期望运动方向（目标球面速度场：径向 + 切向 + 上下起伏），
   // 位移严格沿船头前进；大角度转向自动降档慢速转过来，严禁原 6DOF 侧移/漂移。
   // 船体可绕自身船头轴缓慢滚转（不改变机头指向）；进入射程且机头大致对准后开火。
+
+  /**
+   * 编队里设成 dogfight/fighter 的舰已交给 npcCombat 自主驱动（不走 fleetAI 阵型槽位）。
+   * 但它们的固定部署点常常完全重合：若不铺开，屏幕上只会看到一艘（其余全部叠在同一点），
+   * 而且同点软分离的 d2<1e-6 分支也会跳过。这里在首次接管时按舰队成员一次性铺开到锚点周围：
+   *  - 多球壳 Fibonacci 均匀分布，同壳相邻间距远大于最大舰长，避免开局叠在一起；
+   *  - 半径 16 km（大约 32 km 编队直径），40 艘船能明显散开又仍属于同一片空域；
+   *  - 按舰 id 排序后固定分配，重载/重进场景位置不随机乱跳；
+   *  - 设 s.engaged = true，避免 updateAiPoses 再把它们拉回重合的固定/轨道点。
+   */
+  _ensureDogfightSpread(s) {
+    const fl = s.def?.fleet;
+    const fid = fl?.id ?? '';
+    const key = fid ? `fleet:${fid}:${s.bodyKey ?? ''}` : `solo:${s.id}`;
+    if (this._spreadAutonomous.has(key)) return;
+    // 没有编队 id 的独立缠斗舰：保持原位，但标记已接管，避免每帧重复检查
+    if (!fid) { this._spreadAutonomous.add(key); return; }
+
+    const members = [];
+    for (const o of this.aiShips) {
+      if (!o || o.dead) continue;
+      if (o.def?.kind === 'station' || o.dockedTo) continue;
+      if (o.bodyKey !== s.bodyKey) continue;
+      if (o.def?.fleet?.id !== fid) continue;
+      if (o.def?.aiMode !== 'dogfight' && o.def?.aiMode !== 'fighter') continue;
+      members.push(o);
+    }
+    if (!members.length) { this._spreadAutonomous.add(key); return; }
+    this._spreadAutonomous.add(key);
+    members.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+    const anchor = members[0].pos.slice();       // 同编队固定部署点原本相同，取首个成员位置作为锚点
+    const n = members.length;
+    const shells = Math.max(1, Math.min(6, Math.ceil(n / 8)));
+    const R = Math.min(16000, Math.max(3000, fl.range_m > 0 ? fl.range_m * 0.32 : 16000));
+    const GOLDEN = 2.399963229728653;
+    // 舰队 id 简单的确定性旋转相位，避免所有舰队铺成同一朝向
+    let h = 0;
+    for (let i = 0; i < fid.length; i++) h = (h * 31 + fid.charCodeAt(i)) % 1000;
+    const phase = h * 0.0062831853;
+
+    for (let i = 0; i < n; i++) {
+      const o = members[i];
+      const shell = i % shells;
+      const local = Math.floor(i / shells);
+      // 该球壳上的成员数（i % shells === shell 的个数）
+      const shellCount = Math.floor((n - 1 - shell) / shells) + 1;
+      const sr = R * (shell + 1) / shells;
+      const y = shellCount > 1 ? 1 - (local + 0.5) * 2 / shellCount : 0;
+      const rr = Math.sqrt(Math.max(0, 1 - y * y));
+      const th = GOLDEN * (local + shell * 1.7) + phase;
+      const np = [
+        anchor[0] + Math.cos(th) * rr * sr,
+        anchor[1] + y * sr,
+        anchor[2] + Math.sin(th) * rr * sr,
+      ];
+      o.pos = np;
+      if (o.center) o.relBody = [np[0] - o.center[0], np[1] - o.center[1], np[2] - o.center[2]];
+      else o.relBody = null;
+      o.vel = [0, 0, 0];
+      o.aiVel = [0, 0, 0];
+      o.fleetVel = [0, 0, 0];
+      o.renderRelBody = null;
+      o.renderQuat = null;
+      o.static = false;          // fixed(bodyKey) 部署的 static 只是轨道定点：脱离它，允许自主移动
+      o.engaged = true;          // 防止 updateAiPoses 下一帧把它们拉回同一个固定点
+      const ost = this.states.get(o);
+      if (ost) { ost.prevPos = null; ost.prevOk = false; ost.moved = false; }
+    }
+  }
 
   /** 缠斗目标：优先玩家（在搜索距离内），否则最近的敌对舰 */
   _pickDogfightTarget(s, player) {
@@ -1041,7 +1112,11 @@ export class NpcCombat {
       const playerRef = player ? { ...player, alive: player.alive !== false } : null;
 
       // 战斗机模式：独立状态机（搜索 → 冲锋齐射 → 脱离 → 再搜索）
-      if (st.mode === 'fighter' && !s.static && s.def?.kind !== 'station') {
+      if (st.mode === 'fighter' && !s.dockedTo && s.def?.kind !== 'station') {
+        // 场景编辑器里用 fixed(bodyKey) 部署的舰：ent.static=true 只是「固定在轨道点」，
+        // 进入自主模式必须脱离 fixed 位姿，否则会被 updateAiPoses 每帧钉回部署点（整队叠在一起）。
+        if (s.static) s.static = false;
+        this._ensureDogfightSpread(s);
         this._updateFighter(s, st, dt, camWorld, playerRef);
         if (st.pendingFirePos) {
           pendingFires.push({ s, st, pos: st.pendingFirePos });
@@ -1051,7 +1126,9 @@ export class NpcCombat {
       }
 
       // 慢速缠斗模式：全程船头朝前、限速平滑转向（无侧移漂移）
-      if (st.mode === 'dogfight' && !s.static && !s.dockedTo && s.def?.kind !== 'station') {
+      if (st.mode === 'dogfight' && !s.dockedTo && s.def?.kind !== 'station') {
+        if (s.static) s.static = false;
+        this._ensureDogfightSpread(s);
         this._updateDogfight(s, st, dt, camWorld, playerRef);
         if (st.pendingFirePos) {
           pendingFires.push({ s, st, pos: st.pendingFirePos });
