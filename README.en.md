@@ -4,7 +4,8 @@ An Electron + three.js (WebGPU / WebGL2) Star Trek–style space flight, orbital
 
 Fly a starship from the surface, reach orbit, go to warp, intercept targets and fight AI ships. You can also bring your own GLB/GLTF/FBX/OBJ/STL models into the built-in editor, mark phaser emitters, torpedo and pulse cannon ports, shields, nacelle lights and docking ports, and save them as fully flyable ships.
 
-> This is a non-commercial fan project. Star Trek and related settings are the property of Paramount / CBS. The repository's Apache-2.0 license covers this project's code and original content only — it does not grant rights to any third-party IP, model, texture or audio asset.
+> This is a non-commercial fan project. Star Trek and related settings are the property of Paramount / CBS. The repository's Apache-2.0 license covers this project's code and original content only — it does not grant rights to any third-party IP, model, texture or audio asset. > 
+> My deepest thanks to the authors of the classic Star Trek game mods, starship models, textures, and related community resources. The work you have created and shared over the years has provided an essential foundation for this project. Without your contributions, this game would not have been possible.
 
 [中文说明](README.md) | **English**
 
