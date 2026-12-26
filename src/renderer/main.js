@@ -28,6 +28,10 @@ import {
   NebulaSystem, NEBULA_KEY, NEBULA_LABEL, NEBULA_CENTER_OFFSET_M,
   NEBULA_ARRIVE_RADIUS_M, NEBULA_HALF_LENGTH_M, NEBULA_HALF_WIDTH_M,
 } from './space/nebulaSystem.js';
+import {
+  VGerNebulaSystem, VGER_KEY, VGER_LABEL, VGER_CENTER_OFFSET_M,
+  VGER_ARRIVE_RADIUS_M, VGER_HALF_LENGTH_M, VGER_HALF_WIDTH_M,
+} from './space/vgerNebulaSystem.js';
 import { ShipAudio } from './audio/shipAudio.js';
 import { BgmPlayer } from './audio/bgmPlayer.js';
 import { Autopilot } from './autopilot.js';
@@ -1664,8 +1668,9 @@ window.__autopilot = autopilot;
 // ---------------- 巴久兰虫洞（Bajor ↔ Idran，含穿越传送）
 let wormholeSystem = null;
 window.__wormhole = () => wormholeSystem;
-// ---------------- 体积星云（地球夜侧方向约 22 万公里）
+// ---------------- 体积星云（柯伊伯带，原有）与 V'Ger 星云（地月外侧，独立目标）
 let nebula = null;
+let vgerNebula = null;
 
 // ---------------- 对接（5000 m 探测 + 自动贴靠 + 停靠后切换飞船）
 const docking = new DockingSystem({
@@ -2425,8 +2430,18 @@ function nebulaTargetPos() {
   const e = PROFILES.earth?.orbitPos_m ?? [0, 0, 0];
   return [e[0] + NEBULA_CENTER_OFFSET_M[0], e[1] + NEBULA_CENTER_OFFSET_M[1], e[2] + NEBULA_CENTER_OFFSET_M[2]];
 }
+/** V'Ger 星云是「世界一」专属内容：其他世界不烘焙、不显示、不参与搜索与星图 */
+function vgerWorldEnabled() { return (activeWorldInfo?.id ?? 'world-1') === 'world-1'; }
+/** V'Ger 星云（独立目标：地月方向 4× 地月距离 + 侧偏 0.5× 地月距离） */
+const VGER_TARGET_KEY = VGER_KEY;
+function isVgerTarget(key) { return key === VGER_TARGET_KEY; }
+function vgerTargetPos() {
+  const e = PROFILES.earth?.orbitPos_m ?? [0, 0, 0];
+  return [e[0] + VGER_CENTER_OFFSET_M[0], e[1] + VGER_CENTER_OFFSET_M[1], e[2] + VGER_CENTER_OFFSET_M[2]];
+}
 function targetOrbit(key) {
   if (isNebulaTarget(key)) return nebulaTargetPos();
+  if (isVgerTarget(key)) return vgerTargetPos();
   return PROFILES[key]?.orbitPos_m ?? [0, 0, 0];
 }
 /** 飞船在星系坐标里的位置 = 当前星球轨道位置 + 船体本地坐标 */
@@ -2438,6 +2453,7 @@ function distanceTo(key) {
 /** 到达距离：目标半径的 1.5 倍 + 80 km（停在"看得见、不撞上"的位置） */
 function arrivalDistance(key) {
   if (isNebulaTarget(key)) return NEBULA_ARRIVE_RADIUS_M;
+  if (isVgerTarget(key)) return VGER_ARRIVE_RADIUS_M;
   return (PROFILES[key]?.radius_m ?? R_PLANET) * 1.5 + 80e3;
 }
 function fmtDist(m) {
@@ -2743,6 +2759,73 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
     }
   }
 
+  // V'Ger 星云（太阳系视图，地月外侧近地空间）：真实投影紧贴地球，按屏幕像素让开并用引线指回地球旁（仅世界一）
+  if (smSystemId === 'sol' && vgerWorldEnabled()) {
+    const [rawX, rawY] = smProj(gameToHelio(vgerTargetPos()));
+    const [ex, ey] = smProj(gameToHelio(PROFILES.earth?.orbitPos_m ?? [0, 0, 0]));
+    const [sunX, sunY] = smProj([0, 0, 0]);
+    let nx = rawX, ny = rawY;
+    let ax = rawX, ay = rawY;
+    let pushed = false;
+    const sep = Math.hypot(rawX - ex, rawY - ey);
+    if (sep < 44) {
+      let dx = rawX - ex, dy = rawY - ey;
+      if (Math.hypot(dx, dy) < 1e-2) { dx = ex - sunX; dy = ey - sunY; }
+      if (Math.hypot(dx, dy) < 1e-2) { dx = 0.7; dy = 0.7; }
+      const dl = Math.hypot(dx, dy) || 1;
+      dx /= dl; dy /= dl;
+      nx = ex + dx * 50; ny = ey + dy * 50;
+      ax = ex; ay = ey;
+      pushed = true;
+    }
+    if (nx > -100 && nx < W + 100 && ny > -70 && ny < H + 70) {
+      const rpx = Math.max(10, Math.min(48, VGER_HALF_WIDTH_M * s * 1.15));
+      const rx = Math.max(22, rpx * 1.8, Math.min(86, VGER_HALF_LENGTH_M * s));
+      const isTarget = isVgerTarget(nav.target);
+      if (pushed) {
+        ctx.save();
+        ctx.strokeStyle = isTarget ? 'rgba(255,184,107,0.6)' : 'rgba(120,220,235,0.45)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(nx, ny); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(150,225,240,0.9)';
+        ctx.beginPath(); ctx.arc(ax, ay, 2, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.translate(nx, ny);
+      const ng = ctx.createRadialGradient(0, 0, 0, 0, 0, Math.max(rx, rpx));
+      ng.addColorStop(0, 'rgba(150,235,255,0.8)');
+      ng.addColorStop(0.42, 'rgba(70,150,255,0.5)');
+      ng.addColorStop(0.78, 'rgba(50,215,140,0.26)');
+      ng.addColorStop(1, 'rgba(50,215,140,0)');
+      ctx.fillStyle = ng;
+      ctx.beginPath(); ctx.ellipse(0, 0, rx, rpx, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = isTarget ? '#ffb86b' : 'rgba(150,225,255,0.7)';
+      ctx.lineWidth = isTarget ? 2 : 1;
+      ctx.setLineDash(isTarget ? [] : [3, 3]);
+      ctx.beginPath(); ctx.ellipse(0, 0, rx, rpx, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      if (isTarget) {
+        ctx.strokeStyle = 'rgba(255,184,107,0.4)';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(shipX - nx, shipY - ny); ctx.lineTo(0, 0); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.restore();
+      const nm = L(VGER_LABEL, "V'Ger Nebula");
+      const label = `${nm} · ${fmtDist(distanceTo(VGER_TARGET_KEY))}`;
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = isTarget ? '#ffd9a8' : '#cfe0ff';
+      ctx.font = '12px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
+      ctx.fillText(label, nx, ny - rpx - 5);
+      ctx.restore();
+      smHits.push({ kind: 'vger', x: nx, y: ny, rx: rx + 8, ry: rpx + 8 });
+    }
+  }
+
   // 全域舰船：太阳系内所有舰船都显示为标记点（友绿 / 敌红）；
   // 巡逻舰显示航线与移动标记，放大后显示名称标注。
   const labelRects = [];
@@ -2993,6 +3076,8 @@ function drawSmScaleBar(ctx, W, H) {
 function smHitTest(x, y) {
   let labelHit = null;
   let shipHit = null;
+  let nebulaHit = null;
+  let vgerHit = null;
   let bodyHit = null;
   for (const h of smHits) {
     const inside = h.rx != null
@@ -3002,9 +3087,11 @@ function smHitTest(x, y) {
     if (h.label) { if (!labelHit) labelHit = h; continue; }
     // 星系视图缩小时内行星舰船标记会和太阳/行星命中圈重叠：点到舰船标记应优先选中舰船
     if (h.kind === 'ship') { if (!shipHit) shipHit = h; continue; }
+    if (h.kind === 'nebula') { if (!nebulaHit) nebulaHit = h; continue; }
+    if (h.kind === 'vger') { if (!vgerHit) vgerHit = h; continue; }
     if (!bodyHit) bodyHit = h;
   }
-  return shipHit ?? bodyHit ?? labelHit;
+  return shipHit ?? bodyHit ?? vgerHit ?? nebulaHit ?? labelHit;
 }
 
 function onStarMapClick(ev) {
@@ -3020,6 +3107,11 @@ function onStarMapClick(ev) {
       // 星图选中星云：自动对准 + 设为导航目标（按 Z 曲速前往，接近时自动减速停在云边）
       selectTarget(NEBULA_TARGET_KEY);
       flashBanner(L(`曲速导航 · ${NEBULA_LABEL} · 按 Z 开始曲速`, `Warp nav · ${NEBULA_LABEL} · press Z to warp`));
+      return;
+    }
+    if (h.kind === 'vger') {
+      selectTarget(VGER_TARGET_KEY);
+      flashBanner(L(`曲速导航 · ${VGER_LABEL} · 按 Z 开始曲速`, `Warp nav · ${VGER_LABEL} · press Z to warp`));
       return;
     }
     if (h.kind === 'ship') {
@@ -3082,6 +3174,9 @@ function smSearchMatches(q) {
   if (NEBULA_LABEL.includes(raw) || 'nebula'.includes(s) || '星云'.includes(raw) || 'kuiper'.includes(s) || '柯伊伯'.includes(raw)) {
     out.push({ kind: 'nebula', key: NEBULA_TARGET_KEY, name: L(`${NEBULA_LABEL} · 柯伊伯带`, `Volumetric Nebula · Kuiper Belt`) });
   }
+  if (vgerWorldEnabled() && (VGER_LABEL.includes(raw) || "v'ger".includes(s) || 'vger'.includes(s) || '地月'.includes(raw) || 'vger'.includes(raw.toLowerCase()))) {
+    out.push({ kind: 'vger', key: VGER_TARGET_KEY, name: L(`${VGER_LABEL} · 地月外侧`, `V'Ger Nebula · Beyond Earth–Moon`) });
+  }
   for (const sys of GALAXY_SYSTEMS) {
     if (sys.name.includes(raw) || sys.en.toLowerCase().includes(s) || sys.sector.includes(raw)) {
       out.push({ kind: 'galaxySystem', id: sys.id, name: sys.name, dist: sys.distance_ly });
@@ -3107,6 +3202,7 @@ function smSearchMatches(q) {
 function searchItemDist(it) {
   if (it.kind === 'body') return fmtDist(distanceTo(it.key));
   if (it.kind === 'nebula') return `${(distanceTo(NEBULA_TARGET_KEY) / AU_m).toFixed(1)} AU`;
+  if (it.kind === 'vger') return fmtDist(distanceTo(VGER_TARGET_KEY));
   if (it.kind === 'galaxySystem') return `${it.dist.toFixed(1)} ly`;
   if (it.kind === 'galaxyPlanet') return `${it.dist.toFixed(1)} ly · ${galaxyFmt.au(it.orbit)} AU`;
   const sh = aiShips[it.idx];
@@ -3122,6 +3218,10 @@ function smOpenSearchItem(it) {
     if (smLevel !== 'system' || smSystemId !== 'sol') smGotoSystem('sol');
     selectTarget(NEBULA_TARGET_KEY);
     flashBanner(L(`曲速导航 · ${NEBULA_LABEL} · 按 Z 开始曲速`, `Warp nav · ${NEBULA_LABEL} · press Z to warp`));
+  } else if (it.kind === 'vger') {
+    if (smLevel !== 'system' || smSystemId !== 'sol') smGotoSystem('sol');
+    selectTarget(VGER_TARGET_KEY);
+    flashBanner(L(`曲速导航 · ${VGER_LABEL} · 按 Z 开始曲速`, `Warp nav · ${VGER_LABEL} · press Z to warp`));
   } else focusShip(it.idx);
 }
 
@@ -3410,6 +3510,21 @@ function selectTarget(key) {
 }
 
 function navStatusText() {
+  if (isVgerTarget(nav.target)) {
+    const d = distanceTo(nav.target);
+    const arr = arrivalDistance(nav.target);
+    const st = nav.state === 'arriving' ? L('接近中', 'Approaching')
+      : nav.state === 'overshoot' ? L('已越过最近点 · 已停止', 'Overshoot · stopped')
+      : nav.state === 'arrived' ? L('已抵达', 'Arrived')
+      : env.warpActive
+        ? (env.warpSpeedLimit < warpSpeed(env.warpFactor) ? L('自动减速接近', 'Auto-decelerating') : L('曲速航行', 'At warp'))
+        : L('已对准 · 按 Z 开始曲速', 'Aligned · press Z to warp');
+    const eta = env.warpActive ? navEtaRealSeconds() : null;
+    const spanKm = ((VGER_HALF_LENGTH_M * 2) / 1e3).toFixed(0);
+    return `${L(VGER_LABEL, "V'Ger Nebula")} · ${L('地月外侧 4×', '4× Earth–Moon')} · ${L('直径', 'Diameter')} ${spanKm} km · `
+      + L(`距离 ${fmtDist(d)} / 到达 ${fmtDist(arr)} · ${st}`, `Dist ${fmtDist(d)} / arrival ${fmtDist(arr)} · ${st}`)
+      + (eta != null ? L(` · 预计 ${fmtDuration(eta)}`, ` · ETA ${fmtDuration(eta)}`) : '');
+  }
   if (isNebulaTarget(nav.target)) {
     const d = distanceTo(nav.target);
     const arr = arrivalDistance(nav.target);
@@ -3516,8 +3631,8 @@ function stopWarpAt(key, snap = true) {
 
 /** 每帧：自动转向 + 曲速自动停止（含"距离变大也停"） */
 function updateNav(dt) {
-  // 目标被清掉/换成别的：恢复为星云曲速自动提升前的档位
-  if (nav.nebWarpPrev != null && (!nav.target || !isNebulaTarget(nav.target))) {
+  // 目标被清掉/换成别的：恢复为星云/ V'Ger 曲速自动提升前的档位
+  if (nav.nebWarpPrev != null && (!nav.target || (!isNebulaTarget(nav.target) && !isVgerTarget(nav.target)))) {
     setWarpFactor(nav.nebWarpPrev);
     nav.nebWarpPrev = null;
   }
@@ -3548,9 +3663,9 @@ function updateNav(dt) {
 
   // 2. 曲速自动停止 + 自动减速（不管开多快都精准停在目标）
   if (env.warpActive) {
-    // 柯伊伯带目标很远（约 39 AU）：自动把曲速档位提到能把航程压到 ~9 秒的值，
+    // 星云 / V'Ger 目标自动把曲速档位提到能把航程压到 ~9 秒的值，
     // 记下原档位，曲速结束/取消后恢复
-    if (isNebulaTarget(nav.target)) {
+    if (isNebulaTarget(nav.target) || isVgerTarget(nav.target)) {
       if (nav.nebWarpPrev == null) nav.nebWarpPrev = env.warpFactor;
       const need = Math.pow(Math.max(1, (d - arr) / 9) / warpSpeed(1), 1 / CONFIG.warp.exponent);
       if (need > env.warpFactor + 1e-4) setWarpFactor(Math.min(CONFIG.warp.maxFactor, need));
@@ -3583,7 +3698,8 @@ function effectiveTimeScale() {
 }
 
 function onArrive() {
-  if (isNebulaTarget(nav.target)) flashBanner(L('已抵达 · 体积星云', 'Arrived · Volumetric Nebula'));
+  if (isVgerTarget(nav.target)) flashBanner(L("已抵达 · V'Ger 星云", "Arrived · V'Ger Nebula"));
+  else if (isNebulaTarget(nav.target)) flashBanner(L('已抵达 · 体积星云', 'Arrived · Volumetric Nebula'));
   // 停在太空：收油门（档位 0 = 熄火滑行），不做任何载入/传送
   controller.setThrottleLevel(2);
   env.v = [0, 0, 0];          // 干净地停在太空（不留残余速度）
@@ -6006,6 +6122,7 @@ function frame(now) {
   wormholeSystem?.update(raw, camRender, camera);
   // 体积星云：相机相对定位 + 自适应光线步进步数
   nebula?.update(raw, camRender);
+  vgerNebula?.update(raw, camRender);
   updateStarVisibility();
   updateSunDirection();
   perfAccum(pAcc, 'world');
@@ -6510,6 +6627,17 @@ async function boot() {
   nebula = new NebulaSystem({ scene, env });
   await nebula.init();
   window.__nebula = nebula;
+
+  // V'Ger 星云：仅「世界一」烘焙（288×320×192 体积 + 96³ 颗粒纹理），独立目标（地月外侧 4×）
+  if (vgerWorldEnabled()) {
+    el.banner.textContent = L("烘焙 V'Ger 星云…", "Baking V'Ger nebula…");
+    vgerNebula = new VGerNebulaSystem({ scene, env });
+    await vgerNebula.init();
+    window.__vgerNebula = vgerNebula;
+  } else {
+    vgerNebula = null;
+    window.__vgerNebula = null;
+  }
 
   // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
   renderer.setAnimationLoop(null);
