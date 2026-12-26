@@ -1,9 +1,14 @@
 // 舰队实例化：同型舰的每个网格合成一个 InstancedMesh，几何/材质共享，
 // 几十艘同型舰从「每艘几十上百次 draw call」降到「每个网格一次」。
 // 原始网格只隐藏、保留在舰体组里，射线检测（焦痕）与爆炸碎片仍然可用。
-import { Group, InstancedMesh, Matrix4, DynamicDrawUsage } from 'three';
+import { Group, InstancedMesh, Matrix4, Vector3, Frustum, Sphere, DynamicDrawUsage } from 'three';
 
 const _m = new Matrix4();
+const _projScreen = new Matrix4();
+const _sphere = new Sphere();
+const _v = new Vector3();
+const _s = new Vector3();
+const _visShips = [];
 
 function pathOf(root, obj) {
   const out = [];
@@ -47,6 +52,9 @@ export class ShipInstancer {
     this.byShip = new Map();
     // 被摘出的舰（着火/切玩家舰等）：记下原批次、槽位和隐藏的原始网格，熄灭后可 reattach 放回
     this.detached = new Map();
+    // 逐实例视锥剔除：相机在原点、AI 舰组用相机相对坐标，剔除掉背身/屏幕外的实例
+    this._frustum = new Frustum();
+    this._camera = null;
   }
 
   /** 按舰级分组；同类 ≥2 艘才实例化 */
@@ -54,8 +62,8 @@ export class ShipInstancer {
     this.clear();
     const byClass = new Map();
     for (const s of ships) {
-      if (!s?.group || s.def?.kind === 'station') continue;
-      // 同型且同尺寸才共用一套实例几何
+      if (!s?.group) continue;
+      // 同型且同尺寸才共用一套实例几何（空间站同样参与：26 个船坞/星站从 1200+ 次 draw call 合并到几十次）
       const key = `${s.def?.classId ?? s.def?.id ?? 'ship'}|${s.def?.length_m ?? ''}`;
       let arr = byClass.get(key);
       if (!arr) { arr = []; byClass.set(key, arr); }
@@ -71,13 +79,18 @@ export class ShipInstancer {
     const template = ships[0].group;
     const entries = [];
     const paths = [];
+    // 挂载模型（attachment_*）：高面数但缩得很小，远处（超过 ~4 倍舰长）按实例剔除，
+    // 否则 13 艘米兰达的机库挂载就是 2000 万三角形（相机一拉远就白白烧掉）。
+    const lodMaxDist = Math.max(300, Math.min(2500, (ships[0].def?.length_m ?? 300) * 4));
     template.traverse((o) => {
       if (!o.isMesh || !o.geometry) return;
       if (!o.visible) return;
       if (o.isSkinnedMesh || o.isInstancedMesh) return;
       if (Array.isArray(o.material)) return;      // 多材质网格保留普通渲染
+      let isAttach = false;
       for (let p = o; p && p !== template; p = p.parent) {
         if (p.name === 'colliderDebug' || p.name === 'noseAxisDebug') return;
+        if (p.name === 'attachmentObject' || String(p.name).startsWith('attachment_')) isAttach = true;
       }
       const local = localMatrixOf(template, o);
       const inst = new InstancedMesh(o.geometry, o.material, ships.length);
@@ -85,12 +98,26 @@ export class ShipInstancer {
       inst.frustumCulled = false;                 // 实例跨越整个编队，交给相机裁剪会误判
       inst.renderOrder = o.renderOrder;
       this.root.add(inst);
-      entries.push({ inst, local });
+      entries.push({ inst, local, maxDist: isAttach ? lodMaxDist : 0 });
       paths.push(pathOf(template, o));
     });
     if (!entries.length) return;
 
-    const batch = { key, ships: ships.slice(), entries };
+    // 该批次的包围球半径（以舰体根为球心）：用于逐实例视锥剔除，留一点余量防边缘弹出
+    let radius = 0;
+    for (const e of entries) {
+      const g = e.inst.geometry;
+      if (!g.boundingSphere) g.computeBoundingSphere();
+      const bs = g.boundingSphere;
+      if (!bs) continue;
+      _v.copy(bs.center).applyMatrix4(e.local);
+      const sx = _s.setFromMatrixColumn(e.local, 0).length();
+      const sy = _s.setFromMatrixColumn(e.local, 1).length();
+      const sz = _s.setFromMatrixColumn(e.local, 2).length();
+      radius = Math.max(radius, _v.length() + bs.radius * Math.max(sx, sy, sz));
+    }
+    if (!radius) radius = Math.max(150, (ships[0].def?.length_m ?? 300) * 0.75);
+    const batch = { key, ships: ships.slice(), entries, radius: radius * 1.08 };
     this.batches.push(batch);
     for (const s of ships) {
       const hidden = [];
@@ -102,23 +129,44 @@ export class ShipInstancer {
     }
   }
 
-  /** 每帧：用舰体组矩阵 × 网格局部矩阵写实例矩阵 */
-  update() {
+  /** 每帧：用舰体组矩阵 × 网格局部矩阵写实例矩阵；传入 camera 时顺带做逐实例视锥剔除 */
+  update(camera = this._camera) {
+    if (camera) {
+      this._camera = camera;
+      camera.updateMatrixWorld();
+      _projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this._frustum.setFromProjectionMatrix(_projScreen);
+    }
+    const frustum = camera ? this._frustum : null;
     for (const b of this.batches) {
       // 只把当前可见的舰紧凑写进实例缓冲，再把 inst.count 收缩到实际数量：
       // 以前是把隐藏舰写成零矩阵，实例数仍按满编提交，顶点着色器照样跑全量三角形
       // （太阳系里 100 艘舰 = 每帧约 500 万三角形，白烧 CPU 编码和 GPU 顶点）。
-      let k = 0;
+      // 每个网格条目独立计数：高面数挂载（attachment_*）超过 LOD 距离的实例直接不写，省掉远处顶点。
+      let visN = 0;
       for (const s of b.ships) {
         if (!s || !s.group.visible) continue;
-        s.group.updateMatrix();
-        for (const e of b.entries) {
-          _m.multiplyMatrices(s.group.matrix, e.local);
-          e.inst.setMatrixAt(k, _m);
+        if (frustum) {
+          // 相机在原点，group.position 是相机相对坐标 → 直接作世界球心测试
+          _sphere.center.copy(s.group.position);
+          _sphere.radius = b.radius;
+          if (!frustum.intersectsSphere(_sphere)) continue;
         }
-        k++;
+        s.group.updateMatrix();
+        _visShips[visN++] = s;
       }
       for (const e of b.entries) {
+        let k = 0;
+        const maxD2 = e.maxDist ? e.maxDist * e.maxDist : 0;
+        for (let i = 0; i < visN; i++) {
+          const s = _visShips[i];
+          if (maxD2) {
+            const p = s.group.position;
+            if (p.x * p.x + p.y * p.y + p.z * p.z > maxD2) continue;
+          }
+          _m.multiplyMatrices(s.group.matrix, e.local);
+          e.inst.setMatrixAt(k++, _m);
+        }
         e.inst.count = k;
         e.inst.visible = k > 0;
         if (k > 0) e.inst.instanceMatrix.needsUpdate = true;

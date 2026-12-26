@@ -870,6 +870,11 @@ export function updateHullBurns(dt) {
   }
 }
 
+/** 取某艘舰当前所有燃烧斑（只读；供舰体燃烧爆炸特效按位置持续喷发）。 */
+export function getHullBurnPatches(frame) {
+  return frame ? (states.get(frame)?.patches ?? null) : null;
+}
+
 /** 玩家隐形程度（0~1）：火斑跟着舰体一起压暗，不剩一团火悬在隐形舰上 */
 export function setHullBurnDim(frame, dim) {
   const st = frame && states.get(frame);

@@ -1,17 +1,17 @@
 // 编队 AI（敌我共用）：编队跟随 / 自由飞行 + 四档攻击模式 + 统一底层运动准则。
 //
 // 统一准则（防卡死）：
-//   - 速度上限 = 低速脉冲第 8 档（CONFIG.rcsGear.speeds_mps 末档）；
+//   - 速度上限 = 低速脉冲末档（CONFIG.rcsGear.speeds_mps 末档，1000 m/s）；
 //   - 转向有角速度上限、加速度有上限，全程平滑，不允许骤停 / 原地硬转向；
 //   - 机动 = 偏航 + 横滚组合（按横向偏差压坡度），姿态圆滑；
 //   - 每舰有「停滞看门狗」：目标在射程内但距离长时间不缩短 → 放弃目标、随机侧移解卡。
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG, warpSpeed } from '../../shared/config.js';
 import { L } from '../../shared/i18n.js';
-import { PhaserBeam, extendBeamEnd } from '../combat/phaserBeam.js';
+import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from '../combat/phaserBeam.js';
 import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
-import { getPhaserImpactFx } from '../combat/phaserImpactFx.js';
+import { getPhaserHitFlashFx } from '../combat/phaserImpactFx.js';
 import { WarpFx } from '../effects/warpFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
 import { SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
@@ -222,7 +222,7 @@ export class FleetAI {
     // 目标护盾是否还在（由主界面注入）：护盾在时光束止于护盾表面，护盾没了才延伸进舰体
     this.shieldAlive = shieldAlive || null;
     // 与玩家/敌舰同一套相位炮命中连续爆炸
-    this.impactFx = getPhaserImpactFx(fx);
+    this.impactFx = getPhaserHitFlashFx(fx);   // 光束命中爆闪 / 撞击光团
     this.onBanner = onBanner || (() => {});
     this.states = new Map();
     this.controlled = new Set();
@@ -421,7 +421,7 @@ export class FleetAI {
       s.renderQuat = null;
       const st = this.states.get(s);
       if (st) {
-        this._setTarget(st, null); st.charge = null; st.off = null; st.wantFire = false;
+        this._setTarget(st, null); st.charge?.soundStop?.(); st.charge = null; st.off = null; st.wantFire = false;
         st.pendingFirePos = null; st.wander = null; st.vel.set(0, 0, 0);
       }
       this._disposeShipFx(s);
@@ -659,6 +659,7 @@ export class FleetAI {
     this.frozen = !!frozen;
     if (!this.frozen) return;
     for (const [s, st] of this.states) {
+      st.charge?.soundStop?.();
       st.charge = null;
       st.pendingFirePos = null;
       st.wantFire = false;
@@ -780,7 +781,7 @@ export class FleetAI {
 
   _maxSpeed() {
     const g = CONFIG.rcsGear?.speeds_mps ?? [1000];
-    return g[Math.min(g.length - 1, 7)];   // 低速脉冲不超过第 8 档
+    return g[g.length - 1];   // 低速脉冲不超过末档（1000 m/s）
   }
 
   /** 槽位随机偏移的确定性随机数（[-1, 1]）：同一编队同一号位恒定，不会帧间抖动 */
@@ -795,10 +796,10 @@ export class FleetAI {
     this._renderHud();
   }
 
-  /** 自主巡航档（自由飞行 / 脱离追击的基础速度）：低速脉冲第 6 档 */
+  /** 自主巡航档（自由飞行 / 脱离追击的基础速度）：低速脉冲 600 m/s（第 7 档） */
   _cruiseSpeed() {
     const g = CONFIG.rcsGear?.speeds_mps ?? [1000];
-    return g[Math.min(g.length - 1, 5)];
+    return g[Math.min(g.length - 1, 6)];
   }
 
   // ---------------- 单舰更新
@@ -824,6 +825,7 @@ export class FleetAI {
       // 光束还在播时保留 aim：淡出阶段仍要按它重锚定，否则光束会冻在半空
       if (st.beam.active <= 0.01) st.aim = null;
       if (st.charge) {
+        st.charge.soundStop?.();
         st.charge = null;
         const fx = this.chargeFx.get(s);
         if (fx) fx.balls.visible = false;
@@ -1092,7 +1094,9 @@ export class FleetAI {
     const emitters = ph.emitter_mode === 'points' && Array.isArray(ph.emitters) ? ph.emitters : [];
     const camDist = player?.pos ? dist3(s.pos, player.pos) : 0;
     const ring = emitters.length ? null : this._ringOf(s.def);
-    const charge = { t: 0, dur: 1.0, ring: null, tk: this._targetFireKey(st.target) };
+    const prepV = Number(s.def?.phaser?.prepare_s);
+    const prep = Math.max(0.05, Math.min(10, Number.isFinite(prepV) ? prepV : 1));
+    const charge = { t: 0, dur: prep, ring: null, tk: this._targetFireKey(st.target), soundStop: null };
     if (ring && camDist < 25000) {
       // 环上汇聚：两球从目标角两侧滑到目标角（与玩家相位阵列同款）
       const gq = s.group.quaternion;
@@ -1113,7 +1117,12 @@ export class FleetAI {
       this._ballPos(s, ring, charge.ring.from1, fx.balls.b.position);
     }
     st.charge = charge;
-    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22, set: this.audio?.combatSetFor?.(s.def) ?? null });
+    // 充能阶段就开声：按「准备时间 + 光束时长」硬截断，光束一结束音效立刻收掉（不再把 20 秒音轨播完）
+    const snd = playWeapon(this.audio, 'phaser', {
+      dist: camDist, volume: 0.22, set: this.audio?.combatSetFor?.(s.def) ?? null,
+      cutAt: prep + phaserBeamDuration(s.def),
+    });
+    charge.soundStop = snd?.stop ?? null;
     return true;
   }
 
@@ -1137,9 +1146,11 @@ export class FleetAI {
     if (fx) fx.balls.visible = false;
     // 充能期间目标已被摧毁/换成别的舰：取消这次发射，对新目标重新走充能（不能直接发射过去）
     if (this._targetFireKey(st.target) !== c.tk) {
+      c.soundStop?.();
       st.phaserCd = Math.max(st.phaserCd, 0.5);
       return;
     }
+    c.soundStop = null;   // 已正常发射：声音继续播到光束结束，由 cutAt 截断
     this._tryFire(s, st, camRender, player, true);
   }
 
@@ -1238,7 +1249,7 @@ export class FleetAI {
     const maxDv = ACCEL * dt;
     if (_v3.length() > maxDv) _v3.setLength(maxDv);
     st.vel.add(_v3);
-    // 硬上限：编队机动永不突破低速脉冲第 8 档
+    // 硬上限：编队机动永不突破低速脉冲末档
     const vlen = st.vel.length();
     if (vlen > maxSpeed) st.vel.multiplyScalar(maxSpeed / vlen);
 
@@ -1914,6 +1925,7 @@ export class FleetAI {
     if (oldKey !== newKey && st.orbit) st.orbit = null;
     // 换目标时取消正在进行的充能：重新瞄准新目标要重新走一遍充能，不能沿用旧目标的充能方向
     if (oldKey !== newKey && st.charge) {
+      st.charge.soundStop?.();
       st.charge = null;
       const fx = st.owner ? this.chargeFx?.get(st.owner) : null;
       if (fx) fx.balls.visible = false;
@@ -2038,8 +2050,9 @@ export class FleetAI {
       }
     };
 
+    const beamDur = phaserBeamDuration(s.def);
     if (st.phaserCd <= 0) {
-      st.phaserCd = Math.max(2.4, s.def?.phaser?.reload_s ?? CONFIG.aiCombat.phaserCooldown_s);
+      st.phaserCd = beamDur + Math.max(2.4, s.def?.phaser?.reload_s ?? CONFIG.aiCombat.phaserCooldown_s);
       // 旧光束若还在播（目标刚被击毁 / 冷却极短）：先收掉旧束再重新发射，不能把旧束转向新目标
       if (st.beam.active > 0.01) st.beam.stopNow();
       st.aim = fireTarget;
@@ -2055,13 +2068,15 @@ export class FleetAI {
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
       // 护盾还在：光柱止于护盾表面；护盾没了才从瞄点继续延伸进舰体（由舰体深度遮挡截断）
-      if (this._shieldAliveOf(fireTarget)) _bt.copy(phAim);
+      const shieldAtFire = this._shieldAliveOf(fireTarget);
+      st.beamShieldAtFire = shieldAtFire;
+      if (shieldAtFire) _bt.copy(phAim);
       else extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.impactAcc = 0;
-      st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
+      st.beam.fire(fromPhaser.clone(), _bt.clone(), beamDur, phAim.clone());
       const pd = this._weaponDamage(s, 'phaser');
       applyDamage(pd.shield, pd.hull, phAim.clone());
-      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22, set: aset });
+      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.22, set: aset, cutAt: beamDur });
       fired = true;
     }
 
@@ -2127,7 +2142,7 @@ export class FleetAI {
           playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.28, set: this.audio?.combatSetFor?.(s.def) ?? null });
         },
         s.def?.torpedo?.color,
-        sVelWorld,   // 继承发射舰真实世界速度：高速飞行/速度同步时鱼雷不会被甩在原地
+        () => s.fleetVel ?? s.vel ?? null,   // 每帧继承发射舰实时世界速度（含编队跟随速度）
         [camRender.x, camRender.y, camRender.z],   // from/aim 是按这帧相机偏移算的
         // 起爆时取被命中目标的实时世界速度（玩家或目标舰）交给爆炸特效继承
         () => (isPlayer
@@ -2652,24 +2667,26 @@ export class FleetAI {
       }
       // 视觉光柱：目标护盾还在时止于护盾表面；护盾没了才沿射线延伸进舰体（深度遮挡截断）
       _btHit.copy(_bt);
-      const shieldUp = this._shieldAliveOf(sst.aim);
+      // 飞行阶段按开火时护盾状态决定终点；飞到目标后才按实时护盾状态切换
+      const shieldUp = !sst.beam.arrived ? !!sst.beamShieldAtFire : this._shieldAliveOf(sst.aim);
       if (!shieldUp) extendBeamEnd(_bf, _btHit, eShield, _bt);
       sst.beam.setEndpoints(_bf, _bt, _btHit);
-      // 命中末端连续爆炸 + 浓烟（护盾在时落在护盾表面，护盾没了落在舰体表面附近）
-      sst.impactAcc = (sst.impactAcc ?? 0) + dt;
-      if (sst.impactAcc >= 0.11) {
-        sst.impactAcc = 0;
+      // 命中末端持续撞击光团（命中即亮、持续保持、亮度平滑呼吸；颜色同发射光束）
+      if (sst.beam.arrived) {
         _imp.copy(_btHit);
         if (!shieldUp) _imp.lerp(_bt, 0.35);
         const bw = Math.max((s.def?.length_m ?? 300) * 0.014, 2.5);
-        const j = bw * 0.6;
-        _imp.x += (Math.random() - 0.5) * j;
-        _imp.y += (Math.random() - 0.5) * j;
-        _imp.z += (Math.random() - 0.5) * j;
         const tv = sst.aim.kind === 'player'
           ? (player0?.vel ?? null)
           : (sst.aim.ship?.fleetVel ?? sst.aim.ship?.vel ?? null);
-        this.impactFx.burst(_imp, Math.max(2.4, bw * 1.05), [cam.x, cam.y, cam.z], tv);
+        this.impactFx.hold(
+          sst,
+          _imp,
+          Math.max(2.4, bw * 1.05),
+          s.def?.phaser?.color ?? (s.def?.role === 'enemy' ? '#ff6b6b' : DEFAULT_PHASER_COLOR),
+          [cam.x, cam.y, cam.z],
+          tv,
+        );
       }
     }
     // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（不是绝对坐标：远星系量化为 64 m 台阶会抖）
@@ -2829,48 +2846,47 @@ export class FleetAI {
     this.states.delete(s);
   }
 
-  // ---------------- 左侧 HUD（驾驶 / 攻击 两竖列；支持战役 fleetHud 覆盖）
+  // ---------------- 左侧 HUD（LCARS 框：驾驶 / 攻击 按钮；支持战役 fleetHud 覆盖）
   _buildHud() {
     const host = document.getElementById('fleet-dock');
     if (!host) return;
-    const hc = this.fleetHudCfg;
-    if (!hc) {
-      // 默认面板（无战役覆盖时与原版完全一致）
-      host.style.display = 'none';       // 默认不显示：只有存在编队时才出现
-      host.innerHTML = `
-      <div class="fh-col">
-        <div class="fh-title" data-en="Helm">驾驶</div>
-        <button type="button" data-drive="follow">跟随</button>
-        <button type="button" data-drive="hold">驻留</button>
-        <button type="button" data-drive="free">自由</button>
-        <div class="fh-slider">
-          <input type="range" id="fh-order" min="0" max="100" step="1" value="50" title="我在编队中的前后位置" />
-          <span id="fh-order-label">居中</span>
-        </div>
-        <div class="fh-slider">
-          <input type="range" id="fh-atkrange" min="0" max="100" step="1" value="6" title="编队攻击范围（最大 288 km）：范围内自动索敌/攻击/环绕，出范围不攻击" />
-          <span id="fh-atkrange-label">18 km</span>
-        </div>
-        <button type="button" id="fh-range">无限制</button>
-        <div class="fh-pair">
-          <input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" />
-          <input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" />
-        </div>
-      </div>
-      <div class="fh-col">
-        <div class="fh-title" data-en="Attack">攻击</div>
-        <button type="button" data-atk="hold">禁火</button>
-        <button type="button" data-atk="guard">固守</button>
-        <button type="button" data-atk="aim">随队</button>
-        <button type="button" data-atk="pursue">追击</button>
-        <button type="button" data-atk="focus">集火</button>
-        <button type="button" data-atk="orbit">环绕</button>
-      </div>`;
-      return;
-    }
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
     }[c]));
+    const CHEV = '<svg width="8" height="11" viewBox="0 0 8 11"><path d="M1.6 1.4 L6.4 5.5 L1.6 9.6" fill="none" stroke="#e6eaff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const frame = (title, inner, titleW = 64) => `<section class="lcars-frame" style="--fw:200px;--tan:#b3a37d;--title-color:#7f84d6;--title-w:${titleW}px;--elbow-out:16px;--elbow-in-x:20px;--elbow-in-y:26px;--corner-w:26px">`
+      + '<div class="f-corner"></div>'
+      + `<div class="f-head"><div class="f-corner-sp"></div><div class="f-title">${title}</div><div class="f-fill"></div></div>`
+      + `<div class="f-body"><div class="f-rail"></div><div class="f-inner">${inner}</div></div>`
+      + '<div class="f-foot"><div class="f-curve"></div><div class="f-bar"></div></div></section>';
+    const btn = (attr, label, theme = 'blue', capTheme = 'blue') => `<div class="lcars-btn" ${attr}>`
+      + `<div class="btn-cap cap-${capTheme}">${CHEV}</div><div class="btn-spacer a"></div><div class="btn-spacer b"></div>`
+      + `<div class="btn-main th-${theme}"><span class="btn-text">${esc(label)}</span></div></div>`;
+    const hc = this.fleetHudCfg;
+    if (!hc) {
+      // 默认面板：驾驶 / 攻击两个 LCARS 框；只有存在编队时才显示
+      host.style.display = 'none';
+      const drive = [
+        btn('data-drive="follow"', '跟随'),
+        btn('data-drive="hold"', '驻留'),
+        btn('data-drive="free"', '自由'),
+        '<div class="fh-slider"><input type="range" id="fh-order" min="0" max="100" step="1" value="50" title="我在编队中的前后位置" /><span id="fh-order-label">居中</span></div>',
+        '<div class="fh-slider"><input type="range" id="fh-atkrange" min="0" max="100" step="1" value="6" title="编队攻击范围（最大 288 km）：范围内自动索敌/攻击/环绕，出范围不攻击" /><span id="fh-atkrange-label">18 km</span></div>',
+        btn('type="button" id="fh-range"', '无限制', 'gray', 'gray'),
+        `<div class="fh-pair"><input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" /><input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" /></div>`,
+      ].join('');
+      const attack = [
+        btn('data-atk="hold"', '禁火', 'red', 'red'),
+        btn('data-atk="guard"', '固守', 'red', 'red'),
+        btn('data-atk="aim"', '随队', 'blue', 'blue'),
+        btn('data-atk="pursue"', '追击', 'blue', 'blue'),
+        btn('data-atk="focus"', '集火', 'gold', 'gold'),
+        btn('data-atk="orbit"', '环绕', 'gold', 'gold'),
+      ].join('');
+      host.innerHTML = frame('驾驶', `<div class="btn-list">${drive}</div>`, 64)
+        + frame('攻击', `<div class="btn-list">${attack}</div>`, 64);
+      return;
+    }
     const show = new Set(Array.isArray(hc.show)
       ? hc.show
       : ['drive', 'attack', 'leader', 'attackRange', 'range', 'formation', 'hudButtons']);
@@ -2878,9 +2894,8 @@ export class FleetAI {
     const lbl = (path, def) => esc(hc.labels?.[path] ?? def);
     const titleDrive = esc(hc.titles?.drive ?? hc.driveTitle ?? '驾驶');
     const titleAtk = esc(hc.titles?.attack ?? hc.attackTitle ?? '攻击');
-    let html = '';
-    if (hc.title) html += `<div class="fh-head" style="grid-column:1/-1">${esc(hc.title)}</div>`;
-    // 驾驶列
+    let html = hc.title ? frame(esc(hc.title), '', 150) : '';
+    // 驾驶框
     const driveBtns = [
       ['follow', lbl('drive.follow', '跟随')],
       ['hold', lbl('drive.hold', '驻留')],
@@ -2888,8 +2903,7 @@ export class FleetAI {
     ].filter(([k]) => !hideBtns.has(`drive.${k}`));
     const driveParts = [];
     if (show.has('hudButtons') || show.has('drive')) {
-      if (driveBtns.length) driveParts.push(`<div class="fh-title">${titleDrive}</div>`
-        + driveBtns.map(([k, t]) => `<button type="button" data-drive="${k}">${t}</button>`).join(''));
+      for (const [k, t] of driveBtns) driveParts.push(btn(`data-drive="${k}"`, t));
     }
     if (show.has('leader')) {
       driveParts.push(`<div class="fh-slider"><input type="range" id="fh-order" min="0" max="100" step="1" value="50" title="我在编队中的前后位置" /><span id="fh-order-label">居中</span></div>`);
@@ -2898,13 +2912,13 @@ export class FleetAI {
       driveParts.push(`<div class="fh-slider"><input type="range" id="fh-atkrange" min="0" max="100" step="1" value="6" title="编队攻击范围（最大 288 km）：范围内自动索敌/攻击/环绕，出范围不攻击" /><span id="fh-atkrange-label">18 km</span></div>`);
     }
     if (show.has('range')) {
-      driveParts.push(`<button type="button" id="fh-range">${lbl('range', '无限制')}</button>`);
+      driveParts.push(btn('type="button" id="fh-range"', lbl('range', '无限制'), 'gray', 'gray'));
     }
     if (show.has('formation')) {
       driveParts.push(`<div class="fh-pair"><input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" /><input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" /></div>`);
     }
-    if (driveParts.length) html += `<div class="fh-col">${driveParts.join('')}</div>`;
-    // 攻击列
+    if (driveParts.length) html += frame(titleDrive, `<div class="btn-list">${driveParts.join('')}</div>`, 64);
+    // 攻击框
     if (show.has('attack')) {
       const atkBtns = [
         ['hold', lbl('attack.hold', '禁火')],
@@ -2915,8 +2929,7 @@ export class FleetAI {
         ['orbit', lbl('attack.orbit', '环绕')],
       ].filter(([k]) => !hideBtns.has(`attack.${k}`));
       if (atkBtns.length) {
-        html += `<div class="fh-col"><div class="fh-title">${titleAtk}</div>`
-          + atkBtns.map(([k, t]) => `<button type="button" data-atk="${k}">${t}</button>`).join('') + '</div>';
+        html += frame(titleAtk, `<div class="btn-list">${atkBtns.map(([k, t]) => btn(`data-atk="${k}"`, t)).join('')}</div>`, 64);
       }
     }
     // 战役自定义信息行（信息行在前，note 在最后，顺序与 _renderHud 的令牌替换一致）
@@ -2925,21 +2938,22 @@ export class FleetAI {
       ...(hc.note ? [hc.note] : []),
     ];
     if (lines.length) {
-      html += '<div class="fh-extra" style="grid-column:1/-1">';
+      let ex = '<div class="fh-extra">';
       lines.forEach((ln, i) => {
         const label = typeof ln === 'string' ? '' : String(ln?.label ?? '');
         const value = typeof ln === 'string' ? ln : String(ln?.value ?? '');
-        html += `<div class="fh-extra-line"><span>${esc(label)}</span><b data-fh-line="${i}">${esc(value)}</b></div>`;
+        ex += `<div class="fh-extra-line"><span>${esc(label)}</span><b data-fh-line="${i}">${esc(value)}</b></div>`;
       });
-      html += '</div>';
+      ex += '</div>';
+      html += frame('信息', ex, 64);
     }
     // 战役自定义动作按钮
     const actions = Array.isArray(hc.buttons) ? hc.buttons : [];
     if (actions.length) {
-      html += '<div class="fh-actions" style="grid-column:1/-1">'
-        + actions.map((b) => `<button type="button" data-fh-action="${esc(b.id)}">${esc(b.label ?? b.id)}</button>`).join('') + '</div>';
+      html += frame('操作', '<div class="fh-actions">'
+        + actions.map((b) => `<button type="button" data-fh-action="${esc(b.id)}">${esc(b.label ?? b.id)}</button>`).join('') + '</div>', 64);
     }
-    host.innerHTML = html || '<div class="fh-col"><div class="fh-title">—</div></div>';
+    host.innerHTML = html || frame('—', '', 64);
   }
 
   _bindHud() {

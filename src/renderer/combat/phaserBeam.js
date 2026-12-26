@@ -2,12 +2,13 @@
 // 着色器、层参数、时序常量都原样保留，只把绝对尺寸按 width / 0.24 等比放大到游戏尺度。
 import {
   Group, Mesh, TubeGeometry, LineCurve3, SphereGeometry,
-  Vector3, Quaternion, Color, AdditiveBlending, NormalBlending,
+  Vector3, Quaternion, Color, AdditiveBlending, NormalBlending, Float32BufferAttribute,
 } from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { NodeMaterial } from 'three/webgpu';
 import {
   Fn, uniform, uv, positionLocal, normalLocal, positionView, normalView,
-  vec2, vec3, vec4, float, sin, cos, dot, mix, smoothstep, clamp, pow, fract, floor,
+  vec2, vec3, vec4, float, sin, cos, dot, mix, smoothstep, clamp, pow, fract, floor, sqrt, attribute,
 } from 'three/tsl';
 
 const hash3 = Fn(([p]) => fract(sin(dot(p, vec3(127.1, 311.7, 74.7))).mul(43758.5453123)));
@@ -50,9 +51,9 @@ const DEFAULT_TINT = new Color('#ffd66b');
 // 屏幕空间视口参数：焦距（设备像素）= 绘制缓冲高度 / (2·tan(fov/2))。
 // 用于把远处亚像素的光柱/命中点保底到最小像素宽度，消除「远看像一串珠子 + 来回闪」。
 const VIEW = { focalPx: 0 };
-const MIN_OUTER_PX = 3.0;   // 外层光晕半径保底像素（保证远处光柱整条连续可见）
+const MIN_OUTER_PX = 6.0;   // 外层光晕半径保底像素（光晕半径翻倍后同步翻倍，芯的实际大小保持不变）
 const MAX_BOOST = 80;       // 上限只作极端数值保护，正常距离不再截断（截断会残留亚像素串珠）
-const LOD_FULL_PX = 5.0;    // 从保底像素到完整细节的过渡宽度（远处直接归 0：均匀光柱）
+const LOD_FULL_PX = 10.0;   // 从保底像素到完整细节的过渡宽度（随外层光晕翻倍同步放大）
 
 /** 由 FxLayer 每帧调用：同步当前绘制缓冲高度与相机垂直 fov */
 export function setBeamView(heightPx, fovDeg) {
@@ -86,10 +87,19 @@ function beamMaterial(cfg) {
   const uColorB = uniform(new Color(cfg.b));
   // 舰船配置里的武器颜色：相对默认黄色做比值，默认时保持不变
   const uTint = uniform(new Color(1, 1, 1));
+  // 发射端弧线收束：沿 uv.x=0 一侧把光晕半径按圆弧收拢到发射端金球半径，
+  // 避免外层光晕在球外露出一截平切断面（只作用于视觉几何，不改变发射/端点坐标）
+  const capRatio = cfg.k > 0 ? Math.min(1, CAP_K / cfg.k) : 1;
+  const uTaper = uniform(0.0001);
+  const taperT = clamp(uv().x.div(uTaper.max(1e-4)), 0, 1);
+  // 圆弧剖面：sqrt(1-(1-t)^2)，t=0 处与金球相切，向外平滑张开到完整半径
+  const taperArc = sqrt(float(1).sub(float(1).sub(taperT).mul(float(1).sub(taperT))));
+  const taperF = mix(float(capRatio), float(1), taperArc);
+  const taperedLocal = vec3(positionLocal.x.mul(taperF), positionLocal.y.mul(taperF), positionLocal.z);
 
   const material = new NodeMaterial();
   // 沿轴向的高频扰动：让柱体轮廓像流动的火焰，而不是一根塑料管
-  material.positionNode = positionLocal.add(normalLocal.mul(
+  material.positionNode = taperedLocal.add(normalLocal.mul(
     sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
       .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
       .mul(uWobble),
@@ -172,6 +182,7 @@ function beamMaterial(cfg) {
     uLod.value = st.lod;
     uWobble.value = st.wobble;
     uTint.value.copy(st.tint);
+    uTaper.value = st.taper ?? 0.0001;
   });
 
   const entry = { material };
@@ -187,14 +198,14 @@ const LAYERS = [
   // 实心芯：哑光金黄的漫反射实体（不追白亮，峰值压在泛光阈值下，远看也不刺眼），强颗粒
   { k: 0.11, solid: true, grain: 1.20, a: '#ffe2a0', b: '#b8781e', intensity: 0.94, noise: 26, speed: 1.6,
     wobble: 0.004, edge: 1.10, fill: 0.55, bandMix: 0.10, radial: 14, seg: 150 },
-  // 外面按参照图做多层由亮到暗、逐层变宽的柔和光晕（金棕色，向外平滑淡出）
-  { k: 0.34, grain: 0.30, a: '#f0bc64', b: '#e09430', intensity: 0.20, noise: 16, speed: 1.2,
+  // 外面按参照图做多层由亮到暗、逐层变宽的柔和光晕（金棕色，向外平滑淡出）；光晕半径 = 原值 ×2，实心芯不变
+  { k: 0.68, grain: 0.30, a: '#f0bc64', b: '#e09430', intensity: 0.20, noise: 16, speed: 1.2,
     wobble: 0.012, edge: 1.55, fill: 0.0, bandMix: 0.25, radial: 12, seg: 130 },
-  { k: 0.56, grain: 0.25, a: '#d99436', b: '#a86c1c', intensity: 0.10, noise: 10, speed: 0.9,
+  { k: 1.12, grain: 0.25, a: '#d99436', b: '#a86c1c', intensity: 0.10, noise: 10, speed: 0.9,
     wobble: 0.020, edge: 1.90, fill: 0.0, bandMix: 0.35, radial: 12, seg: 120 },
-  { k: 0.92, grain: 0.20, a: '#c28530', b: '#8a5c16', intensity: 0.045, noise: 8, speed: 0.7,
+  { k: 1.84, grain: 0.20, a: '#c28530', b: '#8a5c16', intensity: 0.045, noise: 8, speed: 0.7,
     wobble: 0.026, edge: 2.30, fill: 0.0, bandMix: 0.40, radial: 12, seg: 110 },
-  { k: 1.45, grain: 0.15, a: '#a86e22', b: '#6e460e', intensity: 0.02, noise: 6, speed: 0.6,
+  { k: 2.90, grain: 0.15, a: '#a86e22', b: '#6e460e', intensity: 0.02, noise: 6, speed: 0.6,
     wobble: 0.028, edge: 2.60, fill: 0.0, bandMix: 0.45, radial: 10, seg: 100 },
 ];
 
@@ -202,6 +213,15 @@ const LAYERS = [
 // 只负责盖住圆柱在发射船上的开口断面；不参与任何发射/命中/坐标计算。
 const CAP_LAYER_INDEX = 0;
 const CAP_K = LAYERS[CAP_LAYER_INDEX].k;
+// 前端球：半径 = 实心芯圆柱的直径（= 2 × 芯半径），跟着光束前沿飞过去
+const HEAD_K = CAP_K * 2;
+// 相位炮开火持续时长：编辑器可调，最长 10 秒，默认 3.5 秒
+export const PHASER_BEAM_DURATION_DEFAULT = 3.5;
+export const PHASER_BEAM_DURATION_MAX = 10;
+export function phaserBeamDuration(def) {
+  const v = Number(def?.phaser?.duration_s);
+  return Math.max(0.2, Math.min(PHASER_BEAM_DURATION_MAX, Number.isFinite(v) ? v : PHASER_BEAM_DURATION_DEFAULT));
+}
 const _unitSphere = new SphereGeometry(1, 24, 16);
 const _capMat = (() => {
   const uIntensity = uniform(0);
@@ -216,6 +236,24 @@ const _capMat = (() => {
   material.depthWrite = false;
   uIntensity.onObjectUpdate((frame) => {
     const st = frame?.object?.userData?.__beamCap;
+    if (st) uIntensity.value = st.intensity;
+  });
+  return material;
+})();
+// 前端球材质：比发射端金球更热更亮一点的暖金白，带一点中心高光
+const _headMat = (() => {
+  const uIntensity = uniform(0);
+  const uCenter = uniform(new Color('#fff3cc'));
+  const uRim = uniform(new Color('#f0b04a'));
+  const material = new NodeMaterial();
+  const facing = pow(clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1), 0.8);
+  const col = mix(uRim, uCenter, facing).mul(float(0.65).add(facing.mul(0.35)));
+  material.colorNode = vec4(col.mul(uIntensity), 1);
+  material.transparent = true;
+  material.blending = AdditiveBlending;
+  material.depthWrite = false;
+  uIntensity.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__beamHead;
     if (st) uIntensity.value = st.intensity;
   });
   return material;
@@ -237,6 +275,138 @@ function sharedUnitTube(seg, radial) {
     _unitTubes.set(key, g);
   }
   return g;
+}
+
+
+// ===== 光晕层合并：4 层加法光晕合并为 1 张网格 + 1 个共享着色器 =====
+// 每层半径 k 直接烘焙进顶点坐标；各层静态参数（颜色/噪声/边缘/颗粒/强度/收束比/wobble）走顶点属性，
+// 逐光束动态状态（时间/前沿/强度/染色）仍由 object 组 uniform 更新，坐标与发射链路完全不变。
+// 这样每条光束的 draw call 从 7 次降到 4 次（实心芯 1 + 合并光晕 1 + 发射端金球 1 + 前端球 1）。
+let _haloGeo = null;
+let _haloMat = null;
+
+// WebGPU 顶点缓冲上限 8 个：position/normal/uv 已占 3 个，剩余参数必须打包进 vec4 属性（共 4 个）
+function _addVec4Attr(g, name, n, v) {
+  const a = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) { a[i * 4] = v[0]; a[i * 4 + 1] = v[1]; a[i * 4 + 2] = v[2]; a[i * 4 + 3] = v[3]; }
+  g.setAttribute(name, new Float32BufferAttribute(a, 4));
+}
+
+function sharedHaloGeometry() {
+  if (_haloGeo) return _haloGeo;
+  const parts = [];
+  for (const L of LAYERS) {
+    if (L.solid) continue;
+    const g = sharedUnitTube(L.seg, L.radial).clone();
+    const pos = g.attributes.position;
+    for (let i = 0; i < pos.count; i++) pos.setXY(i, pos.getX(i) * L.k, pos.getY(i) * L.k);
+    const n = pos.count;
+    const ca = new Color(L.a), cb = new Color(L.b);
+    _addVec4Attr(g, 'aParams', n, [L.k, Math.min(1, CAP_K / L.k), L.wobble, L.noise]);
+    _addVec4Attr(g, 'aParams2', n, [L.speed, L.edge, L.bandMix, L.fill ?? 0]);
+    _addVec4Attr(g, 'aColorA', n, [ca.r, ca.g, ca.b, L.grain ?? 1]);
+    _addVec4Attr(g, 'aColorB', n, [cb.r, cb.g, cb.b, L.intensity]);
+    parts.push(g);
+  }
+  _haloGeo = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  return _haloGeo;
+}
+
+function haloBeamMaterial() {
+  if (_haloMat) return _haloMat;
+  const uTime = uniform(0);
+  const uIntensity = uniform(0);
+  const uHead = uniform(0);
+  const uFlicker = uniform(0);
+  const uLod = uniform(1);
+  const uTint = uniform(new Color(1, 1, 1));
+  const uTaperBase = uniform(0.0001);
+  const uWobbleBase = uniform(0);
+
+  const aParams = attribute('aParams', 'vec4');
+  const aParams2 = attribute('aParams2', 'vec4');
+  const aColorA4 = attribute('aColorA', 'vec4');
+  const aColorB4 = attribute('aColorB', 'vec4');
+  const aK = aParams.x;
+  const aCapRatio = aParams.y;
+  const aWobble = aParams.z;
+  const aNoise = aParams.w;
+  const aSpeed = aParams2.x;
+  const aEdge = aParams2.y;
+  const aBandMix = aParams2.z;
+  const aFill = aParams2.w;
+  const aColorA = aColorA4.rgb;
+  const aGrain = aColorA4.a;
+  const aColorB = aColorB4.rgb;
+  const aIntensity = aColorB4.a;
+
+  // 发射端弧线收束：每层收束长度按该层半径 k 走，与原逐层 shader 完全一致
+  const taperT = clamp(uv().x.div(clamp(uTaperBase.mul(aK), 0.01, 0.5).max(1e-4)), 0, 1);
+  const taperArc = sqrt(float(1).sub(float(1).sub(taperT).mul(float(1).sub(taperT))));
+  const taperF = mix(aCapRatio, float(1), taperArc);
+  const taperedLocal = vec3(positionLocal.x.mul(taperF), positionLocal.y.mul(taperF), positionLocal.z);
+
+  const material = new NodeMaterial();
+  material.positionNode = taperedLocal.add(normalLocal.mul(
+    sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
+      .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
+      .mul(uWobbleBase.mul(aWobble)),
+  ));
+
+  const t = uTime.mul(aSpeed);
+  const ang = uv().y.mul(6.2831853);
+  const circ = vec2(cos(ang), sin(ang)).mul(1.35);
+  const q = vec3(uv().x.mul(aNoise).sub(t), circ.x, circ.y.add(t.mul(0.18)));
+  const warp = vec3(
+    fbm(q.mul(1.7).add(vec3(11, 0, 0))),
+    fbm(q.mul(1.7).add(vec3(0, 9, 0))),
+    fbm(q.mul(1.7).add(vec3(0, 0, 13))),
+  );
+  const n = mix(float(0.5), fbm(q.add(warp.mul(1.6)).sub(vec3(t.mul(0.35), 0, 0))), uLod);
+  const revealMask = float(1).sub(smoothstep(uHead.sub(0.05), uHead, uv().x));
+  const headMask = mix(revealMask, float(1), smoothstep(0.98, 1.0, uHead));
+  const facing = clamp(dot(normalView.normalize(), positionView.normalize().negate()), 0, 1);
+  const body = mix(aFill, float(1), pow(facing, aEdge));
+  const band = mix(float(1), smoothstep(0.30, 0.78, n), aBandMix);
+  const flow = mix(
+    float(0.90),
+    float(0.90).add(sin(uv().x.mul(13).sub(uTime.mul(9)).add(n.mul(3))).mul(0.10)),
+    uLod,
+  );
+  const gc = floor(vec3(uv().x.mul(aNoise).mul(15.0).sub(uTime.mul(4.5)), circ.x.mul(7.5), circ.y.mul(7.5)));
+  const gr1 = hash3(gc);
+  const gr2 = hash3(floor(gc.mul(1.9).add(vec3(3.1, 5.7, 1.9))));
+  const grain = mix(float(0.5), gr1.mul(0.62).add(gr2.mul(0.38)), uLod);
+  const grainMul = clamp(
+    float(1).add(grain.sub(float(0.5)).mul(float(1.45).mul(aGrain)).mul(uLod)),
+    0.22, 1.55,
+  );
+  const a = body.mul(headMask).mul(float(0.62).add(band.mul(0.38))).mul(float(0.86).add(flow.mul(0.14)));
+  const col = mix(aColorB, aColorA, smoothstep(0.30, 0.95, n))
+    .mul(float(0.90).add(n.mul(0.20)))
+    .mul(float(1).add(uFlicker.mul(0.25)));
+
+  material.colorNode = vec4(col.mul(uTint).mul(a).mul(grainMul).mul(uIntensity).mul(aIntensity), 1);
+  material.transparent = true;
+  material.blending = AdditiveBlending;
+  material.depthWrite = false;
+
+  uTime.onObjectUpdate((frame) => {
+    const st = frame?.object?.userData?.__beamHalo;
+    if (!st) return;
+    uTime.value = st.time;
+    uIntensity.value = st.intensity;
+    uHead.value = st.head;
+    uFlicker.value = st.flicker;
+    uLod.value = st.lod;
+    uWobbleBase.value = st.wobble;
+    uTaperBase.value = st.taper;
+    uTint.value.copy(st.tint);
+  });
+
+  _haloMat = material;
+  return material;
 }
 
 const _zAxis = new Vector3(0, 0, 1);
@@ -280,26 +450,41 @@ export class PhaserBeam extends Group {
     this.fireTime = -1e9;
     this.duration = duration;
     this.active = 0;
+    this.arrived = false;        // 光束前沿是否已经打到目标
+    this.travelTime = 0;         // 从发射端飞到目标所需时间（秒）
+    this.travelSpeed = 9000;     // 光束前沿飞行速度（米/秒）
     this.from = new Vector3();
     this.to = new Vector3();
     this._scale = width / 0.24;
     this._boost = 1;
     this._lod = 1;
 
-    const mk = (L) => {
-      const { material } = beamMaterial(L);
-      const mesh = new Mesh(sharedUnitTube(L.seg, L.radial), material);
-      mesh.frustumCulled = false;
-      mesh.visible = false;
-      // 每光束每层的逐帧状态（object 组 uniform 按网格对象取用）
-      const state = {
-        time: 0, intensity: 0, head: 0, flicker: 0, lod: 1, wobble: L.wobble, tint: new Color(1, 1, 1),
-      };
-      mesh.userData.__beamLayer = state;
-      this.add(mesh);
-      return { mesh, L, state };
+    // 实心芯单独一张网格（不透明、写深度）
+    const coreL = LAYERS[CAP_LAYER_INDEX];
+    const { material: coreMat } = beamMaterial(coreL);
+    const coreMesh = new Mesh(sharedUnitTube(coreL.seg, coreL.radial), coreMat);
+    coreMesh.frustumCulled = false;
+    coreMesh.visible = false;
+    const coreState = {
+      time: 0, intensity: 0, head: 0, flicker: 0, lod: 1, wobble: coreL.wobble, tint: new Color(1, 1, 1),
+      taper: 0.0001,
     };
-    this._layers = LAYERS.map(mk);
+    coreMesh.userData.__beamLayer = coreState;
+    this.add(coreMesh);
+    this._core = { mesh: coreMesh, L: coreL, state: coreState };
+
+    // 4 层光晕合并为一张网格（各层参数在顶点属性里）
+    const haloState = {
+      time: 0, intensity: 0, head: 0, flicker: 0, lod: 1, wobble: 0, taper: 0.0001, tint: new Color(1, 1, 1),
+    };
+    const haloMesh = new Mesh(sharedHaloGeometry(), haloBeamMaterial());
+    haloMesh.frustumCulled = false;
+    haloMesh.visible = false;
+    haloMesh.userData.__beamHalo = haloState;
+    this.add(haloMesh);
+    this._halo = { mesh: haloMesh, state: haloState };
+    this._taperBase = 0.0001;
+    this._wobbleBase = 0;
     this._viewFocal = -1;
 
     // 发射端金球（与主光柱同半径、同起点，由 _rebuild 一起摆放）
@@ -309,6 +494,14 @@ export class PhaserBeam extends Group {
     capMesh.userData.__beamCap = { intensity: 0 };
     this.add(capMesh);
     this._cap = capMesh;
+
+    // 前端飞行球：跟光束前沿一起从发射船飞到目标，到达后隐藏（由命中爆炸接管）
+    const headMesh = new Mesh(_unitSphere, _headMat);
+    headMesh.frustumCulled = false;
+    headMesh.visible = false;
+    headMesh.userData.__beamHead = { intensity: 0 };
+    this.add(headMesh);
+    this._head = headMesh;
 
     this.visible = false;
     this._tint = new Color(1, 1, 1);
@@ -322,7 +515,8 @@ export class PhaserBeam extends Group {
       c.g / Math.max(1e-4, DEFAULT_TINT.g),
       c.b / Math.max(1e-4, DEFAULT_TINT.b),
     );
-    for (const l of this._layers) l.state.tint.copy(this._tint);
+    this._core.state.tint.copy(this._tint);
+    this._halo.state.tint.copy(this._tint);
   }
 
   /**
@@ -336,6 +530,7 @@ export class PhaserBeam extends Group {
     this._rebuild();
 
     this.fireTime = this.time;
+    this.arrived = false;
     this.visible = true;
   }
 
@@ -387,21 +582,32 @@ export class PhaserBeam extends Group {
       _beamQuat.identity();
     }
     const zScale = Math.max(len, 1e-4);
-    for (const l of this._layers) {
-      const r = Math.max(1e-5, this.width * l.L.k * boost);
-      const m = l.mesh;
-      m.position.copy(this.from);
-      m.quaternion.copy(_beamQuat);
-      m.scale.set(r, r, zScale);
-      m.visible = true;
-      l.state.wobble = (l.L.wobble * this._scale * lod) / r;
-    }
+    // 实心芯
+    const core = this._core;
+    const cr = Math.max(1e-5, this.width * core.L.k * boost);
+    core.mesh.position.copy(this.from);
+    core.mesh.quaternion.copy(_beamQuat);
+    core.mesh.scale.set(cr, cr, zScale);
+    core.mesh.visible = true;
+    core.state.wobble = (core.L.wobble * this._scale * lod) / cr;
+    core.state.taper = 0.0001;
+    // 合并光晕：几何已按各层 k 烘焙半径，整张网格统一缩放 R = width * boost（Z 拉伸到光束长度）
+    const R = Math.max(1e-5, this.width * boost);
+    const halo = this._halo;
+    halo.mesh.position.copy(this.from);
+    halo.mesh.quaternion.copy(_beamQuat);
+    halo.mesh.scale.set(R, R, zScale);
+    halo.mesh.visible = true;
+    this._taperBase = (this.width * 2.6) / Math.max(len, 1e-3);
+    this._wobbleBase = (this._scale * lod) / R;
     // 金球：位置直接取主光柱层 mesh 的位置（同一 from、同一坐标系），半径 = 主光柱半径（含同样的 boost）
-    const ref = this._layers[CAP_LAYER_INDEX].mesh;
+    const ref = this._core.mesh;
     const capR = Math.max(1e-5, this.width * CAP_K * boost);
     this._cap.position.copy(ref.position);
     this._cap.scale.setScalar(capR);
     this._cap.visible = true;
+    // 前端球半径 = 实心芯直径（随 boost 同步保底）
+    this._head.scale.setScalar(Math.max(1e-5, this.width * HEAD_K * boost));
   }
 
   update(dt) {
@@ -410,19 +616,31 @@ export class PhaserBeam extends Group {
     if (VIEW.focalPx > 0 && VIEW.focalPx !== this._viewFocal && this.visible) this._rebuild();
 
     const t = this.time - this.fireTime;
-    const grow = 0.08;
     const fade = 0.32;
+    // 前沿飞行时间：按当前起点→终点距离 / 速度；再夹在合理范围，保证短时长光束也有可见的飞行段
+    const dxT = this.to.x - this.from.x;
+    const dyT = this.to.y - this.from.y;
+    const dzT = this.to.z - this.from.z;
+    const lenT = Math.hypot(dxT, dyT, dzT);
+    const travelT = Math.min(
+      Math.max(0.04, Math.min(1.5, lenT / Math.max(1, this.travelSpeed))),
+      Math.max(0.04, this.duration * 0.45),
+    );
+    this.travelTime = travelT;
     let head = 0, env = 0;
-
-    if (t >= 0 && t < grow) {
-      head = t / grow;
-      env = t / grow;
-    } else if (t >= grow && t < this.duration) {
-      head = 1; env = 1;
+    let arrived = false;
+    if (t >= 0 && t < travelT) {
+      // 飞行阶段：光束从发射端向目标伸出，前沿球走在最前面
+      head = t / travelT;
+      env = Math.min(1, t / 0.05);
+    } else if (t >= travelT && t < this.duration) {
+      head = 1; env = 1; arrived = true;
     } else if (t >= this.duration && t < this.duration + fade) {
       head = 1;
       env = 1 - (t - this.duration) / fade;
+      arrived = true;
     }
+    this.arrived = arrived;
 
     this.active = Math.max(0, env);
     this.visible = env > 0.002;
@@ -433,17 +651,40 @@ export class PhaserBeam extends Group {
     // 几何被放大后单像素亮度略降，避免远处反而更刺眼
     const boostGain = Math.pow(this._boost, -0.3);
 
-    for (const l of this._layers) {
-      const r = Math.max(1e-5, this.width * l.L.k * this._boost);
-      const s = l.state;
-      s.time = this.time;
-      s.intensity = l.L.intensity * env * boostGain;
-      s.head = head;
-      s.flicker = flicker;
-      s.lod = lod;
-      s.wobble = (l.L.wobble * this._scale * lod) / r;
-    }
+    // 实心芯逐帧状态
+    const core = this._core;
+    const cr = Math.max(1e-5, this.width * core.L.k * this._boost);
+    core.state.time = this.time;
+    core.state.intensity = core.L.intensity * env * boostGain;
+    core.state.head = head;
+    core.state.flicker = flicker;
+    core.state.lod = lod;
+    core.state.wobble = (core.L.wobble * this._scale * lod) / cr;
+    // 合并光晕逐帧状态（各层强度/颜色等静态参数来自顶点属性）
+    const hs = this._halo.state;
+    hs.time = this.time;
+    hs.intensity = env * boostGain;
+    hs.head = head;
+    hs.flicker = flicker;
+    hs.lod = lod;
+    hs.wobble = this._wobbleBase;
+    hs.taper = this._taperBase;
     this._cap.userData.__beamCap.intensity = env * boostGain;
+    // 前端球：只在飞行阶段显示，位置沿当前 from→to 按进度推进
+    const flying = env > 0.002 && !arrived && t >= 0;
+    this._head.visible = flying;
+    this._head.userData.__beamHead.intensity = flying ? env * boostGain * 1.15 : 0;
+    if (flying) {
+      const p = Math.max(0, Math.min(1, t / travelT));
+      const dx = this.to.x - this.from.x;
+      const dy = this.to.y - this.from.y;
+      const dz = this.to.z - this.from.z;
+      this._head.position.set(
+        this.from.x + dx * p,
+        this.from.y + dy * p,
+        this.from.z + dz * p,
+      );
+    }
 
     // 结束后自动隐藏（几何为共享实例，不销毁）
     if (t > this.duration + fade + 0.25) {
@@ -456,12 +697,18 @@ export class PhaserBeam extends Group {
   stopNow() {
     this.fireTime = -1e9;
     this.active = 0;
+    this.arrived = false;
     this.visible = false;
     this._hideLayers();
   }
 
   _hideLayers() {
-    for (const l of this._layers) l.mesh.visible = false;
+    this._core.mesh.visible = false;
+    this._halo.mesh.visible = false;
     if (this._cap) this._cap.visible = false;
+    if (this._head) {
+      this._head.visible = false;
+      this._head.userData.__beamHead.intensity = 0;
+    }
   }
 }

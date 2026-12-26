@@ -1760,6 +1760,8 @@ function syncClassFields() {
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
   $('phaser-reload').value = String(state.def.phaser.reload_s);
+  if ($('phaser-duration')) $('phaser-duration').value = String(round(state.def.phaser.duration_s ?? 3.5, 1));
+  if ($('phaser-prepare')) $('phaser-prepare').value = String(round(state.def.phaser.prepare_s ?? 0.6, 1));
   if ($('phaser-aim-slew')) $('phaser-aim-slew').value = String(round(state.def.phaser.aimSlewDeg_s ?? 90, 0));
   if ($('phaser-shield-dmg')) $('phaser-shield-dmg').value = String(round(state.def.phaser.shieldDamage, 0));
   if ($('phaser-hull-dmg')) $('phaser-hull-dmg').value = String(round(state.def.phaser.hullDamage, 0));
@@ -1812,6 +1814,18 @@ function bindClassFields() {
   }
   $('phaser-reload').addEventListener('change', () => {
     state.def.phaser.reload_s = Math.max(0.1, Number($('phaser-reload').value) || 2);
+    markDirty();
+  });
+  $('phaser-duration')?.addEventListener('change', () => {
+    // 开火持续时长：最长 10 秒，默认 3.5 秒
+    state.def.phaser.duration_s = Math.max(0.2, Math.min(10, Number($('phaser-duration').value) || 3.5));
+    syncClassFields();
+    markDirty();
+  });
+  $('phaser-prepare')?.addEventListener('change', () => {
+    // 准备时间：发射点/发射环汇聚到光束点亮的时间，默认 0.6 秒
+    state.def.phaser.prepare_s = Math.max(0.05, Math.min(10, Number($('phaser-prepare').value) || 0.6));
+    syncClassFields();
     markDirty();
   });
   $('phaser-aim-slew')?.addEventListener('change', () => {
@@ -2444,7 +2458,7 @@ function bindNewClass() {
       model: 'model.glb', length_m,
       orientation: { nose: '+Z', up: '+Y' },
       warp: { nacelles: [] },
-      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: DEFAULT_PHASER_COLOR }, reload_s: 2 },
+      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: DEFAULT_PHASER_COLOR }, reload_s: 2, duration_s: 3.5, prepare_s: 0.6 },
       torpedo: { launchers: [], reload_s: 8, magazine: 5, burstInterval_s: 1, reserve: 100, speed_mps: 6000 },
       shield: { center: [0, 0, 0], radius: [255, 105, 348], color: '#4d8dff' },
       audio: {}, colliders: [],

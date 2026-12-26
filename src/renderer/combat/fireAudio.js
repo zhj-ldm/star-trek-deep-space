@@ -71,4 +71,5 @@ export function playWeapon(audio, name, {
   lastAnyByType.set(name, t);
   const dur = cutAt > 0 && cutAt < res.duration ? cutAt : res.duration;
   voices.push({ end: t + dur, score, stop: res.stop });
+  return res;   // { duration, stop }：AI 充能取消时可提前截断
 }

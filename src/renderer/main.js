@@ -38,7 +38,7 @@ import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { SpatialGrid } from './combat/spatialGrid.js';
 import { ShipExplosion } from './combat/shipExplosion.js';
-import { updatePhaserImpactFx } from './combat/phaserImpactFx.js';
+import { updatePhaserImpactFx, updatePhaserHitFlashFx } from './combat/phaserImpactFx.js';
 import { resolveShipModelUrl } from '../shared/ship/shipConfig.js';
 import { interiorCameraPose } from '../shared/ship/interiorView.js';
 import {
@@ -82,6 +82,13 @@ let deathReady = false;
 const deathExplosions = [];
 deathEl.exit?.addEventListener('click', () => location.reload());
 let opsMenu = null;
+let devOptionsOn = false;   // 开发人员选项总开关（按 4 系统 → 8 切换；关闭后开发项隐藏）
+let devHudTools = true;     // 开发页内：左侧帧率行 + 顶栏「布光」按钮是否显示（第 5 项切换）
+// 帧率行 / 布光按钮只在「开发人员选项已开启 且 第 5 项为开」时显示；关闭开发选项一并隐藏
+function applyDevHudVisibility() {
+  document.body.classList.toggle('hide-dev-hud', !(devOptionsOn && devHudTools));
+}
+applyDevHudVisibility();
 // 运行态场景保存/恢复：冻结所有 AI（轨道运动继续）、当前世界信息与快照元信息
 let aiFrozen = true;                    // 加载完成前先按冻结处理，避免 AI 在恢复快照前乱动
 let activeWorldInfo = null;
@@ -703,7 +710,7 @@ let shiftHeld = false;          // 全局 Shift 状态（驾驶舱移动加速�
 // 只照亮舱内附近，不改任何模型材质（内饰模型保持原样）。
 const interiorCabLight = new PointLight(0xdfe9ff, 0, 45, 2);
 scene.add(interiorCabLight);
-const INTERIOR_CAB_LIGHT_INTENSITY = 20;
+const INTERIOR_CAB_LIGHT_INTENSITY = 2.2;
 
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
@@ -1747,7 +1754,7 @@ function toggleVelSync() {
 // ---------------- 低速度档位（O/L 脉冲）：前进 8 档 + 后退 8 档，锁存
 let rcsGear = 0;
 function setRcsGear(g, silent = false) {
-  const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 300, 460, 600, 800, 1000];
+  const speeds = CONFIG.rcsGear?.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
   const next = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
   if (next === rcsGear) return;
   releaseVelHold();
@@ -2529,19 +2536,24 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
   const inSystem = (bk) => smSystemId === 'sol'
     ? !(bk ?? '').startsWith('gx:')
     : (bk ?? '').startsWith(`gx:${smSystemId}:`);
+  // 归在星球名下的舰船（轨道舰 / 星球旁单位）：星系视图里折叠到星球名下（只显示星球徽标计数），
+  // 不单独画可点击标记；点星球进入该星球的轨道视图后才能看到并选择它们。
+  // 深空 / 巡逻舰不属于任何星球，仍可在星系视图直接点选。
+  const planetBound = new Set();
+  for (const k of frame.keys) {
+    if (k === frame.starKey) continue;
+    for (const { s } of shipsAround(k)) planetBound.add(s);
+  }
 
-  // 各星球附近的舰船数量（用于低倍率下的「友 / 敌」徽标）
+  // 各星球附近的舰船数量（用于低倍率下的「友 / 敌」徽标）：与下方折叠归属使用同一套 shipsAround 判定
   const shipCount = new Map();
-  for (const sh of aiShips) {
-    const key = sh.bodyKey;
-    const p = PROFILES[key];
-    if (!key || !p?.orbitPos_m || !inSystem(key)) continue;
-    const d = Math.hypot(
-      sh.pos[0] - p.orbitPos_m[0], sh.pos[1] - p.orbitPos_m[1], sh.pos[2] - p.orbitPos_m[2]);
-    if (d > detectionRadiusM(key)) continue;
-    const c = shipCount.get(key) ?? { f: 0, e: 0 };
-    if (sh.def?.role === 'enemy') c.e++; else c.f++;
-    shipCount.set(key, c);
+  for (const k of frame.keys) {
+    if (k === frame.starKey) continue;
+    const c = { f: 0, e: 0 };
+    for (const { s: sh } of shipsAround(k)) {
+      if (sh.def?.role === 'enemy') c.e++; else c.f++;
+    }
+    if (c.f || c.e) shipCount.set(k, c);
   }
 
   // 轨道圈（以本星系主星为圆心，用日心坐标绘制）
@@ -2616,9 +2628,6 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       ctx.fillStyle = isActive ? '#bfe4ff' : (isDwarf ? 'rgba(200,215,235,0.6)' : '#dfe9ff');
       ctx.font = '13px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
       ctx.fillText(p.name.split(' ')[0], x + rr + 6, y + 5);
-      ctx.fillStyle = 'rgba(140,170,200,0.7)';
-      ctx.font = '11px ui-monospace, Menlo, monospace';
-      ctx.fillText(isActive ? L('当前', 'Current') : fmtDist(distanceTo(k)), x + rr + 6, y + 20);
     }
     const cnt = shipCount.get(k);
     if (cnt) {
@@ -2626,7 +2635,7 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       const txtF = `●${cnt.f}`;
       const txtE = `●${cnt.e}`;
       const w = ctx.measureText(txtF).width + (cnt.e ? ctx.measureText(txtE).width + 7 : 0);
-      const bx = x + rr + 6, by = y + 27;
+      const bx = x + rr + 6, by = y + 12;
       ctx.fillStyle = 'rgba(4, 10, 20, 0.82)';
       ctx.fillRect(bx - 3, by, w + 6, 14);
       let ox = bx;
@@ -2730,6 +2739,7 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       ctx.setLineDash([]);
     }
 
+    if (planetBound.has(sh)) continue;
     const [x, y] = smProj(gameToHelio(sh.pos));
     if (x < -40 || x > W + 40 || y < -30 || y > H + 30) continue;
     const on = i === smShipSel;
@@ -4260,6 +4270,19 @@ opsMenu = new OpsMenu({
     colliders: () => { if (colliderGroup) colliderGroup.visible = !colliderGroup.visible; },
     noseAxis: () => { if (axisLine) axisLine.visible = !axisLine.visible; },
     sound: () => { opsSoundOn = !opsSoundOn; },
+    // 开发人员选项总开关（开启后显示冻结 AI / 保存场景 / 另存为世界 / 锁定友舰 / 帧率与布光按钮）
+    toggleDev: (on) => {
+      devOptionsOn = typeof on === 'boolean' ? on : !devOptionsOn;
+      applyDevHudVisibility();
+      if (!devOptionsOn) lookPanel?.show(false);   // 关掉开发选项时一并收起布光面板
+      opsMenu?.render();
+    },
+    // 开发页第 5 项：单独显示/隐藏左侧帧率行与顶栏「布光」按钮（只隐藏入口，布光面板快捷键 ` 仍可用）
+    toggleDevHud: () => {
+      devHudTools = !devHudTools;
+      applyDevHudVisibility();
+      opsMenu?.render();
+    },
     // 是否允许锁定友舰（永久保存）
     allowLockFriendly: () => { combat?.setAllowLockFriendly(!combat.allowLockFriendly); opsMenu.render(); },
     // 强制友军交火（测试模式，默认关）：开火前（fleetAI/npcCombat）+ 伤害结算（combat）同时放行
@@ -4355,6 +4378,8 @@ opsMenu = new OpsMenu({
       noseAxis: !!axisLine?.visible,
       interior: { available: interiorAvailable(), on: interiorOn },
       dev: {
+        enabled: !!devOptionsOn,
+        hudTools: !!devHudTools,
         frozen: !!aiFrozen,
         saveConfirm: performance.now() < saveConfirmUntil,
         busy: !!worldSaveBusy,
@@ -4620,7 +4645,10 @@ window.addEventListener('keydown', (e) => {
   else if (k === 'v') setImpulseLevel(env.impulseActive || env.impulseBraking ? 0 : (env.impulseLevel > 0 ? env.impulseLevel : 1));
   else if (e.code === 'Space' || k === ' ') {
     e.preventDefault();
-    combat?.firePhaser();
+    if (combat) {
+      combat.phaserHeld = true;   // 按住不放：冷却结束后自动连续开火
+      combat.firePhaser();
+    }
   }
   else if (k === 'x') combat?.toggleCloak();
   else if (k === 'm') toggleVelSync();
@@ -4679,6 +4707,7 @@ window.addEventListener('keyup', (e) => {
   }
   if (onFoot && (k === 'w' || k === 'a' || k === 's' || k === 'd')) { foot.keys[k] = false; return; }
   if (k === 'e') combat?.onTorpedoUp();
+  else if (e.code === 'Space' || k === ' ') combat?.onPhaserUp();
   else if (k === 'w') keys.pitchDown = false;
   else if (k === 's') keys.pitchUp = false;
   else if (k === 'a') keys.rollLeft = false;
@@ -4700,6 +4729,7 @@ window.addEventListener('blur', () => {
   foot.keys = { w: false, a: false, s: false, d: false };
   interiorMove.held.clear();
   shiftHeld = false;
+  combat?.onPhaserUp();
   combat?.onTorpedoUp();
 });
 
@@ -4841,7 +4871,8 @@ function initFreeOrbit(shipQ) {
   freeLastYaw = rig.yaw;
   freeLastPitch = rig.pitch;
 }
-let camGroundT = 1;                     // 相机贴地夹取比例（1 = 不夹；收紧立即、放松平滑）
+let camGroundT = 1;                     // 旧版相机贴地夹取比例（保留变量兼容，当前不再缩放吊臂）
+let camGroundLastH = [0, 0, 1];         // 相机贴地限位用的上一水平方位（极端正下方时兜底）
 let camFovDeg = CONFIG.camera.fovDeg;
 const _camTmp = new Vector3();
 
@@ -5086,70 +5117,75 @@ function placeCamera(dt = 0, groundLift = null) {
   // 镜头一跳一跳地闪，飞船也压不到地面。
   const anchorBody = env.relBase ?? env.nearestBody().body;
   const A = anchorBody.center;
-  const rx = env.rel?.[0] ?? (env.p[0] - A[0]);
-  const ry = env.rel?.[1] ?? (env.p[1] - A[1]);
-  const rz = env.rel?.[2] ?? (env.p[2] - A[2]);
+  const rxPhys = env.rel?.[0] ?? (env.p[0] - A[0]);
+  const ryPhys = env.rel?.[1] ?? (env.p[1] - A[1]);
+  const rzPhys = env.rel?.[2] ?? (env.p[2] - A[2]);
 
-  // ---- 相机贴地碰撞：碰地就停，绝不穿地 ----
-  // 收紧（被地面挡住）立即生效；放松（离开地面）缓慢过渡。
-  // 纯几何夹取在"临界高度"上会每帧夹/不夹来回切，镜头就在两个位置之间闪，
-  // 所以恢复上一版的 camGroundT 平滑（收紧快、放松慢）。
+  // 严格跟随：镜头轨道中心永远是「飞船模型」的渲染位置（物理位置 + 近地视觉抬升
+  // groundLift）。此前相机没有计入 groundLift，且撞地时相机会被地形夹取缩短/前推，
+  // 导致贴着地表/撞山时镜头中心偏离船模、看起来像视角自己在往前跑。
+  // 现在相机相对飞船只由用户视角（yaw/pitch/distance）决定，任何碰撞/贴地都不改它。
+  const liftX = groundLift ? groundLift[0] : 0;
+  const liftY = groundLift ? groundLift[1] : 0;
+  const liftZ = groundLift ? groundLift[2] : 0;
+  const rx = rxPhys + liftX;
+  const ry = ryPhys + liftY;
+  const rz = rzPhys + liftZ;
+
+  // 相机地面限位：机位要沉到地表以下时，卡在“刚好贴地”的仰角上，不能再往下。
+  // 保持相机到船模的距离 d 不变、水平方位也不变，只把俯仰角抬到贴地临界值：
+  //  - 不会像旧的 camGroundT 那样沿吊臂缩放/往前推；
+  //  - 也不会像“径向抬到地面”那样，继续往下拖时水平分量越缩越小（看起来像慢慢前移缩放）；
+  //  - 每帧直接求连续的贴地临界仰角，不依赖夹/不夹状态切换，不会来回闪。
   {
     const cb = env.nearestBody().body;
     const bc = cb.center;
-    const MARGIN = 5;
-    // 天体中心相对锚点的偏移（同一颗天体时精确为 0）
     const b0x = bc[0] - A[0], b0y = bc[1] - A[1], b0z = bc[2] - A[2];
-    const groundRAt = (x, y, z) => {
-      const dx = x - b0x, dy = y - b0y, dz = z - b0z;
-      const r = Math.hypot(dx, dy, dz) || 1;
-      return cb.R + terrainHeight(dx / r, dy / r, dz / r, cb.profile, cb.R) + MARGIN;
+    const sx = rx - b0x, sy = ry - b0y, sz = rz - b0z;
+    const sLen = Math.hypot(sx, sy, sz) || 1;
+    const ux = sx / sLen, uy = sy / sLen, uz = sz / sLen;   // 当地“上”方向
+    const belowAt = (oxx, oyy, ozz) => {
+      const px = sx + oxx, py = sy + oyy, pz = sz + ozz;
+      const r = Math.hypot(px, py, pz) || 1;
+      const need = cb.R + terrainHeight(px / r, py / r, pz / r, cb.profile, cb.R) + 5;
+      return r < need;
     };
-    const belowGround = (x, y, z) => {
-      const dx = x - b0x, dy = y - b0y, dz = z - b0z;
-      return Math.hypot(dx, dy, dz) < groundRAt(x, y, z);
-    };
-    let tTarget = 1;
-    if (belowGround(rx + ox, ry + oy, rz + oz)) {
-      // 从船（地面以上）到机位的线段上二分，取最远的非穿地点：贴地即停
-      let lo = 0.02;
-      let hi = 1;
-      for (let i = 0; i < 14; i++) {
-        const mid = (lo + hi) * 0.5;
-        if (belowGround(rx + ox * mid, ry + oy * mid, rz + oz * mid)) hi = mid;
-        else lo = mid;
-      }
-      tTarget = lo;
-    }
-    // 收紧也不再一帧硬跳：约 0.12 s 收敛到目标（dt 为 0 时直接对齐），
-    // 中间低于地面的部分由下方"按自身方向抬到地表以上"的径向夹取兜底，全程连续不突变。
-    if (tTarget < camGroundT) {
-      if (dt > 0) camGroundT += (tTarget - camGroundT) * Math.min(1, dt * 8);
-      else camGroundT = tTarget;
-    } else if (dt > 0) camGroundT += (tTarget - camGroundT) * Math.min(1, dt * 2.2);
-    else camGroundT = tTarget;
-    if (tTarget >= 1 && camGroundT > 0.999) camGroundT = 1;
-    if (camGroundT !== 1) {
-      ox *= camGroundT; oy *= camGroundT; oz *= camGroundT;
-      // 兜底：视线段本身贴着地形时，按机位自身方向再抬到地表以上
-      const crx = rx + ox - b0x;
-      const cry = ry + oy - b0y;
-      const crz = rz + oz - b0z;
-      const crl = Math.hypot(crx, cry, crz) || 1;
-      const need = groundRAt(rx + ox, ry + oy, rz + oz);
-      if (crl < need) {
-        const k = need / crl;
-        ox = b0x + crx * k - rx;
-        oy = b0y + cry * k - ry;
-        oz = b0z + crz * k - rz;
+    if (belowAt(ox, oy, oz)) {
+      const d = Math.hypot(ox, oy, oz);
+      if (d > 1e-6) {
+        const v = ox * ux + oy * uy + oz * uz;
+        let hx = ox - v * ux, hy = oy - v * uy, hz = oz - v * uz;
+        const h = Math.hypot(hx, hy, hz);
+        if (h > 1e-5) {
+          hx /= h; hy /= h; hz /= h;
+          camGroundLastH[0] = hx; camGroundLastH[1] = hy; camGroundLastH[2] = hz;
+        } else {
+          hx = camGroundLastH[0]; hy = camGroundLastH[1]; hz = camGroundLastH[2];
+        }
+        // 固定水平方位与距离，二分求最低（最靠下）的合法仰角
+        let lo = Math.atan2(v, h);       // 原始（穿地）仰角
+        let hi = Math.PI / 2;            // 正上方（必然在地表以上）
+        for (let i = 0; i < 20; i++) {
+          const mid = (lo + hi) * 0.5;
+          const c = Math.cos(mid), sn = Math.sin(mid);
+          if (belowAt(d * (c * hx + sn * ux), d * (c * hy + sn * uy), d * (c * hz + sn * uz))) lo = mid;
+          else hi = mid;
+        }
+        const c = Math.cos(hi), sn = Math.sin(hi);
+        ox = d * (c * hx + sn * ux);
+        oy = d * (c * hy + sn * uy);
+        oz = d * (c * hz + sn * uz);
       }
     }
   }
+
   camRender.ax = A[0]; camRender.ay = A[1]; camRender.az = A[2];
   camRender.x = rx + ox; camRender.y = ry + oy; camRender.z = rz + oz;
   camRender.sx = rx; camRender.sy = ry; camRender.sz = rz;
-  camRender.px = -ox; camRender.py = -oy; camRender.pz = -oz;
-  camWorld.set(shipPos.x + ox, shipPos.y + oy, shipPos.z + oz);
+  // main 摆放 shipRoot 时会再加 groundLift，这里预先扣掉，使最终船模渲染位置恒为 -ox
+  // （即始终位于镜头轨道中心，与 _lookTo=-ox 完全重合）。
+  camRender.px = -ox - liftX; camRender.py = -oy - liftY; camRender.pz = -oz - liftZ;
+  camWorld.set(shipPos.x + liftX + ox, shipPos.y + liftY + oy, shipPos.z + liftZ + oz);
   // 相机相对渲染：相机在原点；朝向直接用精确的相机偏移取反，
   // 否则 1e18 m 处量化后的差向量会让视线方向随拖动来回跳。
   camera.position.set(0, 0, 0);
@@ -5616,12 +5652,12 @@ function setText(node, text) {
 function updateHud() {
   const rcsOn = env.rcsInput && env.rcsInput[0] !== 0;
   setText(el.throttle, rcsOn
-    ? L('RCS 平移', 'RCS translate')
+    ? L('RCS', 'RCS')
     : velHold
-      ? L(`随动 · ${velHold.name}`, `Hold · ${velHold.name}`)
+      ? L(`随动 ${velHold.name}`, `Hold ${velHold.name}`)
       : (env.impulseMode === 'high'
-      ? (env.impulseActive ? L(`脉冲 ${env.impulseLevel}`, `Impulse ${env.impulseLevel}`) : L('高速待机', 'High impulse idle'))
-      : (rcsGear > 0 ? L(`脉冲 前进 ${rcsGear}`, `Impulse fwd ${rcsGear}`) : (rcsGear < 0 ? L(`脉冲 后退 ${-rcsGear}`, `Impulse aft ${-rcsGear}`) : L('脉冲 0 · 保持', 'Impulse 0 · holding')))));
+      ? (env.impulseActive ? L(`高速 ${env.impulseLevel}`, `High ${env.impulseLevel}`) : L('高速 0', 'High 0'))
+      : (rcsGear > 0 ? L(`低速 +${rcsGear}`, `Low +${rcsGear}`) : (rcsGear < 0 ? L(`低速 ${rcsGear}`, `Low ${rcsGear}`) : L('低速 0', 'Low 0')))));
   setText(el.speed, fmtSpeed(env.speed));
   setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
   setText(el.alt, fmtAlt(env.altitude));
@@ -5629,8 +5665,8 @@ function updateHud() {
   if (el.warp) {
     const decel = env.warpActive && env.warpSpeedLimit < warpSpeed(env.warpFactor);
     setText(el.warp, env.warpActive
-      ? `WARP ${env.warpFactor}${decel ? L(' · 减速', ' · decel') : ''}`
-      : L('关闭', 'Warp off'));
+      ? `WARP ${env.warpFactor}${decel ? '↓' : ''}`
+      : L('关闭', 'Off'));
   }
   if (el.eta) {
     let text = '—';
@@ -5703,7 +5739,7 @@ function frame(now) {
     );
     shipRoot.quaternion.copy(controller.quaternion);
     updateAiShips(camRender);
-    shipInstancer.update();
+    shipInstancer.update(camera);
     for (const p of planets.values()) p.update(camRender, [camForward.x, camForward.y, camForward.z]);
     updateStarVisibility();
     updateSunDirection();
@@ -5812,7 +5848,7 @@ function frame(now) {
   else placeCamera(raw, groundLift);
   // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）。
   // 室内视角不接管：人坐在舰桥里，镜头必须跟着座舱，不能被拉出去看飞走的船。
-  if (!interiorOn && !onFoot && cameraMode !== 'free' && warpFx.holdCamera(camRender, camera)) {
+  if (!interiorOn && !onFoot && cameraMode !== 'free' && !env.groundContact && warpFx.holdCamera(camRender, camera)) {
     // 镜头导演接管：机位已在「天体中心 + 高精度小量」空间里冻结好，
     // 这里只按冻结值重算渲染偏移（绝对不能拿绝对坐标相减：远域星系 ULP 上百公里）
     camWorld.set(camRender.ax + camRender.x, camRender.ay + camRender.y, camRender.az + camRender.z);
@@ -5850,11 +5886,12 @@ function frame(now) {
   flushCollisionShieldFx(camRender);
   // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）
   if (!aiFrozen) fleetAI?.updateWarpFx(raw);
-  shipInstancer.update();
+  shipInstancer.update(camera);
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
   combat?.update(raw, simDt);
-  // 相位炮命中爆炸全局共享池：玩家 / 单舰 AI / 编队 AI / 战役光束统一在这里推进一次
+  // 相位炮特效全局共享池：命中爆闪 + 舰体燃烧爆炸，玩家 / AI / 编队 / 战役统一在这里推进一次
+  updatePhaserHitFlashFx(raw, [camRender.x, camRender.y, camRender.z], simDt);
   updatePhaserImpactFx(raw, [camRender.x, camRender.y, camRender.z], simDt);
   // 本舰被摧毁：爆炸碎片；10 秒安静期结束后才弹出死亡/接管界面
   for (let i = deathExplosions.length - 1; i >= 0; i--) {
@@ -6130,7 +6167,7 @@ async function boot() {
   // 面板行为约定："默认" = 启动时这套 CONFIG.look 调校值（与进游戏第一眼完全一致）；"原版" = 我改布光之前的老画面
   applyLook(lookParams);
   bootLookSnapshot = readLookFromScene();   // 先抓一版，船加载完后再抓一次最终版
-  lookPanel = createLookPanel({ params: lookParams, defaults: () => bootLookSnapshot, preset: lookDefaults, onChange: applyLook });
+  lookPanel = createLookPanel({ params: lookParams, defaults: () => bootLookSnapshot, preset: lookDefaults, onChange: applyLook, canToggle: () => devOptionsOn });
   window.__lookPanel = lookPanel;
   window.__applyLook = applyLook;
   applyLook(lookParams);

@@ -35,11 +35,12 @@ export function defaultOrbitKm(bodyKey) {
   return 600;
 }
 
-/** 星球“附近区域检测”半径（米）：至少 5000 km，大行星按 3 倍半径。 */
+/** 星球“附近区域检测”半径（米）：至少 5000 km，大行星按 40 倍半径。
+ *  放大后地球约 25.5 万公里，可把停在 18.58 万公里高的博格方块等外围单位也算进地球名下。 */
 export function detectionRadiusM(bodyKey) {
   const b = SOLAR_BY_KEY[bodyKey] ?? GALAXY_PROFILES[bodyKey];
   if (!b) return 5e6;
-  return Math.max(5e6, (b.radius_m ?? 0) * 3);
+  return Math.max(5e6, (b.radius_m ?? 0) * 40);
 }
 
 /** 日心坐标 → 游戏世界坐标（地球为中心） */

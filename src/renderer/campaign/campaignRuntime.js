@@ -6,9 +6,9 @@
 // 战役只是“叠加层”：世界场景保持原样；引用的舰船类不存在则不加载该艘（战役照常运行）。
 import * as THREE from 'three/webgpu';
 import { mergeShipInstance } from '../../shared/ship/shipConfig.js';
-import { PhaserBeam, extendBeamEnd } from '../combat/phaserBeam.js';
+import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from '../combat/phaserBeam.js';
 import { closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
-import { getPhaserImpactFx } from '../combat/phaserImpactFx.js';
+import { getPhaserHitFlashFx } from '../combat/phaserImpactFx.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
 import { L } from '../../shared/i18n.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
@@ -255,7 +255,7 @@ export class CampaignRuntime {
     this.hooks = null;
     this.beams = new Map();          // beamKey -> PhaserBeam
     this.beamInfo = new Map();       // beamKey -> { ship, target }（世界坐标端点，每帧按当前相机重锚）
-    this.impactFx = null;            // 全局共享的相位炮命中爆炸池（延迟到 attach 拿到 fx）
+    this.impactFx = null;            // 全局共享的相位炮命中爆闪池（延迟到 attach 拿到 fx）
     this.scriptErrors = 0;
   }
 
@@ -263,7 +263,7 @@ export class CampaignRuntime {
   attach({ aiShips, combat, fleetAI, audio, fx, getPlayer, camRenderRef, onBanner }) {
     this.aiShips = aiShips;
     this.hooks = { combat, fleetAI, audio, fx, getPlayer, camRenderRef, onBanner };
-    this.impactFx = fx ? getPhaserImpactFx(fx) : null;
+    this.impactFx = fx ? getPhaserHitFlashFx(fx) : null;
     for (const s of aiShips) this.attachShip(s);
     // 舰队 HUD 覆盖 / 默认档
     if (fleetAI) {
@@ -444,13 +444,15 @@ export class CampaignRuntime {
         // 支持多炮位/多光束：默认每艘舰一条，opts.slot 区分不同炮位
         const slot = Number(opts.slot) || 0;
         const beamKey = `${s.id ?? 'ship'}#${slot}`;
+        const beamDur = opts.duration ?? phaserBeamDuration(s.def);
         let beam = self.beams.get(beamKey);
         if (!beam) {
-          beam = new PhaserBeam({ width: opts.width ?? 8, duration: opts.duration ?? 1.15 });
+          beam = new PhaserBeam({ width: opts.width ?? 8, duration: beamDur });
           h2.fx?.scene?.add(beam);
           self.beams.set(beamKey, beam);
         }
-        if (opts.color) beam.setColor(opts.color);
+        const shotColor = opts.color ?? s.def?.phaser?.color ?? '#ffd66b';
+        beam.setColor(shotColor);
         // 瞄点：目标护盾椭球面上离发射点最近的点；护盾还在就停在护盾表面，护盾没了才延伸进舰体
         const fromV = new THREE.Vector3(...from);
         const toV = new THREE.Vector3(...to);
@@ -458,16 +460,17 @@ export class CampaignRuntime {
         const phAim = eShield
           ? closestPointOnEllipsoid(fromV, eShield.center, eShield.q, eShield.r, new THREE.Vector3())
           : toV.clone();
+        const shieldAtFire = self._shieldAliveOf(target);
         const endV = new THREE.Vector3();
-        if (self._shieldAliveOf(target)) endV.copy(phAim);
+        if (shieldAtFire) endV.copy(phAim);
         else extendBeamEnd(fromV, phAim, eShield, endV);
-        beam.fire(fromV, endV, opts.duration ?? 1.15, phAim);
+        beam.fire(fromV, endV, beamDur, phAim);
         // 记住世界坐标端点：之后每帧按当前相机重锚（与舰队/敌舰光束同一套做法），
         // 拖动视角/移动镜头时光束两端仍钉在发射舰与目标上，不会穿帮。
-        self.beamInfo.set(beamKey, { ship: s, target, impactAcc: 0 });
+        self.beamInfo.set(beamKey, { ship: s, target, color: shotColor, shieldAtFire });
         const dmg = opts.damage ?? {};
         damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp, s);
-        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16, set: h2.audio?.combatSetFor?.(s.def) ?? null });
+        if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16, set: h2.audio?.combatSetFor?.(s.def) ?? null, cutAt: beamDur });
         return true;
       },
     };
@@ -582,29 +585,29 @@ export class CampaignRuntime {
                 (tp[2] - cam.az) - cam.z,
               );
             }
-            shieldUp = this._shieldAliveOf(target);
+            // 飞行阶段按开火时护盾状态决定终点；飞到目标后才按实时护盾状态切换
+            shieldUp = !beam.arrived ? !!info.shieldAtFire : this._shieldAliveOf(target);
             if (shieldUp || !eShield) _beamTo.copy(_beamHit);
             else extendBeamEnd(_beamFrom, _beamHit, eShield, _beamTo);
           }
           beam.setEndpoints(_beamFrom, _beamTo);
-          // 命中末端连续爆炸 + 浓烟（护盾在时落在护盾表面，护盾没了落在舰体表面附近）
-          info.impactAcc = (info.impactAcc ?? 0) + dt;
-          if (beam.active > 0.01 && info.impactAcc >= 0.11) {
-            info.impactAcc = 0;
+          // 命中末端持续撞击光团（命中即亮、持续保持、亮度平滑呼吸；颜色同发射光束）
+          if (beam.arrived && beam.active > 0.01) {
             _beamImp.copy(_beamHit);
             if (!shieldUp && eShield) _beamImp.lerp(_beamTo, 0.35);
             const bw = Math.max((s.def?.length_m ?? 300) * 0.014, 2.5);
-            const j = bw * 0.6;
-            _beamImp.x += (Math.random() - 0.5) * j;
-            _beamImp.y += (Math.random() - 0.5) * j;
-            _beamImp.z += (Math.random() - 0.5) * j;
             const tv = Array.isArray(target)
               ? null
               : (target?.type === 'player'
                 ? (playerNow?.vel ?? null)
                 : (target?.ship?.fleetVel ?? target?.ship?.vel ?? target?.fleetVel ?? target?.vel ?? null));
-            (this.impactFx ?? getPhaserImpactFx(this.hooks.fx)).burst(
-              _beamImp, Math.max(2.4, bw * 1.05), [cam.x, cam.y, cam.z], tv,
+            (this.impactFx ?? getPhaserHitFlashFx(this.hooks.fx)).hold(
+              key,
+              _beamImp,
+              Math.max(2.4, bw * 1.05),
+              info.color ?? s.def?.phaser?.color ?? '#ffd66b',
+              [cam.x, cam.y, cam.z],
+              tv,
             );
           }
         }

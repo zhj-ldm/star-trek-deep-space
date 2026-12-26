@@ -133,7 +133,7 @@ const SCHEMA = [
   { id: 'surfaceLight', label: '表面光照强度倍率', min: 0, max: 1.5, step: 0.01 },
 ];
 
-export function createLookPanel({ params, onChange: onChangeProp, defaults, preset }) {
+export function createLookPanel({ params, onChange: onChangeProp, defaults, preset, canToggle }) {
   if (!document.getElementById('look-panel-style')) {
     const st = document.createElement('style');
     st.id = 'look-panel-style';
@@ -406,7 +406,10 @@ export function createLookPanel({ params, onChange: onChangeProp, defaults, pres
     params,
     visible: false,
     show(v = true) { panel.visible = v; root.classList.toggle('open', v); },
-    toggle() { panel.show(!panel.visible); },
+    toggle() {
+      if (canToggle && !canToggle()) return;
+      panel.show(!panel.visible);
+    },
     copyAll,
     sync() {
       for (const item of SCHEMA) {
@@ -436,6 +439,7 @@ export function createLookPanel({ params, onChange: onChangeProp, defaults, pres
     if (!isToggleKey(e)) return;
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (canToggle && !canToggle()) return;   // 开发人员选项关闭时，` 不呼出布光面板
     e.preventDefault();
     e.stopPropagation();
     panel.toggle();

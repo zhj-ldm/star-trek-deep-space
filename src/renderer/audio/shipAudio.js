@@ -296,18 +296,14 @@ export class ShipAudio {
 
   stopPhaser() {
     if (!this.ctx || !this.phaserSrc) return;
-    const { src, gain, endAt } = this.phaserSrc;
+    const { src, gain } = this.phaserSrc;
     this.phaserSrc = null;
     const t0 = this.ctx.currentTime;
-    // 已经自然播完（本轮光束比音效长）：什么都不做。
-    // 否则并发多时会在静音处再补一刀淡出，并发 1 时则会砍掉余音。
-    if (endAt != null && t0 >= endAt - 0.02) return;
+    // 松手/光束结束：直接截断音频，不做淡出
     try {
       gain.gain.cancelScheduledValues(t0);
-      gain.gain.setValueAtTime(gain.gain.value, t0);
-      // 0.35 秒淡出：20 ms 硬切听起来就是「声音被掐断」，这是原作最刺耳的一处
-      gain.gain.linearRampToValueAtTime(0, t0 + 0.35);
-      src.stop(t0 + 0.38);
+      gain.gain.setValueAtTime(0, t0);
+      src.stop(t0);
     } catch { /* 已停止 */ }
   }
 

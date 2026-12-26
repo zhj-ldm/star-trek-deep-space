@@ -22,9 +22,9 @@ export const DEFAULT_TORPEDO_COLOR = '#ff490a';
 export const DEFAULT_PHASER_COLOR = '#ffd147';
 
 export const DEFAULT_AUDIO_URLS = {
-  phaser: 'app://bundle/assets/audio/PhaserFire.mp3',
+  phaser: 'app://bundle/assets/audio/PhaserFire_20s.wav',
   // 发射点模式（emitter）用的相位炮音效；相位阵列环仍用上面的 phaser
-  phaserEmitter: 'app://bundle/assets/audio/PhaserFireEmitter.mp3',
+  phaserEmitter: 'app://bundle/assets/audio/PhaserFire_20s.wav',
   torpedoLaunch: 'app://bundle/assets/audio/TorpedoLaunch.mp3',
   torpedoHit: 'app://bundle/assets/audio/TorpedoHit.mp3',
   pulse: 'app://bundle/assets/audio/PulseCannon.wav',
@@ -234,6 +234,10 @@ export function normalizeShipDef(raw = {}) {
         color: String(phaser.ring?.color ?? phaser.color ?? DEFAULT_PHASER_COLOR),
       },
       reload_s: Math.max(0.05, num(phaser.reload_s, 2.0)),
+      // 开火持续时长（秒）：编辑器可调，最长 10 秒，默认 3.5 秒
+      duration_s: Math.max(0.2, Math.min(10, num(phaser.duration_s, 3.5))),
+      // 准备时间（秒）：发射点/发射环在光束点亮前的汇聚充能时间，默认 0.6 秒，编辑器可调
+      prepare_s: Math.max(0.05, Math.min(10, num(phaser.prepare_s, 0.6))),
       // 相位炮每次脉冲命中的固定伤害（绝对值 HP，与最大血量无关）
       shieldDamage: Math.max(0, num(phaser.shieldDamage, 25)),
       hullDamage: Math.max(0, num(phaser.hullDamage, 20)),

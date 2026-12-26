@@ -340,6 +340,32 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   return { group: ship, axisLine, colliderGroup, metrics, gltf };
 }
 
+// 舰桥内饰材质的通用调光（不按具体舰名写特判）：
+// 1) 部分座舱模型的 emissiveMap 等于整张 albedo/灯光图，室内近距离会被自发光冲白 → 额外衰减；
+// 2) KHR_materials_unlit 会被 GLTFLoader 变成 MeshBasicMaterial，完全不吃光照，容易显得“自己发光” → 压一点。
+const INTERIOR_EMISSIVE_DIM = 0.55;
+const INTERIOR_UNLIT_DIM = 0.8;
+function gradeInteriorMaterials(root) {
+  const done = new Set();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of mats) {
+      if (!m || done.has(m)) continue;
+      done.add(m);
+      if (m.isMeshBasicMaterial) {
+        m.color.multiplyScalar(INTERIOR_UNLIT_DIM);
+        m.needsUpdate = true;
+      } else if (m.isMeshStandardMaterial && m.emissive) {
+        const hasEmissive = m.emissiveMap || (m.emissive.r + m.emissive.g + m.emissive.b) > 1e-4;
+        if (!hasEmissive) continue;
+        m.emissive.multiplyScalar(INTERIOR_EMISSIVE_DIM);
+        m.needsUpdate = true;
+      }
+    }
+  });
+}
+
 /**
  * 舰桥内饰：按类配置加载第一人称内饰模型（米制，不做 length_m 缩放），
  * 摆到舰体局部坐标系。没有配置内饰时返回 null。
@@ -349,6 +375,7 @@ export async function loadShipInterior(def) {
   if (!url) return null;
   const loader = registerGltfCompat(new GLTFLoader());
   const gltf = await loader.loadAsync(url);
+  gradeInteriorMaterials(gltf.scene);
   applyShipEnv(gltf.scene);
   const group = new Group();
   group.name = 'bridgeInterior';

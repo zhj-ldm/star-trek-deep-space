@@ -350,7 +350,7 @@ export class PlanetFlight {
         // 曲速伴飞：基准 = 目标曲速速度；正常脉冲档位/RCS 相对速度叠加在曲速速度上
         // （O/L 档位、[ ] 前后微调、←→↑↓ 平移，与常规脉冲手感一致）。
         const rg = this.cfg.rcsGear ?? {};
-        const speeds = rg.speeds_mps ?? [80, 120, 180, 300, 460, 600, 800, 1000];
+        const speeds = rg.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
         const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear ?? 0)));
         const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
         const relV = sub(this.v, follow);
@@ -485,7 +485,7 @@ export class PlanetFlight {
       // 低速档位推进（RCS 家族）：目标速度 = 参考系速度 + 船头 × 档位速度。
       // 参考系为 0 时是普通飞行；速度同步时 = 目标舰速度，0 档就自动保持与目标同速。
       const rg = this.cfg.rcsGear ?? {};
-      const speeds = rg.speeds_mps ?? [80, 120, 180, 300, 460, 600, 800, 1000];
+      const speeds = rg.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
       const frame = this.syncFrameVel ?? ZERO3;
       const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear)));
       const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
@@ -644,6 +644,7 @@ export class PlanetFlight {
     const surfaceR = this.surfaceRadiusOf(groundBody.body, upNow);
     const centerR = groundBody.dist;
     const minCenterR = surfaceR + this.restHeight;
+    const wasOnGround = this.groundContact;
     this.groundContact = false;
     if (!this.warpActive && centerR <= minCenterR + 1e-6) {
       // 贴地：只修正径向，保留本步的切向位移。
@@ -672,9 +673,15 @@ export class PlanetFlight {
       const tLen = mag(t);
       const thrustTangent = Math.abs(tSign) > 1e-9 && tLen > 1e-9;
 
+      // 硬撞地：从空中首次触地且切向速度超过地面滚动上限（或垂直撞击很快）时，
+      // 切向速度也一并刹停。否则只清径向速度、保留切向惯性，飞船会贴着地表继续
+      // 以原速度滑行很远（相机相对渲染下船体看着“停住了”，地形/视角却还在往前冲）。
+      // 轻触地（低速下滑）仍保留滚动，方便地面滑跑/起飞；持续贴地时也不重复刹停，
+      // 因此地面推力 O/L 仍可从静止重新起步。
+      const hardImpact = !wasOnGround && (vtLen > rollMax * 1.05 || vUp < -25);
       let vtNew = vt;
-      if (rollMax <= 0) {
-        vtNew = scale(vt, 0);                 // 无滚动能力 → 完全锁死
+      if (rollMax <= 0 || hardImpact) {
+        vtNew = scale(vt, 0);                 // 无滚动能力 / 硬撞地 → 完全锁死
       } else if (thrustTangent && vtLen > 1e-6) {
         // 有推力且已有切向速度：保持原方向，速度以 rollAcc 建立/收敛到 rollMax
         const dir = scale(vt, 1 / vtLen);

@@ -2,6 +2,7 @@
 import { normalizeShipDef, mergeShipInstance } from '../shared/ship/shipConfig.js';
 import { placementOf, defaultOrbitKm, nearestBodyKeyHelio } from '../shared/scenario/scenario.js';
 import { SOLAR_BY_KEY } from '../shared/solar/solarBodies.js';
+import { GALAXY_PROFILES } from '../shared/galaxy/galaxyProfiles.js';
 import { L, isEn, onLangChange, toggleLang } from '../shared/i18n.js';
 
 // 阵营名做成中英两套，使用时再按当前语言取（切换语言后重渲染即生效）
@@ -11,7 +12,37 @@ const FACTION_LABEL = {
   romulan: ['罗穆兰星际帝国', 'Romulan Star Empire'],
 };
 const factionLabel = (k) => (FACTION_LABEL[k] ? L(FACTION_LABEL[k][0], FACTION_LABEL[k][1]) : k);
-const planetName = (key) => SOLAR_BY_KEY[key]?.name?.split(' ')[0] ?? String(key ?? L('地球', 'Earth'));
+const planetName = (key) => {
+  const solar = SOLAR_BY_KEY[key];
+  if (solar?.name) return solar.name.split(' ')[0];
+  const gx = GALAXY_PROFILES[key];
+  const raw = gx?.solar?.name ?? gx?.name ?? String(key ?? L('地球', 'Earth'));
+  return String(raw).replace(/（.*?）/g, '').trim();
+};
+
+/** 飞船所在星系 / 星球（星图同款口径：太阳系 or 六星系主星系统） */
+function locationInfo(def, byId) {
+  const bodyKey = placementPlanet(def, byId);
+  const solar = SOLAR_BY_KEY[bodyKey];
+  const gx = GALAXY_PROFILES[bodyKey];
+  if (gx && !solar) {
+    const g = gx.galaxy || {};
+    return {
+      bodyKey,
+      systemKey: `gx:${g.systemId || 'unknown'}`,
+      systemName: g.systemName || g.systemId || L('深空星系', 'Deep Space'),
+      planetName: planetName(bodyKey),
+      docked: !!def.dockedTo,
+    };
+  }
+  return {
+    bodyKey,
+    systemKey: 'sol',
+    systemName: L('太阳系', 'Sol System'),
+    planetName: planetName(bodyKey),
+    docked: !!def.dockedTo,
+  };
+}
 
 /** 是否已在场景编辑器里部署（有轨道/定点/巡逻/停靠才算） */
 export function isDeployedDef(def) {
@@ -101,15 +132,18 @@ export async function loadShipCatalog() {
   }
 }
 
-function cardHtml(def, byId) {
+function cardHtml(def, loc) {
+  const name = def.shortName ?? def.name ?? def.id;
+  const docked = !!def.dockedTo;
   return `
-    <div class="ss-name">${def.shortName ?? def.name}</div>
-    <div class="ss-place">${placementText(def, byId)}</div>
-    <div class="ss-meta">
-      <span>${def.class}</span>
-      <span>${factionLabel(def.faction) ?? def.faction}</span>
-      <span class="ss-role">${def.playable ? L('可驾驶', 'Flyable') : L('不可驾驶', 'Not flyable')}</span>
-    </div>
+    <span class="ss-card-top">
+      <span class="ss-name">${name}</span>
+      <span class="ss-dock${docked ? ' on' : ''}">${docked ? L('已对接', 'Docked') : L('未对接', 'Free')}</span>
+    </span>
+    <span class="ss-card-meta">
+      <span class="ss-place">${loc.systemName} · ${loc.planetName}</span>
+      <span class="ss-class">${def.class ?? def.classId ?? ''}</span>
+    </span>
   `;
 }
 
@@ -122,6 +156,8 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
   return new Promise((resolve) => {
     const root = document.getElementById('start-screen');
     const list = document.getElementById('ss-list');
+    const searchInput = document.getElementById('ss-search');
+    const countEl = document.getElementById('ss-count');
     const hint = document.getElementById('ss-hint');
     const startBtn = document.getElementById('ss-start');
     const editBtn = document.getElementById('ss-edit');
@@ -190,6 +226,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       ?? available.find((d) => d.playable) ?? available[0] ?? null;
     let cards = [];
     let byId = new Map(defs.map((d) => [d.id, d]));
+    const collapsedGroups = new Set();
 
     const syncButtons = () => {
       startBtn.disabled = !selected?.playable;
@@ -202,6 +239,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       cards = [];
       byId = new Map(defs.map((d) => [d.id, d]));
       available = defs.filter(isDeployedDef);
+      if (countEl) countEl.textContent = '0';
       if (!defs.length) {
         selected = null;
         list.innerHTML = L(
@@ -229,22 +267,103 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       if (!available.some((d) => d.id === selected?.id)) {
         selected = available.find((d) => d.playable) ?? available[0] ?? null;
       }
-      for (const def of available) {
-        const card = document.createElement('button');
-        card.type = 'button';
-        card.className = 'ss-card' + (selected?.id === def.id ? ' on' : '');
-        card.innerHTML = cardHtml(def, byId);
-        card.addEventListener('click', () => {
-          selected = def;
-          for (const c of cards) c.classList.toggle('on', c === card);
-          syncButtons();
-          hint.textContent = def.playable
-            ? L(`已选择 ${def.name}`, `Selected ${def.name}`)
-            : L(`${def.name} 未标记为可驾驶`, `${def.name} is not marked as flyable`);
+
+      const query = (searchInput?.value ?? '').trim().toLowerCase();
+      const locate = (def) => locationInfo(def, byId);
+      const pool = query
+        ? available.filter((def) => {
+          const loc = locate(def);
+          const hay = [
+            def.id, def.name, def.shortName, def.class, def.classId,
+            ...(def.aliases || []), loc.systemName, loc.planetName, loc.bodyKey,
+            def.dockedTo ? L('已对接 docked', 'docked') : L('未对接 free', 'free'),
+          ].filter(Boolean).join(' ').toLowerCase();
+          return hay.includes(query);
+        })
+        : available;
+      if (countEl) {
+        countEl.textContent = query
+          ? L(`${pool.length} / ${available.length} 艘`, `${pool.length} / ${available.length} ships`)
+          : L(`${available.length} 艘`, `${available.length} ships`);
+      }
+
+      if (!pool.length) {
+        list.innerHTML = L(
+          `<div class="ss-empty">没有找到匹配「${query}」的飞船<br/>换个关键词试试</div>`,
+          `<div class="ss-empty">No ships match “${query}”<br/>Try another keyword.</div>`,
+        );
+        hint.textContent = selected ? L(`已选择 ${selected.name}`, `Selected ${selected.name}`) : L('请选择一艘飞船', 'Select a ship');
+        syncButtons();
+        return;
+      }
+
+      // 按「星系 → 星球」分层
+      const systems = new Map();
+      for (const def of pool) {
+        const loc = locate(def);
+        let sys = systems.get(loc.systemKey);
+        if (!sys) { sys = { name: loc.systemName, planets: new Map() }; systems.set(loc.systemKey, sys); }
+        let pl = sys.planets.get(loc.bodyKey);
+        if (!pl) { pl = { name: loc.planetName, bodyKey: loc.bodyKey, items: [] }; sys.planets.set(loc.bodyKey, pl); }
+        pl.items.push({ def, loc });
+      }
+
+      const makeGroup = (cls, key, name, count) => {
+        const d = document.createElement('details');
+        d.className = cls;
+        d.open = query ? true : !collapsedGroups.has(key);
+        const sum = document.createElement('summary');
+        const caret = document.createElement('span');
+        caret.className = 'ss-caret';
+        caret.textContent = d.open ? '▾' : '▸';
+        const nm = document.createElement('span');
+        nm.className = 'ss-group-name';
+        nm.textContent = name;
+        const ct = document.createElement('span');
+        ct.className = 'ss-group-count';
+        ct.textContent = String(count);
+        sum.append(caret, nm, ct);
+        d.appendChild(sum);
+        d.addEventListener('toggle', () => {
+          caret.textContent = d.open ? '▾' : '▸';
+          if (!query) {
+            if (d.open) collapsedGroups.delete(key);
+            else collapsedGroups.add(key);
+          }
         });
-        card.addEventListener('dblclick', () => { if (def.playable) enter(); });
-        list.appendChild(card);
-        cards.push(card);
+        return d;
+      };
+
+      for (const [sysKey, sys] of systems) {
+        let sysCount = 0;
+        for (const pl of sys.planets.values()) sysCount += pl.items.length;
+        const sysEl = makeGroup('ss-sys', `sys:${sysKey}`, sys.name, sysCount);
+        for (const [bodyKey, pl] of sys.planets) {
+          const plEl = makeGroup('ss-planet', `pl:${sysKey}:${bodyKey}`, pl.name, pl.items.length);
+          const grid = document.createElement('div');
+          grid.className = 'ss-grid';
+          for (const { def, loc } of pl.items) {
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = 'ss-card' + (selected?.id === def.id ? ' on' : '');
+            card.title = `${def.name ?? def.shortName ?? def.id} · ${loc.systemName} · ${loc.planetName}${def.playable ? '' : L(' · 不可驾驶', ' · Not flyable')}`;
+            card.innerHTML = cardHtml(def, loc);
+            card.addEventListener('click', () => {
+              selected = def;
+              for (const c of cards) c.classList.toggle('on', c === card);
+              syncButtons();
+              hint.textContent = def.playable
+                ? L(`已选择 ${def.name}`, `Selected ${def.name}`)
+                : L(`${def.name} 未标记为可驾驶`, `${def.name} is not marked as flyable`);
+            });
+            card.addEventListener('dblclick', () => { if (def.playable) enter(); });
+            grid.appendChild(card);
+            cards.push(card);
+          }
+          plEl.appendChild(grid);
+          sysEl.appendChild(plEl);
+        }
+        list.appendChild(sysEl);
       }
       hint.textContent = selected
         ? L(`已选择 ${selected.name}`, `Selected ${selected.name}`)
@@ -579,6 +698,10 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     worldNameSaveBtn?.addEventListener('click', renameWorld);
     worldCancelBtn?.addEventListener('click', () => worldCreate?.classList.add('hidden'));
 
+    searchInput?.addEventListener('input', () => { render(); });
+    searchInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { searchInput.value = ''; render(); }
+    });
     startBtn.addEventListener('click', enter);
     refreshBtn.addEventListener('click', refresh);
     openShipsBtn?.addEventListener('click', async () => {
@@ -618,8 +741,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       refreshWorlds();
     } else {
       // 浏览器模式没有世界管理：隐藏世界栏
-      const bar = root.querySelector('.ss-world');
-      if (bar) bar.style.display = 'none';
+      root.querySelectorAll('.ss-world').forEach((el) => { el.style.display = 'none'; });
       if (worldCreate) worldCreate.style.display = 'none';
     }
     refreshCampaigns();

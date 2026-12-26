@@ -310,9 +310,14 @@ export class PhotonTorpedo extends Group {
     this.targetFn = targetFn;
     this.targetVelFn = targetVelFn;
     this.onHit = onHit;
-    // 发射平台的世界速度：鱼雷应继承（否则玩家高速飞行时鱼雷留在原地，
-    // 在镜头里会以玩家速度“嗖”地倒退/前冲，看起来速度飘忽甚至瞬间命中）
-    this.inherit = inheritVel ? [inheritVel[0], inheritVel[1], inheritVel[2]] : null;
+    // 发射平台的世界速度：鱼雷应持续叠加发射舰当前速度（不是只继承出膛瞬间的快照）。
+    // 高速脉冲/档位切换时飞船仍在加速或减速，若继承值定格在发射瞬间，镜头相对于飞船
+    // 每帧多走的位移会把鱼雷越甩越后（看起来像没叠加飞船速度、飞速后退）。
+    // 支持传数组（快照）或 getter（每帧读发射舰实时速度）。
+    this.inheritGetter = typeof inheritVel === 'function' ? inheritVel : null;
+    this.inherit = typeof inheritVel === 'function'
+      ? null
+      : (inheritVel ? [inheritVel[0], inheritVel[1], inheritVel[2]] : null);
     this.dir.subVectors(this.to, this.from);
     if (this.dir.lengthSq() < 1e-8) this.dir.set(0, 0, 1);
     else this.dir.normalize();
@@ -349,7 +354,10 @@ export class PhotonTorpedo extends Group {
     if (this.state === 'flying') {
       // 1) 相机位移补偿：鱼雷在「世界」里惯性飞行，不能跟着相机一起平移
       //    （否则玩家一动，鱼雷就会在画面里"瞬移/跑到很远的地方炸开"）
-      if (camWorld && this.prevCam) {
+      if (camWorld) {
+        // 首帧若没有 spawnCam（例如同帧内先发射后 update 的 AI 鱼雷），用当前相机帧作为基准：
+        // 本帧相机位移记 0，但速度继承照常叠加，不会丢掉第一帧的继承位移。
+        if (!this.prevCam) this.prevCam = [camWorld[0], camWorld[1], camWorld[2]];
         const dx = camWorld[0] - this.prevCam[0];
         const dy = camWorld[1] - this.prevCam[1];
         const dz = camWorld[2] - this.prevCam[2];
@@ -361,14 +369,15 @@ export class PhotonTorpedo extends Group {
         }
         // 1b) 继承发射平台的世界速度：与相机位移补偿相抵，鱼雷相对本舰只按自身
         //     推进速度飞行（高速飞行/速度同步时观感与静止时一致）。
-        //     首帧没有 prevCam 无法补偿相机位移，不能单独加继承速度，否则会瞬移一大段。
+        //     每帧读取发射舰实时速度，飞船在鱼雷飞行途中继续加速/减速时也能同步跟上。
         // 注意用 physDt（本帧实际推进的物理/相机时间）而不是渲染帧 raw dt：
         // 玩家与相机按固定物理步长走，raw 的毫秒级抖动在高速下会变成每帧上百米的
         // 继承位移误差，鱼雷在画面里高频前后抖（看起来像一颗抖成好几颗）。
-        if (this.inherit) {
-          this.head.position.x += this.inherit[0] * physDt;
-          this.head.position.y += this.inherit[1] * physDt;
-          this.head.position.z += this.inherit[2] * physDt;
+        let iv = this.inheritGetter ? this.inheritGetter() : this.inherit;
+        if (iv) {
+          this.head.position.x += iv[0] * physDt;
+          this.head.position.y += iv[1] * physDt;
+          this.head.position.z += iv[2] * physDt;
         }
       }
       // 2) 追踪：目标在动就每帧把落点修正到护盾表面最近点（由调用方提供）
@@ -584,6 +593,8 @@ export class TorpedoPool extends Group {
       u.state = 'idle';
       u.burstAt = -1;
       u.prevCam = null;
+      u.inherit = null;
+      u.inheritGetter = null;
       u.visible = false;
       u.head.visible = false;
     }

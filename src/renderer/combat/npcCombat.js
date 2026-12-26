@@ -8,10 +8,10 @@
 import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { smoothTurnTowards } from '../../shared/smoothTurn.js';
-import { PhaserBeam, extendBeamEnd } from './phaserBeam.js';
+import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from './phaserBeam.js';
 import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
-import { getPhaserImpactFx } from './phaserImpactFx.js';
+import { getPhaserHitFlashFx } from './phaserImpactFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
 import { allowFire, playWeapon } from './fireAudio.js';
 import { PhaserBalls } from './effects.js';
@@ -104,7 +104,7 @@ export class NpcCombat {
     // 与玩家同一套爆炸特效：任何一方鱼雷命中都有火花
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 8 });
     // AI 相位炮命中末端：与玩家同一套连续爆炸 + 浓烟（纯视觉）
-    this.impactFx = getPhaserImpactFx(this.fx);
+    this.impactFx = getPhaserHitFlashFx(this.fx);   // 光束命中爆闪 / 撞击光团
     this.torpedoes.onBurst = (at, dir, vel) => {
       const c = this.getCamRender();
       // 爆炸继承被命中舰的速度：目标高速航行时爆炸跟着舰走，不会留在原地被甩飞
@@ -244,6 +244,7 @@ export class NpcCombat {
     const oldKey = old ? (old.type === 'player' ? 'player' : `ship:${old.ship?.id}`) : '';
     const newKey = next ? (next.type === 'player' ? 'player' : `ship:${next.ship?.id}`) : '';
     if (oldKey !== newKey && st.charge) {
+      st.charge.soundStop?.();
       st.charge = null;
       const fx = st.owner ? this.chargeFx.get(st.owner) : null;
       if (fx) fx.balls.visible = false;
@@ -353,8 +354,8 @@ export class NpcCombat {
   _flyFighter(s, st, dt, aimDot, hold = false) {
     const F = this._aiParams(s).fighter ?? {};
     const speeds = CONFIG.rcsGear?.speeds_mps ?? [80, 120, 180, 300, 460];
-    const cruise = Math.min(speeds.length - 1, Math.max(0, F.gearIndex ?? 4));
-    const slow = Math.min(speeds.length - 1, Math.max(0, F.slowGearIndex ?? 2));
+    const cruise = Math.min(speeds.length - 1, Math.max(0, F.gearIndex ?? 5));
+    const slow = Math.min(speeds.length - 1, Math.max(0, F.slowGearIndex ?? 3));
     const target = hold ? 0 : (aimDot != null && aimDot < 0.9 ? speeds[slow] : speeds[cruise]);
     const acc = (F.accel_mps2 ?? 150) * dt;
     st.speed = st.speed ?? 0;
@@ -740,7 +741,9 @@ export class NpcCombat {
     const p = this.getPlayer();
     const camDist = p?.pos ? dist3(s.pos, p.pos) : 0;
     const ring = emitters.length ? null : this._ringOf(s.def);
-    const charge = { t: 0, dur: 1.0, ring: null, tp: targetPos, tk: this._targetKey(st.target) };
+    const prepV = Number(ph.prepare_s);
+    const prep = Math.max(0.05, Math.min(10, Number.isFinite(prepV) ? prepV : 1));
+    const charge = { t: 0, dur: prep, ring: null, tp: targetPos, tk: this._targetKey(st.target), soundStop: null };
     if (ring && camDist < 25000) {
       const gq = s.group.quaternion;
       _vv.copy(ring.center).applyQuaternion(gq).add(s.group.position);
@@ -760,7 +763,12 @@ export class NpcCombat {
       this._ballPos(s, ring, charge.ring.from1, fx.balls.b.position);
     }
     st.charge = charge;
-    playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16, set: this.audio?.combatSetFor?.(s.def) ?? null });
+    // 充能阶段就开声：按「准备时间 + 光束时长」硬截断，光束一结束音效立刻收掉（不再把 20 秒音轨播完）
+    const snd = playWeapon(this.audio, 'phaser', {
+      dist: camDist, volume: 0.16, set: this.audio?.combatSetFor?.(s.def) ?? null,
+      cutAt: prep + phaserBeamDuration(s.def),
+    });
+    charge.soundStop = snd?.stop ?? null;
     return true;
   }
 
@@ -783,14 +791,17 @@ export class NpcCombat {
     if (fx) fx.balls.visible = false;
     // 充能期间目标已被摧毁/换成别的舰：取消这次发射，对新目标重新走充能（不能直接发射过去）
     if (this._targetKey(st.target) !== c.tk) {
+      c.soundStop?.();
       st.phaserCd = Math.max(st.phaserCd, 0.5);
       return;
     }
     // 充能期间目标已被摧毁 / 玩家已阵亡：取消这次发射，避免继续对着残骸开火（也会崩在空目标上）
     if (!this._validTarget(st, this.getPlayer())) {
+      c.soundStop?.();
       st.phaserCd = Math.max(st.phaserCd, 0.5);   // 给个短冷却，避免下一帧立刻又从头充能出声
       return;
     }
+    c.soundStop = null;   // 已正常发射：声音继续播到光束结束，由 cutAt 截断
     // T7：充能 1s 期间目标会移动——发射瞬间重取目标当前位置（拿不到才退回充能开始时的点）
     const liveTp = this._targetPos(st.target, this.getPlayer()) ?? c.tp;
     this._fire(s, st, liveTp, camRender, this.getPlayer(), true);
@@ -873,9 +884,10 @@ export class NpcCombat {
       }
     };
 
-    // 相位炮：每隔 phaserCooldown_s 一次短光束
+    // 相位炮：每次光束持续 phaser.duration_s（默认/最长 10 秒），结束后再冷却 phaserCooldown_s
+    const beamDur = phaserBeamDuration(s.def);
     if (st.phaserCd <= 0) {
-      st.phaserCd = cfg.phaserCooldown_s;
+      st.phaserCd = beamDur + cfg.phaserCooldown_s;
       st.lastPhaserLocal = phaserLocal;    // 本次实际使用的本地发射点（调试/巡检）
       // 旧光束若还在播（目标刚被击毁 / 冷却极短）：先收掉旧束再重新发射，不能把旧束转向新目标
       if (st.beam.active > 0.01) st.beam.stopNow();
@@ -893,12 +905,14 @@ export class NpcCombat {
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
       // 目标护盾还在：光柱止于护盾表面；护盾没了才从瞄点继续延伸进舰体（由舰体深度遮挡截断）
-      if (this._shieldAliveOf(fireTarget)) _bt.copy(phAim);
+      const shieldAtFire = this._shieldAliveOf(fireTarget);
+      st.beamShieldAtFire = shieldAtFire;
+      if (shieldAtFire) _bt.copy(phAim);
       else extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.impactAcc = 0;
-      st.beam.fire(fromPhaser.clone(), _bt.clone(), 1.15, phAim.clone());
+      st.beam.fire(fromPhaser.clone(), _bt.clone(), beamDur, phAim.clone());
       applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
-      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16, set: aset });
+      if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16, set: aset, cutAt: beamDur });
       fired = true;
     }
 
@@ -931,7 +945,7 @@ export class NpcCombat {
           playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2, set: aset });
         },
         s.def?.torpedo?.color,
-        s.vel ?? null,   // 继承发射舰世界速度：高速飞行/速度同步时鱼雷不会被甩在原地
+        () => s.vel ?? null,   // 每帧继承发射舰实时世界速度：飞行中变速/转向也能跟上
         null,            // spawnCam（开火在相机推进后，无需补上一帧）
         // 起爆时取被命中目标的实时世界速度（玩家或目标舰）交给爆炸特效继承
         () => (isPlayerT
@@ -1151,6 +1165,7 @@ export class NpcCombat {
       if (st.charge && sameAnchor(s.pos, camWorld)) this._updateCharge(s, st, dt, camWorld);
     }
 
+    const cw = [camWorld.x, camWorld.y, camWorld.z];
     for (const st of this.states.values()) st.beam.update(dt);
     // 相位光束持续期间每帧重新锚定：起点跟随敌舰当前姿态/位置，终点跟随目标当前运动。
     // 否则光束会固定在开火瞬间的相机相对坐标里：玩家一走，光斑留在原地、光束跟着镜头漂。
@@ -1228,29 +1243,31 @@ export class NpcCombat {
       }
       // 视觉光柱：目标护盾还在时止于护盾表面；护盾没了才沿射线延伸进舰体（深度遮挡截断）
       _btHit.copy(_bt);
-      const shieldUp = this._shieldAliveOf(st.aim);
+      // 飞行阶段按「开火时护盾是否存在」决定终点（伤害虽已结算，但光束在飞到前不应穿过护盾）；
+      // 到达后才按实时护盾状态切换成延伸进舰体
+      const shieldUp = !st.beam.arrived ? !!st.beamShieldAtFire : this._shieldAliveOf(st.aim);
       if (!shieldUp) extendBeamEnd(_bf, _btHit, eShield, _bt);
       st.beam.setEndpoints(_bf, _bt, _btHit);
-      // 命中末端连续爆炸 + 浓烟（护盾在时落在护盾表面，护盾没了落在舰体表面附近）
-      st.impactAcc = (st.impactAcc ?? 0) + dt;
-      if (st.impactAcc >= 0.11) {
-        st.impactAcc = 0;
+      // 命中末端持续撞击光团（命中即亮、持续保持、亮度平滑呼吸；颜色同发射光束）
+      if (st.beam.arrived) {
         _imp.copy(_btHit);
         if (!shieldUp) _imp.lerp(_bt, 0.35);
         const bw = Math.max((s.def?.length_m ?? 300) * 0.014, 2.5);
-        const j = bw * 0.6;
-        _imp.x += (Math.random() - 0.5) * j;
-        _imp.y += (Math.random() - 0.5) * j;
-        _imp.z += (Math.random() - 0.5) * j;
         const tv = st.aim.type === 'player'
           ? (this.getPlayer()?.vel ?? null)
           : (st.aim.ship?.fleetVel ?? st.aim.ship?.vel ?? null);
-        this.impactFx.burst(_imp, Math.max(2.4, bw * 1.05), cw, tv);
+        this.impactFx.hold(
+          st,
+          _imp,
+          Math.max(2.4, bw * 1.05),
+          s.def?.phaser?.color ?? '#ff6b6b',
+          cw,
+          tv,
+        );
       }
     }
     // 鱼雷的相机位移补偿用「相机相对锚点的高精度偏移」（绝对坐标在远星系会量化成 64 m 台阶而抖）
     // 速度继承用 physDt（本帧 physics 推进时间），不能用 raw rAF dt：高速下每帧误差达数百米~数公里
-    const cw = [camWorld.x, camWorld.y, camWorld.z];
     this.torpedoes.update(dt, this.camera, cw, physDt);
     // 爆炸速度继承也要按 physDt 推进（与鱼雷/舰体位移同一时间基准）
     this.boomFx.update(dt, cw, physDt);
@@ -1262,6 +1279,7 @@ export class NpcCombat {
     if (!this.frozen) return;
     this._pendingFires.length = 0;
     for (const [s, st] of this.states) {
+      st.charge?.soundStop?.();
       st.charge = null;
       st.aim = null;
       if (st.beam) st.beam.stopNow();

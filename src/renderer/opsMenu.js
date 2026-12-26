@@ -40,6 +40,17 @@ export class OpsMenu {
   get pageId() { return this.stack[this.stack.length - 1]; }
   get inInput() { return !!this.input; }
 
+  /** 开发人员选项总开关：按一下开启并进入开发页，再按一下关闭并退回系统页 */
+  _toggleDev(s) {
+    const on = !s.dev?.enabled;
+    this.actions.toggleDev?.(on);
+    if (on) {
+      if (this.pageId === 'system') this.stack.push('dev');
+    } else if (this.pageId === 'dev') {
+      this.stack.pop();
+    }
+  }
+
   /** 键盘入口：返回 true 表示本次按键已被菜单消费 */
   handleKey(k) {
     if (this.input) {
@@ -369,7 +380,14 @@ export class OpsMenu {
             on: !!s.interior?.on,
             run: () => this.actions.interiorView?.(),
           },
-          { k: '8', label: L('开发人员选项', 'Developer options'), to: 'dev' },
+          {
+            k: '8',
+            label: s.dev?.enabled
+              ? L('开发人员选项 · 开（再按关闭）', 'Developer options · on (press again to close)')
+              : L('开发人员选项 · 关', 'Developer options · off'),
+            on: !!s.dev?.enabled,
+            run: () => this._toggleDev(s),
+          },
           {
             k: '9',
             cls: 'ops-trunc',
@@ -394,6 +412,7 @@ export class OpsMenu {
           ];
           if (d.saveConfirm) parts.push(L('再按 2 确认覆盖当前世界', 'Press 2 again to overwrite'));
           if (d.busy) parts.push(L('正在保存…', 'Saving…'));
+          parts.push(L('再按 8 关闭开发人员选项', 'Press 8 again to turn developer options off'));
           return parts.join(' · ');
         })(),
         items: [
@@ -424,6 +443,20 @@ export class OpsMenu {
             label: L(`锁定友舰 ${s.allowLockFriendly ? '开' : '关'}（永久保存）`, `Lock friendly ${s.allowLockFriendly ? 'on' : 'off'} (saved)`),
             on: !!s.allowLockFriendly,
             run: () => this.actions.allowLockFriendly?.(),
+          },
+          {
+            k: '5',
+            label: s.dev?.hudTools
+              ? L('帧率显示与布光按钮 · 开', 'FPS readout & lighting button · on')
+              : L('帧率显示与布光按钮 · 关', 'FPS readout & lighting button · off'),
+            on: !!s.dev?.hudTools,
+            run: () => this.actions.toggleDevHud?.(),
+          },
+          {
+            k: '8',
+            label: L('开发人员选项 · 开（再按关闭）', 'Developer options · on (press again to close)'),
+            on: true,
+            run: () => this._toggleDev(s),
           },
         ],
       },

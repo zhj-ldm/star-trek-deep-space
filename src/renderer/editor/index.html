@@ -427,11 +427,13 @@
   <section class="page" data-page="phaser">
     <div class="section">
       <div class="prop-row"><label data-en="Reload (s)">装填（秒）</label><input id="phaser-reload" type="number" step="0.1" min="0.1" /></div>
+      <div class="prop-row"><label data-en="Beam Duration (s, max 10)">开火持续（秒，最长 10）</label><input id="phaser-duration" type="number" step="0.1" min="0.2" max="10" /></div>
+      <div class="prop-row"><label data-en="Prepare Time (s)">准备时间（秒）</label><input id="phaser-prepare" type="number" step="0.1" min="0.05" max="10" /></div>
       <div class="prop-row"><label data-en="Pulse Shield Damage">脉冲护盾伤害</label><input id="phaser-shield-dmg" type="number" step="1" min="0" /></div>
       <div class="prop-row"><label data-en="Pulse Hull Damage">脉冲舰体伤害</label><input id="phaser-hull-dmg" type="number" step="1" min="0" /></div>
       <div class="prop-row"><label data-en="Aim Slew (deg/s)">瞄准转速（度/秒）</label><input id="phaser-aim-slew" type="number" step="10" min="1" /></div>
       <div class="prop-row"><label data-en="Phaser Color">相位炮颜色</label><input id="phaser-color2" type="color" /></div>
-      <div class="hint" data-en="Fixed damage: the beam pulses every 0.22 s and deducts “pulse shield damage / hull damage” on hit, independent of the target's max HP. It points at the target the moment it fires, then the aim point chases the target at “aim slew” (default 90 deg/s); if an enemy's angular speed is higher, the beam falls behind and misses. Beam duration is fixed at 3 s. Edit the emitter array on the “Phaser Emitters (Ring / Points)” page.">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。开火瞬间对准目标，之后瞄准点按“瞄准转速”追目标（默认 90 度/秒）；敌舰角速度超过该值就会跟不上、打偏。光束时长固定 3 秒。发射阵列在“相位发射（环/点）”页里编辑。</div>
+      <div class="hint" data-en="Fixed damage: the beam pulses every 0.22 s and deducts “pulse shield damage / hull damage” on hit, independent of the target's max HP. It points at the target the moment it fires, then the aim point chases the target at “aim slew” (default 90 deg/s); if an enemy's angular speed is higher, the beam falls behind and misses. Beam duration is fixed at 3 s. Edit the emitter array on the “Phaser Emitters (Ring / Points)” page.">固定伤害：光束每 0.22 秒一次脉冲，命中时扣“脉冲护盾伤害/舰体伤害”，与目标最大血量无关。开火瞬间对准目标，之后瞄准点按“瞄准转速”追目标（默认 90 度/秒）；敌舰角速度超过该值就会跟不上、打偏。开火持续时间可在上方设置，最长 10 秒，默认 3.5 秒；准备时间（发射点/发射环汇聚到光束点亮的时间，默认 0.6 秒）也可调，方便对齐音效；光束有飞行速度，前沿球飞到目标后才开始结算命中。发射阵列在“相位发射（环/点）”页里编辑。</div>
     </div>
   </section>
 
