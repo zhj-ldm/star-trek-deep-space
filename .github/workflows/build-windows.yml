@@ -63,6 +63,10 @@ jobs:
           Test-Path 'dist/win-unpacked/resources/app/src/renderer/index.html'
           '--- resources/app/src/main/preload.cjs'
           Test-Path 'dist/win-unpacked/resources/app/src/main/preload.cjs'
+          '--- resources/app/node_modules/three/examples/jsm/tsl/display/BloomNode.js'
+          if (!(Test-Path 'dist/win-unpacked/resources/app/node_modules/three/examples/jsm/tsl/display/BloomNode.js')) { throw 'three runtime files missing from package' }
+          '--- resources/app/node_modules'
+          Get-ChildItem 'dist/win-unpacked/resources/app/node_modules' | Select-Object Name
 
       # 云端实机测试 2：启动打出来的 Windows 可执行文件（win-unpacked），验证打包产物本身可运行
       - name: Packaged exe smoke test
