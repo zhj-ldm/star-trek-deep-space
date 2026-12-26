@@ -1014,6 +1014,7 @@ async function applyCampaignRuntime(id) {
       getPlayer: () => ({
         pos: env.p, vel: env.v, quat: controller.quaternion,
         name: playerDef.shortName ?? playerDef.name, def: playerDef,
+        group: playerGroup,
         alive: (combat?.playerHealth?.hull ?? 1) > 0, stealth: !!combat?.playerHidden,
       }),
       camRenderRef: () => camRender,
@@ -6279,6 +6280,7 @@ async function boot() {
       quat: controller.quaternion,
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
+      group: playerGroup,
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
       // 隐形生效：敌舰 AI 不再把它当目标（不会攻击）
       stealth: !!combat?.playerHidden,
@@ -6290,6 +6292,7 @@ async function boot() {
     damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
+    shieldBeamHit: (t, p, k) => combat?.shieldBeamHit(t, p, k),
     // 目标护盾是否还在：护盾在时 AI 光束止于护盾表面，护盾归零后才延伸进舰体
     shieldAlive: (t) => (t?.type === 'player'
       ? (combat?.playerHealth?.shield ?? 0) > 0
@@ -6307,6 +6310,7 @@ async function boot() {
       quat: controller.quaternion,
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
+      group: playerGroup,
       alive: (combat?.playerHealth?.hull ?? 1) > 0,
       stealth: !!combat?.playerHidden,
     }),
@@ -6327,6 +6331,7 @@ async function boot() {
     damageShip: (t, sh, h, hp, atk, force) => combat?.damageShip(t, sh, h, hp, atk, force),
     damagePlayer: (sh, h, from) => combat?.damagePlayer(sh, h, from),
     hitShield: (t, p, k) => combat?.hitShield(t, p, k),
+    shieldBeamHit: (t, p, k) => combat?.shieldBeamHit(t, p, k),
     // 目标护盾是否还在：护盾在时编队光束止于护盾表面，护盾归零后才延伸进舰体
     shieldAlive: (t) => (t?.kind === 'player'
       ? (combat?.playerHealth?.shield ?? 0) > 0
@@ -6359,6 +6364,7 @@ async function boot() {
       getPlayer: () => ({
         pos: env.p, vel: env.v, quat: controller.quaternion,
         name: playerDef.shortName ?? playerDef.name, def: playerDef,
+        group: playerGroup,
         alive: (combat?.playerHealth?.hull ?? 1) > 0, stealth: !!combat?.playerHidden,
       }),
       camRenderRef: () => camRender,

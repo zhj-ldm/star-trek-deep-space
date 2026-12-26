@@ -9,6 +9,8 @@ import { Vector3, Quaternion, Matrix4, Euler } from 'three';
 import { CONFIG } from '../../shared/config.js';
 import { smoothTurnTowards } from '../../shared/smoothTurn.js';
 import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from './phaserBeam.js';
+import { shieldsOverlap } from './shieldOverlap.js';
+import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
 import { getPhaserHitFlashFx } from './phaserImpactFx.js';
@@ -70,7 +72,7 @@ const norm3 = (v) => {
 export class NpcCombat {
   constructor({
     scene, camera, fx, aiShips, audio, getPlayer, getCamWorld, getCamRender,
-    damageShip, damagePlayer, hitShield, onBanner, spatialGrid, shieldAlive,
+    damageShip, damagePlayer, hitShield, shieldBeamHit, onBanner, spatialGrid, shieldAlive,
   }) {
     this.scene = scene;
     this.camera = camera;
@@ -88,6 +90,7 @@ export class NpcCombat {
     this.damageShip = damageShip || (() => {});
     this.damagePlayer = damagePlayer || (() => {});
     this.hitShield = hitShield || (() => {});
+    this.shieldBeamHit = shieldBeamHit || (() => {});
     // 目标护盾是否还在（由 CombatSystem 注入）：护盾在时光束止于护盾表面，护盾没了才延伸进舰体
     this.shieldAlive = shieldAlive || null;
     this.onBanner = onBanner || (() => {});
@@ -292,21 +295,66 @@ export class NpcCombat {
     return this.shieldAlive ? !!this.shieldAlive(t) : false;
   }
 
-  _targetShield(t, camWorld, player) {
+  /** 目标的相机相对位姿 + 模型根组（舰体表面预采样点挂在根组 userData 上） */
+  _targetPose(t, camWorld, player) {
     const isPlayer = t?.type === 'player';
-    const pos = isPlayer ? player?.pos : t?.ship?.pos;
-    const q = isPlayer ? player?.quat : t?.ship?.quat;
-    const def = isPlayer ? player?.def : t?.ship?.def;
+    const src = isPlayer ? player : t?.ship;
+    const pos = src?.pos;
+    const q = src?.quat;
+    const def = src?.def;
     if (!pos || !q || !def) return null;
-    // 两段精确减法：先减锚点(f64)得小量，再减相机小偏移
-    const center = new Vector3(
+    const origin = new Vector3(
       (pos[0] - camWorld.ax) - camWorld.x,
       (pos[1] - camWorld.ay) - camWorld.y,
       (pos[2] - camWorld.az) - camWorld.z,
     );
-    const sh = def.shield ?? {};
-    center.add(new Vector3(...(sh.center ?? [0, 0, 0])).applyQuaternion(q));
-    return { center, q, r: sh.radius ?? [1, 1, 1] };
+    const root = isPlayer ? (player?.group ?? null) : (t?.ship?.group ?? null);
+    return { origin, q, def, root };
+  }
+
+  _targetShield(t, camWorld, player) {
+    const pose = this._targetPose(t, camWorld, player);
+    if (!pose) return null;
+    const sh = pose.def.shield ?? {};
+    const center = pose.origin.clone()
+      .add(new Vector3(...(sh.center ?? [0, 0, 0])).applyQuaternion(pose.q));
+    return { center, q: pose.q, r: sh.radius ?? [1, 1, 1] };
+  }
+
+  _shipShieldCamRel(s, shipPos) {
+    const sh = s?.def?.shield;
+    if (!sh || !shipPos) return null;
+    const center = new Vector3(...(sh.center ?? [0, 0, 0]))
+      .applyQuaternion(s.quat).add(shipPos);
+    return { center, q: s.quat, r: sh.radius ?? [1, 1, 1] };
+  }
+
+  /** 当前是否应改打舰体表面预采样点：目标护盾掉了，或双方护盾椭球范围相交 */
+  _shouldHullAim(s, shooterPos, target, camWorld, player) {
+    if (!this._shieldAliveOf(target)) return true;
+    const a = this._shipShieldCamRel(s, shooterPos);
+    const b = this._targetShield(target, camWorld, player);
+    return !!(a && b && shieldsOverlap(a, b));
+  }
+
+  _shipCamRel(s, camWorld) {
+    return new Vector3(
+      (s.pos[0] - camWorld.ax) - camWorld.x,
+      (s.pos[1] - camWorld.ay) - camWorld.y,
+      (s.pos[2] - camWorld.az) - camWorld.z,
+    );
+  }
+
+  /** 按模式取瞄准点：hullAim = 离 from 最近的舰体预采样点；否则护盾椭球最近点 */
+  _targetAimPoint(hullAim, shooter, from, target, camWorld, player) {
+    const pose = this._targetPose(target, camWorld, player);
+    if (hullAim) {
+      if (pose?.root) {
+        return nearestHullSurfacePoint(pose.root, from, pose.origin, pose.q, new Vector3());
+      }
+    }
+    const e = this._targetShield(target, camWorld, player);
+    return e ? closestPointOnEllipsoid(from, e.center, e.q, e.r, new Vector3()) : null;
   }
 
   // ---------------- 战斗机模式（aiMode = 'fighter'）
@@ -875,11 +923,11 @@ export class NpcCombat {
     const camDist = player?.pos ? dist3(s.pos, player.pos) : 0;
     // 该舰自己的武器音效集（按它的 ship.json audio 配置；没配的键回落到默认资源）
     const aset = this.audio?.combatSetFor?.(s.def) ?? null;
-    const applyDamage = (shieldDmg, hullDmg, hitPoint) => {
+    const applyDamage = (shieldDmg, hullDmg, hitPoint, hullHit = false) => {
       if (fireTarget.type === 'player') {
-        this.damagePlayer(shieldDmg, hullDmg, fromPhaser);
+        this.damagePlayer(shieldDmg, hullDmg, fromPhaser, hullHit);
       } else {
-        this.hitShield(fireTarget.ship, hitPoint, 1);
+        if (!hullHit) this.hitShield(fireTarget.ship, hitPoint, 1);
         this.damageShip(fireTarget.ship, shieldDmg, hullDmg, hitPoint, s);
       }
     };
@@ -895,23 +943,25 @@ export class NpcCombat {
       st.aim = fireTarget;
       st.beamLocal = phaserLocal;
       st.beamLen = len;
-      // 瞄点：目标护盾椭球面上离发射口最近的点（与鱼雷一致，不打中心）
+      // 瞄点：护盾还在且双方护盾椭球不重叠 → 护盾表面最近点；
+      // 护盾掉了 / 双方护盾椭球相交 → 舰体表面预采样点里离发射口最近的一点（防光束打反）
       const eShield = this._targetShield(fireTarget, camWorld, player);
-      const phAim = eShield
-        ? closestPointOnEllipsoid(fromPhaser, eShield.center, eShield.q, eShield.r, new Vector3())
-        : to.clone();
-      // 初始方向：从固定发射点指向护盾瞄点；之后只按角速度上限转向，不再整体平移发射点
+      const shieldAtFire = this._shieldAliveOf(fireTarget);
+      const beamHullAtFire = this._shouldHullAim(s, shipPos, fireTarget, camWorld, player);
+      const phAim = this._targetAimPoint(beamHullAtFire, s, fromPhaser, fireTarget, camWorld, player)
+        ?? to.clone();
+      // 初始方向：从固定发射点指向瞄点；之后只按角速度上限转向，不再整体平移发射点
       st.beamDir.copy(phAim).sub(fromPhaser);
       if (st.beamDir.lengthSq() < 1e-9) st.beamDir.set(0, 0, 1).applyQuaternion(s.quat);
       else st.beamDir.normalize();
-      // 目标护盾还在：光柱止于护盾表面；护盾没了才从瞄点继续延伸进舰体（由舰体深度遮挡截断）
-      const shieldAtFire = this._shieldAliveOf(fireTarget);
+      // 护盾在且不重叠：光柱止于护盾表面；否则直接落在舰体表面预采样命中点
       st.beamShieldAtFire = shieldAtFire;
-      if (shieldAtFire) _bt.copy(phAim);
+      st.beamHullAtFire = beamHullAtFire;
+      if (beamHullAtFire || shieldAtFire) _bt.copy(phAim);
       else extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.impactAcc = 0;
       st.beam.fire(fromPhaser.clone(), _bt.clone(), beamDur, phAim.clone());
-      applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone());
+      applyDamage(cfg.phaserShieldDamage, cfg.phaserHullDamage, phAim.clone(), beamHullAtFire);
       if (!skipSound) playWeapon(this.audio, 'phaser', { dist: camDist, volume: 0.16, set: aset, cutAt: beamDur });
       fired = true;
     }
@@ -927,21 +977,23 @@ export class NpcCombat {
       //  发射舰速度，高速追击/被高速目标跟随时提前量会甩出极远，鱼雷全部打偏）
       const isPlayerT = fireTarget.type === 'player';
       const tVelTorp = isPlayerT ? (player?.vel ?? [0, 0, 0]) : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? [0, 0, 0]);
+      const torpHullAim = this._shouldHullAim(s, shipPos, fireTarget, camWorld, player);
       const toTorp = (() => {
-        const e = this._targetShield(fireTarget, camWorld, player);
-        if (!e) return to.clone();
-        const base = closestPointOnEllipsoid(fromTorp, e.center, e.q, e.r, new Vector3());
+        const base = this._targetAimPoint(torpHullAim, s, fromTorp, fireTarget, camWorld, player);
+        if (!base) return to.clone();
         return torpedoInterceptPoint(fromTorp, base, tVelTorp, s.vel, torpSpeed);
       })();
-      // 追踪：飞行中每帧修正到目标护盾表面最近点（目标移动也打得到）
+      // 追踪：飞行中每帧修正到当前瞄点（护盾在且不重叠→护盾表面；护盾掉/护盾椭球相交→舰体预采样最近点）
       const track = (fromPos) => {
-        const e = this._targetShield(fireTarget, camWorld, player);
-        return e ? closestPointOnEllipsoid(fromPos, e.center, e.q, e.r, new Vector3()) : null;
+        const hullNow = this._shouldHullAim(s, this._shipCamRel(s, camWorld), fireTarget, camWorld, player);
+        return this._targetAimPoint(hullNow, s, fromPos, fireTarget, camWorld, player);
       };
       this.torpedoes.fire(
         fromTorp.clone(), toTorp, torpSpeed, track,
         (hitPoint) => {
-          applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint);
+          // 命中瞬间按实时护盾/椭球相交状态决定是否跳过护盾亮斑（飞行途中护盾可能已被打掉）
+          const hullHitNow = this._shouldHullAim(s, this._shipCamRel(s, camWorld), fireTarget, camWorld, player);
+          applyDamage(cfg.torpedoShieldDamage, cfg.torpedoHullDamage, hitPoint, hullHitNow);
           playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2, set: aset });
         },
         s.def?.torpedo?.color,
@@ -1222,9 +1274,17 @@ export class NpcCombat {
           .multiplyScalar((st.beamLen ?? 300) * 0.45)
           .add(_bp);
       }
-      // 终点瞄「目标护盾椭球面上离光束起点最近的点」，与鱼雷一致
-      const eShield = this._targetShield(st.aim, camWorld, this.getPlayer());
-      if (eShield) {
+      // 终点瞄点：护盾在且双方护盾椭球不重叠 → 护盾表面最近点；
+      // 护盾掉 / 双方护盾椭球相交 → 舰体表面预采样点里离光束起点最近的一点（防光束反向）
+      const playerNow = this.getPlayer();
+      const eShield = this._targetShield(st.aim, camWorld, playerNow);
+      const shieldNow = this._shieldAliveOf(st.aim);
+      const hullNow = this._shouldHullAim(s, _bp, st.aim, camWorld, playerNow);
+      const hullAim = !st.beam.arrived ? !!st.beamHullAtFire : hullNow;
+      const aimPoint = this._targetAimPoint(hullAim, s, _bf, st.aim, camWorld, playerNow);
+      if (aimPoint) {
+        _bt.copy(aimPoint);
+      } else if (eShield) {
         closestPointOnEllipsoid(_bf, eShield.center, eShield.q, eShield.r, _bt);
       } else {
         _bt.set(
@@ -1241,17 +1301,20 @@ export class NpcCombat {
         st.beamDir.copy(_slewDes);
         _bt.copy(_bf).addScaledVector(st.beamDir, dist);
       }
-      // 视觉光柱：目标护盾还在时止于护盾表面；护盾没了才沿射线延伸进舰体（深度遮挡截断）
+      // 视觉光柱：护盾在且不重叠时止于护盾表面；hullAim 时直接止于舰体表面预采样命中点
       _btHit.copy(_bt);
-      // 飞行阶段按「开火时护盾是否存在」决定终点（伤害虽已结算，但光束在飞到前不应穿过护盾）；
-      // 到达后才按实时护盾状态切换成延伸进舰体
-      const shieldUp = !st.beam.arrived ? !!st.beamShieldAtFire : this._shieldAliveOf(st.aim);
-      if (!shieldUp) extendBeamEnd(_bf, _btHit, eShield, _bt);
+      // 飞行阶段按「开火时护盾/命中点模式」决定终点；到达后按实时状态切换
+      const shieldUp = !st.beam.arrived ? !!st.beamShieldAtFire : shieldNow;
+      if (!shieldUp && !hullAim) extendBeamEnd(_bf, _btHit, eShield, _bt);
       st.beam.setEndpoints(_bf, _bt, _btHit);
+      // 光束持续打在护盾上：每帧把受击亮块贴到当前命中点（离开后由 ShieldEffect 自行淡出）
+      if (st.beam.arrived && shieldUp && !hullAim) {
+        this.shieldBeamHit(st.aim, _btHit, 0.9);
+      }
       // 命中末端持续撞击光团（命中即亮、持续保持、亮度平滑呼吸；颜色同发射光束）
       if (st.beam.arrived) {
         _imp.copy(_btHit);
-        if (!shieldUp) _imp.lerp(_bt, 0.35);
+        if (!shieldUp && !hullAim) _imp.lerp(_bt, 0.35);
         const bw = Math.max((s.def?.length_m ?? 300) * 0.014, 2.5);
         const tv = st.aim.type === 'player'
           ? (this.getPlayer()?.vel ?? null)

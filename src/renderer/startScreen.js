@@ -25,22 +25,29 @@ function locationInfo(def, byId) {
   const bodyKey = placementPlanet(def, byId);
   const solar = SOLAR_BY_KEY[bodyKey];
   const gx = GALAXY_PROFILES[bodyKey];
+  const dockTarget = def.dockedTo ? byId?.get(def.dockedTo.targetId) : null;
+  const dockName = def.dockedTo
+    ? (dockTarget?.shortName ?? dockTarget?.name ?? def.dockedTo.targetId ?? '')
+    : '';
+  const common = {
+    bodyKey,
+    planetName: planetName(bodyKey),
+    docked: !!def.dockedTo,
+    dockName,
+    dockTargetId: def.dockedTo?.targetId ?? '',
+  };
   if (gx && !solar) {
     const g = gx.galaxy || {};
     return {
-      bodyKey,
+      ...common,
       systemKey: `gx:${g.systemId || 'unknown'}`,
       systemName: g.systemName || g.systemId || L('深空星系', 'Deep Space'),
-      planetName: planetName(bodyKey),
-      docked: !!def.dockedTo,
     };
   }
   return {
-    bodyKey,
+    ...common,
     systemKey: 'sol',
     systemName: L('太阳系', 'Sol System'),
-    planetName: planetName(bodyKey),
-    docked: !!def.dockedTo,
   };
 }
 
@@ -135,14 +142,20 @@ export async function loadShipCatalog() {
 function cardHtml(def, loc) {
   const name = def.shortName ?? def.name ?? def.id;
   const docked = !!def.dockedTo;
+  const dockText = docked
+    ? L(`对接 ${loc.dockName || '—'}`, `Dock ${loc.dockName || '—'}`)
+    : L('未对接', 'Free');
+  const dockTitle = docked
+    ? L(`已对接：${loc.dockName || loc.dockTargetId || '—'}`, `Docked at ${loc.dockName || loc.dockTargetId || '—'}`)
+    : L('未对接', 'Not docked');
   return `
     <span class="ss-card-top">
       <span class="ss-name">${name}</span>
-      <span class="ss-dock${docked ? ' on' : ''}">${docked ? L('已对接', 'Docked') : L('未对接', 'Free')}</span>
+      <span class="ss-class">${def.class ?? def.classId ?? ''}</span>
     </span>
     <span class="ss-card-meta">
       <span class="ss-place">${loc.systemName} · ${loc.planetName}</span>
-      <span class="ss-class">${def.class ?? def.classId ?? ''}</span>
+      <span class="ss-dock${docked ? ' on' : ''}" title="${dockTitle}">${dockText}</span>
     </span>
   `;
 }
@@ -276,7 +289,8 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
           const hay = [
             def.id, def.name, def.shortName, def.class, def.classId,
             ...(def.aliases || []), loc.systemName, loc.planetName, loc.bodyKey,
-            def.dockedTo ? L('已对接 docked', 'docked') : L('未对接 free', 'free'),
+            loc.dockName, loc.dockTargetId,
+            def.dockedTo ? L('已对接 对接 docked', 'docked') : L('未对接 free', 'free'),
           ].filter(Boolean).join(' ').toLowerCase();
           return hay.includes(query);
         })
@@ -346,7 +360,10 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
             const card = document.createElement('button');
             card.type = 'button';
             card.className = 'ss-card' + (selected?.id === def.id ? ' on' : '');
-            card.title = `${def.name ?? def.shortName ?? def.id} · ${loc.systemName} · ${loc.planetName}${def.playable ? '' : L(' · 不可驾驶', ' · Not flyable')}`;
+            const dockTitle = loc.docked
+              ? L(` · 对接：${loc.dockName || loc.dockTargetId || '—'}`, ` · Docked at ${loc.dockName || loc.dockTargetId || '—'}`)
+              : L(' · 未对接', ' · Not docked');
+            card.title = `${def.name ?? def.shortName ?? def.id} · ${loc.systemName} · ${loc.planetName}${def.class ?? def.classId ? ' · ' + (def.class ?? def.classId) : ''}${dockTitle}${def.playable ? '' : L(' · 不可驾驶', ' · Not flyable')}`;
             card.innerHTML = cardHtml(def, loc);
             card.addEventListener('click', () => {
               selected = def;

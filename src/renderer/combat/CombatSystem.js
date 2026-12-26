@@ -7,6 +7,8 @@ import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
 import { getPhaserImpactFx, getPhaserHitFlashFx } from './phaserImpactFx.js';
+import { shieldsOverlap } from './shieldOverlap.js';
+import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import {
   addHullBurn, addHullScorch, clearHullBurns, updateHullBurns, setHullBurnDim, getHullBurnPatches,
 } from './hullBurn.js';
@@ -104,6 +106,9 @@ export class CombatSystem {
     // 手动瞄准：不需要锁定，鼠标位置即武器指向
     this.manualAim = false;
     this.manualPoint = new Vector3(0, 0, -30000);
+    // 舰体预采样命中点判定：每帧同一目标的护盾椭球相交结果只算一次（多束齐射共享）
+    this._frameSeq = 0;
+    this._hullAimCache = null;
     this._beamHitPoint = new Vector3();
     this.mouse = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
     this._manualRay = new Raycaster();
@@ -600,7 +605,13 @@ export class CombatSystem {
     const d = this._manualRay.ray.direction;
     // 不限距离：远处的舰只要被光标射线扫到护盾，瞄点就落在它上面
     const hit = this._firstShieldHit(o, d, Infinity, this.manualPoint);
-    if (!hit) this.manualPoint.copy(o).addScaledVector(d, 30000);
+    if (!hit) {
+      this.manualPoint.copy(o).addScaledVector(d, 30000);
+    } else if (this._useHullAim(hit)) {
+      // 目标护盾掉了 / 双方护盾椭球相交：手动瞄准也改落舰体表面预采样点（离本舰最近的最近点）
+      const hp = this._hullAimPoint(hit, this.shipRoot.position);
+      if (hp) this.manualPoint.copy(hp);
+    }
   }
 
   /**
@@ -635,7 +646,11 @@ export class CombatSystem {
     let t = (-b - sq) / (2 * a);
     if (t < 0) t = (-b + sq) / (2 * a);
     // 容差：瞄点本身就在护盾表面时，浮点误差可能让 t 略大于线段长度
-    return t >= 0 && t <= maxT + 1e-3 ? t : -1;
+    if (t >= 0 && t <= maxT + 1e-3) return t;
+    // 起点已在椭球内部，且射线终点（如舰体预采样点）在出射点之前：仍算命中本舰护盾，
+    // 否则双方护盾椭球重叠、发射口落在对方椭球里时，手动光束/鱼雷会判成打空（不结算伤害）
+    if (c < 0 && maxT > 0) return 0;
+    return -1;
   }
 
   /** 一条射线最先穿过的护盾所在舰（命中点写入 out），没打到返回 null */
@@ -782,6 +797,9 @@ export class CombatSystem {
       ship = this.lock;
     }
     const e = ship?.group ? this._shieldEllipsoid(ship) : null;
+    // 锁定/手动目标：护盾还在且不重叠 → 止于护盾表面；
+    // 护盾掉/护盾椭球相交 → fireTarget 本身就是舰体表面预采样点（手动瞄准也会对齐到最近预采样点）
+    if (ship && this._useHullAim(ship)) return out.copy(this.fireTarget);
     // 目标护盾还在：光柱止于护盾表面（fireTarget 即护盾表面瞄点），不再穿进舰体；
     // 护盾打掉后恢复原逻辑，沿射线延伸进舰体、由舰体表面遮挡截断。
     if (ship && this._shieldAlive(ship) && (this.lock === ship || this.manualAim)) {
@@ -802,9 +820,43 @@ export class CombatSystem {
       .applyQuaternion(e.q).add(e.center);
   }
 
-  /** 武器瞄点：护盾椭球表面最近点（护盾打掉后仍按该椭球判定命中） */
+  /** 玩家自己的护盾椭球（场景相机相对坐标） */
+  _playerShieldEllipsoid() {
+    const sh = this.def.shield ?? {};
+    const q = this.shipRoot.quaternion;
+    const c = sh.center ?? [0, 0, 0];
+    const center = new Vector3(c[0], c[1], c[2]).applyQuaternion(q).add(this.shipRoot.position);
+    return { center, q, r: sh.radius ?? [1, 1, 1] };
+  }
+
+  /**
+   * 是否需要改打舰体表面预采样点：
+   * 1) 目标护盾已掉（血量归零）；2) 双方护盾椭球范围相交（还没实际碰撞停住），
+   * 此时再瞄护盾轮廓会让光束反向，所以改打离发射点最近的舰体表面点。
+   */
+  _useHullAim(ship) {
+    if (!ship?.group) return false;
+    if (!this._shieldAlive(ship)) return true;
+    // 同一帧内多束齐射/脉冲会反复问同一目标：缓存一次护盾椭球 GJK 结果，避免每束每帧重复算
+    const cache = this._hullAimCache;
+    if (cache && cache.seq === this._frameSeq && cache.ship === ship) return cache.val;
+    const e = this._shieldEllipsoid(ship);
+    const val = shieldsOverlap(this._playerShieldEllipsoid(), e);
+    this._hullAimCache = { seq: this._frameSeq, ship, val };
+    return val;
+  }
+
+  /** 舰体表面预采样点里离发射点最近的一个（场景坐标） */
+  _hullAimPoint(ship, from) {
+    const g = ship?.group;
+    if (!g) return null;
+    return nearestHullSurfacePoint(g, from, g.position, g.quaternion, new Vector3());
+  }
+
+  /** 武器瞄点：护盾在且不重叠时取护盾表面最近点；护盾掉了/护盾椭球相交时取舰体表面预采样最近点 */
   _weaponAimPoint(ship, from) {
     if (!ship?.group) return null;
+    if (this._useHullAim(ship)) return this._hullAimPoint(ship, from);
     return this._shieldSurfacePoint(ship, from);
   }
 
@@ -815,6 +867,7 @@ export class CombatSystem {
    */
   _torpedoAimPoint(ship, from) {
     if (!ship?.group) return null;
+    if (this._useHullAim(ship)) return this._hullAimPoint(ship, from);
     const e = this._shieldEllipsoid(ship);
     return closestPointOnEllipsoid(from, e.center, e.q, e.r, new Vector3());
   }
@@ -899,6 +952,8 @@ export class CombatSystem {
   /** 光束（发射点 -> 瞄准点）是否与目标护盾椭球相交 */
   _beamHitsTarget(aimPoint, ship = this.lock) {
     if (!ship?.group) return false;
+    // 护盾掉/护盾椭球相交：瞄点就是舰体表面预采样点，不经过护盾椭球相交判定
+    if (this._useHullAim(ship)) return true;
     const g = ship.group;
     g.updateWorldMatrix(true, false);
     const inv = _mat.copy(g.matrixWorld).invert();
@@ -1096,19 +1151,22 @@ export class CombatSystem {
         let hitPoint = this.fireTarget;
         if (this.manualAim) {
           hitShip = this._manualBeamHit();
-          if (hitShip) hitPoint = this._beamHitPoint;
+          if (hitShip) {
+            hitPoint = this._useHullAim(hitShip) ? this.fireTarget : this._beamHitPoint;
+          }
         } else {
           hitShip = this.lock;
           if (hitShip && !this._beamHitsTarget(hitPoint, hitShip)) hitShip = null;
         }
         const shieldUp = hitShip ? this._shieldAlive(hitShip) : false;
-        if (hitShip && shieldUp) {
+        const hullAim = hitShip ? this._useHullAim(hitShip) : false;
+        if (hitShip && shieldUp && !hullAim) {
           this.aiShields.get(hitShip)?.beamHit(hitPoint, 0.9);
         }
         // 记录本帧命中点，循环结束后统一按固定间隔喷一团命中爆炸（多束齐射不会成倍加速）
         if (hitShip) {
           fxHit = hitShip;
-          fxShieldUp = shieldUp;
+          fxShieldUp = hullAim ? false : shieldUp;
           _impactPos.copy(hitPoint);
         }
         // 伤害脉冲：每束独立 0.22 秒
@@ -1299,7 +1357,7 @@ export class CombatSystem {
       // 手动瞄准：只有光束真的穿过某艘舰的护盾椭球才算命中（护盾打掉也一样）
       ship = this._manualBeamHit();
       if (!ship) return;
-      hitPoint = this._beamHitPoint;
+      hitPoint = this._useHullAim(ship) ? this.fireTarget : this._beamHitPoint;
       this.beamHit = true;
     } else {
       ship = this.lock;
@@ -1330,18 +1388,43 @@ export class CombatSystem {
     this._damage(target, shieldDmg, hullDmg, hitPoint, attacker, force);
   }
 
-  /** 供敌舰 AI 调用：目标护盾命中闪光（point 为场景坐标） */
+  /** 供敌舰 AI 调用：目标护盾命中闪光（point 为场景坐标）；护盾已破/已归零时不显示 */
   hitShield(target, point, strength = 1) {
-    this.aiShields.get(target)?.impact(point, strength);
+    const ship = target?.ship ?? target;
+    const hp = this.aiHealth.get(ship);
+    if (!hp || hp.shield <= 0) return;
+    const sh = this.aiShields.get(ship);
+    if (!sh || sh.down) return;
+    sh.impact(point, strength);
   }
 
-  /** 敌舰攻击玩家：先扣护盾再扣舰体，护盾破时播盾破音 */
-  damagePlayer(shieldDmg, hullDmg, fromScene = null) {
+  /** 供所有 AI 光束逐帧调用：护盾受击亮块持续贴在当前命中点（支持多束光同时留下多个亮块）
+   *  target 可为 'player' / {type:'player'} / {kind:'player'} / {type:'ship',ship} / {kind:'ship',ship} / AI 舰对象 */
+  shieldBeamHit(target, point, strength = 0.9) {
+    if (!target || !point) return;
+    const isPlayer = target === 'player' || target?.type === 'player' || target?.kind === 'player';
+    if (isPlayer) {
+      if (this.playerDead || !this.playerHealth || this.playerHealth.shield <= 0) return;
+      if (this.playerShield?.down) return;
+      this.playerShield?.beamHit(point, strength);
+      return;
+    }
+    const ship = target?.ship ?? target;
+    const hp = this.aiHealth.get(ship);
+    if (!hp || hp.shield <= 0) return;
+    const sh = this.aiShields.get(ship);
+    if (!sh || sh.down) return;
+    sh.beamHit(point, strength);
+  }
+
+  /** 敌舰攻击玩家：先扣护盾再扣舰体，护盾破时播盾破音；
+   *  hullHit=true 表示按舰体表面预采样点命中（护盾掉了 / 双方护盾椭球相交），不在护盾上产生亮斑 */
+  damagePlayer(shieldDmg, hullDmg, fromScene = null, hullHit = false) {
     const h = this.playerHealth;
     if (!h || h.hull <= 0) return;
     // 命中斑落在朝向来袭光束的一侧护盾表面（fromScene = 敌方发射点）
     let hitPoint = null;
-    if (this.playerShield) {
+    if (this.playerShield && !hullHit) {
       this.shipRoot.updateWorldMatrix(true, false);
       const center = this.shipRoot.localToWorld(this.playerShield.position.clone());
       let p = center.clone();
@@ -1364,7 +1447,8 @@ export class CombatSystem {
     h.hull = Math.max(0, h.hull - (rest > 0 ? Math.max(0, hullDmg) + rest : 0));
     if (beforeShield > 0 && h.shield <= 0) {
       this.audio?.play('shieldDown', 0.9, 0.005);
-      this.playerShield.shell.visible = false;
+      // 护盾已破：立即清掉全部护盾受击亮块并禁用后续亮斑
+      this.playerShield?.breakShield();
       this.onBanner?.(L('护盾已被击破 · 舰体直接受创', 'Shields down · hull taking damage'));
     }
     // 护盾破 + 舰体每掉 10%：舰体表面随机长出一个燃烧斑
@@ -1383,6 +1467,7 @@ export class CombatSystem {
     this.manualAim = false;
     this.el.manualReticle?.classList.remove('show');
     this.ring.visible = false;
+    this.playerShield.breakShield();
     this.playerShield.visible = false;
     // 直接从舰体上摘掉，避免残骸位置残留一层护盾
     this.playerShield.parent?.remove(this.playerShield);
@@ -1614,8 +1699,8 @@ export class CombatSystem {
     if (beforeShield > 0 && h.shield <= 0) {
       const sdVol = this._sfxVol(target?.group?.position, 0.9);
       if (sdVol > 0.01) this.audio?.play('shieldDown', sdVol, 0.005);
-      const shield = this.aiShields.get(target);
-      if (shield) shield.shell.visible = false;   // 护盾已破：不再显示护盾闪光
+      // 护盾已破：立即清掉全部护盾受击亮块并禁用后续亮斑，避免残留或继续在护盾上闪
+      this.aiShields.get(target)?.breakShield();
     }
     if (h.hull > 0) this._maybeBurnShip(target, beforeShield);
     if (h.hull <= 0) this._destroyShip(target);
@@ -1752,6 +1837,10 @@ export class CombatSystem {
       if (len > 1e-6) {
         _aimDir.multiplyScalar(1 / len);
         targetShip = this._firstShieldHit(from, _aimDir, len, to);
+        // 护盾掉了 / 双方护盾椭球相交：手动鱼雷也落到舰体表面预采样点（离发射口最近的一点）
+        if (targetShip && this._useHullAim(targetShip)) {
+          to = this._hullAimPoint(targetShip, from) ?? to;
+        }
       }
     } else {
       targetShip = aimShip;
@@ -1764,8 +1853,10 @@ export class CombatSystem {
       this.audio?.playTorpedoHit();
       if (!targetShip) return;           // 空射：没穿过任何护盾，不结算伤害
       const sh = this.aiShields.get(targetShip);
-      // 鱼雷命中：护盾还在时只在命中侧亮起大片光斑
-      if (this._shieldAlive(targetShip)) {
+      // 鱼雷命中：护盾还在且按护盾瞄准时只在命中侧亮起大片光斑；
+      // 护盾掉了 / 护盾椭球相交（改打舰体预采样点）时不再显示护盾亮斑
+      const hullHit = this._useHullAim(targetShip);
+      if (this._shieldAlive(targetShip) && !hullHit) {
         sh?.impact(hitPoint ?? targetShip.group.position, 2.6);
       }
       this.impacts.push({ t: 0 });
@@ -1780,6 +1871,9 @@ export class CombatSystem {
     // 追踪：目标在动 → 每帧把落点修正到护盾表面最近点，不会打在空处
     const track = (fromPos) => {
       if (!targetShip || targetShip.dead || !targetShip.group) return null;
+      if (this._useHullAim(targetShip)) {
+        return nearestHullSurfacePoint(targetShip.group, fromPos, targetShip.group.position, targetShip.group.quaternion, new Vector3());
+      }
       const sh = targetShip.def?.shield ?? {};
       const center = targetShip.group.position.clone()
         .add(new Vector3(...(sh.center ?? [0, 0, 0])).applyQuaternion(targetShip.quat));
@@ -1949,6 +2043,8 @@ export class CombatSystem {
   // ---------------------------------------------------------------- 主循环
   update(dt, physDt = dt) {
     this.time += dt;
+    this._frameSeq++;
+    this._hullAimCache = null;
     this.shipRoot.updateMatrixWorld(true);
     this._updateManualAim();
     this.beam.update(dt);

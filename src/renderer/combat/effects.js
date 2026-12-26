@@ -281,6 +281,8 @@ export class ShieldEffect extends Group {
     this.flash = 0;
     this.time = 0;
     this.radius = radius.slice();
+    // 护盾被击破后置 true：不再接受新的受击亮斑，直到整艘舰重建新的 ShieldEffect
+    this.down = false;
 
     // 每个亮斑槽位：dir 单位球方向；t 一次性命中后的衰减计时；beamEnv 光束持续命中包络
     this.spots = [];
@@ -386,8 +388,36 @@ export class ShieldEffect extends Group {
     return spots[weakest];
   }
 
-  /** 一次性命中（鱼雷 / 脉冲弹 / 敌舰单发光束）：亮起后自然衰减 */
+  /** 立刻清掉所有受击亮斑并隐藏护盾受击层（不改护盾本身的 base/几何） */
+  clearSpots() {
+    for (const sp of this.spots) {
+      sp.used = false;
+      sp.t = 99;
+      sp.strength = 0;
+      sp.flash = 0;
+      sp.beamEnv = 0;
+      sp.beamSeen = false;
+    }
+    this.flash = 0;
+    this._t = 99;
+    this._strength = 0;
+    if (this.bubble) {
+      this.bubble.visible = false;
+      if (this.bubbleState) {
+        for (const v of this.bubbleState.spots) v.set(0, 1, 0, 0);
+      }
+    }
+  }
+
+  /** 护盾被击破：立即隐藏所有护盾内侧亮块，并拒绝之后的光束/碰撞亮斑 */
+  breakShield() {
+    this.down = true;
+    this.clearSpots();
+  }
+
+  /** 一次性命中（鱼雷 / 脉冲弹 / 碰撞）：亮起后自然衰减 */
   impact(worldPoint, strength = 1) {
+    if (this.down) return;
     this._ensureBubble();
     const sp = this._pickSpot(this._dirOf(worldPoint));
     sp.dir.copy(_shieldDir);
@@ -405,6 +435,7 @@ export class ShieldEffect extends Group {
    * 击中停止后 0.18 秒内淡出，不会中途闪烁。
    */
   beamHit(worldPoint, strength = 1) {
+    if (this.down) return;
     this._ensureBubble();
     const sp = this._pickSpot(this._dirOf(worldPoint));
     sp.dir.copy(_shieldDir);
@@ -418,6 +449,11 @@ export class ShieldEffect extends Group {
   update(dt) {
     this.time += dt;
     this._t += dt;
+    if (this.down) {
+      this.flash = 0;
+      if (this.bubble) this.bubble.visible = false;
+      return;
+    }
     if (!this.bubble) return;
     const spots = this.spots;
     const st = this.bubbleState;
@@ -426,7 +462,12 @@ export class ShieldEffect extends Group {
     let any = false;
     for (let i = 0; i < spots.length; i++) {
       const sp = spots[i];
-      if (!sp.used) continue;
+      // 关键：空闲/已熄灭槽位每帧把 uniform 清零，否则槽位释放后最后一次亮度会一直残留在护盾上，
+      // 只要还有别的亮斑撑着 bubble.visible，就会看到“旧亮块永远不灭”。
+      if (!sp.used) {
+        uH[i].set(0, 1, 0, 0);
+        continue;
+      }
       sp.t += dt;
       if (sp.beamSeen) {
         sp.beamSeen = false;
@@ -446,6 +487,11 @@ export class ShieldEffect extends Group {
         env = (sp.strength || 1) * decay * (0.55 + 0.5 * flick);
       } else {
         sp.used = false;
+        sp.flash = 0;
+        sp.strength = 0;
+        sp.beamEnv = 0;
+        uH[i].set(0, 1, 0, 0);
+        continue;
       }
       sp.flash = env;
       uH[i].set(sp.dir.x, sp.dir.y, sp.dir.z, env);
