@@ -76,7 +76,6 @@ ships/
   galaxy/             # 随仓库分发的示例船：银河级
     ship.json
     galaxy_class_fixed.glb
-    DBridge.glb       # 舰桥内饰模型
     audio/
 ```
 

@@ -191,8 +191,8 @@
     "pulse": ""
   },
   "interior": {
-    "configured": true,
-    "model": "DBridge.glb",
+    "configured": false,
+    "model": "",
     "position": [
       -0.16,
       64.388,

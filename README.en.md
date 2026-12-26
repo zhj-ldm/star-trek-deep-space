@@ -69,7 +69,6 @@ ships/
   galaxy/             # the single bundled example ship: Galaxy-class
     ship.json
     galaxy_class_fixed.glb
-    DBridge.glb       # bridge interior model
     audio/
 ```
 
