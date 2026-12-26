@@ -86,9 +86,16 @@ function serveAppProtocol() {
     const tail = rel.startsWith('ships/')
       ? rel.slice('ships/'.length)
       : (rel.startsWith('music/') ? rel.slice('music/'.length) : rel);
-    const filePath = path.resolve(base, tail);
+    let filePath = path.resolve(base, tail);
     if (filePath !== base && !filePath.startsWith(base + path.sep)) {
       return new Response('Forbidden', { status: 403 });
+    }
+    // 打包版：electron-builder 会剔除 node_modules/three/examples（three addons 目录），
+    // 构建时已把该目录复制到 vendor/three/examples；源码运行仍直接读 node_modules。
+    if (rel.startsWith('node_modules/three/examples/') && !fs.existsSync(filePath)) {
+      const vendorBase = path.resolve(ROOT, 'vendor/three');
+      const vend = path.resolve(vendorBase, rel.slice('node_modules/three/'.length));
+      if (vend.startsWith(vendorBase + path.sep) && fs.existsSync(vend)) filePath = vend;
     }
     return net.fetch(pathToFileURL(filePath).toString())
       .catch((err) => {

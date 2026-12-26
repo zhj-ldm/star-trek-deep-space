@@ -46,9 +46,13 @@
       "assets/**/*",
       "music/**/*",
       "package.json",
-      "node_modules/three-mesh-bvh/**/*",
-      "node_modules/three-bvh-csg/**/*",
-      "node_modules/three/**/*",
+      {
+        "from": "node_modules/three/examples",
+        "to": "vendor/three/examples",
+        "filter": [
+          "**/*"
+        ]
+      },
       "!ships/**/*",
       "!docs/**/*",
       "!tests/**/*",

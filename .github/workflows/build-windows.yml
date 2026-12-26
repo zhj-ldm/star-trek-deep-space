@@ -63,8 +63,8 @@ jobs:
           Test-Path 'dist/win-unpacked/resources/app/src/renderer/index.html'
           '--- resources/app/src/main/preload.cjs'
           Test-Path 'dist/win-unpacked/resources/app/src/main/preload.cjs'
-          '--- resources/app/node_modules/three/examples/jsm/tsl/display/BloomNode.js'
-          if (!(Test-Path 'dist/win-unpacked/resources/app/node_modules/three/examples/jsm/tsl/display/BloomNode.js')) { throw 'three runtime files missing from package' }
+          '--- resources/app/vendor/three/examples/jsm/tsl/display/BloomNode.js'
+          if (!(Test-Path 'dist/win-unpacked/resources/app/vendor/three/examples/jsm/tsl/display/BloomNode.js')) { throw 'three addons missing from package' }
           '--- resources/app/node_modules'
           Get-ChildItem 'dist/win-unpacked/resources/app/node_modules' | Select-Object Name
 
