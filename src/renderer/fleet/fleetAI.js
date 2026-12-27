@@ -22,6 +22,7 @@ import { SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../../shared/galaxy/galaxyProfiles.js';
 import {
   ATTACK_MODE, ATTACK_MODE_LIST, DRIVE_MODE, formationSlots, FORM_LAYERS_MAX, FORM_COLS_MAX,
+  FORM_SPACING_MIN, FORM_SPACING_MAX, FORM_SPACING_DEFAULT, FORM_SCATTER_DEFAULT,
 } from '../../shared/fleet/formation.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
 import { PhaserBalls } from '../combat/effects.js';
@@ -35,6 +36,9 @@ const _u = new Vector3();
 const _r = new Vector3();
 const _m = new Matrix4();
 const _q = new Quaternion();
+const _qScatter = new Quaternion(); // 零散度姿态偏角（编队跟随锁姿态时叠加）
+const _qTmp = new Quaternion();     // 零散度目标姿态复用（避免每舰每步分配）
+const _eul = new Euler();
 const _v = new Vector3();
 const _v2 = new Vector3();
 const _v3 = new Vector3();
@@ -267,6 +271,9 @@ export class FleetAI {
       // 阵型厚度（上下层数）/ 宽度（横向列数）
       rows: 2,
       cols: 3,
+      // 编队间距倍率（1 = 默认；>1 更松散）与零散度（0~1，槽位/姿态随机打散程度）
+      spacing: FORM_SPACING_DEFAULT,
+      scatter: FORM_SCATTER_DEFAULT,
       // 编队攻击范围（米，以指挥舰为圆心）：0 = 无限制
       attackRange_m: FLEET_ATTACK_RANGE_DEFAULT,
       // 活动范围（FREE 驱动）：0 = 无限制
@@ -300,7 +307,7 @@ export class FleetAI {
   /**
    * 战役对舰队系统的覆盖（可缺省；不改就保持默认）：
    *   fleetHud：面板标题/副标题/显示哪些区块/按钮改名/额外信息行/action 脚本
-   *   fleetDefaults：玩家编队初始档位（driveMode / attackMode / rows / cols / attackRange_m / range_m / leaderPos）
+   *   fleetDefaults：玩家编队初始档位（driveMode / attackMode / rows / cols / spacing / scatter / attackRange_m / range_m / leaderPos）
    */
   setCampaignOverrides({ fleetHud = null, fleetDefaults = null, onAction = null } = {}) {
     this.fleetHudCfg = fleetHud;
@@ -312,7 +319,8 @@ export class FleetAI {
       if (!this._preCampaignFleetCfg) {
         this._preCampaignFleetCfg = {
           driveMode: pf.driveMode, attackMode: pf.attackMode, leaderPos: pf.leaderPos,
-          rows: pf.rows, cols: pf.cols, attackRange_m: pf.attackRange_m, range_m: pf.range_m,
+          rows: pf.rows, cols: pf.cols, spacing: pf.spacing, scatter: pf.scatter,
+          attackRange_m: pf.attackRange_m, range_m: pf.range_m,
         };
       }
       if (fd.driveMode && [DRIVE_MODE.FOLLOW, DRIVE_MODE.HOLD, DRIVE_MODE.FREE].includes(fd.driveMode)) pf.driveMode = fd.driveMode;
@@ -320,6 +328,8 @@ export class FleetAI {
       if (fd.leaderPos != null) pf.leaderPos = clamp(Number(fd.leaderPos) || 0, 0, 1);
       if (fd.rows != null) pf.rows = clamp(Math.round(Number(fd.rows) || 1), 1, FORM_LAYERS_MAX);
       if (fd.cols != null) pf.cols = clamp(Math.round(Number(fd.cols) || 1), 1, FORM_COLS_MAX);
+      if (fd.spacing != null) pf.spacing = clamp(Number(fd.spacing) || 1, FORM_SPACING_MIN, FORM_SPACING_MAX);
+      if (fd.scatter != null) pf.scatter = clamp(Number(fd.scatter) || 0, 0, 1);
       if (fd.attackRange_m != null) pf.attackRange_m = clamp(Number(fd.attackRange_m) || 0, 0, FLEET_ATTACK_RANGE_MAX);
       if (fd.range_m != null) pf.range_m = Math.max(0, Number(fd.range_m) || 0);
     } else if (this._preCampaignFleetCfg) {
@@ -387,6 +397,18 @@ export class FleetAI {
   setFormCols(v) {
     this.playerFleet.cols = Math.min(FORM_COLS_MAX, Math.max(1, Math.round(Number(v) || 1)));
     this._slotRandSeed = (this._slotRandSeed + 1) % 997;
+    this._renderHud();
+  }
+
+  /** 阵型间距倍率（FORM_SPACING_MIN~FORM_SPACING_MAX） */
+  setFormSpacing(v) {
+    this.playerFleet.spacing = Math.min(FORM_SPACING_MAX, Math.max(FORM_SPACING_MIN, Number(v) || 1));
+    this._renderHud();
+  }
+
+  /** 舰队零散度（0~1）：槽位三维随机打散 + 随队姿态小幅偏角 */
+  setFormScatter(v) {
+    this.playerFleet.scatter = Math.min(1, Math.max(0, Number(v) || 0));
     this._renderHud();
   }
 
@@ -745,7 +767,7 @@ export class FleetAI {
       }
       const count = order.length + (isPlayer ? 1 : 0);
       const sig = isPlayer
-        ? `${this.playerFleet.rows}|${this.playerFleet.cols}|${this.playerFleet.leaderPos}|${this._slotRandSeed}`
+        ? `${this.playerFleet.rows}|${this.playerFleet.cols}|${this.playerFleet.leaderPos}|${this._slotRandSeed}|${(this.playerFleet.spacing ?? 1).toFixed(2)}|${(this.playerFleet.scatter ?? 0).toFixed(2)}`
         : '';
       let table = this.slotTables.get(f.id);
       if (!table || table.count !== count || table.sig !== sig) {
@@ -755,7 +777,8 @@ export class FleetAI {
         let slots;
         if (isPlayer) {
           slots = formationSlots(count, Math.max(60, baseLen), this.playerFleet.leaderPos,
-            this.playerFleet.rows, this.playerFleet.cols, (i) => this._slotRand(f.id, i + 1));
+            this.playerFleet.rows, this.playerFleet.cols, (i) => this._slotRand(f.id, i + 1),
+            this.playerFleet.spacing ?? 1, this.playerFleet.scatter ?? 0);
         } else {
           // 敌方编队支持在 fleet 配置里指定列数/层数/整体间距倍率（默认沿用标准长方体阵型）
           const ls = Math.max(1, Math.round(f.cfg.layers ?? 2));
@@ -921,6 +944,18 @@ export class FleetAI {
   _slotRand(fleetId, idx) {
     const h = Math.sin((Number(this._slotRandSeed) % 997) * 0.37 + idx * 12.9898 + String(fleetId).length * 7.233) * 43758.5453;
     return (h - Math.floor(h)) * 2 - 1;
+  }
+
+  /** 按舰只 id 取的确定性随机数（[-1, 1]）：同一艘舰恒定，用于零散度姿态/位置偏置 */
+  _shipRand(s, k) {
+    const str = String(s?.id ?? s?.uid ?? s?.name ?? s?.short ?? '');
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+    h = Math.imul(h ^ ((k + 1) * 374761393), 2246822519);
+    h ^= h >>> 13;
+    h = Math.imul(h, 3266489917);
+    h ^= h >>> 16;
+    return ((h >>> 0) / 4294967295) * 2 - 1;
   }
 
   /** 重新洗牌编队槽位随机偏移（换阵型/改厚度宽度时调用） */
@@ -1452,7 +1487,19 @@ export class FleetAI {
     // ---- 姿态 ----
     // 编队跟随且不开火瞄准：直接锁定编队参考姿态（与指挥舰一致的朝向与上方向）
     if (lockQuat && !aimPos) {
-      s.quat.rotateTowards(lockQuat, TURN_RATE * dt);
+      // 零散度：玩家编队随队时给每艘舰一个确定的小幅姿态偏角（偏航/俯仰/滚转），
+      // 避免全队像复制粘贴一样死板；零散度 0 = 完全对齐指挥舰姿态。
+      const sc = s.playerFleet ? (this.playerFleet.scatter ?? 0) : 0;
+      if (sc > 0.001) {
+        const yaw = this._shipRand(s, 1) * 0.24 * sc;    // ±13.7°
+        const pitch = this._shipRand(s, 2) * 0.10 * sc;  // ±5.7°
+        const roll = this._shipRand(s, 3) * 0.26 * sc;   // ±14.9°
+        _qScatter.setFromEuler(_eul.set(pitch, yaw, roll, 'YXZ'));
+        _qTmp.copy(lockQuat).multiply(_qScatter);
+        s.quat.rotateTowards(_qTmp, TURN_RATE * dt);
+      } else {
+        s.quat.rotateTowards(lockQuat, TURN_RATE * dt);
+      }
       return;
     }
 
@@ -3182,6 +3229,8 @@ export class FleetAI {
         '<div class="fh-slider"><input type="range" id="fh-atkrange" min="0" max="100" step="1" value="6" title="编队攻击范围（最大 288 km）：范围内自动索敌/攻击/环绕，出范围不攻击" /><span id="fh-atkrange-label">18 km</span></div>',
         btn('type="button" id="fh-range"', '无限制', 'gray', 'gray'),
         `<div class="fh-pair"><input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" /><input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" /></div>`,
+        `<div class="fh-slider fh-thin"><input type="range" id="fh-spacing" min="${Math.round(FORM_SPACING_MIN * 100)}" max="${Math.round(FORM_SPACING_MAX * 100)}" step="5" value="${Math.round(FORM_SPACING_DEFAULT * 100)}" title="舰队间距倍率" /><span id="fh-spacing-label">1.0×</span></div>`,
+        `<div class="fh-slider fh-thin"><input type="range" id="fh-scatter" min="0" max="100" step="5" value="${Math.round(FORM_SCATTER_DEFAULT * 100)}" title="舰队零散度：越大排列越松散随机" /><span id="fh-scatter-label">${Math.round(FORM_SCATTER_DEFAULT * 100)}%</span></div>`,
       ].join('');
       const attack = [
         btn('data-atk="hold"', '禁火', 'red', 'red'),
@@ -3224,6 +3273,8 @@ export class FleetAI {
     }
     if (show.has('formation')) {
       driveParts.push(`<div class="fh-pair"><input type="range" id="fh-rows" min="1" max="${FORM_LAYERS_MAX}" step="1" value="2" title="阵型厚度（层）" /><input type="range" id="fh-cols" min="1" max="${FORM_COLS_MAX}" step="1" value="3" title="阵型宽度（列）" /></div>`);
+      driveParts.push(`<div class="fh-slider fh-thin"><input type="range" id="fh-spacing" min="${Math.round(FORM_SPACING_MIN * 100)}" max="${Math.round(FORM_SPACING_MAX * 100)}" step="5" value="${Math.round(FORM_SPACING_DEFAULT * 100)}" title="舰队间距倍率" /><span id="fh-spacing-label">1.0×</span></div>`);
+      driveParts.push(`<div class="fh-slider fh-thin"><input type="range" id="fh-scatter" min="0" max="100" step="5" value="${Math.round(FORM_SCATTER_DEFAULT * 100)}" title="舰队零散度：越大排列越松散随机" /><span id="fh-scatter-label">${Math.round(FORM_SCATTER_DEFAULT * 100)}%</span></div>`);
     }
     if (driveParts.length) html += frame(titleDrive, `<div class="btn-list">${driveParts.join('')}</div>`, 64);
     // 攻击框
@@ -3284,6 +3335,10 @@ export class FleetAI {
     rows?.addEventListener('input', () => this.setFormRows(Number(rows.value)));
     const cols = document.getElementById('fh-cols');
     cols?.addEventListener('input', () => this.setFormCols(Number(cols.value)));
+    const spacing = document.getElementById('fh-spacing');
+    spacing?.addEventListener('input', () => this.setFormSpacing(Number(spacing.value) / 100));
+    const scatter = document.getElementById('fh-scatter');
+    scatter?.addEventListener('input', () => this.setFormScatter(Number(scatter.value) / 100));
     document.getElementById('fh-range')?.addEventListener('click', () => this.cycleRange());
     for (const b of document.querySelectorAll('#fleet-dock [data-atk]')) {
       b.addEventListener('click', () => this.setAttackMode(b.dataset.atk));
@@ -3321,6 +3376,20 @@ export class FleetAI {
     if (rows) rows.value = String(this.playerFleet.rows);
     const cols = document.getElementById('fh-cols');
     if (cols) cols.value = String(this.playerFleet.cols);
+    const spacing = document.getElementById('fh-spacing');
+    if (spacing) {
+      const sp = this.playerFleet.spacing ?? 1;
+      spacing.value = String(Math.round(sp * 100));
+      const lbl = document.getElementById('fh-spacing-label');
+      if (lbl) lbl.textContent = `${sp.toFixed(1)}×`;
+    }
+    const scatter = document.getElementById('fh-scatter');
+    if (scatter) {
+      const sc = this.playerFleet.scatter ?? 0;
+      scatter.value = String(Math.round(sc * 100));
+      const lbl = document.getElementById('fh-scatter-label');
+      if (lbl) lbl.textContent = `${Math.round(sc * 100)}%`;
+    }
     const rangeBtn = document.getElementById('fh-range');
     if (rangeBtn) {
       const r = this.playerFleet.range_m;

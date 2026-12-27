@@ -25,8 +25,13 @@ export const FORMATION_SPEC = {
 // 面板滑块范围：厚度 1~4 层；宽度 1~6 列
 export const FORM_LAYERS_MAX = 4;
 export const FORM_COLS_MAX = 6;
-// 编队槽位相对中心的随机偏移幅度（米）：仅横向（左右 ±50 m）
+// 编队槽位历史随机偏移幅度（米）：旧版固定横向 ±50 m，现由 formationSlots 的 scatter 参数取代，保留常量兼容
 export const FORM_JITTER_M = 50;
+// 间距倍率 / 零散度的取值范围（玩家面板滑块用）
+export const FORM_SPACING_MIN = 0.6;
+export const FORM_SPACING_MAX = 3.0;
+export const FORM_SPACING_DEFAULT = 1.0;
+export const FORM_SCATTER_DEFAULT = 0.3;
 
 /**
  * 规范化编队配置（写在 ship.json / index.json 的 instance.fleet 上）。
@@ -71,14 +76,20 @@ export function normalizeFleet(raw) {
  * @param {number} leaderPos 指挥舰在编队纵深上的位置比例：0 = 队首，0.5 = 正中间，1 = 队尾
  * @param {number} layers 厚度（上下层数，1 = 单层）
  * @param {number} cols 宽度（横向列数，1 = 单列）
- * @param {function} rand 需要「每槽位随机横向偏移」时传入 (i) => [-1, 1] 的随机函数
+ * @param {function} rand 需要「每槽位随机偏移」时传入 (i) => [-1, 1] 的确定随机函数（i 为 3 倍槽位号附近的三轴向索引）
+ * @param {number} spacing 间距倍率：1 = 默认（舰长基准），>1 更松散，<1 更紧凑（横向/层间/纵深一起放大）
+ * @param {number} scatter 零散度 0~1：槽位在三维方向上的随机打散程度，0 = 完全规整，1 = 最大打散
  */
-export function formationSlots(count, length_m = 300, leaderPos = 0.5, layers = FORMATION_SPEC.rows, cols = FORMATION_SPEC.cols, rand = null) {
+export function formationSlots(count, length_m = 300, leaderPos = 0.5, layers = FORMATION_SPEC.rows, cols = FORMATION_SPEC.cols, rand = null, spacing = 1, scatter = 0) {
   const n = Math.max(1, Math.round(count) || 1);
   const len = Math.max(20, Number(length_m) || 300);
-  const sx = len * FORMATION_SPEC.lateralK;
-  const sy = len * FORMATION_SPEC.verticalK;
-  const sz = len * FORMATION_SPEC.longitudinalK;
+  const spRaw = Number(spacing);
+  const sp = Number.isFinite(spRaw) && spRaw > 0 ? Math.min(FORM_SPACING_MAX, Math.max(FORM_SPACING_MIN, spRaw)) : 1;
+  const scRaw = Number(scatter);
+  const sc = Number.isFinite(scRaw) ? Math.min(1, Math.max(0, scRaw)) : 0;
+  const sx = len * FORMATION_SPEC.lateralK * sp;
+  const sy = len * FORMATION_SPEC.verticalK * sp;
+  const sz = len * FORMATION_SPEC.longitudinalK * sp;
   const c = Math.min(FORM_COLS_MAX, Math.max(1, Math.round(cols) || 1));
   const l = Math.min(FORM_LAYERS_MAX, Math.max(1, Math.round(layers) || 1));
   const perSlice = c * l;
@@ -111,9 +122,14 @@ export function formationSlots(count, length_m = 300, leaderPos = 0.5, layers = 
     s.x -= ox;
     s.y -= oy;
     s.z -= oz;
-    // 左右随机偏移 ±FORM_JITTER_M：只动横向，不动层高/纵深，
-    // 仍保持「整齐编队 + 轻微打散」的观感。指挥舰槽位 0 不偏移。
-    if (rand && i > 0) s.x += rand(i) * FORM_JITTER_M;
+    // 零散度：按各轴间距的比例做三维随机打散（同一槽位恒定，不会帧间抖动）。
+    // 三轴各自独立随机；单轴最大偏移 ≤ 该轴间距的 22%，两艘相邻舰最多互相靠近 44%，
+    // 仍保留一半以上间距，不会穿模。零散度 0 = 完全规整的阵列；指挥舰槽位 0 不偏移。
+    if (rand && i > 0 && sc > 0) {
+      s.x += rand(i * 3 + 1) * sx * 0.22 * sc;
+      s.y += rand(i * 3 + 2) * sy * 0.20 * sc;
+      s.z += rand(i * 3 + 3) * sz * 0.20 * sc;
+    }
   }
   return out;
 }
