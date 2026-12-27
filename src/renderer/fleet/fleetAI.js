@@ -2232,13 +2232,21 @@ export class FleetAI {
     const rangeR = this._attackRangeOf(fleetId);
     // 集火：全队锁定「玩家当前锁定的那艘敌舰」（T2 层2：只认敌舰，锁友舰视为无目标）
     // T4: 集火允许超配额（玩家显式指令），受 T0 每目标受击节流保护
-    if (attack === ATTACK_MODE.FOCUS) {
+    // 开启「强制友军交火（测试）」后：玩家编队在任意攻击模式下，锁定的友舰都成为全队优先目标
+    if (attack === ATTACK_MODE.FOCUS || this.allowFriendlyFire) {
       const lock = this.getPlayerLock?.();
-      if (lock && !lock.dead && this._shipSet.has(lock) && lock.def?.role === 'enemy') {
+      const lockOk = lock && !lock.dead && this._shipSet.has(lock)
+        && (lock.def?.role === 'enemy' || this.allowFriendlyFire);
+      if (attack === ATTACK_MODE.FOCUS) {
+        this._setTarget(st, lockOk ? { kind: 'ship', ship: lock } : null);
+        st.stallT = 0;
+        return;
+      }
+      if (lockOk && lock.def?.role !== 'enemy' && fleetId === 'player') {
         this._setTarget(st, { kind: 'ship', ship: lock });
-      } else this._setTarget(st, null);
-      st.stallT = 0;
-      return;
+        st.stallT = 0;
+        return;
+      }
     }
     if (st.target && !this._validTarget(st.target, s)) this._setTarget(st, null);
     if (st.target) {

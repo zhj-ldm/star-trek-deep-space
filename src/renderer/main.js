@@ -6842,10 +6842,11 @@ async function boot() {
     }),
     // 玩家相对渲染锚点（天体中心）的高精度偏移：编队跟随/攻击用它在远星系消除抖动
     getPlayerRel: () => env.rel,
-    // 玩家当前锁定目标（集火模式用）：T2 层2，只把敌舰喂给武器链（锁友舰时视为无目标）
+    // 玩家当前锁定目标（集火模式用）：T2 层2 只把敌舰喂给武器链；
+    // 开启「强制友军交火（测试）」后，锁定的友舰也喂给编队，让舰队跟随锁定攻击友舰。
     getPlayerLock: () => {
       const l = combat?.lock;
-      return (l && l.def?.role === 'enemy') ? l : null;
+      return (l && (l.def?.role === 'enemy' || combat?.allowFriendlyFire)) ? l : null;
     },
     getCamRender: () => camRender,
     getSystemKey: () => env.nearestBody()?.body?.key ?? 'earth',
