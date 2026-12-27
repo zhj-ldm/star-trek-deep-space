@@ -31,7 +31,7 @@ export const FORM_JITTER_M = 50;
 export const FORM_SPACING_MIN = 0.6;
 export const FORM_SPACING_MAX = 3.0;
 export const FORM_SPACING_DEFAULT = 1.0;
-export const FORM_SCATTER_DEFAULT = 0.3;
+export const FORM_SCATTER_DEFAULT = 0.35;
 
 /**
  * 规范化编队配置（写在 ship.json / index.json 的 instance.fleet 上）。
@@ -123,12 +123,13 @@ export function formationSlots(count, length_m = 300, leaderPos = 0.5, layers = 
     s.y -= oy;
     s.z -= oz;
     // 零散度：按各轴间距的比例做三维随机打散（同一槽位恒定，不会帧间抖动）。
-    // 三轴各自独立随机；单轴最大偏移 ≤ 该轴间距的 22%，两艘相邻舰最多互相靠近 44%，
-    // 仍保留一半以上间距，不会穿模。零散度 0 = 完全规整的阵列；指挥舰槽位 0 不偏移。
+    // 三轴各自独立随机，只动位置、不动朝向（船头仍与编队参考姿态一致）。
+    // 满零散度横向可达 ±0.75 倍列间距、上下 ±0.45 倍层间距、纵深 ±0.35 倍排间距；
+    // 零散度 0 = 完全规整的阵列；指挥舰槽位 0 不偏移。
     if (rand && i > 0 && sc > 0) {
-      s.x += rand(i * 3 + 1) * sx * 0.22 * sc;
-      s.y += rand(i * 3 + 2) * sy * 0.20 * sc;
-      s.z += rand(i * 3 + 3) * sz * 0.20 * sc;
+      s.x += rand(i * 3 + 1) * sx * 0.75 * sc;
+      s.y += rand(i * 3 + 2) * sy * 0.45 * sc;
+      s.z += rand(i * 3 + 3) * sz * 0.35 * sc;
     }
   }
   return out;

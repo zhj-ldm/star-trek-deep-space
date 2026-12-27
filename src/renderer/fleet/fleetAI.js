@@ -36,9 +36,6 @@ const _u = new Vector3();
 const _r = new Vector3();
 const _m = new Matrix4();
 const _q = new Quaternion();
-const _qScatter = new Quaternion(); // 零散度姿态偏角（编队跟随锁姿态时叠加）
-const _qTmp = new Quaternion();     // 零散度目标姿态复用（避免每舰每步分配）
-const _eul = new Euler();
 const _v = new Vector3();
 const _v2 = new Vector3();
 const _v3 = new Vector3();
@@ -946,18 +943,6 @@ export class FleetAI {
     return (h - Math.floor(h)) * 2 - 1;
   }
 
-  /** 按舰只 id 取的确定性随机数（[-1, 1]）：同一艘舰恒定，用于零散度姿态/位置偏置 */
-  _shipRand(s, k) {
-    const str = String(s?.id ?? s?.uid ?? s?.name ?? s?.short ?? '');
-    let h = 2166136261;
-    for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 16777619);
-    h = Math.imul(h ^ ((k + 1) * 374761393), 2246822519);
-    h ^= h >>> 13;
-    h = Math.imul(h, 3266489917);
-    h ^= h >>> 16;
-    return ((h >>> 0) / 4294967295) * 2 - 1;
-  }
-
   /** 重新洗牌编队槽位随机偏移（换阵型/改厚度宽度时调用） */
   reshuffleSlots() {
     this._slotRandSeed = (this._slotRandSeed + 1) % 997;
@@ -1487,19 +1472,8 @@ export class FleetAI {
     // ---- 姿态 ----
     // 编队跟随且不开火瞄准：直接锁定编队参考姿态（与指挥舰一致的朝向与上方向）
     if (lockQuat && !aimPos) {
-      // 零散度：玩家编队随队时给每艘舰一个确定的小幅姿态偏角（偏航/俯仰/滚转），
-      // 避免全队像复制粘贴一样死板；零散度 0 = 完全对齐指挥舰姿态。
-      const sc = s.playerFleet ? (this.playerFleet.scatter ?? 0) : 0;
-      if (sc > 0.001) {
-        const yaw = this._shipRand(s, 1) * 0.24 * sc;    // ±13.7°
-        const pitch = this._shipRand(s, 2) * 0.10 * sc;  // ±5.7°
-        const roll = this._shipRand(s, 3) * 0.26 * sc;   // ±14.9°
-        _qScatter.setFromEuler(_eul.set(pitch, yaw, roll, 'YXZ'));
-        _qTmp.copy(lockQuat).multiply(_qScatter);
-        s.quat.rotateTowards(_qTmp, TURN_RATE * dt);
-      } else {
-        s.quat.rotateTowards(lockQuat, TURN_RATE * dt);
-      }
+      // 朝向始终与编队参考姿态一致（零散度只打散位置，不改船头朝向）
+      s.quat.rotateTowards(lockQuat, TURN_RATE * dt);
       return;
     }
 
