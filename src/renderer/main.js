@@ -794,13 +794,36 @@ function aiOrbitPose(body, R, e1, e2, omega, phase) {
 const shipModelTemplates = new Map();
 const templateKeyOf = (def) => `${resolveShipModelUrl(def)}|${def.length_m ?? ''}|${JSON.stringify(def.attachments ?? [])}`;
 
+/**
+ * AI 舰克隆清理：玩家舰在异步装载内饰后，舰体组上会挂出舰桥内饰（bridgeInterior）、挖空舰体
+ * （hullCarved）和室内点光源（interiorWarmLight）。同级 AI 舰克隆玩家模型时绝不能把这些带走：
+ *  - 点光源即使 intensity = 0 也会被 three.js 计入每个片元的光照循环，几十艘同类舰就是几十盏
+ *    点光源，整个场景（含舰桥室内视角）GPU 直接掉到 20fps 左右；克隆出来的灯还会被 clone 成
+ *    独立实例，无法由玩家舰统一开关；
+ *  - 内饰网格（几十上百个 mesh + 材质）对 AI 舰没有任何用处，克隆出来只是白白占场景图和内存。
+ * 通用规则：任何舰级、任何带内饰的玩家舰都按节点名与 isLight 自动剔除，不针对具体舰名。
+ */
+function sanitizeAiShipClone(g) {
+  const prune = (o) => {
+    for (let i = o.children.length - 1; i >= 0; i--) {
+      const c = o.children[i];
+      if (c === interiorGroup || c === interiorCarved || c === interiorWarmLight) { o.remove(c); continue; }
+      if (c.isLight || c.name === 'bridgeInterior' || c.name === 'hullCarved' || c.name === 'hullCarvedShell') { o.remove(c); continue; }
+      prune(c);
+    }
+  };
+  prune(g);
+}
+
 /** 准备一艘 AI 舰的模型组（模板缓存/同级克隆；模型缺失或加载失败返回 null → 跳过该舰） */
 async function createAiShipGroup(def, playerModelGroup) {
   const playerUrl = resolveShipModelUrl(playerDef);
   try {
     if (playerModelGroup && resolveShipModelUrl(def) === playerUrl) {
-      // 同级舰：直接克隆玩家模型（几何/材质共享，省内存）
-      return { g: playerModelGroup.clone(true), metrics: null };
+      // 同级舰：直接克隆玩家模型（几何/材质共享，省内存）；先剔除只属于玩家舰的内饰/室内灯
+      const g = playerModelGroup.clone(true);
+      sanitizeAiShipClone(g);
+      return { g, metrics: null };
     }
     const key = templateKeyOf(def);
     let tpl = shipModelTemplates.get(key);
@@ -809,7 +832,9 @@ async function createAiShipGroup(def, playerModelGroup) {
       tpl = { group: r.group, metrics: r.metrics };
       shipModelTemplates.set(key, tpl);
     }
-    return { g: tpl.group.clone(true), metrics: tpl.metrics };
+    const g = tpl.group.clone(true);
+    sanitizeAiShipClone(g);
+    return { g, metrics: tpl.metrics };
   } catch (e) {
     console.warn('SHIP_MODEL_SKIP ' + (def.id ?? def.classId) + ' :: ' + (e?.message || e));
     return null;
