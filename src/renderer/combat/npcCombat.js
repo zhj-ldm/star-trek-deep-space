@@ -10,6 +10,7 @@ import { CONFIG } from '../../shared/config.js';
 import { smoothTurnTowards } from '../../shared/smoothTurn.js';
 import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from './phaserBeam.js';
 import { shieldsOverlap } from './shieldOverlap.js';
+import { captureShieldAimLocal, resolveShieldAimLocal } from './shieldAimLock.js';
 import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from './photonTorpedo.js';
 import { ExplosionPool } from './explosionFx.js';
@@ -1028,6 +1029,11 @@ export class NpcCombat {
       // 护盾在且不重叠：光柱止于护盾表面；否则直接落在舰体表面预采样命中点
       st.beamShieldAtFire = shieldAtFire;
       st.beamHullAtFire = beamHullAtFire;
+      // 本轮射击开始瞬间锁定护盾命中点（目标舰本地坐标）：整道光束期间目标怎么动都打同一点；
+      // 护盾掉了 / 双方护盾椭球相交（改打舰体预采样点）时不锁定，保持原有最近舰体点逻辑。
+      const poseAtFire = (!beamHullAtFire && shieldAtFire)
+        ? this._targetPose(fireTarget, camWorld, player) : null;
+      st.beamShieldLock = poseAtFire ? captureShieldAimLocal(phAim, poseAtFire.origin, poseAtFire.q) : null;
       if (beamHullAtFire || shieldAtFire) _bt.copy(phAim);
       else extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.impactAcc = 0;
@@ -1358,7 +1364,13 @@ export class NpcCombat {
       const shieldNow = this._shieldAliveOf(st.aim);
       const hullNow = this._shouldHullAim(s, _bp, st.aim, camWorld, playerNow);
       const hullAim = !st.beam.arrived ? !!st.beamHullAtFire : hullNow;
-      const aimPoint = this._targetAimPoint(hullAim, s, _bf, st.aim, camWorld, playerNow);
+      let aimPoint = null;
+      if (!hullAim && st.beamShieldLock) {
+        // 护盾命中点按开火瞬间取定的目标本地坐标随目标舰刚体运动，不再重算最近点
+        const poseNow = this._targetPose(st.aim, camWorld, playerNow);
+        if (poseNow) aimPoint = resolveShieldAimLocal(st.beamShieldLock, poseNow.origin, poseNow.q, _bt);
+      }
+      if (!aimPoint) aimPoint = this._targetAimPoint(hullAim, s, _bf, st.aim, camWorld, playerNow);
       if (aimPoint) {
         _bt.copy(aimPoint);
       } else if (eShield) {

@@ -9,10 +9,14 @@
 export const SURFACE_DETAIL_DIFF = 'app://bundle/assets/textures/terrain_diff_4k.jpg';
 export const SURFACE_DETAIL_NOR = 'app://bundle/assets/textures/terrain_nor_4k.jpg';
 
+// 实验档位：近景细节层每面平铺次数 ×2（1024 → 2048），同一块地表更精细 2 倍；
+// 必须是 2 的幂（区块局部 UV 无缝前提）。只改这一个常量即可回滚整个实验。
+export const SURFACE_DETAIL_TILES_PER_FACE = 2048;
+
 export const EARTH_DETAIL_PARAMS = Object.freeze({
   detail: SURFACE_DETAIL_DIFF,
   normal: SURFACE_DETAIL_NOR,
-  tilesPerFace: 1024,
+  tilesPerFace: SURFACE_DETAIL_TILES_PER_FACE,
   detailContrast: 0.45,
   detailBase: 0.78,
   tintWeight: 0.12,
@@ -26,7 +30,7 @@ export function surfaceDetailTextures(isGas = false) {
       detail: null,
       normal: null,
       procedural: null,
-      tilesPerFace: 1024,
+      tilesPerFace: SURFACE_DETAIL_TILES_PER_FACE,
       detailContrast: EARTH_DETAIL_PARAMS.detailContrast,
       detailBase: EARTH_DETAIL_PARAMS.detailBase,
       tintWeight: 0,

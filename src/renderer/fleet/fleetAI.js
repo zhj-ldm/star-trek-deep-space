@@ -10,6 +10,7 @@ import { CONFIG, warpSpeed } from '../../shared/config.js';
 import { L } from '../../shared/i18n.js';
 import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from '../combat/phaserBeam.js';
 import { shieldsOverlap } from '../combat/shieldOverlap.js';
+import { captureShieldAimLocal, resolveShieldAimLocal } from '../combat/shieldAimLock.js';
 import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TORPEDO_COLOR } from '../combat/photonTorpedo.js';
 import { ExplosionPool } from '../combat/explosionFx.js';
@@ -2284,6 +2285,11 @@ export class FleetAI {
       // 护盾在且不重叠：光柱止于护盾表面；否则直接落在舰体表面预采样命中点
       st.beamShieldAtFire = shieldAtFire;
       st.beamHullAtFire = beamHullAtFire;
+      // 本轮射击开始瞬间锁定护盾命中点（目标舰本地坐标）：整道光束期间目标怎么动都打同一点；
+      // 护盾掉了 / 双方护盾椭球相交（改打舰体预采样点）时不锁定，保持原有最近舰体点逻辑。
+      const poseAtFire = (!beamHullAtFire && shieldAtFire)
+        ? this._targetPoseCamRel(fireTarget, camRender, player) : null;
+      st.beamShieldLock = poseAtFire ? captureShieldAimLocal(phAim, poseAtFire.origin, poseAtFire.q) : null;
       if (beamHullAtFire || shieldAtFire) _bt.copy(phAim);
       else extendBeamEnd(fromPhaser, phAim, eShield, _bt);
       st.impactAcc = 0;
@@ -2846,7 +2852,13 @@ export class FleetAI {
       const shieldNow = this._shieldAliveOf(sst.aim);
       const hullNow = this._shouldHullAimFleet(s, _bp, sst.aim, cam, player0);
       const hullAim = !sst.beam.arrived ? !!sst.beamHullAtFire : hullNow;
-      const aimPoint = this._targetAimPointCamRel(hullAim, _bf, sst.aim, cam, player0);
+      let aimPoint = null;
+      if (!hullAim && sst.beamShieldLock) {
+        // 护盾命中点按开火瞬间取定的目标本地坐标随目标舰刚体运动，不再重算最近点
+        const poseNow = this._targetPoseCamRel(sst.aim, cam, player0);
+        if (poseNow) aimPoint = resolveShieldAimLocal(sst.beamShieldLock, poseNow.origin, poseNow.q, _bt);
+      }
+      if (!aimPoint) aimPoint = this._targetAimPointCamRel(hullAim, _bf, sst.aim, cam, player0);
       if (aimPoint) {
         _bt.copy(aimPoint);
       } else {

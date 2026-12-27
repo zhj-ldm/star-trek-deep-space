@@ -8,6 +8,7 @@ import { ShipExplosion } from './shipExplosion.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
 import { getPhaserImpactFx, getPhaserHitFlashFx } from './phaserImpactFx.js';
 import { shieldsOverlap } from './shieldOverlap.js';
+import { captureShieldAimLocal, resolveShieldAimLocal } from './shieldAimLock.js';
 import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import {
   addHullBurn, addHullScorch, clearHullBurns, updateHullBurns, setHullBurnDim, getHullBurnPatches,
@@ -578,6 +579,7 @@ export class CombatSystem {
   /** 开关手动瞄准（N 键 / 武器菜单）：开启时解除锁定，武器直接朝光标方向射击 */
   toggleManualAim(on = !this.manualAim) {
     this.manualAim = !!on;
+    this._shieldLock = null;
     if (this.manualAim) {
       this.clearLock();
       this._updateManualAim();
@@ -686,15 +688,32 @@ export class CombatSystem {
     return out.copy(this.manualPoint);
   }
 
-  /** 武器瞄点：手动瞄准 = 光标射线落点；锁定 = 目标护盾表面最近点 */
+  /** 武器瞄点：手动瞄准 = 光标射线落点（本轮已锁定护盾点时维持该点）；锁定 = 目标护盾表面本轮锁定命中点 */
   _aimPointFor(from) {
-    if (this.manualAim) return this.manualPoint.clone();
-    return this._weaponAimPoint(this.lock, from) ?? this.manualPoint.clone();
+    if (this.manualAim) {
+      const ls = this._shieldLock?.ship;
+      if (ls?.group && !this._useHullAim(ls)) {
+        return resolveShieldAimLocal(this._shieldLock.local, ls.group.position, ls.group.quaternion);
+      }
+      return this.manualPoint.clone();
+    }
+    const ship = this.lock;
+    if (ship?.group) {
+      // 护盾掉了 / 双方护盾椭球相交：仍走原有「离发射点最近的舰体表面预采样点」，不受本轮锁定影响
+      if (this._useHullAim(ship)) return this._hullAimPoint(ship, from);
+      // 本轮开火瞬间取定的护盾表面点：之后只随目标舰刚体运动，不再重新求最近点
+      if (this._shieldLock?.ship === ship) {
+        return resolveShieldAimLocal(this._shieldLock.local, ship.group.position, ship.group.quaternion);
+      }
+      return this._shieldSurfacePoint(ship, from);
+    }
+    return this.manualPoint.clone();
   }
 
   /** 锁定目标并播放一次四角框内缩动效（约 1 秒，播完不留标记） */
   lockTarget(target) {
     this.lock = target;
+    this._shieldLock = null;   // 新一轮锁定：护盾命中点在下次开火瞬间重新取定
     this.lockAnim = { ship: target, t: 0, dur: 1.0 };
     this._refreshHud();
   }
@@ -738,6 +757,7 @@ export class CombatSystem {
 
   clearLock() {
     this.lock = null;
+    this._shieldLock = null;
     this.lockAnim = null;
     this.el.reticle?.classList.remove('show');
     this._refreshHud();
@@ -1036,8 +1056,27 @@ export class CombatSystem {
     // 以第一束的发射点初始化瞄准方向（后续每束点亮时重新对准）
     const first = this.shots[0];
     if (first) {
+      // 新一轮射击开始：先清掉上一轮锁定的护盾点，让 _prepareBeamAim 按「此刻离发射点最近」重新取点
+      this._shieldLock = null;
       this.beamOrigin.copy(first.origin);
       this._prepareBeamAim();
+      // 本轮取定的护盾命中点（目标舰本地坐标），本轮所有光束维持同一点；
+      // 护盾掉了 / 双方护盾椭球相交（改打舰体预采样点）时不锁定。
+      if (this.manualAim) {
+        const hs = this._manualBeamHit();
+        if (hs?.group && !this._useHullAim(hs)) {
+          this._shieldLock = {
+            ship: hs,
+            local: captureShieldAimLocal(this._beamHitPoint, hs.group.position, hs.group.quaternion),
+          };
+        }
+      } else if (this.lock?.group && !this._useHullAim(this.lock)) {
+        const g = this.lock.group;
+        this._shieldLock = {
+          ship: this.lock,
+          local: captureShieldAimLocal(this.fireTarget, g.position, g.quaternion),
+        };
+      }
     }
     this.phase = 'charging';
     this.phaseT = 0;

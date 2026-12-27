@@ -9,6 +9,7 @@ import { mergeShipInstance } from '../../shared/ship/shipConfig.js';
 import { PhaserBeam, extendBeamEnd, phaserBeamDuration } from '../combat/phaserBeam.js';
 import { closestPointOnEllipsoid } from '../combat/photonTorpedo.js';
 import { shieldsOverlap } from '../combat/shieldOverlap.js';
+import { captureShieldAimLocal, resolveShieldAimLocal } from '../combat/shieldAimLock.js';
 import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import { getPhaserHitFlashFx } from '../combat/phaserImpactFx.js';
 import { allowFire, playWeapon } from '../combat/fireAudio.js';
@@ -469,9 +470,14 @@ export class CampaignRuntime {
         if (Array.isArray(target) || hullAtFire || shieldAtFire) endV.copy(phAim);
         else extendBeamEnd(fromV, phAim, eShield, endV);
         beam.fire(fromV, endV, beamDur, phAim);
+        // 本轮射击开始瞬间锁定护盾命中点（目标舰本地坐标）：整道光束期间目标怎么动都打同一点；
+        // 护盾掉了 / 双方护盾椭球相交（改打舰体预采样点）时不锁定，保持原有最近舰体点逻辑。
+        const poseAtFire = (!Array.isArray(target) && !hullAtFire && shieldAtFire)
+          ? self._targetPoseCamRel(target, cam, player) : null;
+        const shieldLocal = poseAtFire ? captureShieldAimLocal(phAim, poseAtFire.origin, poseAtFire.q) : null;
         // 记住世界坐标端点：之后每帧按当前相机重锚（与舰队/敌舰光束同一套做法），
         // 拖动视角/移动镜头时光束两端仍钉在发射舰与目标上，不会穿帮。
-        self.beamInfo.set(beamKey, { ship: s, target, color: shotColor, shieldAtFire, hullAtFire });
+        self.beamInfo.set(beamKey, { ship: s, target, color: shotColor, shieldAtFire, hullAtFire, shieldLocal });
         const dmg = opts.damage ?? {};
         damageTarget(target, dmg.shield ?? 450, dmg.hull ?? 350, tp, s, false, hullAtFire);
         if (!opts.silent) playWeapon(h2.audio, 'phaser', { dist: dist3(s.pos, player?.pos ?? s.pos), volume: opts.volume ?? 0.16, set: h2.audio?.combatSetFor?.(s.def) ?? null, cutAt: beamDur });
@@ -625,7 +631,13 @@ export class CampaignRuntime {
             const hullNow = this._shouldHullAimCamRel(s, _beamFrom, target, cam, playerNow);
             hullAim = !beam.arrived ? !!info.hullAtFire : hullNow;
             shieldUp = !beam.arrived ? !!info.shieldAtFire : this._shieldAliveOf(target);
-            const aim = this._targetAimPointCamRel(hullAim, _beamFrom, target, cam, playerNow);
+            let aim = null;
+            if (!hullAim && info.shieldLocal) {
+              // 护盾命中点按开火瞬间取定的目标本地坐标随目标舰刚体运动，不再重算最近点
+              const poseNow = this._targetPoseCamRel(target, cam, playerNow);
+              if (poseNow) aim = resolveShieldAimLocal(info.shieldLocal, poseNow.origin, poseNow.q, _beamHit);
+            }
+            if (!aim) aim = this._targetAimPointCamRel(hullAim, _beamFrom, target, cam, playerNow);
             if (aim) {
               _beamHit.copy(aim);
             } else if (eShield) {
