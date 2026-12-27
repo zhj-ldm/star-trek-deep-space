@@ -60,8 +60,7 @@ export class OpsMenu {
       if (k === 'escape') { this.input = null; this.render(); return true; }
       return false;      // 其余按键（飞行键、Z 曲速）照常生效
     }
-    if (k.length !== 1) return false;
-    const isDigit = k >= '0' && k <= '9';
+    if (k < '0' || k > '9' || k.length !== 1) return false;
     // 数字键一律归菜单所有，避免落到游戏快捷键
     if (k === '0') {
       if (this.stack.length > 1) { this.stack.pop(); this.render(); }
@@ -69,7 +68,7 @@ export class OpsMenu {
     }
     const page = this._pages(this.state())[this.pageId];
     const item = page.items.find((it) => it.k === k);
-    if (!item) return isDigit;     // 非数字条目键（如 r 角色）未命中时交给游戏按键
+    if (!item) return true;
     if (typeof item.to === 'function') {
       const to = item.to();
       if (to) this.stack.push(to);
@@ -129,14 +128,6 @@ export class OpsMenu {
       const t = document.createElement('span');
       t.textContent = it.label;
       row.append(k, t);
-      // 顶栏条目支持鼠标点击（等价于按对应按键；纯读数条目无动作则只作提示）
-      if (it.to || it.input || it.run) {
-        row.classList.add('clickable');
-        row.addEventListener('click', (e) => {
-          e.stopPropagation();
-          this.handleKey(it.k);
-        });
-      }
       wrap.appendChild(row);
     }
     if (page.note) {
@@ -225,8 +216,6 @@ export class OpsMenu {
               to: 'campaign',
             }]
             : []),
-          // 角色：程序化人形（室内驾驶舱 / 出舱步行）+ 身高滑动条
-          { k: 'r', label: L('角色', 'Character'), to: 'role' },
         ],
       },
       campaign: {
@@ -649,26 +638,6 @@ export class OpsMenu {
             + (o.role === 'child' ? L(`（${(o.port ?? 0) + 1}号口）`, ` (port ${(o.port ?? 0) + 1})`) : ''),
           run: () => this.actions.switchTo(o.id),
         })),
-      },
-      role: {
-        title: L('角色', 'Character'),
-        note: L('程序化建模的关节人形：室内驾驶舱与出舱步行共用同一套身高（身高 = 高度，眼睛高度随身高自然变化）',
-          'Procedural jointed avatar shared by the cockpit interior and EVA walk (height = overall height; eye height follows it)'),
-        items: [
-          {
-            k: '1',
-            label: L(`身高 · ${Math.round((s.character?.height ?? 1.75) * 100)} cm`, `Height · ${Math.round((s.character?.height ?? 1.75) * 100)} cm`),
-            title: L('点击弹出滑动条调整角色身高（140–210 cm）：拖动实时预览，保存后持久化',
-              'Click to open a slider for avatar height (140–210 cm): live preview, saved permanently'),
-            run: () => this.actions.characterHeightOpen?.(),
-          },
-          {
-            k: '2',
-            label: L(`当前视角 · ${s.character?.viewLabel ?? '—'}`, `Current view · ${s.character?.viewLabel ?? '—'}`),
-            title: L('室内按 U 在第一人称（坐姿/锁定站位）与第三人称走动之间切换',
-              'Press U indoors to switch between first-person (seated / locked spot) and third-person walking'),
-          },
-        ],
       },
     };
   }
