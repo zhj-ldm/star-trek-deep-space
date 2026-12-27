@@ -2129,9 +2129,15 @@ export class CombatSystem {
     this.warpFlash.update(dt, this.shipRoot);
     this._updateCloak(dt);
     if (this.playerShield) this.playerShield.update(dt);
-    // 防御：已摧毁/已离场的舰不允许再保留护盾命中体；被挪走的护盾特效挂回舰体组
+    // 防御：已摧毁/已离场的舰不允许再保留护盾命中体；被挪走的护盾特效挂回舰体组。
+    // 成员集合缓存（长度变化才重建）：960 次 === 原先 96×includes(96) 的 O(N²) 每帧开销。
+    if (this._shipN !== this.aiShips.length) {
+      this._shipN = this.aiShips.length;
+      this._aiShipSet = new Set(this.aiShips);
+    }
+    const shipSet = this._aiShipSet;
     for (const [ship, sh] of this.aiShields) {
-      if (ship.dead || !this.aiShips.includes(ship)) {
+      if (ship.dead || !shipSet.has(ship)) {
         ship.group.remove(sh);
         this.aiShields.delete(ship);
         this.aiHealth.delete(ship);
@@ -2139,7 +2145,9 @@ export class CombatSystem {
         continue;
       }
       if (sh.parent !== ship.group) ship.group.add(sh);
-      sh.update(dt);
+      // 大舰队静默航行时 96 份护盾都无亮斑：只在有可见亮斑（或常亮护盾）时才推进
+      if (sh.bubble && (sh.bubble.visible || sh.base > 0)) sh.update(dt);
+      else if (sh.down && sh.bubble && sh.bubble.visible) sh.update(dt);
     }
 
     this._finishReloadIfNeeded(dt);

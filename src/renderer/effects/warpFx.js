@@ -4,11 +4,29 @@
 import {
   Group, Mesh, PlaneGeometry, BoxGeometry, MeshBasicMaterial,
   CanvasTexture, SRGBColorSpace, AdditiveBlending, DoubleSide, Vector3,
+  InstancedMesh, DynamicDrawUsage, Matrix4,
 } from 'three';
 import { CONFIG } from '../../shared/config.js';
 
 const DEG = Math.PI / 180;
 const TMP = new Vector3();
+const _streakM = new Matrix4();
+
+// 拉丝代理对象：保留原 Mesh 的 position/scale/userData 读写接口，实际由单个 InstancedMesh 绘制
+function makeStreakItem() {
+  return {
+    position: {
+      x: 0, y: 0, z: 0,
+      set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; },
+      multiplyScalar(k) { this.x *= k; this.y *= k; this.z *= k; return this; },
+    },
+    scale: {
+      x: 1, y: 1, z: 1,
+      set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; },
+    },
+    userData: {},
+  };
+}
 const TMP_R = new Vector3();
 const TMP_U = new Vector3();
 const TMP_FWD = new Vector3();
@@ -318,6 +336,7 @@ export class WarpFx {
         ? this._volForInterior()
         : this._volFor(Math.max(300, this.shipRoot.position.length()));
       for (const m of this.streaks) this._respawnStreak(m, true);
+      this._syncStreaks();
       if (this.state === 'cruising') this.streakGroup.visible = true;
     } else if (this.interiorMode) {
       this.streakGroup.position.copy(this.shipRoot.position);
@@ -357,6 +376,7 @@ export class WarpFx {
       m.scale.set(m.scale.x, m.scale.x, Math.max(0.001, m.scale.z * 0.04));
     }
     this.streakMat.opacity = 0;
+    this._syncStreaks();
   }
 
   /**
@@ -448,17 +468,41 @@ export class WarpFx {
     group.renderOrder = 8;
     this.scene.add(group);
 
+    // 所有拉丝合并成一个 InstancedMesh（每艘一个 draw call，而不是 60 个）：
+    // 大舰队 96 艘同时曲速时从 5760 次 draw call 降到 96 次，解决舰队曲速整体掉帧。
+    const inst = new InstancedMesh(geo, this.streakMat, Math.max(1, cfg.count));
+    inst.instanceMatrix.setUsage(DynamicDrawUsage);
+    inst.frustumCulled = false;
+    inst.renderOrder = 8;
+    inst.count = cfg.count;
+    group.add(inst);
+    this.streakMesh = inst;
+
     this.streaks = [];
     this._vol = this._volFor(this.cfg.streaks.refDist_m ?? 800);
     this._lastStreakScale = -1;
     for (let i = 0; i < cfg.count; i++) {
-      const m = new Mesh(geo, this.streakMat);
+      const m = makeStreakItem();
       m.userData.k = 0.75 + Math.random() * 0.5;   // 各自速度系数
       this._respawnStreak(m, true);
-      group.add(m);
       this.streaks.push(m);
     }
     this.streakGroup = group;
+    this._syncStreaks();
+  }
+
+  /** 把代理对象的位置/缩放写进 InstancedMesh 实例矩阵（每帧状态改完后调用一次） */
+  _syncStreaks() {
+    const inst = this.streakMesh;
+    if (!inst) return;
+    const list = this.streaks;
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      _streakM.makeScale(m.scale.x, m.scale.y, m.scale.z);
+      _streakM.setPosition(m.position.x, m.position.y, m.position.z);
+      inst.setMatrixAt(i, _streakM);
+    }
+    inst.instanceMatrix.needsUpdate = true;
   }
 
   /** 退出曲速速度拖尾：沿船头方向延伸的两片交叉加色光带（只在编队舰退出动画里显示） */
@@ -915,6 +959,7 @@ export class WarpFx {
         this._updateInteriorEngage(dt);
         this._updateBurst(dt);
         this._updateCamera(dt, warpSpeed_mps);
+        this._syncStreaks();
         return;
       }
       const charge = cfg.charge_s;
@@ -1115,6 +1160,7 @@ export class WarpFx {
 
     this._updateBurst(dt);
     this._updateCamera(dt, warpSpeed_mps);
+    this._syncStreaks();
   }
 
   _forwardWorld() {

@@ -42,6 +42,7 @@ const _imp = new Vector3();      // 命中爆炸落点（复用，避免逐帧�
 const _offT = new Vector3();   // 目标偏移（相对指挥舰，小量，全精度）
 const _aimDirTmp = [0, 0, 0];   // 本舰→目标的相机相对方向（小量，全精度）
 const _up = new Vector3();
+const _fwdRefTmp = new Vector3();   // fwdRef 复用（原先 .clone() 每舰每步分配）
 // 光束每帧重锚定用的临时向量
 const _bp = new Vector3();
 const _bf = new Vector3();
@@ -198,6 +199,8 @@ export class FleetAI {
     this.fx = fx;
     this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
+    // 舰船成员集合（每个 AI 步在 update() 开头刷新一次）：替代热路径里的 aiShips.includes（O(N) → O(1)）
+    this._shipSet = new Set(aiShips ?? []);
     this.spatialGrid = spatialGrid ?? null;   // 共享空间网格（同阵营软分离用，可缺省）
     // 环境天体列表（[{ center:[x,y,z], R }]）：环绕模式避让星球/天体用，可缺省
     this.getBodies = getBodies || (() => []);
@@ -241,6 +244,8 @@ export class FleetAI {
     this.fleetSmoothQuat = new Map();  // T5 各编队参考姿态低通（fleetId -> Quaternion）
     this.fleetTurnState = new Map();   // T5 领航过弯检测（fleetId -> { prev, t, on }）
     this.slotAssign = new Map();   // fleetId -> 有序 shipId 列表（固定号位，阵亡不移除）
+    this.slotAssignSet = new Map(); // fleetId -> 已入号位 shipId 的 Set（O(1) 去重，替代 order.includes）
+    this.slotOfTables = new Map(); // fleetId -> shipId -> 号位索引（仅在成员变化时重建 Map）
     this.slotTables = new Map();   // fleetId -> { count, sig, baseLen, slots, slotRadius }（只建一次，阵亡不重建）
     this.leaderRef = new Map();    // fleetId -> 上一 tick 的指挥舰（用于无跳变交接）
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
@@ -508,12 +513,15 @@ export class FleetAI {
   update(dt, camRender) {
     this.time += dt;
     const player = this.getPlayer();
+    // 刷新成员集合（成员只在场景加载/换船时增删）
+    this._shipSet.clear();
+    for (const s of this.aiShips) if (s) this._shipSet.add(s);
     this._rebuildFleets(player);
     // 指挥舰阵亡/更换交接必须在状态清理前做：旧指挥舰的高精度 homeRel/off 还在 states 里
     for (const fleet of this.fleets) this._handoffLeader(fleet);
 
-    for (const s of [...this.states.keys()]) {
-      if (!this.aiShips.includes(s) || s.dead) this._disposeState(s);
+    for (const s of this.states.keys()) {
+      if (!this._shipSet.has(s) || s.dead) this._disposeState(s);
     }
     // T4: 目标配额表按当前状态重建（存活目标的在锁数），避免增删舰导致计数漂移
     this.targetQuota.clear();
@@ -663,7 +671,11 @@ export class FleetAI {
     }
     // 光束推进：PhaserBeam 只有 update 才会真正显示（active/透明度/生长），
     // 少了这一步，友军开火就只有伤害和音效、看不到光束。
-    for (const st of this.states.values()) st.beam.update(dt);
+    // 空闲光束（大舰队 96 艘静默时全部空闲）不推进：只在正在显示/充能时 update
+    for (const st of this.states.values()) {
+      const b = st.beam;
+      if (b && (b.visible || b.active > 0)) b.update(dt);
+    }
   }
 
   /** 冻结所有 AI 行为时调用：清掉正在充能/在飞/已射出的 AI 武器，避免冻结后继续造成伤害 */
@@ -719,8 +731,13 @@ export class FleetAI {
       // 表现就是「击毁一艘后整支编队位置突然变了一次」。现在槽位表整个舰队生命周期只建一次。
       let order = this.slotAssign.get(f.id);
       const firstBuild = !order;
-      if (!order) { order = []; this.slotAssign.set(f.id, order); }
-      for (const s of f.ships) if (!order.includes(s.id)) order.push(s.id);
+      let oset = this.slotAssignSet.get(f.id);
+      if (!order) { order = []; oset = new Set(); this.slotAssign.set(f.id, order); this.slotAssignSet.set(f.id, oset); }
+      let orderChanged = false;
+      for (const s of f.ships) {
+        if (oset.has(s.id)) continue;
+        oset.add(s.id); order.push(s.id); orderChanged = true;
+      }
       // 首次建表：槽位 0 固定留给初始指挥舰（阵型以它为原点）
       if (firstBuild && !isPlayer) {
         const li = f.leaderId ? order.indexOf(f.leaderId) : -1;
@@ -755,7 +772,14 @@ export class FleetAI {
       }
       f.slots = table.slots;
       f.slotRadius = table.slotRadius;
-      f.slotOf = new Map(order.map((id, i) => [id, i]));
+      // 号位索引表复用：只有成员数变化（新舰加入）时才重建 Map
+      let so = this.slotOfTables.get(f.id);
+      if (orderChanged || !so || so.size !== order.length) {
+        so = new Map();
+        for (let i = 0; i < order.length; i++) so.set(order[i], i);
+        this.slotOfTables.set(f.id, so);
+      }
+      f.slotOf = so;
       // 当前指挥舰在槽位表里的号位（换指挥舰时成员槽位相对它平移，不重排槽位表）
       f.leaderSlot = isPlayer ? 0 : Math.max(0, order.indexOf(f.leaderId));
       out.push(f);
@@ -1294,8 +1318,19 @@ export class FleetAI {
    */
   _placeAtLead(s, lead, off) {
     const lc = lead.center ?? lead.pos;
-    const lr = relIn(lead, lc);
-    setRel(s, lc, [lr[0] + off.x, lr[1] + off.y, lr[2] + off.z]);
+    // 原地复用数组（不再走 relIn/setRel 的 4 次数组分配）：大舰队每舰每 AI 步 0 分配
+    let lx, ly, lz;
+    if (lead.center && lead.relBody) {
+      lx = lead.relBody[0]; ly = lead.relBody[1]; lz = lead.relBody[2];
+    } else {
+      lx = lead.pos[0] - lc[0]; ly = lead.pos[1] - lc[1]; lz = lead.pos[2] - lc[2];
+    }
+    if (!s.center || s.center === lc) s.center = [lc[0], lc[1], lc[2]];
+    else { s.center[0] = lc[0]; s.center[1] = lc[1]; s.center[2] = lc[2]; }
+    const rb = s.relBody || (s.relBody = [0, 0, 0]);
+    rb[0] = lx + off.x; rb[1] = ly + off.y; rb[2] = lz + off.z;
+    const ps = s.pos || (s.pos = [0, 0, 0]);
+    ps[0] = s.center[0] + rb[0]; ps[1] = s.center[1] + rb[1]; ps[2] = s.center[2] + rb[2];
     if (lead.bodyKey) s.bodyKey = lead.bodyKey;
   }
 
@@ -1314,7 +1349,8 @@ export class FleetAI {
     const leadStep = prevLead
       ? Math.hypot(lx - prevLead[0], ly - prevLead[1], lz - prevLead[2])
       : 0;
-    st.prevLead = [lx, ly, lz];
+    if (prevLead) { prevLead[0] = lx; prevLead[1] = ly; prevLead[2] = lz; }
+    else st.prevLead = [lx, ly, lz];
 
     // 目标偏移（相对指挥舰）。调用方能给高精度值就给（槽位 / 游荡点都是小量），
     // 只有拿不到时才退化成「绝对坐标相减」——那一步在远星系是不准的。
@@ -1400,16 +1436,18 @@ export class FleetAI {
 
     st.off.addScaledVector(st.vel, dt);
     this._placeAtLead(s, lead, st.off);
-    s.vel = [st.vel.x, st.vel.y, st.vel.z];
-    s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
+    // 速度数组原地复用（大舰队每舰每步 3 个新数组 → 0 分配）
+    const sv = s.vel || (s.vel = [0, 0, 0]);
+    sv[0] = st.vel.x; sv[1] = st.vel.y; sv[2] = st.vel.z;
+    const av = s.aiVel || (s.aiVel = [0, 0, 0]);
+    av[0] = sv[0]; av[1] = sv[1]; av[2] = sv[2];
     // 真实世界速度 = 领航世界速度 + 槽位相对速度（s.pos 恒为 lead.pos + st.off）。
     // s.vel 只存了相对槽位速度（跟随高速指挥舰时约等于 0），鱼雷提前量/速度继承
     // 必须用真实世界速度，否则高速伴随时鱼雷会留在原地、全部打偏。
-    s.fleetVel = [
-      (lead.vel?.[0] ?? 0) + st.vel.x,
-      (lead.vel?.[1] ?? 0) + st.vel.y,
-      (lead.vel?.[2] ?? 0) + st.vel.z,
-    ];
+    const fv = s.fleetVel || (s.fleetVel = [0, 0, 0]);
+    fv[0] = (lead.vel?.[0] ?? 0) + st.vel.x;
+    fv[1] = (lead.vel?.[1] ?? 0) + st.vel.y;
+    fv[2] = (lead.vel?.[2] ?? 0) + st.vel.z;
 
     // ---- 姿态 ----
     // 编队跟随且不开火瞄准：直接锁定编队参考姿态（与指挥舰一致的朝向与上方向）
@@ -1419,7 +1457,7 @@ export class FleetAI {
     }
 
     const upRef = lockQuat ? this._upOf(lockQuat) : lead.up;
-    const fwdRef = _v2.set(0, 0, 1).applyQuaternion(lockQuat ?? lead.quat).clone();
+    const fwdRef = _fwdRefTmp.set(0, 0, 1).applyQuaternion(lockQuat ?? lead.quat);
 
     // 环绕：铁律「头朝前飞」——机头始终沿航向（速度方向）做六自由度平滑转向，
     // 不追目标方向；横滚角由 opts.bank 给出（限速跟随，不会自转）
@@ -1927,7 +1965,7 @@ export class FleetAI {
       return !!p?.pos && p.alive !== false && !p.stealth;
     }
     const sh = t.ship;
-    if (!sh || sh.dead || !this.aiShips.includes(sh)) return false;
+    if (!sh || sh.dead || !this._shipSet.has(sh)) return false;
     // T2 层3（开火前拦截）：目标必须与开火者在敌对阵营，除非显式开启测试开关
     if (attacker && !this.allowFriendlyFire) {
       const aEnemy = attacker.def?.role === 'enemy';
@@ -2175,7 +2213,7 @@ export class FleetAI {
     // T4: 集火允许超配额（玩家显式指令），受 T0 每目标受击节流保护
     if (attack === ATTACK_MODE.FOCUS) {
       const lock = this.getPlayerLock?.();
-      if (lock && !lock.dead && this.aiShips.includes(lock) && lock.def?.role === 'enemy') {
+      if (lock && !lock.dead && this._shipSet.has(lock) && lock.def?.role === 'enemy') {
         this._setTarget(st, { kind: 'ship', ship: lock });
       } else this._setTarget(st, null);
       st.stallT = 0;
@@ -2791,9 +2829,11 @@ export class FleetAI {
         if (parked) {
           const pp = parked.pos;
           s.pos[0] = pp[0]; s.pos[1] = pp[1]; s.pos[2] = pp[2];
-          s.renderRel = parked.rel
-            ? [parked.rel[0], parked.rel[1], parked.rel[2]]
-            : [pp[0] - cam.ax, pp[1] - cam.ay, pp[2] - cam.az];
+          if (!s._renderRelArr) s._renderRelArr = [0, 0, 0];
+          const ra = s._renderRelArr;
+          if (parked.rel) { ra[0] = parked.rel[0]; ra[1] = parked.rel[1]; ra[2] = parked.rel[2]; }
+          else { ra[0] = pp[0] - cam.ax; ra[1] = pp[1] - cam.ay; ra[2] = pp[2] - cam.az; }
+          s.renderRel = ra;
           s.renderCamRel = null;
           s.group.visible = false;
           continue;
@@ -2808,7 +2848,10 @@ export class FleetAI {
         const playerWarp = isPlayer && !!ws && (ws.active === true || ws.pending === true)
           && this.playerFleet.driveMode === DRIVE_MODE.FOLLOW;
         if (playerWarp) {
-          s.renderCamRel = [cam.px + ro.x, cam.py + ro.y, cam.pz + ro.z];
+          if (!s._renderCamRelArr) s._renderCamRelArr = [0, 0, 0];
+          const ca = s._renderCamRelArr;
+          ca[0] = cam.px + ro.x; ca[1] = cam.py + ro.y; ca[2] = cam.pz + ro.z;
+          s.renderCamRel = ca;
           s.renderRel = null;
           continue;
         }
@@ -2835,7 +2878,10 @@ export class FleetAI {
           bry = (lp[1] - cam.ay) + ro.y;
           brz = (lp[2] - cam.az) + ro.z;
         }
-        s.renderRel = [brx, bry, brz];
+        if (!s._renderRelArr) s._renderRelArr = [0, 0, 0];
+        const ra = s._renderRelArr;
+        ra[0] = brx; ra[1] = bry; ra[2] = brz;
+        s.renderRel = ra;
       }
     }
   }
@@ -2875,7 +2921,7 @@ export class FleetAI {
       const aimShip = sst.aim.kind === 'ship' ? sst.aim.ship : null;
       const aimDead = sst.aim.kind === 'player'
         ? (!player0 || player0.alive === false)
-        : (!aimShip || aimShip.dead || aimShip.alive === false || !this.aiShips.includes(aimShip));
+        : (!aimShip || aimShip.dead || aimShip.alive === false || !this._shipSet.has(aimShip));
       if (aimDead) {
         sst.beam.stopNow();
         sst.aim = null;
@@ -3022,7 +3068,7 @@ export class FleetAI {
     if (!this.shipWarpFx.size) return;
     const speed = warpSpeed(active ? (st.factor ?? 0) : 0);
     for (const [s, fx] of this.shipWarpFx) {
-      if (!this.aiShips.includes(s) || s.dead) { this._disposeShipFx(s); continue; }
+      if (!this._shipSet.has(s) || s.dead) { this._disposeShipFx(s); continue; }
       const parked = this.warpParked.get(s);
       if (parked) {
         // 原地待命：基准钉在原地，完整跑启动动画（蓄力/拉长段舰体可见，飞走后隐藏只留星芒）

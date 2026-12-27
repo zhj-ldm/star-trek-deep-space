@@ -1194,36 +1194,38 @@ function updateAiPoses(t) {
     if (s.static) {
       // staticRel 是部署/解锁时的高精度偏移；staticPos 是量化后的粗绝对值，
       // 远域星系直接 staticPos−center 会带 64 m~131 km 常量错位 + 渲染台阶
-      s.relBody = s.staticRel
-        ? s.staticRel.slice()
-        : vsub(s.staticPos, s.center);
-      s.pos = vadd(s.center, s.relBody);
+      // 数组原地复用（不换引用）：每帧每舰 0 分配
+      const rb = s.relBody || (s.relBody = [0, 0, 0]);
+      const ps = s.pos || (s.pos = [0, 0, 0]);
+      const sr = s.staticRel;
+      if (sr) { rb[0] = sr[0]; rb[1] = sr[1]; rb[2] = sr[2]; }
+      else { rb[0] = s.staticPos[0] - s.center[0]; rb[1] = s.staticPos[1] - s.center[1]; rb[2] = s.staticPos[2] - s.center[2]; }
+      ps[0] = s.center[0] + rb[0]; ps[1] = s.center[1] + rb[1]; ps[2] = s.center[2] + rb[2];
       s.quat.copy(s.staticQuat);
-      s.vel = [0, 0, 0];
+      const vl = s.vel || (s.vel = [0, 0, 0]);
+      vl[0] = 0; vl[1] = 0; vl[2] = 0;
       continue;
     }
     // 从保存的世界恢复的自由位姿：AI 没有接管（或解除交战）时就停在原地，不回退到旧部署轨道
     if (s.snapshotFree) continue;
     const th = s.phase + s.omega * t;
     const c = Math.cos(th), sn = Math.sin(th);
-    const rel = [
-      (s.e1[0] * c + s.e2[0] * sn) * s.R,
-      (s.e1[1] * c + s.e2[1] * sn) * s.R,
-      (s.e1[2] * c + s.e2[2] * sn) * s.R,
-    ];
-    s.pos = [s.center[0] + rel[0], s.center[1] + rel[1], s.center[2] + rel[2]];
-    s.relBody = [rel[0], rel[1], rel[2]];   // 高精度「相对天体中心」偏移（渲染用，避免远星系 64 m 台阶抖动）
-    s.vel = [
-      (-s.e1[0] * sn + s.e2[0] * c) * s.R * s.omega,
-      (-s.e1[1] * sn + s.e2[1] * c) * s.R * s.omega,
-      (-s.e1[2] * sn + s.e2[2] * c) * s.R * s.omega,
-    ];
+    const rel = s.relBody || (s.relBody = [0, 0, 0]);
+    rel[0] = (s.e1[0] * c + s.e2[0] * sn) * s.R;
+    rel[1] = (s.e1[1] * c + s.e2[1] * sn) * s.R;
+    rel[2] = (s.e1[2] * c + s.e2[2] * sn) * s.R;
+    const ps = s.pos || (s.pos = [0, 0, 0]);
+    ps[0] = s.center[0] + rel[0]; ps[1] = s.center[1] + rel[1]; ps[2] = s.center[2] + rel[2];
+    const sv = s.vel || (s.vel = [0, 0, 0]);
+    sv[0] = (-s.e1[0] * sn + s.e2[0] * c) * s.R * s.omega;
+    sv[1] = (-s.e1[1] * sn + s.e2[1] * c) * s.R * s.omega;
+    sv[2] = (-s.e1[2] * sn + s.e2[2] * c) * s.R * s.omega;
     // 船头沿轨道切向，机腹朝地（逆向公转时 omega 为负，切向自动反向）
     // 快照里保存过自定义姿态的船（例如手动调整过空间站朝向）保持该姿态，不强制切向。
     if (s.fixedQuat) {
       s.quat.copy(s.fixedQuat);
     } else {
-      _aiZ.set(s.vel[0], s.vel[1], s.vel[2]).normalize();
+      _aiZ.set(sv[0], sv[1], sv[2]).normalize();
       _aiY.set(rel[0], rel[1], rel[2]).normalize();
       _aiX.crossVectors(_aiY, _aiZ).normalize();
       _aiY.crossVectors(_aiZ, _aiX).normalize();
@@ -1493,7 +1495,20 @@ function _colEllRadius(e, ux, uy, uz) {
   _quatApplyInv(e.quat, ux, uy, uz);
   return Math.hypot(_colRx * e.rx, _colRy * e.ry, _colRz * e.rz);
 }
-function _colMakeEntity(kind, s, pos, relPos, anchor, quat, def, vel) {
+// 碰撞实体复用（每艘舰一份、玩家一份）：大舰队每帧不再为每艘舰新建对象 + relIn 数组（GC 抖动源）
+let _colPlayerEnt = null;
+function _colEntOf(s) {
+  let e = s._colEnt;
+  if (!e) {
+    e = {
+      kind: 'ai', s, pos: null, rel: [0, 0, 0], anchor: null, quat: null, def: null, vel: null,
+      rx: 0, ry: 0, rz: 0, clx: 0, cly: 0, clz: 0, maxR: 0, cx: 0, cy: 0, cz: 0, invMass: 0,
+    };
+    s._colEnt = e;
+  }
+  return e;
+}
+function _colPrepEntity(e, kind, s, pos, anchor, quat, def, vel) {
   const sh = def?.shield;
   const rr = sh?.radius;
   if (!rr) return null;
@@ -1503,14 +1518,19 @@ function _colMakeEntity(kind, s, pos, relPos, anchor, quat, def, vel) {
   if (!(rx > 0 && ry > 0 && rz > 0)) return null;
   const cc = sh.center ?? 0;
   const cl = Array.isArray(cc) ? cc : [cc, cc, cc];
-  const e = {
-    kind, s, pos, rel: relPos, anchor, quat, def, vel,
-    rx, ry, rz,
-    clx: cl[0] ?? 0, cly: cl[1] ?? 0, clz: cl[2] ?? 0,
-    maxR: Math.max(rx, ry, rz),
-    cx: 0, cy: 0, cz: 0,
-    invMass: 0,
-  };
+  e.kind = kind; e.s = s; e.pos = pos; e.anchor = anchor; e.quat = quat; e.def = def; e.vel = vel;
+  e.rx = rx; e.ry = ry; e.rz = rz;
+  e.clx = cl[0] ?? 0; e.cly = cl[1] ?? 0; e.clz = cl[2] ?? 0;
+  e.maxR = Math.max(rx, ry, rz);
+  if (s && s.center && s.relBody) {
+    e.rel[0] = (s.center[0] - anchor[0]) + s.relBody[0];
+    e.rel[1] = (s.center[1] - anchor[1]) + s.relBody[1];
+    e.rel[2] = (s.center[2] - anchor[2]) + s.relBody[2];
+  } else {
+    e.rel[0] = pos[0] - anchor[0];
+    e.rel[1] = pos[1] - anchor[1];
+    e.rel[2] = pos[2] - anchor[2];
+  }
   _colUpdateCenter(e);
   return e;
 }
@@ -1519,13 +1539,22 @@ function _colMove(e, dx, dy, dz) {
   if (e.kind === 'player') {
     env.nudgeRel(dx, dy, dz);        // rel 空间小步积分，绝对坐标只做粗值回写
     e.pos = env.p;
-    e.rel = env.rel;
+    e.rel[0] = env.rel[0]; e.rel[1] = env.rel[1]; e.rel[2] = env.rel[2];
     e.vel = env.v;
   } else {
     moveBy(e.s, dx, dy, dz);
     e.pos = e.s.pos;
-    e.rel = relIn(e.s, e.anchor);
-    e.vel = e.s.vel ?? [0, 0, 0];
+    const ss = e.s, an = e.anchor;
+    if (ss.center && ss.relBody) {
+      e.rel[0] = (ss.center[0] - an[0]) + ss.relBody[0];
+      e.rel[1] = (ss.center[1] - an[1]) + ss.relBody[1];
+      e.rel[2] = (ss.center[2] - an[2]) + ss.relBody[2];
+    } else {
+      e.rel[0] = e.pos[0] - an[0];
+      e.rel[1] = e.pos[1] - an[1];
+      e.rel[2] = e.pos[2] - an[2];
+    }
+    e.vel = ss.vel ?? [0, 0, 0];
   }
   _colUpdateCenter(e);
 }
@@ -1539,7 +1568,13 @@ function resolveShipCollisions() {
 
   // 玩家（友方）
   if (!playerDead && !onFoot && playerDef && !docking.busy) {
-    const e = _colMakeEntity('player', null, env.p, env.rel, colAnchor, controller.quaternion, playerDef, env.v);
+    if (!_colPlayerEnt) {
+      _colPlayerEnt = {
+        kind: 'player', s: null, pos: null, rel: [0, 0, 0], anchor: null, quat: null, def: null, vel: null,
+        rx: 0, ry: 0, rz: 0, clx: 0, cly: 0, clz: 0, maxR: 0, cx: 0, cy: 0, cz: 0, invMass: 0,
+      };
+    }
+    const e = _colPrepEntity(_colPlayerEnt, 'player', null, env.p, colAnchor, controller.quaternion, playerDef, env.v);
     if (e) {
       // 质量 ∝ 护盾椭球体积（r0*r1*r2，省略常数）
       e.invMass = 1 / (e.rx * e.ry * e.rz);
@@ -1550,7 +1585,7 @@ function resolveShipCollisions() {
   for (const s of aiShips) {
     if (s.dead || !s.group || !s.def || s.dockedTo) continue;
     const isEnemy = s.def.role === 'enemy';
-    const e = _colMakeEntity('ai', s, s.pos, relIn(s, colAnchor), colAnchor, s.quat, s.def, s.vel ?? [0, 0, 0]);
+    const e = _colPrepEntity(_colEntOf(s), 'ai', s, s.pos, colAnchor, s.quat, s.def, s.vel ?? [0, 0, 0]);
     if (!e) continue;
     // 只给“由 AI 主动机动”的舰质量：编队舰 / 轨道舰 / 停靠舰 / 空间站 / 战役脚本舰视为不可推动（无穷大质量）。
     // 战役脚本舰的位姿/速度由脚本直接驱动，被碰撞推开会和脚本每帧互相顶 → 目标来回抖。

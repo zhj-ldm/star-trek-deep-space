@@ -81,6 +81,7 @@ export class NpcCombat {
     this.fx = fx;
     this.audio = audio ?? null;      // 与玩家同一套武器音效（音量更小 + 距离衰减）
     this.aiShips = aiShips;
+    this._shipSet = new Set(aiShips ?? []);   // 成员集合：热路径 O(1) 查询（每个 AI 步刷新）
     this._spreadAutonomous = new Set();       // 已散开的自主舰队 key（dogfight/fighter 不吃编队阵列，必须自行铺开）
     this.spatialGrid = spatialGrid ?? null;   // 共享空间网格（同阵营软分离用，可缺省）
     this.getPlayer = getPlayer || (() => null);
@@ -267,7 +268,7 @@ export class NpcCombat {
   }
 
   _validShipTarget(ship, attacker) {
-    if (!ship || ship.dead || !this.aiShips.includes(ship)) return false;
+    if (!ship || ship.dead || !this._shipSet.has(ship)) return false;
     // 敌对方（enemy）攻击非敌方目标；友方（空间站等）只攻击敌方目标
     const hostile = attacker?.def?.role === 'enemy';
     return hostile ? ship.def?.role !== 'enemy' : ship.def?.role === 'enemy';
@@ -1107,15 +1108,18 @@ export class NpcCombat {
     const pendingFires = this._pendingFires;
     pendingFires.length = 0;     // 本 AI 步想开火的舰，交给 updateWeapons 逐帧统一错开调度
 
+    // 刷新成员集合（成员只在场景加载/换船时增删）
+    this._shipSet.clear();
+    for (const s of this.aiShips) if (s) this._shipSet.add(s);
     // 清理已被玩家摧毁的敌舰
-    for (const s of [...this.states.keys()]) {
-      if (!this.aiShips.includes(s) || s.dead) this._disposeState(s);
+    for (const s of this.states.keys()) {
+      if (!this._shipSet.has(s) || s.dead) this._disposeState(s);
     }
     // 本步是否改写了位姿由各分支重新标记（未标记的舰在 updateWeapons 里清掉渲染插值）
     for (const st of this.states.values()) st.moved = false;
 
-    for (const s of [...this.aiShips]) {
-      if (s.dead) continue;
+    for (const s of this.aiShips) {
+      if (!s || s.dead) continue;
       const isStation = s.def?.kind === 'station';
       // 空间站也接入武器 AI（敌友都会自动对敌对目标开火）；未武装的空间站不参战
       if (isStation) {
@@ -1316,7 +1320,10 @@ export class NpcCombat {
     }
 
     const cw = [camWorld.x, camWorld.y, camWorld.z];
-    for (const st of this.states.values()) st.beam.update(dt);
+    for (const st of this.states.values()) {
+      const b = st.beam;
+      if (b && (b.visible || b.active > 0)) b.update(dt);
+    }
     // 相位光束持续期间每帧重新锚定：起点跟随敌舰当前姿态/位置，终点跟随目标当前运动。
     // 否则光束会固定在开火瞬间的相机相对坐标里：玩家一走，光斑留在原地、光束跟着镜头漂。
     for (const [s, st] of this.states) {
@@ -1341,7 +1348,7 @@ export class NpcCombat {
       const aimShip = st.aim.type === 'ship' ? st.aim.ship : null;
       const aimDead = st.aim.type === 'player'
         ? (!this.getPlayer() || this.getPlayer().alive === false)
-        : (!aimShip || aimShip.dead || aimShip.alive === false || !this.aiShips.includes(aimShip));
+        : (!aimShip || aimShip.dead || aimShip.alive === false || !this._shipSet.has(aimShip));
       if (aimDead) {
         st.beam.stopNow();
         st.aim = null;

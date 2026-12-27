@@ -274,6 +274,30 @@ function makeShieldBubble() {
 }
 
 /** 护盾：平时不可见，被击中时只在命中一侧出现原版颗粒圆斑（可同时显示多处弹着点） */
+let _shieldShellGeo = null;
+function _shellGeo() {
+  if (!_shieldShellGeo) _shieldShellGeo = new SphereGeometry(1, 48, 32);
+  return _shieldShellGeo;
+}
+const _shellMats = new Map();
+function _shellMaterial(color) {
+  const key = String(color ?? '');
+  let m = _shellMats.get(key);
+  if (!m) {
+    m = new MeshBasicMaterial({
+      map: hexTexture(),
+      color: new Color(color),
+      transparent: true,
+      opacity: 0,
+      blending: AdditiveBlending,
+      depthWrite: false,
+      side: DoubleSide,
+    });
+    _shellMats.set(key, m);
+  }
+  return m;
+}
+
 export class ShieldEffect extends Group {
   constructor({ radius = [200, 100, 300], color = '#4d8dff', base = 0.0 } = {}) {
     super();
@@ -300,18 +324,8 @@ export class ShieldEffect extends Group {
     }
 
     // 旧六边形壳保留对象但不再参与显示（原版没有整圈亮）
-    this.shell = new Mesh(
-      new SphereGeometry(1, 48, 32),
-      new MeshBasicMaterial({
-        map: hexTexture(),
-        color: new Color(color),
-        transparent: true,
-        opacity: 0,
-        blending: AdditiveBlending,
-        depthWrite: false,
-        side: DoubleSide,
-      }),
-    );
+    // 几何/贴图/同色材质全舰队共享：大舰队每舰一份独立 48×32 球 + 256×128 画布贴图纯属浪费
+    this.shell = new Mesh(_shellGeo(), _shellMaterial(color));
     this.shell.scale.set(radius[0], radius[1], radius[2]);
     this.shell.renderOrder = 8;
     this.shell.visible = false;
