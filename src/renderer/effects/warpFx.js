@@ -160,6 +160,34 @@ function createHaloTexture(size = 512) {
   return tex;
 }
 
+/** 退出曲速速度拖尾：近船端最亮，向外迅速衰减 + 横向柔化（u 沿长度 0→1） */
+function createTrailTexture(w = 512, h = 64) {
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, w, 0);
+  g.addColorStop(0.0, 'rgba(235,246,255,1)');
+  g.addColorStop(0.12, 'rgba(205,232,255,0.82)');
+  g.addColorStop(0.35, 'rgba(165,212,255,0.34)');
+  g.addColorStop(0.7, 'rgba(130,185,255,0.10)');
+  g.addColorStop(1.0, 'rgba(110,165,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  const v = ctx.createLinearGradient(0, 0, 0, h);
+  v.addColorStop(0.0, 'rgba(0,0,0,0)');
+  v.addColorStop(0.34, 'rgba(255,255,255,1)');
+  v.addColorStop(0.5, 'rgba(255,255,255,1)');
+  v.addColorStop(0.66, 'rgba(255,255,255,1)');
+  v.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.fillStyle = v;
+  ctx.fillRect(0, 0, w, h);
+  const tex = new CanvasTexture(cv);
+  tex.colorSpace = SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 /** 放射细针贴图：大量从中心射出的极细光线（多数短、少数长），中间亮、针尖淡出 */
 function createNeedlesTexture(size = 512) {
   const cv = document.createElement('canvas');
@@ -212,6 +240,7 @@ function createNeedlesTexture(size = 512) {
 }
 
 const easeOut = (x) => 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 2.2);
+const easeOutCubic = (x) => 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 3);
 const clamp01 = (x) => Math.max(0, Math.min(1, x));
 
 // 多舰共用同一套曲速纹理：每艘编队舰一个 WarpFx 实例时，不再重复生成 canvas 贴图
@@ -222,23 +251,28 @@ const cachedTex = (key, make) => {
 };
 
 export class WarpFx {
-  constructor({ scene, camera, shipRoot, cfg = CONFIG.warpFx, manageCamera = true, bodyOnly = false }) {
+  constructor({ scene, camera, shipRoot, cfg = CONFIG.warpFx, manageCamera = true, bodyOnly = false, bodyLength = 0 }) {
     this.scene = scene;
     this.camera = camera;
     this.shipRoot = shipRoot;
     this.cfg = cfg;
+    this.bodyLength = bodyLength > 0 ? bodyLength : 320;
     // false = 只做视觉（编队舰复用同款特效），不改主相机的 FOV / 远裁剪 / 机位
     this.manageCamera = manageCamera !== false;
     // true = 编队舰：曲速期间只跟随舰体（保持可见、不拉伸/不飞走/不拉丝/不闪光）
     this.bodyOnly = bodyOnly === true;
 
-    this.state = 'idle';     // idle | engaging | launching | flash | cruising | exiting
+    this.state = 'idle';     // idle | engaging | launching | flash | cruising | exitIncoming | arriving | exiting
     this.t = 0;              // 当前阶段已过时间
     this.launchT = 0;
     this.postT = 0;             // 飞走后的等待（闪光 → 镜头跟上）
     this.flashSpawned = false;
-    this.flashPos = new Vector3(); // 飞走瞬间的相机相对位置（闪光固定在这里）
+    this.flashLocal = new Vector3(); // 飞走瞬间的星芒位置（舰体本地坐标，随舰体锚定，拖视角不跑偏）
+    this.burstLocal = new Vector3(); // 当前星芒的舰体本地坐标
+    this._anchorOffset = new Vector3(); // 当前视觉位移（拉伸锚点补偿/滑入偏移）：星芒锚定要扣掉它
     this.dropT = -1;
+    this.exitStretching = false;
+    this.arriveBurstDone = false;
     this.burstT = -1;
     this.burstDur = 0;
     this.burstGrow = 0.12;
@@ -254,6 +288,7 @@ export class WarpFx {
 
     this._buildBurst();
     this._buildStreaks();
+    this._buildExitTrail();
     this._setShip(1, true);
   }
 
@@ -426,6 +461,47 @@ export class WarpFx {
     this.streakGroup = group;
   }
 
+  /** 退出曲速速度拖尾：沿船头方向延伸的两片交叉加色光带（只在编队舰退出动画里显示） */
+  _buildExitTrail() {
+    const tex = cachedTex('warp-exit-trail', () => createTrailTexture());
+    const mat = new MeshBasicMaterial({
+      map: tex, color: 0xdcefff, transparent: true, opacity: 0,
+      blending: AdditiveBlending, depthTest: false, depthWrite: false,
+      toneMapped: false, side: DoubleSide, fog: false,
+    });
+    this.trailMat = mat;
+    // 两片几何都从 z=0 沿 +Z 延伸 1 个单位（舰体本地坐标；+Z 为船头方向）
+    const gV = new PlaneGeometry(1, 1);
+    gV.translate(-0.5, 0, 0);
+    gV.rotateY(-Math.PI / 2);          // 原 -X→-Z（长度向船尾），Y 保持（宽度）→ 竖直片
+    const gH = new PlaneGeometry(1, 1);
+    gH.translate(-0.5, 0, 0);
+    gH.rotateX(-Math.PI / 2);
+    gH.rotateY(-Math.PI / 2);          // 原 -X→-Z（长度向船尾），Y→X（宽度）→ 水平片
+    const group = new Group();
+    group.name = 'warpExitTrail';
+    group.visible = false;
+    group.renderOrder = 39;
+    const v = new Mesh(gV, mat);
+    const h = new Mesh(gH, mat);
+    group.add(v, h);
+    this.scene.add(group);
+    this.trailGroup = group;
+  }
+
+  /** 速度拖尾摆到舰体本地坐标：从舰体处沿 -Z（船尾后方）延伸 length */
+  _placeTrail(length, width, opacity) {
+    if (!this.trailGroup) return;
+    if (opacity <= 0.002) { this.trailGroup.visible = false; return; }
+    this.trailGroup.visible = true;
+    this.trailGroup.position.copy(this.shipRoot.position);
+    this.trailGroup.quaternion.copy(this.shipRoot.quaternion);
+    const meshes = this.trailGroup.children;
+    meshes[0].scale.set(1, width, length);
+    meshes[1].scale.set(width, 1, length);
+    this.trailMat.opacity = opacity;
+  }
+
   /** 按相机距离算出当前拉丝体积（避免拉近/拉远时穿帮） */
   _volFor(dist) {
     const c = this.cfg.streaks;
@@ -469,6 +545,8 @@ export class WarpFx {
   engage() {
     if (this.state === 'engaging' || this.state === 'launching'
       || this.state === 'flash' || this.state === 'cruising') return;
+    // 上一轮退出动画（就绪/滑回）还没走完就再次开曲速：直接硬重置，别让残留拖尾/星芒串场
+    if (this.state !== 'idle') this._hardResetVisual();
     this.state = 'engaging';
     this.t = 0;
     this.launchT = 0;
@@ -482,14 +560,46 @@ export class WarpFx {
     this.streakMat.opacity = 0;
     this.burstT = -1;
     this.burstGroup.visible = false;
+    this.trailGroup.visible = false;
+    this.trailMat.opacity = 0;
     // 室内启动：不走“拉伸/飞走”，从一束短拉丝开始慢慢拉长
     if (this.interiorMode) this._prepInteriorStreaks();
+  }
+
+  /** 清掉所有渐隐特效并把船体恢复到“正常可见常长”，不切换状态 */
+  _hardResetVisual() {
+    this.t = 0;
+    this.launchT = 0;
+    this.postT = 0;
+    this.flashSpawned = false;
+    this.dropT = -1;
+    this.exitStretching = false;
+    this.arriveBurstDone = false;
+    this.holdCam = null;
+    this.holdQuat = null;
+    this.holdCamCur = null;
+    this.holdQuatCur = null;
+    this.streakPending = false;
+    this.burstT = -1;
+    this.burstGroup.visible = false;
+    this.streakGroup.visible = false;
+    this.streakMat.opacity = 0;
+    if (this.trailGroup) { this.trailGroup.visible = false; this.trailMat.opacity = 0; }
+    this._pinBase = false;
+    this._anchorOffset.set(0, 0, 0);
+    this._setShip(1, true);
   }
 
   /** 开始退出；返回 true 表示确实从曲速状态切了出来（用于触发退出音效） */
   beginExit() {
     if (this.state !== 'engaging' && this.state !== 'launching'
       && this.state !== 'flash' && this.state !== 'cruising') return false;
+    if (!this.manageCamera) {
+      // 编队舰直接走“拉长滑回”退出段
+      this.prepareExitArrival();
+      this.beginExitArrival();
+      return true;
+    }
     this.state = 'exiting';
     this.t = 0;
     this.dropT = -1;
@@ -497,18 +607,12 @@ export class WarpFx {
     this.burstGroup.visible = false;
     this.holdCam = null;
     this.holdQuat = null;
+    this.exitStretching = !this.interiorMode;
     this._setShip(1, true);
     this.fovNow = this.camera.fov;
-    // 编队舰：巡航段隐藏了拉丝（未按位置重排过）。退出前先按玩家巡航同款摆一遍，
-    // 这样退出时的"拉丝原地收缩"与玩家完全一致。
-    if (!this.manageCamera) {
-      const dist = Math.max(300, this.shipRoot.position.length());
-      this._vol = this._volFor(dist);
-      this.streakGroup.visible = true;
-      this.streakGroup.position.copy(this.shipRoot.position);
-      this.streakGroup.quaternion.copy(this.shipRoot.quaternion);
-      for (const m of this.streaks) this._respawnStreak(m, true);
-      this.streakMat.opacity = this.cfg.streaks.opacity;
+    // 玩家退出：从高速中退出的瞬间回弹（拉长态一帧内出现，再很快缩回常长）
+    if (this.exitStretching) {
+      this._setShip(1 + ((this.cfg.exit?.arriveStretch ?? 2.6) - 1) * 0.72, true);
     }
     // 记录每条拉丝的当前长度/宽度作为收缩基准（退出期间不再按位置重算长度）
     for (const m of this.streaks) {
@@ -520,17 +624,50 @@ export class WarpFx {
 
   /** 取消蓄力/拉长（未真正进入曲速） */
   abortEngage() {
-    if (this.state !== 'engaging' && this.state !== 'launching') return;
+    if (this.state !== 'engaging' && this.state !== 'launching'
+      && this.state !== 'flash' && this.state !== 'exitIncoming' && this.state !== 'arriving') return;
+    this._hardResetVisual();
     this.state = 'idle';
-    this.t = 0;
-    this.launchT = 0;
-    this.holdCam = null;
-    this.holdQuat = null;
-    this._setShip(1, true);
-    this.streakGroup.visible = false;
-    this.streakMat.opacity = 0;
+    if (!this.manageCamera && this._basePos) this.shipRoot.position.copy(this._basePos);
+  }
+
+  // ---------------------------------------------------------------- 退出曲速：舰队逐舰滑入
+  /**
+   * 退出曲速触发瞬间：所有编队舰先隐藏（玩家先退出，身边一艘僚舰都没有）；
+   * 之后由 exitQueue 每艘间隔 50~100 ms 调 beginExitArrival()，
+   * 逐艘从玩家「身后」以拉长态高速冲出来、刹进编队槽位。
+   */
+  prepareExitArrival() {
+    const e = this.cfg.exit ?? {};
+    if (this.state === 'exiting' && this.manageCamera) return;
+    if (!this._basePos) this._basePos = this.shipRoot.position.clone();
+    if (!this._baseQuat) this._baseQuat = this.shipRoot.quaternion.clone();
+    this._basePos.copy(this.shipRoot.position);
+    this._baseQuat.copy(this.shipRoot.quaternion);
+    this._pinBase = false;
+    // 如果正在播放启动段（极少见），先把星芒/拉丝清掉
     this.burstT = -1;
     this.burstGroup.visible = false;
+    this.streakGroup.visible = false;
+    this.streakMat.opacity = 0;
+    this.holdCam = null;
+    this.holdQuat = null;
+    this.arriveBurstDone = false;
+    this.state = 'exitIncoming';
+    this.t = 0;
+    this.arriveDist = (e.arriveDist_m ?? 2600) * Math.max(0.6, Math.min(1.8, this.bodyLength / 320));
+    this.arriveStretch = e.arriveStretch ?? 2.6;
+    this._anchorOffset.set(0, 0, 0);
+    this._setShip(1, false);      // 等待自己的那一轮：舰体隐藏
+    if (this.trailGroup) { this.trailGroup.visible = false; this.trailMat.opacity = 0; }
+  }
+
+  /** 到点：从「前方拉长态」开始高速滑回编队槽位 */
+  beginExitArrival() {
+    if (this.state !== 'exitIncoming') this.prepareExitArrival();
+    this.state = 'arriving';
+    this.t = 0;
+    this.arriveBurstDone = false;
   }
 
   /**
@@ -592,22 +729,8 @@ export class WarpFx {
    * 之前处在 engaging/launching/flash（正在做启动动画）的舰会被强制拉回舰体本身。
    */
   parkToIdle() {
-    if (this.state === 'exiting') return;
+    this._hardResetVisual();
     this.state = 'idle';
-    this.t = 0;
-    this.launchT = 0;
-    this.postT = 0;
-    this.flashSpawned = false;
-    this.dropT = -1;
-    this.burstT = -1;
-    this.burstGroup.visible = false;
-    this.streakGroup.visible = false;
-    this.streakMat.opacity = 0;
-    if (this.shipRoot) {
-      this.shipRoot.visible = true;
-      this.shipRoot.scale.set(1, 1, 1);
-    }
-    this._setShip(1, true);
     if (!this.manageCamera && this._basePos) this.shipRoot.position.copy(this._basePos);
   }
 
@@ -638,16 +761,25 @@ export class WarpFx {
       TMP.copy(this._forwardWorld()).multiplyScalar((stretch - 1) * (this.cfg.stretchPivot_m ?? 0));
       // 编队舰：拉伸锚点补偿同样基于基准，不累加
       if (!this.manageCamera) this.shipRoot.position.copy(this._basePos).add(TMP);
-      else this.shipRoot.position.add(TMP);
+      else {
+        this.shipRoot.position.add(TMP);
+        this._anchorOffset.copy(TMP);     // 玩家本舰：记录拉伸补偿，星芒锚点要扣掉它
+      }
+    } else if (this.manageCamera) {
+      this._anchorOffset.set(0, 0, 0);
     }
   }
 
-  /** 飞走瞬间：在飞船"飞出去"的那个远处位置闪一下星芒（pos 为相机相对坐标） */
-  _spawnFlyFlash(pos = this.shipRoot.position) {
+  /**
+   * 飞走瞬间：在飞船"飞出去"的那个远处位置闪一下星芒。
+   * 位置按「舰体本地坐标」存储（local = 相对 shipRoot 的偏移），每帧由 shipRoot 位姿重算，
+   * 这样玩家拖动视角、舰体移动或镜头切回追尾时星芒都锚在正确的世界位置，不会错位。
+   */
+  _spawnFlyFlash(local = this.flashLocal) {
     const cfg = this.cfg.burst;
-    // 曲速速度极高，世界锚定的光点会瞬间落到镜头后面，
-    // 因此固定在相机相对坐标上（保持"远处一闪"的读感，短暂淡出）
-    const dist = pos.length();
+    this.burstLocal.copy(local);
+    TMP.copy(this.burstLocal).applyQuaternion(this.shipRoot.quaternion).add(this.shipRoot.position).sub(this._anchorOffset);
+    const dist = TMP.length();
     this.burstK = Math.max(0.35, Math.min(4.8,
       dist / (cfg.refCamDist_m ?? 380) * (cfg.flyK ?? 0.3))) * (cfg.flyScale ?? 1);
     this.burstDur = cfg.flyDur_s ?? 1.0;
@@ -656,7 +788,7 @@ export class WarpFx {
     this.burstShrink = true;      // 启动闪光：显示完后渐渐缩小消失
     this.burstHold = cfg.flyHold_s ?? 0.14;
     this.burstGroup.visible = true;
-    this.burstGroup.position.copy(pos);
+    this.burstGroup.position.copy(TMP);
     this.burstGroup.quaternion.copy(this.camera.quaternion);
   }
 
@@ -672,9 +804,10 @@ export class WarpFx {
     this._spawnExitFlash();
   }
 
-  /** 退出曲速：在飞船后方生成同样的星芒，慢慢消散 */
+  /** 退出曲速：在飞船后方生成同样的星芒，慢慢消散（同样按舰体本地坐标锚定） */
   _spawnExitFlash() {
     const cfg = this.cfg.burst;
+    // 用星芒锚点（舰体位置）到相机的距离算大小，不看旧船长偏移
     const dist = this.shipRoot.position.length();
     const behind = Math.min(cfg.behind_m ?? 420, dist * 0.55);
     const camDist = Math.max(dist - behind, 30);
@@ -685,9 +818,10 @@ export class WarpFx {
     this.burstShrink = false;     // 退出闪光：整体往外放光并淡出
     this.burstHold = cfg.hold_s ?? 0.38;
     this.burstGroup.visible = true;
-    // 船体系偏移（船尾后方 + 略微向下）
-    TMP.set(0, cfg.yOffset_m ?? 0, -behind).applyQuaternion(this.shipRoot.quaternion);
-    this.burstGroup.position.copy(this.shipRoot.position).add(TMP);
+    // 船体系偏移（船尾后方 + 略微向下）；实际位置在 _updateBurst 每帧按 shipRoot 重算
+    this.burstLocal.set(0, cfg.yOffset_m ?? 0, -behind);
+    TMP.copy(this.burstLocal).applyQuaternion(this.shipRoot.quaternion);
+    this.burstGroup.position.copy(this.shipRoot.position).sub(this._anchorOffset).add(TMP);
     this.burstGroup.quaternion.copy(this.camera.quaternion);
   }
 
@@ -703,6 +837,9 @@ export class WarpFx {
       this.burstGroup.visible = false;
       return;
     }
+    // 星芒位置始终锚在舰体本地偏移上：拖视角 / 舰体移动 / 镜头从定格切回追尾都不会错位
+    TMP.copy(this.burstLocal).applyQuaternion(this.shipRoot.quaternion);
+    this.burstGroup.position.copy(this.shipRoot.position).sub(this._anchorOffset).add(TMP);
     this.burstGroup.quaternion.copy(this.camera.quaternion);
 
     const grow = Math.max(0.03, this.burstGrow);
@@ -771,20 +908,6 @@ export class WarpFx {
     this.t += dt;
     this.camWorld = camWorld;
     const cfg = this.cfg;
-    // 编队舰处于「flash」段时（飞走后等待星芒）：只推进星芒，不做状态切换；
-    // 真正切 cruising / 清掉星芒由 fleetAI 的队列时机决定（原地的舰等星芒闪完就停在那里，
-    // 不参与本次曲速；要跟上的那艘在到点那一刻由 fleetAI 直接接成 cruising）。
-    if (!this.manageCamera && this.state === 'flash') {
-      this.postT += dt;
-      const c = cfg.camera ?? {};
-      const delay = c.flashDelay_s ?? 0.2;
-      if (!this.flashSpawned && this.postT >= delay) {
-        this.flashSpawned = true;
-        this._spawnFlyFlash(this.flashPos);
-      }
-      this._updateBurst(dt);
-      return;
-    }
 
     if (this.state === 'engaging') {
       // 室内：完全留在座舱里，拉丝慢慢拉长（不拉伸船体、不飞走、不闪星芒）
@@ -847,7 +970,9 @@ export class WarpFx {
         // 飞走那一刻：飞船彻底消失，但镜头先不动，等一小会再闪十字星芒
         this.shipRoot.visible = false;
         this.shipRoot.scale.set(1, 1, 1);
-        this.flashPos.copy(this.shipRoot.position);
+        // 星芒锚在「飞出去的那个远端位置」：舰体本地 +Z 前方偏移（每帧随舰体基准重算）
+        this.flashLocal.set(0, 0, (c.launchDist_m ?? 12000) + 2 * (S - 1) * pivot);
+        this._anchorOffset.set(0, 0, 0);
         this.state = 'flash';
         this.t = 0;
         this.postT = 0;
@@ -862,9 +987,9 @@ export class WarpFx {
       // 飞走一小会之后，在远处闪一下十字星芒
       if (!this.flashSpawned && this.postT >= delay) {
         this.flashSpawned = true;
-        this._spawnFlyFlash(this.flashPos);
+        this._spawnFlyFlash(this.flashLocal);
       }
-      // 闪光亮过之后再让镜头跟上（硬切回追尾）——玩家专属：编队舰的 flash 在上面已单独处理
+      // 闪光亮过之后再让镜头跟上（玩家硬切回追尾；编队舰直接进巡航贴槽）
       if (this.postT >= delay + (c.postFlash_s ?? 0.45)) {
         this.state = 'cruising';
         this.t = 0;
@@ -894,14 +1019,63 @@ export class WarpFx {
         this.streakGroup.visible = false;
         this.streakMat.opacity = 0;
       }
+    } else if (this.state === 'exitIncoming') {
+      // 等待轮到自己的那 50~100 ms：舰体隐藏（玩家身边暂时没有僚舰）
+      this.shipRoot.visible = false;
+      if (this.trailGroup) { this.trailGroup.visible = false; this.trailMat.opacity = 0; }
+    } else if (this.state === 'arriving') {
+      // 编队舰退出：从玩家身后远处以拉长态高速向前冲 → 刹进槽位 → 末段瞬间缩回常长 → 船尾星芒
+      const e = cfg.exit ?? {};
+      const dur = Math.max(0.08, e.arrive_s ?? 0.32);
+      const p = clamp01(this.t / dur);
+      const D = this.arriveDist ?? e.arriveDist_m ?? 2600;
+      const st0 = this.arriveStretch ?? e.arriveStretch ?? 2.6;
+      const from = e.arriveRecover_from ?? 0.70;
+      const rec = clamp01((p - from) / Math.max(0.01, 1 - from));
+      const holdScale = 1 + (st0 - 1) * (e.arriveStretchHold ?? 0.80);
+      const scaleZ = holdScale + (1 - holdScale) * easeOutCubic(rec);
+      const off = -D * (1 - easeOutCubic(p));   // 负值 = 在槽位后方，向前追上来
+      TMP_FWD.copy(this._forwardWorld());
+      const pivot = cfg.stretchPivot_m ?? 0;
+      this.shipRoot.position.copy(this._basePos)
+        .addScaledVector(TMP_FWD, off + (scaleZ - 1) * pivot);
+      this._anchorOffset.copy(TMP_FWD).multiplyScalar(off + (scaleZ - 1) * pivot);
+      this.shipRoot.scale.set(1, 1, scaleZ);
+      this.shipRoot.visible = true;
+      // 速度拖尾随减速变短变淡
+      const trailLen = (e.trail_len_m ?? 1800) * (0.35 + 0.65 * Math.pow(1 - p, 0.6));
+      const trailOp = (e.trailOpacity ?? 0.75)
+        * clamp01(1 - p * 1.15) * (0.55 + 0.45 * (1 - rec));
+      this._placeTrail(trailLen, e.trail_width_m ?? 16, trailOp);
+      if (!this.arriveBurstDone && p >= 0.9) {
+        this.arriveBurstDone = true;
+        // 基本已贴槽位，星芒锚在船尾后方
+        this._spawnExitFlash();
+      }
+      if (p >= 1) {
+        this.shipRoot.position.copy(this._basePos);
+        this.shipRoot.scale.set(1, 1, 1);
+        this._anchorOffset.set(0, 0, 0);
+        this.trailGroup.visible = false;
+        this.trailMat.opacity = 0;
+        this.state = 'idle';
+        this.t = 0;
+      }
     } else if (this.state === 'exiting') {
       const e = cfg.exit;
-      // 正常结束：不做任何船体形变；船尾后方闪一下十字星芒，拉丝淡出
+      // 玩家本舰：船尾后方星芒 + 拉长态快速回弹
       if (this.dropT < 0) {
         this.dropT = 0;
         this._spawnExitFlash();
       }
       this.dropT += dt;
+      if (this.manageCamera && this.exitStretching && !this.interiorMode) {
+        const rec = Math.max(0.05, e.playerRecover_s ?? 0.18);
+        const k = clamp01(this.dropT / rec);
+        const st = 1 + ((e.arriveStretch ?? 2.6) - 1) * 0.72 * Math.pow(1 - k, 2);
+        if (k < 1) this._setShip(st, true);
+        else { this.exitStretching = false; this._setShip(1, true); }
+      }
       const shrink = Math.max(0.01, e.streakShrink_s ?? 0.5);
       // 与退出音效同步：位置保持不动，每条拉丝在原地慢慢缩短，音效结束刚好缩成一个点
       const k = clamp01(1 - this.dropT / shrink);

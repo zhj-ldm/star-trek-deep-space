@@ -589,13 +589,21 @@ function buildNavLabels() {
   portLabel.position.set(len * 0.7, gy + len * 0.05, 0);
   g.add(portLabel);
 
-  // 上方 +Y：竖直箭头放在舰体左后方，避开舰体
+  // 上方 +Y / -Y：竖直箭头放在舰体左后方，避开舰体；上下颠倒时箭头朝下指
   const upLen = Math.max(80, len * 0.38);
   const upX = -len * 0.52;
   const upZ = -len * 0.44;
-  const upArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(upX, gy, upZ), upLen, 0x3b82f6, upLen * 0.12, upLen * 0.07);
+  const flipped = state.def.orientation?.up === '-Y';
+  const upArrow = new THREE.ArrowHelper(
+    new THREE.Vector3(0, flipped ? -1 : 1, 0),
+    new THREE.Vector3(upX, flipped ? gy + upLen : gy, upZ),
+    upLen, 0x3b82f6, upLen * 0.12, upLen * 0.07,
+  );
   g.add(upArrow);
-  const upLabel = makeLabelSprite(L('上方 +Y', 'Up +Y'), '#2563eb', len * 0.045);
+  const upLabel = makeLabelSprite(
+    flipped ? L('上方 -Y（颠倒）', 'Up -Y (flipped)') : L('上方 +Y', 'Up +Y'),
+    '#2563eb', len * 0.045,
+  );
   upLabel.position.set(upX, gy + upLen + len * 0.055, upZ);
   g.add(upLabel);
 
@@ -1771,6 +1779,7 @@ function syncClassFields() {
   if ($('ship-kind')) $('ship-kind').value = state.def.kind === 'station' ? 'station' : 'ship';
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
+  for (const b of $('up-btns').children) b.classList.toggle('on', b.dataset.up === (state.def.orientation.up ?? '+Y'));
   $('phaser-reload').value = String(state.def.phaser.reload_s);
   if ($('phaser-duration')) $('phaser-duration').value = String(round(state.def.phaser.duration_s ?? 3.5, 1));
   if ($('phaser-prepare')) $('phaser-prepare').value = String(round(state.def.phaser.prepare_s ?? 0.6, 1));
@@ -2052,6 +2061,22 @@ function bindClassFields() {
       setStatus(L(
         `船头方向已设为 ${b.dataset.nose}（+Z = 标准船头）`,
         `Bow direction set to ${b.dataset.nose} (+Z = standard bow)`,
+      ));
+    });
+  }
+  for (const b of $('up-btns').children) {
+    b.addEventListener('click', async () => {
+      state.def.orientation.up = b.dataset.up;
+      for (const x of $('up-btns').children) x.classList.toggle('on', x === b);
+      markDirty();
+      await reloadModelOnly();
+      setStatus(L(
+        b.dataset.up === '-Y'
+          ? '上方已设为 -Y（上下颠倒）：模型绕船头轴滚转 180°，标记点需要复查'
+          : '上方已设为 +Y（标准上方）',
+        b.dataset.up === '-Y'
+          ? 'Up set to -Y (flipped): model rolled 180° around the bow axis; re-check markers'
+          : 'Up set to +Y (standard up)',
       ));
     });
   }

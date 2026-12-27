@@ -2458,14 +2458,39 @@ function vgerTargetPos() {
   const e = PROFILES.earth?.orbitPos_m ?? [0, 0, 0];
   return [e[0] + VGER_CENTER_OFFSET_M[0], e[1] + VGER_CENTER_OFFSET_M[1], e[2] + VGER_CENTER_OFFSET_M[2]];
 }
+/** 巴久兰虫洞：两端洞口是独立导航目标（星图标出 / 可搜索 / 曲速自动停在 100 km 内） */
+const WORMHOLE_ARRIVE_M = 100e3;
+function isWormholeTarget(key) { return key === 'wormhole:bajor' || key === 'wormhole:idran'; }
+function wormholeSiteOf(key) {
+  if (!isWormholeTarget(key) || !wormholeSystem?.ready) return null;
+  return wormholeSystem.sites.find((st) => `wormhole:${st.key}` === key) ?? null;
+}
+function wormholeTargetPos(key) {
+  const st = wormholeSiteOf(key);
+  if (!st) return [0, 0, 0];
+  return [st.anchor.center[0] + st.offset[0], st.anchor.center[1] + st.offset[1], st.anchor.center[2] + st.offset[2]];
+}
+/** 虫洞距离：rel 空间两级减法（Idran 绝对坐标 ULP ≈ 131 km，100 km 到达半径必须用相对量） */
+function wormholeDist(key) {
+  const st = wormholeSiteOf(key);
+  if (!st) return Infinity;
+  if (env._relDirty) env.resyncRel();
+  const b = env.relBase.center;
+  const hx = st.offset[0] + (st.anchor.center[0] - b[0]) - env.rel[0];
+  const hy = st.offset[1] + (st.anchor.center[1] - b[1]) - env.rel[1];
+  const hz = st.offset[2] + (st.anchor.center[2] - b[2]) - env.rel[2];
+  return Math.hypot(hx, hy, hz);
+}
 function targetOrbit(key) {
   if (isNebulaTarget(key)) return nebulaTargetPos();
   if (isVgerTarget(key)) return vgerTargetPos();
+  if (isWormholeTarget(key)) return wormholeTargetPos(key);
   return PROFILES[key]?.orbitPos_m ?? [0, 0, 0];
 }
 /** 飞船在星系坐标里的位置 = 当前星球轨道位置 + 船体本地坐标 */
 function shipSystemPos() { return env.p; }
 function distanceTo(key) {
+  if (isWormholeTarget(key)) return wormholeDist(key);
   const t = targetOrbit(key); const s = shipSystemPos();
   return Math.hypot(t[0] - s[0], t[1] - s[1], t[2] - s[2]);
 }
@@ -2473,6 +2498,7 @@ function distanceTo(key) {
 function arrivalDistance(key) {
   if (isNebulaTarget(key)) return NEBULA_ARRIVE_RADIUS_M;
   if (isVgerTarget(key)) return VGER_ARRIVE_RADIUS_M;
+  if (isWormholeTarget(key)) return WORMHOLE_ARRIVE_M;
   return (PROFILES[key]?.radius_m ?? R_PLANET) * 1.5 + 80e3;
 }
 function fmtDist(m) {
@@ -2714,6 +2740,67 @@ function drawSystemView(ctx, W, H, shipX, shipY) {
       ctx.beginPath(); ctx.arc(x, y, rr + 4, 0, Math.PI * 2); ctx.stroke();
     }
     smHits.push({ kind: 'body', key: k, x, y, r: rr + 8 });
+  }
+
+  // 巴久兰虫洞（Bajor / Idran 星系视图）：洞口离母星仅 1.2 万 km，星系比例尺下与行星重叠，
+  // 像 V'Ger 一样按屏幕像素让开 + 引线指回真实位置；点击设为曲速导航目标（自动停在 100 km 内）
+  if (wormholeSystem?.ready && (smSystemId === 'bajor' || smSystemId === 'idran')) {
+    const site = wormholeSystem.sites.find((st) => st.key === smSystemId);
+    if (site) {
+      const whKey = `wormhole:${site.key}`;
+      const [rawX, rawY] = smProj(gameToHelio(wormholeTargetPos(whKey)));
+      const [ax, ay] = smProj(gameToHelio(site.anchor.center));
+      let nx = rawX, ny = rawY, pushed = false;
+      if (Math.hypot(rawX - ax, rawY - ay) < 40) {
+        let dx = rawX - ax, dy = rawY - ay;
+        if (Math.hypot(dx, dy) < 1e-2) { dx = 0.85; dy = -0.55; }
+        const dl = Math.hypot(dx, dy) || 1;
+        nx = ax + (dx / dl) * 48; ny = ay + (dy / dl) * 48;
+        pushed = true;
+      }
+      if (nx > -80 && nx < W + 80 && ny > -60 && ny < H + 60) {
+        const isTarget = nav.target === whKey;
+        if (pushed) {
+          ctx.save();
+          ctx.strokeStyle = isTarget ? 'rgba(255,184,107,0.6)' : 'rgba(150,190,255,0.4)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(nx, ny); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = 'rgba(170,205,255,0.9)';
+          ctx.beginPath(); ctx.arc(ax, ay, 2, 0, Math.PI * 2); ctx.fill();
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.translate(nx, ny);
+        const ng = ctx.createRadialGradient(0, 0, 0, 0, 0, 13);
+        ng.addColorStop(0, 'rgba(225,242,255,0.95)');
+        ng.addColorStop(0.4, 'rgba(120,170,255,0.7)');
+        ng.addColorStop(0.75, 'rgba(70,110,220,0.32)');
+        ng.addColorStop(1, 'rgba(70,110,220,0)');
+        ctx.fillStyle = ng;
+        ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.fill();
+        // 斜椭圆盘面：虫洞口的标志性形状
+        ctx.strokeStyle = isTarget ? '#ffb86b' : 'rgba(160,200,255,0.9)';
+        ctx.lineWidth = isTarget ? 2 : 1.3;
+        ctx.beginPath(); ctx.ellipse(0, 0, 11, 6.5, -0.5, 0, Math.PI * 2); ctx.stroke();
+        if (isTarget) {
+          ctx.strokeStyle = 'rgba(255,184,107,0.4)';
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath(); ctx.moveTo(shipX - nx, shipY - ny); ctx.lineTo(0, 0); ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+        const label = `${site.label} · ${fmtDist(distanceTo(whKey))}`;
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = isTarget ? '#ffd9a8' : '#cfe0ff';
+        ctx.font = '12px ui-sans-serif, -apple-system, "PingFang SC", sans-serif';
+        ctx.fillText(label, nx, ny - 18);
+        ctx.restore();
+        smHits.push({ kind: 'wormhole', key: whKey, x: nx, y: ny, r: 18 });
+      }
+    }
   }
 
   // 体积星云（太阳系视图，位于地球夜侧近地空间）：点击选中后按 Z 曲速导航，自动减速停在云边
@@ -3097,6 +3184,7 @@ function smHitTest(x, y) {
   let shipHit = null;
   let nebulaHit = null;
   let vgerHit = null;
+  let wormholeHit = null;
   let bodyHit = null;
   for (const h of smHits) {
     const inside = h.rx != null
@@ -3108,9 +3196,10 @@ function smHitTest(x, y) {
     if (h.kind === 'ship') { if (!shipHit) shipHit = h; continue; }
     if (h.kind === 'nebula') { if (!nebulaHit) nebulaHit = h; continue; }
     if (h.kind === 'vger') { if (!vgerHit) vgerHit = h; continue; }
+    if (h.kind === 'wormhole') { if (!wormholeHit) wormholeHit = h; continue; }
     if (!bodyHit) bodyHit = h;
   }
-  return shipHit ?? bodyHit ?? vgerHit ?? nebulaHit ?? labelHit;
+  return shipHit ?? bodyHit ?? wormholeHit ?? vgerHit ?? nebulaHit ?? labelHit;
 }
 
 function onStarMapClick(ev) {
@@ -3131,6 +3220,12 @@ function onStarMapClick(ev) {
     if (h.kind === 'vger') {
       selectTarget(VGER_TARGET_KEY);
       flashBanner(L(`曲速导航 · ${VGER_LABEL} · 按 Z 开始曲速`, `Warp nav · ${VGER_LABEL} · press Z to warp`));
+      return;
+    }
+    if (h.kind === 'wormhole') {
+      selectTarget(h.key);
+      const st = wormholeSiteOf(h.key);
+      flashBanner(L(`曲速导航 · ${st?.label ?? '巴久兰虫洞'} · 按 Z 开始曲速`, 'Warp nav · Bajoran wormhole · press Z to warp'));
       return;
     }
     if (h.kind === 'ship') {
@@ -3196,6 +3291,14 @@ function smSearchMatches(q) {
   if (vgerWorldEnabled() && (VGER_LABEL.includes(raw) || "v'ger".includes(s) || 'vger'.includes(s) || '地月'.includes(raw) || 'vger'.includes(raw.toLowerCase()))) {
     out.push({ kind: 'vger', key: VGER_TARGET_KEY, name: L(`${VGER_LABEL} · 地月外侧`, `V'Ger Nebula · Beyond Earth–Moon`) });
   }
+  if (wormholeSystem?.ready && ('虫洞'.includes(raw) || 'wormhole'.includes(s) || '巴久兰'.includes(raw) || 'bajoran'.includes(s))) {
+    for (const st of wormholeSystem.sites) {
+      out.push({
+        kind: 'wormhole', key: `wormhole:${st.key}`,
+        name: `${st.label} · ${st.key === 'bajor' ? L('Alpha 象限', 'Alpha Quadrant') : L('Gamma 象限', 'Gamma Quadrant')}`,
+      });
+    }
+  }
   for (const sys of GALAXY_SYSTEMS) {
     if (sys.name.includes(raw) || sys.en.toLowerCase().includes(s) || sys.sector.includes(raw)) {
       out.push({ kind: 'galaxySystem', id: sys.id, name: sys.name, dist: sys.distance_ly });
@@ -3222,6 +3325,7 @@ function searchItemDist(it) {
   if (it.kind === 'body') return fmtDist(distanceTo(it.key));
   if (it.kind === 'nebula') return `${(distanceTo(NEBULA_TARGET_KEY) / AU_m).toFixed(1)} AU`;
   if (it.kind === 'vger') return fmtDist(distanceTo(VGER_TARGET_KEY));
+  if (it.kind === 'wormhole') return fmtDist(distanceTo(it.key));
   if (it.kind === 'galaxySystem') return `${it.dist.toFixed(1)} ly`;
   if (it.kind === 'galaxyPlanet') return `${it.dist.toFixed(1)} ly · ${galaxyFmt.au(it.orbit)} AU`;
   const sh = aiShips[it.idx];
@@ -3241,6 +3345,11 @@ function smOpenSearchItem(it) {
     if (smLevel !== 'system' || smSystemId !== 'sol') smGotoSystem('sol');
     selectTarget(VGER_TARGET_KEY);
     flashBanner(L(`曲速导航 · ${VGER_LABEL} · 按 Z 开始曲速`, `Warp nav · ${VGER_LABEL} · press Z to warp`));
+  } else if (it.kind === 'wormhole') {
+    const st = wormholeSiteOf(it.key);
+    if (st) smGotoSystem(st.key);
+    selectTarget(it.key);
+    flashBanner(L(`曲速导航 · ${st?.label ?? '巴久兰虫洞'} · 按 Z 开始曲速`, 'Warp nav · Bajoran wormhole · press Z to warp'));
   } else focusShip(it.idx);
 }
 
@@ -3523,6 +3632,8 @@ function selectTarget(key) {
   nav.state = 'aligning';   // 先自动把船头对准目标
   // 目标天体提前建地形区块：曲速到达时不会有"还没建出来"的空窗
   prewarmPlanet(key);
+  const whSite = wormholeSiteOf(key);
+  if (whSite) prewarmPlanet(whSite.anchor.key);   // 虫洞：预热它旁边的母星
   buildStarMap();
   updateStarStatus();
   refreshSmPlanetCard();
@@ -3561,6 +3672,21 @@ function navStatusText() {
       + L(`距离 ${dAu} AU / 到达 ${arrAu} AU · ${st}`, `Dist ${dAu} AU / arrival ${arrAu} AU · ${st}`)
       + (eta != null ? L(` · 预计 ${fmtDuration(eta)}`, ` · ETA ${fmtDuration(eta)}`) : '');
   }
+  if (isWormholeTarget(nav.target)) {
+    const st = wormholeSiteOf(nav.target);
+    const d = distanceTo(nav.target);
+    const arr = arrivalDistance(nav.target);
+    const stt = nav.state === 'arriving' ? L('接近中', 'Approaching')
+      : nav.state === 'overshoot' ? L('已越过最近点 · 已停止', 'Overshoot · stopped')
+      : nav.state === 'arrived' ? L('已抵达', 'Arrived')
+      : env.warpActive
+        ? (env.warpSpeedLimit < warpSpeed(env.warpFactor) ? L('自动减速接近', 'Auto-decelerating') : L('曲速航行', 'At warp'))
+        : L('已对准 · 按 Z 开始曲速', 'Aligned · press Z to warp');
+    const eta = env.warpActive ? navEtaRealSeconds() : null;
+    return `${st?.label ?? L('巴久兰虫洞', 'Bajoran Wormhole')} · `
+      + L(`距离 ${fmtDist(d)} / 到达 ${fmtDist(arr)} · ${stt}`, `Dist ${fmtDist(d)} / arrival ${fmtDist(arr)} · ${stt}`)
+      + (eta != null ? L(` · 预计 ${fmtDuration(eta)}`, ` · ETA ${fmtDuration(eta)}`) : '');
+  }
   const p = PROFILES[nav.target];
   if (!p) return L('未选择目标', 'No target');
   const d = distanceTo(nav.target);
@@ -3580,6 +3706,10 @@ function navStatusText() {
 function updateStarStatus() {
   if (smLevel === 'galaxy') {
     smStatus.textContent = L('银河视图 · 点击星系查看行星', 'Galaxy view · click a system for planets');
+    return;
+  }
+  if (isWormholeTarget(nav.target)) {
+    smStatus.textContent = navStatusText();
     return;
   }
   if (smSystemId !== 'sol') {
@@ -3623,19 +3753,51 @@ function updateStarStatus() {
 /** 精确停靠：结束曲速；若离到达球面很近则贴合到球面（消除低速爬行/冲过头） */
 function stopWarpAt(key, snap = true) {
   const arr = arrivalDistance(key);
-  const c = targetOrbit(key);
-  const s = env.p;
-  const rel = [s[0] - c[0], s[1] - c[1], s[2] - c[2]];
-  const l = Math.hypot(rel[0], rel[1], rel[2]) || 1;
-  const closeEnough = Math.abs(l - arr) <= Math.max(50e3, arr * 0.25);
-  env.setWarp(false);
-  env.v = [0, 0, 0];
-  env.navTargetPos = null;
-  env.navArrive = Infinity;
-  env.navReached = false;
-  if (snap && closeEnough) {
-    env.p = [c[0] + (rel[0] / l) * arr, c[1] + (rel[1] / l) * arr, c[2] + (rel[2] / l) * arr];
-    controller.position.set(env.p[0], env.p[1], env.p[2]);
+  const whSite = wormholeSiteOf(key);
+  let closeEnough;
+  if (whSite) {
+    // 虫洞：rel 空间判定 + teleportNear 显式锚定母星贴合到达球面（绝对坐标会量化出上百公里误差）
+    if (env._relDirty) env.resyncRel();
+    const b = env.relBase.center;
+    const holeRel = [
+      whSite.offset[0] + (whSite.anchor.center[0] - b[0]),
+      whSite.offset[1] + (whSite.anchor.center[1] - b[1]),
+      whSite.offset[2] + (whSite.anchor.center[2] - b[2]),
+    ];
+    const rv = [env.rel[0] - holeRel[0], env.rel[1] - holeRel[1], env.rel[2] - holeRel[2]];
+    const l = Math.hypot(rv[0], rv[1], rv[2]) || 1;
+    closeEnough = Math.abs(l - arr) <= Math.max(50e3, arr * 0.25);
+    env.setWarp(false);
+    env.v = [0, 0, 0];
+    env.navTargetPos = null;
+    env.navTargetBody = null;
+    env.navTargetOffset = null;
+    env.navArrive = Infinity;
+    env.navReached = false;
+    if (snap && closeEnough) {
+      env.teleportNear(whSite.anchor, [
+        whSite.offset[0] + (rv[0] / l) * arr,
+        whSite.offset[1] + (rv[1] / l) * arr,
+        whSite.offset[2] + (rv[2] / l) * arr,
+      ], [0, 0, 0]);
+    }
+  } else {
+    const c = targetOrbit(key);
+    const s = env.p;
+    const rel = [s[0] - c[0], s[1] - c[1], s[2] - c[2]];
+    const l = Math.hypot(rel[0], rel[1], rel[2]) || 1;
+    closeEnough = Math.abs(l - arr) <= Math.max(50e3, arr * 0.25);
+    env.setWarp(false);
+    env.v = [0, 0, 0];
+    env.navTargetPos = null;
+    env.navTargetBody = null;
+    env.navTargetOffset = null;
+    env.navArrive = Infinity;
+    env.navReached = false;
+    if (snap && closeEnough) {
+      env.p = [c[0] + (rel[0] / l) * arr, c[1] + (rel[1] / l) * arr, c[2] + (rel[2] / l) * arr];
+      controller.position.set(env.p[0], env.p[1], env.p[2]);
+    }
   }
   refreshWarpUi();
   if (snap && closeEnough) {
@@ -3657,16 +3819,33 @@ function updateNav(dt) {
   }
   if (!nav.target) {
     env.navTargetPos = null;
+    env.navTargetBody = null;
+    env.navTargetOffset = null;
     env.navArrive = Infinity;
     return;
   }
+  const whSite = wormholeSiteOf(nav.target);
   const t = targetOrbit(nav.target);
-  const s = shipSystemPos();
-  const dir = [t[0] - s[0], t[1] - s[1], t[2] - s[2]];
+  let dir;
+  if (whSite) {
+    // 虫洞方向用 rel 空间小量算：终端段绝对坐标量化会让指向抖动上百公里
+    if (env._relDirty) env.resyncRel();
+    const b = env.relBase.center;
+    dir = [
+      whSite.offset[0] + (whSite.anchor.center[0] - b[0]) - env.rel[0],
+      whSite.offset[1] + (whSite.anchor.center[1] - b[1]) - env.rel[1],
+      whSite.offset[2] + (whSite.anchor.center[2] - b[2]) - env.rel[2],
+    ];
+  } else {
+    const s = shipSystemPos();
+    dir = [t[0] - s[0], t[1] - s[1], t[2] - s[2]];
+  }
   const d = Math.hypot(dir[0], dir[1], dir[2]) || 1;
   const arr = arrivalDistance(nav.target);
   // 曲速子步到达保护：物理在一帧内会跑很多子步，必须把目标/到达距离交给物理层
   env.navTargetPos = [t[0], t[1], t[2]];
+  env.navTargetBody = whSite ? whSite.anchor : null;
+  env.navTargetOffset = whSite ? whSite.offset : null;
   env.navArrive = arr;
   if (env.navReached) {
     env.navReached = false;
@@ -3719,6 +3898,10 @@ function effectiveTimeScale() {
 function onArrive() {
   if (isVgerTarget(nav.target)) flashBanner(L("已抵达 · V'Ger 星云", "Arrived · V'Ger Nebula"));
   else if (isNebulaTarget(nav.target)) flashBanner(L('已抵达 · 体积星云', 'Arrived · Volumetric Nebula'));
+  else if (isWormholeTarget(nav.target)) {
+    const st = wormholeSiteOf(nav.target);
+    flashBanner(L(`已抵达 · ${st?.label ?? '巴久兰虫洞'} · 100 km 内`, 'Arrived · Bajoran wormhole · within 100 km'));
+  }
   // 停在太空：收油门（档位 0 = 熄火滑行），不做任何载入/传送
   controller.setThrottleLevel(2);
   env.v = [0, 0, 0];          // 干净地停在太空（不留残余速度）

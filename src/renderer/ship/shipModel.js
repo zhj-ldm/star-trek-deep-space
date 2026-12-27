@@ -267,9 +267,17 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   modelRot.rotation.set((Number(mr[0]) || 0) * D2R, (Number(mr[1]) || 0) * D2R, (Number(mr[2]) || 0) * D2R);
   ship.add(modelRot);
 
+  // 上方方向：orientation.up = '-Y' 表示模型上方与标准坐标系相反（上下颠倒）。
+  // 滚转必须放在船头归一化「之外」（先 yaw 把船头转到 +Z，再绕 +Z 滚转 180°），
+  // 否则 ±X 船头的模型会先被滚转掉转 180°、船头又指回 -Z。
+  const upGroup = new Group();
+  upGroup.name = 'upFlip';
+  upGroup.rotation.z = def.orientation?.up === '-Y' ? Math.PI : 0;
+  modelRot.add(upGroup);
+
   const yawGroup = new Group();
   yawGroup.rotation.y = noseAxisToYaw(nose.axis);
-  modelRot.add(yawGroup);
+  upGroup.add(yawGroup);
 
   model.position.sub(center); // 先居中（原始单位）
   const scaleGroup = new Group();

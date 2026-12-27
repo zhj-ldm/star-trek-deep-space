@@ -78,6 +78,7 @@
   .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
   .modes button { padding: 5px 0; text-align: center; }
   #nose-btns { grid-template-columns: repeat(4, 1fr); }
+  #up-btns { grid-template-columns: repeat(2, 1fr); }
   .lit-row { display: grid; grid-template-columns: 118px 1fr; column-gap: 6px; row-gap: 2px; align-items: center; margin-bottom: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--line); }
   .lit-row .lit-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .lit-row .lit-head input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: none; accent-color: var(--accent); }
@@ -273,10 +274,17 @@
           <button data-nose="-X">-X</button>
         </div>
       </div>
+      <div class="prop-row"><label data-en="Up">上方</label>
+        <div class="modes" id="up-btns">
+          <button data-up="+Y" data-en="+Y Normal">+Y 正常</button>
+          <button data-up="-Y" data-en="-Y Flipped">-Y 上下颠倒</button>
+        </div>
+      </div>
       <div class="hint"><span data-en="Standard coordinates: +Z bow / +Y up / origin at the bounding-box center. Green ground arrow = bow, blue arrow = up.">标准坐标系：+Z 船头 / +Y 舰体上方 / 原点在包围盒中心。地面绿色箭头 = 船头，蓝色箭头 = 上方。</span><br/>
       <b data-en="Length">长度</b><span data-en=" = the model bounding box's"> = 把模型包围盒的</span><b data-en="longest edge">最长边</b><span data-en=" scaled to that many meters (not necessarily along the bow); for a station it is the larger of “total height / max diameter”.">缩放到的米数（不一定沿船头方向）；空间站取“总高 / 最大直径”里较大的那个数。</span><br/>
       <span data-en="If the bow points the wrong way, click ">船头方向不对时，点顶部 </span><b data-en="Whole Ship">全选整船</b><span data-en=" at the top and drag the ring to rotate (snaps at 90°): the model turns together with the phaser ring, torpedo points, warp lights and shield already marked, so nothing is wasted; after saving, the ship flies in the new direction in game.">，拖动圆环旋转（90° 吸附）：模型和已经标好的相位环、鱼雷点、曲速灯、护盾会一起转，不会白标；保存后进游戏即按新朝向飞。</span><br/>
       <span data-en="Changing the length or +Z/-Z/+X/-X here only rotates the model itself; markers need re-checking.">这里改长度或 +Z/-Z/+X/-X 只会转模型本身，标记点需要复查。</span><br/>
+      <span data-en="If the ship is upside down, click Up -Y Flipped: the model rolls 180° around the bow axis; markers need re-checking too.">船上下颠倒时点「上方 -Y 上下颠倒」：模型绕船头轴滚转 180°，标记点同样需要复查。</span><br/>
       <b data-en="Replace 3D Model">更换 3D 模型</b><span data-en=": replaces only the model file in the class folder; length, orientation and existing markers stay unchanged. If the new model's shape differs, re-check the marker positions.">：只替换类文件夹里的模型文件，长度、朝向和已标标记保持不变；新模型外形不同的话，标点位置需要复查。</span></div>
     </div>
   </section>

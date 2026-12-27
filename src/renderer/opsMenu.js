@@ -89,6 +89,7 @@ export class OpsMenu {
 
     const wrap = this.el.items;
     wrap.textContent = '';
+    wrap.classList.toggle('ports', page.items.some((it) => (it.cls ?? '').includes('ops-port')));
     if (this.input) {
       const it = this.input.item;
       const row = document.createElement('div');
@@ -191,7 +192,7 @@ export class OpsMenu {
           { k: '4', label: L('系统', 'Systems'), to: 'system' },
           { k: '5', label: L('对接', 'Docking'), to: 'dock', on: !!s.dock?.docked },
           ...(s.switchOptions?.length ? [{ k: '6', label: L('切换飞船', 'Switch Ship'), to: 'switch' }] : []),
-          // 虫洞：进到 1200 km 内就出现，选中后自动驾驶对准盘面飞过去（不会提前开启）
+          // 虫洞：进到 1000 km 内才出现，选中后自动驾驶对准盘面飞过去（不会提前开启）
           ...(s.wormhole?.visible
             ? [{
               k: '7',
@@ -360,7 +361,7 @@ export class OpsMenu {
           { k: '4', label: L('拦截锁定目标（高速脉冲）', 'Intercept target (high impulse)'), run: () => this.actions.intercept() },
           { k: '5', label: L('曲速拦截锁定目标', 'Warp-intercept target'), run: () => this.actions.warpIntercept?.() },
           { k: '6', label: s.velSync ? L(`取消速度同步（M）· ${s.velSync.name}`, `Cancel velocity sync (M) · ${s.velSync.name}`) : L('速度同步（M）', 'Velocity sync (M)'), on: !!s.velSync, run: () => this.actions.matchVel() },
-          // 虫洞：1200 km 内出现，自动驾驶只负责对准盘面并飞入（开启由距离决定）
+          // 虫洞：1000 km 内出现，自动驾驶只负责对准盘面并飞入（开启由距离决定）
           ...(s.wormhole?.visible
             ? [{
               k: '7',
@@ -534,8 +535,8 @@ export class OpsMenu {
           const ports = d.myPorts ?? [];
           if (ports.length) {
             const used = ports.filter((p) => p.occupied).length;
-            return L(`本舰 ${ports.length} 个对接口 · 已用 ${used} · 先选本舰接口，再选对接目标`,
-              `${ports.length} ports · ${used} in use · pick your port, then a target`);
+            return L(`本舰 ${ports.length} 口 · 已用 ${used} · 绿点空闲 / 红点占用 · 先选口再选目标`,
+              `${ports.length} ports · ${used} in use · green free / red busy · pick a port, then a target`);
           }
           if (d.targets?.length) return L(`本舰无对接口 · 船头贴靠 · 5000 m 内 ${d.targets.length} 个目标`,
             `No ports on this ship · nose docking · ${d.targets.length} targets within 5000 m`);
@@ -566,20 +567,22 @@ export class OpsMenu {
           if (!d.docked && !d.approaching) {
             const ports = d.myPorts ?? [];
             if (ports.length) {
-              // 先选本舰用哪个口：空闲 → 选目标；被子船占用 → 可直接解除
+              // 每个口只占一个紧凑芯片：编号 + 绿点（空闲）/ 红点（占用），一排尽量多塞；
+              // 空闲 → 选目标；被子船占用 → 按对应数字直接解除。详情都在悬停提示里
               for (const p of ports) {
                 if (p.occupied) {
-                  // 不可用口只显示一个灯，避免对接口太多把顶栏挤爆
                   items.push({
-                    label: `${p.name} ●`,
-                    dot: true,
-                    title: L(`${p.name} · 已停靠 ${p.occupied.name}（数字键解除对接）`,
+                    label: String(p.index + 1),
+                    cls: 'ops-port busy',
+                    title: L(`${p.name} · 已停靠 ${p.occupied.name}（按对应数字解除对接）`,
                       `${p.name} · docked with ${p.occupied.name} (press its number to undock)`),
                     run: () => this.actions.undockChild(p.occupied.id),
                   });
                 } else {
                   items.push({
-                    label: L(`${p.name} · 空闲 → 选择对接目标`, `${p.name} · Free → choose a target`),
+                    label: String(p.index + 1),
+                    cls: 'ops-port free',
+                    title: L(`${p.name} · 空闲 → 选择对接目标`, `${p.name} · Free → choose a target`),
                     to: () => { this.actions.dockPickMyPort(p.index); return 'dockTargets'; },
                   });
                 }
@@ -611,17 +614,17 @@ export class OpsMenu {
       dockPorts: {
         title: L(`对接口 · ${s.dock?.selected?.name ?? '—'}`, `Docking port · ${s.dock?.selected?.name ?? '—'}`),
         note: s.dock?.selected
-          ? L(`本舰 ${s.dock?.myPort?.name ?? '船头'} → ${fmtKm(s.dock.selected.dist)} · 选择对方接口后自动平滑接近`,
-            `This ship ${s.dock?.myPort?.name ?? 'nose'} → ${fmtKm(s.dock.selected.dist)} · pick a port for a smooth auto-approach`)
+          ? L(`本舰 ${s.dock?.myPort?.name ?? '船头'} → ${fmtKm(s.dock.selected.dist)} · 绿点空闲 / 红点占用 · 选口后自动平滑接近`,
+            `This ship ${s.dock?.myPort?.name ?? 'nose'} → ${fmtKm(s.dock.selected.dist)} · green free / red busy · pick a port for a smooth auto-approach`)
           : L('返回上一级重新选择目标', 'Go back and pick a target again'),
+        // 对方每个口同样只显示「编号 + 红绿点」，详情（口名 / 占用者 / 半径）在悬停提示里
         items: (s.dock?.selected?.ports ?? []).slice(0, 9).map((p, i) => ({
           k: String(i + 1),
-          // 被占用的口压缩成一个灯，空闲口才显示半径
-          label: p.occupied ? `${p.name} ●` : L(`${p.name} · 半径 ${Math.round(p.radius_m ?? 0)} m`, `${p.name} · radius ${Math.round(p.radius_m ?? 0)} m`),
-          dot: !!p.occupied,
+          label: String(p.index + 1),
+          cls: 'ops-port ' + (p.occupied ? 'busy' : 'free'),
           title: p.occupied
             ? L(`${p.name} · 已停靠 ${p.occupied.name}（不可用）`, `${p.name} · occupied by ${p.occupied.name} (unavailable)`)
-            : undefined,
+            : L(`${p.name} · 空闲 · 半径 ${Math.round(p.radius_m ?? 0)} m`, `${p.name} · free · radius ${Math.round(p.radius_m ?? 0)} m`),
           run: () => this.actions.dockStart(p.index),
         })),
       },

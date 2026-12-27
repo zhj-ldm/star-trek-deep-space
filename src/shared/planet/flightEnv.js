@@ -68,6 +68,10 @@ export class PlanetFlight {
     this.warpFollowVel = null;
     // 导航到达保护：高时间倍率下一次子步可能走几光年，必须按目标距离逐子步判断
     this.navTargetPos = null;
+    // 高精度导航目标（虫洞口等小半径目标）：锚天体 + 相对偏移。
+    // 远域星系绝对坐标 ULP ≈ 131 km，100 km 到达半径必须换到 rel 空间做减法才不失准。
+    this.navTargetBody = null;
+    this.navTargetOffset = null;
     this.navArrive = Infinity;
     this.navReached = false;
     // 高速脉冲（7 档，最高 = 半个地球直径/秒；倒档 -1..-7 与前进对称）
@@ -405,9 +409,21 @@ export class PlanetFlight {
         const tgt = this.navTargetPos;
         let dist = 0, dx = 0, dy = 0, dz = 0;
         if (tgt) {
-          dx = tgt[0] - this._p[0];
-          dy = tgt[1] - this._p[1];
-          dz = tgt[2] - this._p[2];
+          if (this.navTargetBody) {
+            // 高精度目标：目标 = 锚天体中心 + 偏移，先换到当前 relBase 的 rel 空间再减，
+            // 全程小量运算（靠近后 relBase 即锚天体，误差毫米级）
+            const bc = this.navTargetBody.center;
+            const tx = this.navTargetOffset[0] + (bc[0] - base[0]);
+            const ty = this.navTargetOffset[1] + (bc[1] - base[1]);
+            const tz = this.navTargetOffset[2] + (bc[2] - base[2]);
+            dx = tx - rel[0];
+            dy = ty - rel[1];
+            dz = tz - rel[2];
+          } else {
+            dx = tgt[0] - this._p[0];
+            dy = tgt[1] - this._p[1];
+            dz = tgt[2] - this._p[2];
+          }
           dist = Math.hypot(dx, dy, dz);
           // 子步硬限速：一步最多消耗剩余距离的一半。
           // 上层（updateNav）的限速是每帧算一次的，高时间倍率下一帧有几百个子步，

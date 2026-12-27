@@ -69,13 +69,14 @@ const TURN_RATE = 1.05;        // 编队机动转向上限（rad/s，约 60°/s�
 const PURSUE_TURN = 1.55;      // 追击转向上限
 const ACCEL = 220;             // 加减速上限（m/s²）
 const BANK_MAX = 0.85;         // 最大坡度（rad）
-const WARP_EXIT_GAP = 0.1;     // 编队依次退出曲速的间隔（秒）
-// 进入曲速的编排：一开头先跟住「首批」几艘，其余舰留在原地、由各自的位置先后扑过来：
-// 先在原地跑启动动画（蓄力→拉长→飞走 的星芒留在原处），然后才出现在玩家编队里跟上。
+const WARP_EXIT_GAP_MIN_S = 0.05; // 编队逐艘退出曲速的间隔（随机 50~100 ms）
+const WARP_EXIT_GAP_MAX_S = 0.10;
+// 进入曲速的编排：所有舰始终留在编队里可见；前几艘立刻跟玩家一起做启动动画，
+// 其余舰一艘接一艘（每艘间隔 50~100 ms 随机）开始同一个启动动画，全部都会显示出来。
 const WARP_FIRST_BATCH = 3;        // 一开始就跟上的舰数（不含玩家）
-const WARP_JOIN_MIN_S = 1.6;       // 第一批追上来之前的最短等待（秒）
-const WARP_JOIN_GAP_MIN_S = 0.8;   // 后面每艘之间最少间隔
-const WARP_JOIN_GAP_MAX_S = 2.0;   // 最多间隔
+const WARP_FIRST_STAGGER_S = 0.02; // 首批之间的小错峰
+const WARP_JOIN_GAP_MIN_S = 0.05;  // 后面每艘之间最少间隔
+const WARP_JOIN_GAP_MAX_S = 0.10;  // 最多间隔
 const DETECT_RANGE = 50000;    // 自主搜索范围
 const LOSE_RANGE = 65000;      // 放弃目标距离
 const FIRE_RANGE = 9000;
@@ -244,6 +245,7 @@ export class FleetAI {
     this.preformedFleets = new Set(); // 已经在第一帧排好阵型的场景编队
     this.formQuatLock = new Map();    // 定点编队：锁定阵型参考姿态，避免指挥舰转头时整队跟着转圈
     this.time = 0;
+    this.fxTime = 0;               // 渲染帧累计时间：曲速进出队列的 50~100 ms 错峰用（比 30 Hz AI 步更细）
     this.renderAlpha = 1;            // 渲染插值系数（main 每帧写 aiAcc/AI_DT；1 = 不插值直接用当前状态）
     // 战役覆盖：舰队 HUD 面板内容（null = 默认面板）与舰队默认档
     this.fleetHudCfg = null;
@@ -2570,6 +2572,7 @@ export class FleetAI {
       shipRoot: s.group,
       cfg: CONFIG.warpFx,
       manageCamera: false,        // 不改主相机（FOV/远裁剪/机位归玩家那一个实例管）
+      bodyLength: s.def?.length_m ?? 320,
     });
     this.shipWarpFx.set(s, fx);
     return fx;
@@ -2580,6 +2583,7 @@ export class FleetAI {
     if (!fx) return;
     this.scene.remove(fx.streakGroup);
     this.scene.remove(fx.burstGroup);
+    if (fx.trailGroup) this.scene.remove(fx.trailGroup);
     this.shipWarpFx.delete(s);
   }
 
@@ -2611,10 +2615,11 @@ export class FleetAI {
   _warpAll(action) {
     if (action === 'engage') {
       // 进入曲速的编排：
-      //  1) 一开头先跟上最近的「首批」几艘（立刻钉槽位、紧贴玩家，同步进曲速）；
-      //  2) 其余舰在玩家原地做一遍完整的启动动画（蓄力→拉长→飞走），飞走时在各自
-      //     位置上闪出星芒（和玩家那个星芒同款），然后按时间先后在编队槽位里现身——
-      //     一艘一艘跟上来。等待期间它们不在玩家身边，也不会重复做启动动画。
+      //  1) 首批几艘立刻钉进编队槽位，跟玩家一起做启动动画、一起进曲速；
+      //  2) 其余舰留在原地（保持可见，不隐藏），按 50~100 ms 随机间隔一艘接一艘
+      //     在「原地」跑完整启动动画（蓄力→拉长→飞走→星芒）；
+      //  3) 每艘自己的动画播完（星芒淡出）后，才在玩家身边的编队槽位里现身跟上——
+      //     因为启动时间错开 50~100 ms、动画时长相同，现身也是 50~100 ms 一艘。
       const player = this.getPlayer();
       const p = player?.pos;
       const list = this.aiShips.filter((s) => s && !s.dead && s.playerFleet && s.group);
@@ -2622,59 +2627,59 @@ export class FleetAI {
       this.warpQueue.length = 0;
       this.exitQueue.length = 0;
       this.warpParked.clear();
-      const batch = Math.min(WARP_FIRST_BATCH, Math.max(1, list.length - 1));
-      // 玩家从按下曲速到「真正进入曲速巡航」要 ~（蓄力+拉伸+飞走+闪光）：
-      // 首批后到的舰要等玩家已经处于曲速之后才现身，观感才是"玩家已进曲速，其他舰一艘艘跟上"
-      let t = this.time + WARP_JOIN_MIN_S;
+      const batch = Math.min(WARP_FIRST_BATCH, list.length);
+      let t = this.fxTime + 0.10;
       list.forEach((s, i) => {
         // 集结途中被打断的成员：直接结束集结，重新对齐编队偏移后一起走
         s.rallying = null;
         const st = this._state(s);
         st.vel.set(0, 0, 0);
-        st.off = null;
         st.prevLead = null;
         const fx = this._shipWarpFx(s);
         if (!fx) return;
+        if (fx.active) fx.parkToIdle();     // 清掉上一轮残留特效，回正常可见常长
         if (i < batch) {
-          // 首批发车：立刻进入蓄力（错开几十毫秒），并在本帧起就贴在玩家槽位上
-          this.warpQueue.push({ s, at: this.time + i * 0.06 });
+          this.warpQueue.push({ s, at: this.fxTime + i * WARP_FIRST_STAGGER_S });
           return;
         }
-        // 其余舰：留在原地，先把启动动画跑完（结束后只是星芒，不会真的进曲速）。
-        // 原地启动动画在 updateWarpFx 的 parked 分支里以「原地」为基准推进（同一套状态机）。
-        // 记下「相对相机锚点」的高精度偏移（renderRel，小量）；没有则回退绝对坐标相减。
+        // 其余舰：原地待命（可见），记下原地高精度位姿；到点后在原地跑启动动画
         this.warpParked.set(s, {
           pos: s.pos.slice(),
           rel: s.renderRel ? [s.renderRel[0], s.renderRel[1], s.renderRel[2]] : null,
           quat: s.quat.clone ? s.quat.clone() : s.quat,
         });
-        fx.engage();
-        fx.onEngaged = null;
-        if (i === batch) t = Math.max(t, this.time + 0.05);
-        else t += WARP_JOIN_GAP_MIN_S + Math.random() * (WARP_JOIN_GAP_MAX_S - WARP_JOIN_GAP_MIN_S);
         this.warpQueue.push({ s, at: t });
+        t += WARP_JOIN_GAP_MIN_S + Math.random() * (WARP_JOIN_GAP_MAX_S - WARP_JOIN_GAP_MIN_S);
       });
       return;
     }
     if (action === 'exit') {
-      // 依次退出：每艘间隔约 100 ms，不会整齐地同一帧收尾；
-      // 本次曲速里原样等待（没跟上/没进曲速）的舰不参与退出——它们还在起点的原处。
-      const list = this.aiShips.filter((s) => s && !s.dead && s.playerFleet && s.group
-        && !this.warpParked.has(s)
-        && this.shipWarpFx.has(s) && this.shipWarpFx.get(s).active);
-      this.exitQueue.length = 0;
-      list.forEach((s, i) => this.exitQueue.push({ s, at: this.time + i * WARP_EXIT_GAP }));
+      // 退出曲速：玩家先退出，身边一艘僚舰都没有（全员隐藏等待）；
+      // 随后按 50~100 ms 随机间隔，一艘接一艘从玩家「身后」高速冲出来
+      // （拉长态 + 速度拖尾），刹进各自编队槽位并闪退出星芒。
       this._resetWarpOnExit();
+      this.exitQueue.length = 0;
+      const list = this.aiShips.filter((s) => s && !s.dead && s.playerFleet && s.group);
+      let at = this.fxTime + 0.04;
+      for (const s of list) {
+        const fx = this._shipWarpFx(s);
+        if (!fx) continue;
+        fx.prepareExitArrival();
+        this.exitQueue.push({ s, at });
+        at += WARP_EXIT_GAP_MIN_S + Math.random() * (WARP_EXIT_GAP_MAX_S - WARP_EXIT_GAP_MIN_S);
+      }
       return;
     }
     if (action === 'abort') {
-      // 还在原地待命的成员：它们本来就没进本次曲速（停在起点星系），跟 exit 一样
-      // 直接对齐到玩家当前位置 + 恢复普通飞行。
+      // 蓄力/启动途中取消：所有编队舰立刻恢复正常可见状态
       this._resetWarpOnExit();
+      this.exitQueue.length = 0;
       for (const s of this.aiShips) {
         if (!s || s.dead || !s.playerFleet || !s.group) continue;
-        this.shipWarpFx.get(s)?.abortEngage();
-        this.shipWarpFx.get(s)?.parkToIdle();
+        const fx = this.shipWarpFx.get(s);
+        if (!fx) continue;
+        fx.abortEngage();
+        if (fx.state !== 'idle' && fx.state !== 'exiting') fx.parkToIdle();
       }
     }
   }
@@ -2791,6 +2796,7 @@ export class FleetAI {
    * （特效会写舰组的位置 / 缩放 / 可见性，天然跟随玩家同一套状态机）。
    */
   updateWarpFx(dt) {
+    this.fxTime += dt;
     // renderRel 必须在 updateAiShips 之前算（见 updateRenderRel），这里不再重复计算。
     const cam = this.getCamRender();
     const pRel = this.getPlayerRel?.();
@@ -2930,49 +2936,35 @@ export class FleetAI {
     this.warpPrev.pending = pending;
     this.warpPrev.active = active;
 
-    // 依次起飞：到点的成员开始蓄力
+    // 依次起飞：到点的成员开始蓄力（全部留在编队槽位里可见，只是启动时间错开）
     if (this.warpQueue.length) {
       for (let i = this.warpQueue.length - 1; i >= 0; i--) {
         const q = this.warpQueue[i];
         if (!q.s || q.s.dead) { this.warpQueue.splice(i, 1); continue; }
-        if (this.time >= q.at) {
+        if (this.fxTime >= q.at) {
           const fx = this._shipWarpFx(q.s);
-          const parked = this.warpParked.get(q.s);
-          if (parked) {
-            // 「一艘一艘跟上」的成员：到点了。先把它原地的启动动画收尾成星芒（留在原处），
-            // 再让舰体直接现身到编队槽位、进入曲速跟随——不会再在玩家身边做一遍启动动画。
-            // 注意：updateRenderRel 已经在本帧更早时把它当 parked 隐藏了，这里只改状态。
-            this.warpParked.delete(q.s);
-            const st2 = this.states.get(q.s);
-            if (st2) { st2.off = null; st2.vel.set(0, 0, 0); st2.prevLead = null; }
-            if (fx) {
-              // 收尾：原地星芒消失（它已经"到了"），舰体在编队槽位里直接现身、进入曲速巡航
-              fx.clearPinnedBase();
-              fx._setShip(1, true);
-              fx.state = 'cruising';
-              fx.t = 0;
-              fx.postT = 0;
-              fx.dropT = -1;
-              fx.burstT = -1;
-              fx.burstGroup.visible = false;
-              fx.streakGroup.visible = false;
-              fx.streakMat.opacity = 0;
-              q.s.group.visible = true;
+          if (fx) {
+            // 原地待命的舰：先把基准钉在原地再启动（否则第一帧动画会画到槽位上）
+            const parked = this.warpParked.get(q.s);
+            if (parked) {
+              const cam0 = this.getCamRender();
+              if (parked.rel) _base.set(parked.rel[0] - cam0.x, parked.rel[1] - cam0.y, parked.rel[2] - cam0.z);
+              else _base.set(parked.pos[0] - cam0.ax - cam0.x, parked.pos[1] - cam0.ay - cam0.y, parked.pos[2] - cam0.az - cam0.z);
+              fx.setPinnedBase(_base, parked.quat);
             }
-          } else {
-            fx?.engage();
+            fx.engage();
           }
           this.warpQueue.splice(i, 1);
         }
       }
     }
-    // 依次退出：到点的成员开始退出曲速（每艘约 100 ms）
+    // 依次退出：到点的成员开始高速滑回编队槽位（每艘间隔随机 50~100 ms）
     if (this.exitQueue.length) {
       for (let i = this.exitQueue.length - 1; i >= 0; i--) {
         const q = this.exitQueue[i];
         if (!q.s || q.s.dead) { this.exitQueue.splice(i, 1); continue; }
-        if (this.time >= q.at) {
-          this.shipWarpFx.get(q.s)?.beginExit();
+        if (this.fxTime >= q.at) {
+          this.shipWarpFx.get(q.s)?.beginExitArrival();
           this.exitQueue.splice(i, 1);
         }
       }
@@ -2983,32 +2975,29 @@ export class FleetAI {
     for (const [s, fx] of this.shipWarpFx) {
       if (!this.aiShips.includes(s) || s.dead) { this._disposeShipFx(s); continue; }
       const parked = this.warpParked.get(s);
-      // 原地待命的成员：舰体不可见；把自己的启动动画（蓄力→拉长→飞走→星芒）在「原地」跑一遍。
       if (parked) {
-        if (parked.rel) {
-          _base.set(parked.rel[0] - cam.x, parked.rel[1] - cam.y, parked.rel[2] - cam.z);
-        } else {
-          _base.set(parked.pos[0] - cam.ax - cam.x, parked.pos[1] - cam.ay - cam.y, parked.pos[2] - cam.az - cam.z);
-        }
+        // 原地待命：基准钉在原地，完整跑启动动画（蓄力/拉长段舰体可见，飞走后隐藏只留星芒）
+        if (parked.rel) _base.set(parked.rel[0] - cam.x, parked.rel[1] - cam.y, parked.rel[2] - cam.z);
+        else _base.set(parked.pos[0] - cam.ax - cam.x, parked.pos[1] - cam.ay - cam.y, parked.pos[2] - cam.az - cam.z);
         fx.setPinnedBase(_base, parked.quat);
-        if (fx.state === 'engaging' || fx.state === 'launching') {
-          fx.update(dt, speed, null);
-        } else if (fx.state === 'flash') {
-          // 原地状态机里 flash → cruising 会立刻转成 cruising（舰体可见），
-          // 这里手动推进星芒后就停住（等队列到点再收尾）
-          fx.postT += dt;
-          const c = fx.cfg.camera ?? {};
-          const delay = c.flashDelay_s ?? 0.2;
-          if (!fx.flashSpawned && fx.postT >= delay) {
-            fx.flashSpawned = true;
-            fx._spawnFlyFlash(fx.flashPos);
-          }
-          fx._updateBurst(dt);
+        fx.update(dt, speed, null);
+        if (fx.state === 'cruising' && fx.flashSpawned && fx.burstT < 0) {
+          // 自己的启动动画连星芒都播完了 → 在玩家身边的编队槽位里现身跟上
+          this.warpParked.delete(s);
+          const st2 = this.states.get(s);
+          if (st2) { st2.off = null; st2.vel.set(0, 0, 0); st2.prevLead = null; st2.prevOk = false; }
+          fx.clearPinnedBase();
+          fx.burstT = -1;
+          fx.burstGroup.visible = false;
+          s.group.visible = false;   // 本帧还在原地基准上，下一帧由槽位渲染现身
+        } else {
+          // 蓄力/拉长段：原地可见（仍受 5 万公里视距裁剪）；飞走/星芒段：舰体已"飞走"，隐藏
+          s.group.visible = (fx.state === 'engaging' || fx.state === 'launching')
+            && s.group.position.length() <= 5e7;
         }
-        s.group.visible = false;
         continue;
       }
-      // idle 时也要 update：集结抵达的"退出星芒"是在 idle 状态下播放的
+      // idle 时也要 update：集结抵达 / 退出后的星芒是在 idle 状态下播放的
       fx.update(dt, speed, null);
       // 与玩家一致：飞走后的闪光段舰体保持隐藏（updateAiShips 每帧会把它设回可见）
       if (fx.active && fx.state === 'flash') s.group.visible = false;

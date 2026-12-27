@@ -34,6 +34,13 @@
   .ops-item.on span { color: var(--accent); }
   .ops-item.on span::after { content: ' ●'; color: var(--accent); font-size: 8px; }
   .ops-item.dot span { color: #ff8a72; }
+  /* 对接口紧凑芯片：编号 + 红绿点，一排尽量多塞 */
+  #ops-items.ports { gap: 10px; }
+  .ops-item.ops-port { gap: 3px; }
+  .ops-item.ops-port span { font-size: 12px; }
+  .ops-item.ops-port span::after { content: ' ●'; font-size: 9px; }
+  .ops-item.ops-port.free span::after { color: #5fe08a; }
+  .ops-item.ops-port.busy span::after { color: #ff6b6b; }
   .ops-item em { color: var(--warn); font-style: normal; }
   .ops-note { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 40px; min-width: 0; }
   /* 背景音乐页：曲名太长时截断，顶栏只横向显示当前/下一首 */
