@@ -3,7 +3,13 @@ import {
   Scene, PerspectiveCamera, Color, Vector3, Quaternion, Group, Matrix4,
   DirectionalLight, HemisphereLight, AmbientLight, PointLight, ACESFilmicToneMapping,
   Mesh, SphereGeometry, BoxGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
+  Ray, DoubleSide,
 } from 'three';
+import { MeshBVH } from 'three-mesh-bvh';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import {
+  Humanoid, HUMANOID_NOMINAL_HEIGHT, HUMANOID_EYE_STAND_Y, HUMANOID_EYE_SIT_Y, HUMANOID_EYE_Z,
+} from './character/humanoid.js';
 import { WebGPURenderer, RenderPipeline, PMREMGenerator } from 'three/webgpu';
 import { pass } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
@@ -741,6 +747,49 @@ const interiorWarmLight = new PointLight(0xffbf6e, 0, 240, 1.3);
 const INTERIOR_WARM_LAMP_INTENSITY = 14;
 let interiorWarmLampOn = false;
 
+// ---------------- 角色系统：身高 + 室内驾驶舱人形（坐姿第一人称 / U 切第三人称走动）
+const CHARACTER_HEIGHT_KEY = 'characterHeight';
+const CHARACTER_HEIGHT_DEFAULT = 1.75;
+const CHARACTER_HEIGHT_MIN = 1.40;
+const CHARACTER_HEIGHT_MAX = 2.10;
+function readSavedCharacterHeight() {
+  try {
+    const v = parseFloat(localStorage.getItem(CHARACTER_HEIGHT_KEY));
+    if (Number.isFinite(v) && v >= CHARACTER_HEIGHT_MIN - 5e-3 && v <= CHARACTER_HEIGHT_MAX + 5e-3) return v;
+  } catch { /* localStorage 不可用时用默认 */ }
+  return CHARACTER_HEIGHT_DEFAULT;
+}
+let characterHeight = readSavedCharacterHeight();
+
+const _cabinTmp = new Vector3();
+const _cabinTmp2 = new Vector3();
+const _cabinCamPos = new Vector3();
+const _cabinTarget = new Vector3();
+const _cabinCamQ = new Quaternion();
+const _cabinBaseQ = new Quaternion();
+const _cabinLocalQ = new Quaternion();
+const _cabinLookM = new Matrix4();
+const _cabinRay = new Ray();
+/** 驾驶舱（室内）人形状态：位置/朝向都用舰体局部坐标（米），与 interiorCameraPose 同一坐标系 */
+const cabin = {
+  ready: false,              // 本节状态是否已按当前船初始化
+  view: 'first',             // 'first' = 人眼第一人称 | 'third' = 第三人称看小人走动
+  posture: 'sit',            // 'sit' = 坐姿（默认，人眼=座位）| 'stand' = 站姿（U 锁定后所在位置）
+  rootPos: new Vector3(),    // 小人脚底落点（地板表面）
+  floorY: 0,
+  yaw: 0,                    // 小人朝向（0 = +Z 船头）
+  seatRoot: new Vector3(),   // 座位脚底锚点（由 interiorCameraPose 眼位反推，身高变化时不动）
+  seatYaw: 0,
+  keys: new Set(),           // 第三人称走动时按住的方向键
+  walkSpeed: 1.55,           // m/s
+  orbitYaw: 0, orbitPitch: 0.2, dist: 2.9,
+  person: null,              // Humanoid 实例（挂在 playerGroup 下，名字 bridgePerson）
+  solid: null,               // { bvh, box } 内饰合并几何（BVH，舰体局部坐标）
+  floor: null,               // 地板高度图 { nx, nz, cell, minX, minZ, heights }
+  floorTimer: 0,
+  moveSpeed: 0,              // 本帧行走速度（给走路动画）
+};
+
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
   { alt_m: 2600e3, inc_deg: 57, node_deg: 140, phase: 2.4 },
@@ -808,6 +857,7 @@ function sanitizeAiShipClone(g) {
     for (let i = o.children.length - 1; i >= 0; i--) {
       const c = o.children[i];
       if (c === interiorGroup || c === interiorCarved || c === interiorWarmLight) { o.remove(c); continue; }
+      if (c.name === 'bridgePerson') { o.remove(c); continue; }   // 玩家舰驾驶舱里的小人，不属于 AI 舰
       if (c.isLight || c.name === 'bridgeInterior' || c.name === 'hullCarved' || c.name === 'hullCarvedShell') { o.remove(c); continue; }
       prune(c);
     }
@@ -4771,6 +4821,7 @@ opsMenu = new OpsMenu({
     // 背景音乐：下一首 / 弹出音量滑块 / 打开 music 文件夹 / 重新扫描
     bgmNext: () => { void bgmPlayer.next(); opsMenu.render(); },
     bgmVolumeOpen: () => openBgmVolumePopup(),
+    characterHeightOpen: () => openCharacterHeightPopup(),
     bgmOpenFolder: () => { window.musicAPI?.openFolder?.(); },
     bgmRefresh: () => { void bgmPlayer.refresh().then(() => opsMenu.render()); },
     // 开发人员选项：冻结 AI / 保存场景到当前世界（二次确认）/ 另存为世界
@@ -4849,6 +4900,14 @@ opsMenu = new OpsMenu({
       colliders: !!colliderGroup?.visible,
       noseAxis: !!axisLine?.visible,
       interior: { available: interiorAvailable(), on: interiorOn },
+      character: {
+        height: characterHeight,
+        view: cabin.view,
+        posture: cabin.posture,
+        viewLabel: cabin.view === 'third'
+          ? L('第三人称', 'Third-person')
+          : (cabin.posture === 'sit' ? L('第一人称 · 坐姿', 'First-person · seated') : L('第一人称 · 站姿', 'First-person · standing')),
+      },
       dev: {
         enabled: !!devOptionsOn,
         hudTools: !!devHudTools,
@@ -4921,6 +4980,70 @@ bgmVolRange?.addEventListener('keydown', (e) => {
 bgmVolSave?.addEventListener('click', saveBgmVolumePopup);
 bgmVolCancel?.addEventListener('click', cancelBgmVolumePopup);
 
+// ---------------- 角色身高滑块弹层（顶栏 角色 ▸ 身高 弹出：拖动实时预览，保存后持久化并消失）
+const charHeightPop = document.getElementById('char-height-pop');
+const charHeightRange = document.getElementById('char-height-range');
+const charHeightVal = document.getElementById('char-height-val');
+const charHeightSave = document.getElementById('char-height-save');
+const charHeightCancel = document.getElementById('char-height-cancel');
+let charHeightPrev = characterHeight;
+
+/** 应用身高（米）：同步驾驶舱人形与出舱步行小人；persist=true 写入 localStorage 永久保存 */
+function applyCharacterHeight(h, persist = false) {
+  const v = Math.max(CHARACTER_HEIGHT_MIN, Math.min(CHARACTER_HEIGHT_MAX, Number(h) || CHARACTER_HEIGHT_DEFAULT));
+  characterHeight = Math.round(v * 100) / 100;
+  if (cabin.person) cabin.person.setHeight(characterHeight);
+  if (foot.humanoid) foot.humanoid.setHeight(characterHeight);
+  if (persist) {
+    try { localStorage.setItem(CHARACTER_HEIGHT_KEY, String(characterHeight)); } catch { /* 忽略存储失败 */ }
+    // 身高变了，站姿所需净空跟着变：保存后按新身高重建舰桥地板高度图
+    if (interiorOn && interiorAvailable()) { cabin.floor = null; scheduleCabinFloorBuild(); }
+  }
+  opsMenu?.render();
+  return characterHeight;
+}
+
+function openCharacterHeightPopup() {
+  if (!charHeightPop) return;
+  charHeightPrev = characterHeight;
+  const cm = Math.round(characterHeight * 100);
+  charHeightRange.value = String(cm);
+  charHeightVal.textContent = `${cm} cm`;
+  charHeightPop.hidden = false;
+  charHeightRange.focus();
+  opsMenu?.render();
+}
+function closeCharacterHeightPopup() {
+  if (!charHeightPop || charHeightPop.hidden) return;
+  charHeightPop.hidden = true;
+  charHeightPrev = characterHeight;
+  charHeightRange.blur();
+  opsMenu?.render();
+}
+function saveCharacterHeightPopup() {
+  const cm = Math.max(CHARACTER_HEIGHT_MIN * 100, Math.min(CHARACTER_HEIGHT_MAX * 100,
+    Number(charHeightRange.value) || Math.round(characterHeight * 100)));
+  applyCharacterHeight(cm / 100, true);
+  closeCharacterHeightPopup();
+  flashBanner(L(`角色身高已保存 · ${cm} cm`, `Character height saved · ${cm} cm`));
+}
+function cancelCharacterHeightPopup() {
+  applyCharacterHeight(charHeightPrev, false);
+  closeCharacterHeightPopup();
+}
+charHeightRange?.addEventListener('input', () => {
+  const cm = Math.max(CHARACTER_HEIGHT_MIN * 100, Math.min(CHARACTER_HEIGHT_MAX * 100, Number(charHeightRange.value) || 175));
+  charHeightVal.textContent = `${cm} cm`;
+  applyCharacterHeight(cm / 100, false);      // 拖动实时预览，保存前不写存储
+});
+charHeightRange?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); saveCharacterHeightPopup(); }
+  else if (e.key === 'Escape') { e.preventDefault(); cancelCharacterHeightPopup(); }
+  e.stopPropagation();
+});
+charHeightSave?.addEventListener('click', saveCharacterHeightPopup);
+charHeightCancel?.addEventListener('click', cancelCharacterHeightPopup);
+
 // ---------------- 另存为世界：世界名输入弹窗
 const worldSavePop = document.getElementById('world-save-pop');
 const worldSaveTitle = document.getElementById('world-save-title');
@@ -4991,50 +5114,44 @@ window.addEventListener('keydown', (e) => {
     else if (k === 'enter') saveBgmVolumePopup();
     return;
   }
+  if (charHeightPop && !charHeightPop.hidden) {
+    if (k === 'escape') cancelCharacterHeightPopup();
+    else if (k === 'enter') saveCharacterHeightPopup();
+    return;
+  }
   if (worldSavePop && !worldSavePop.hidden) {
     if (k === 'escape') closeWorldSaveAsDialog();
     return;
   }
-  // 驾驶舱内自由移动：U 解锁/锁定（再按一次锁定），解锁后方向键前后左右、N/M 上下；连按 3 次 U 复位。
-  // 这些键在室内视角下不再触发飞船 RCS / 速度同步 / 手动瞄准。
+  // 驾驶舱人形：U 在第一人称（默认坐姿 / 锁定站位）与第三人称看小人走动之间切换；
+  // 第三人称下方向键走动（按舰桥地板高度图碰撞）。室内这些键不再触发飞船 RCS / 速度同步 / 手动瞄准。
   if (interiorOn && interiorAvailable()) {
     if (k === 'shift') return;
-    const moveKeys = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
-      || k === 'n' || k === 'm' || k === 'u';
-    if (moveKeys) {
-      if (k.startsWith('arrow')) e.preventDefault();
-      if (k === 'u') {
-        const now = performance.now();
-        if (now < interiorUIgnoreUntil) return;
-        if (now - interiorULast <= 600) interiorUCount += 1;
-        else interiorUCount = 1;
-        interiorULast = now;
-        if (interiorUCount >= 3) {
-          interiorUCount = 0;
-          interiorUIgnoreUntil = now + 700;   // 复位后连点余波不再触发
-          interiorMove.offset.set(0, 0, 0);
-          interiorLook.yaw = 0;
-          interiorLook.pitch = 0;
-          interiorMove.active = false;
-          interiorMove.held.clear();
-          flashBanner(L('驾驶舱视角已复位并锁定', 'Cockpit view reset & locked'));
-        } else {
-          interiorMove.active = !interiorMove.active;
-          if (!interiorMove.active) interiorMove.held.clear();
-          flashBanner(interiorMove.active
-            ? L('驾驶舱移动已解锁 · 方向键移动 · N/M 上下 · Shift 加速 · U 锁定', 'Cockpit move unlocked · arrows / N-M · Shift fast · U to lock')
-            : L('驾驶舱移动已锁定', 'Cockpit move locked'));
-        }
-      } else if (interiorMove.active) {
-        interiorMove.held.add(k);
-      }
+    const isArrow = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright';
+    if (k === 'u') {
+      e.preventDefault();
+      toggleCabinView();
       return;
     }
+    if (isArrow) {
+      e.preventDefault();
+      if (cabin.view === 'third') cabin.keys.add(k);
+      return;
+    }
+    if (k === 'n' || k === 'm') return;
   }
   // 出舱步行模式：WASD 走小人 · F 登舰 · 数字键选附近飞船；不再触发飞船按键与数字菜单
   if (onFoot) {
     if (k === 'w' || k === 'a' || k === 's' || k === 'd') {
       foot.keys[k] = true;
+      return;
+    }
+    if (k === 'u') {
+      e.preventDefault();
+      foot.firstPerson = !foot.firstPerson;
+      flashBanner(foot.firstPerson
+        ? L('小人第一人称视角 · WASD 步行 · 再按 U 切回第三人称', 'Avatar first-person · WASD walk · U back to third-person')
+        : L('第三人称视角 · WASD 步行 · U 切第一人称', 'Third-person · WASD walk · U first-person'));
       return;
     }
     if (k === 'f') {
@@ -5174,7 +5291,7 @@ window.addEventListener('keyup', (e) => {
   if (interiorOn && interiorAvailable()
     && (k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
       || k === 'n' || k === 'm' || k === 'u' || k === 'shift')) {
-    interiorMove.held.delete(k);
+    cabin.keys.delete(k);
     return;
   }
   if (onFoot && (k === 'w' || k === 'a' || k === 's' || k === 'd')) { foot.keys[k] = false; return; }
@@ -5200,6 +5317,7 @@ window.addEventListener('blur', () => {
   keys.rcsFwd = keys.rcsBack = false;
   foot.keys = { w: false, a: false, s: false, d: false };
   interiorMove.held.clear();
+  cabin.keys.clear();
   shiftHeld = false;
   combat?.onPhaserUp();
   combat?.onTorpedoUp();
@@ -5246,6 +5364,12 @@ window.addEventListener('mousemove', (e) => {
   if (interiorOn && interiorAvailable()) {
     // 室内环视：鼠标往左滑 = 视角往左转，往右同理；上下也是拖动方向就是视线方向
     const sens = CONFIG.camera.dragYawSensitivity_degPerPx * Math.PI / 180;
+    if (cabin.view === 'third') {
+      // 第三人称：拖动环绕小人（不转小人本身；走动方向以相机朝前为准）
+      cabin.orbitYaw -= dx * sens;
+      cabin.orbitPitch = Math.max(-0.35, Math.min(1.05, cabin.orbitPitch + dy * sens * 0.8));
+      return;
+    }
     interiorLook.yaw -= dx * sens;
     interiorLook.pitch -= dy * sens;
     const lim = Math.PI / 2 - 0.02;
@@ -5267,7 +5391,12 @@ window.addEventListener('wheel', (e) => {
   if (NO_INPUT) return;
   // 缩放任何时候都允许（包括虫洞管道内）
   if (interiorOn && interiorAvailable()) {
-    // 室内：滚轮就是正常的第一人称视野缩放（往里滚 = 拉近）
+    if (cabin.view === 'third') {
+      // 第三人称：滚轮调节相机到小人的距离
+      cabin.dist = Math.max(0.7, Math.min(4.2, cabin.dist * Math.exp(e.deltaY * 0.0008)));
+      return;
+    }
+    // 室内第一人称：滚轮就是正常的视野缩放（往里滚 = 拉近）
     interiorFov = Math.max(18, Math.min(90, interiorFov * Math.exp(e.deltaY * 0.0008)));
     return;
   }
@@ -5380,6 +5509,9 @@ function applyInteriorScene(on) {
   if (interiorCarved) interiorCarved.visible = on;
   // 还没算过挖空时，室内也只能先显示原始舰体，至少不会丢模型
   if (modelRot) modelRot.visible = !on || !interiorCarved;
+  // 驾驶舱人形只在室内第三人称显示；退出室内一律隐藏并松开方向键
+  if (cabin.person) cabin.person.group.visible = on && cabin.view === 'third';
+  if (!on) cabin.keys.clear();
 }
 
 /** 首次进室内才做挖空（一次性，之后缓存），室外视角永远看不到挖空痕迹 */
@@ -5474,11 +5606,17 @@ function toggleInteriorView(force) {
     applyInteriorLampState();          // 舱内补光（不改模型材质）+ 暖灯初始关闭 + 按钮显示
     camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
-    flashBanner(L('室内视角 · 拖动鼠标环视 · U 解锁移动 · 方向键/N/M 移动 · Shift 加速 · 三按 U 复位 · I 切回室外', 'Interior view · drag to look · U unlock move · arrows/N-M move · Shift fast · triple U resets · I exterior'));
+    // 人形/座位初始化：默认坐姿第一人称（人眼 = 原座舱相机位），地板高度图稍后在空闲时预建
+    cabinResetForShip(playerDef);
+    scheduleCabinFloorBuild();
+    flashBanner(L('室内视角 · 拖动鼠标环视 · U 切第三人称走动（方向键走）· I 切回室外',
+      'Interior view · drag to look · U switches to third-person walking (arrow keys) · I exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);
     applyInteriorLampState();          // 退出室内：补光与暖灯归零、按钮隐藏
+    cabin.keys.clear();
+    if (cabin.person) cabin.person.group.visible = false;
     camera.near = CONFIG.camera.near;
     camera.updateProjectionMatrix();
     camFollowInit = false;          // 回到室外后重新对齐，不会从舱内姿态甩一下
@@ -5486,6 +5624,36 @@ function toggleInteriorView(force) {
   }
   opsMenu?.render();
   return interiorOn;
+}
+
+/** 清理上一艘船的驾驶舱人形 / 地板高度图 / BVH（切船、换内饰时调用） */
+function disposeCabinForShip(group) {
+  if (cabin.floorTimer) { clearTimeout(cabin.floorTimer); cabin.floorTimer = 0; }
+  if (cabin.person) {
+    cabin.person.group.parent?.remove(cabin.person.group);
+    cabin.person = null;
+  }
+  const leftover = group?.children?.find((c) => c.name === 'bridgePerson');
+  if (leftover) group.remove(leftover);
+  cabin.solid = null;
+  cabin.floor = null;
+  cabin.ready = false;
+  cabin.view = 'first';
+  cabin.posture = 'sit';
+  cabin.keys.clear();
+  cabin.moveSpeed = 0;
+}
+
+/** 给玩家舰挂上驾驶舱人形（默认坐姿、隐藏；按 U 才以第三人称显示并站起） */
+function attachCabinPerson(group) {
+  disposeCabinForShip(group);
+  if (!group) return;
+  const h = new Humanoid({ height: characterHeight });
+  h.group.name = 'bridgePerson';
+  h.group.visible = false;
+  h.snapSit(1);
+  group.add(h.group);
+  cabin.person = h;
 }
 
 /**
@@ -5499,6 +5667,7 @@ async function refreshPlayerInterior(group, def) {
   interiorWarmLight.parent?.remove(interiorWarmLight);
   if (interiorGroup) { interiorGroup.parent?.remove(interiorGroup); interiorGroup = null; }
   if (interiorCarved) { interiorCarved.parent?.remove(interiorCarved); interiorCarved = null; }
+  disposeCabinForShip(group);
   const modelRot = hullModelRoot(group);
   if (modelRot) modelRot.visible = true;
   if (!group || def?.interior?.configured !== true) { syncInteriorLampUi(); return; }
@@ -5510,6 +5679,7 @@ async function refreshPlayerInterior(group, def) {
     interiorGroup = it;
     placeInteriorWarmLamp();
     group.add(interiorWarmLight);    // 暖灯随舰体一起移动，室内关闭时强度为 0
+    attachCabinPerson(group);        // 驾驶舱人形（与内饰共用舰体局部坐标）
     console.log('INTERIOR_READY ' + (def.classId ?? def.id));
   } catch (e) {
     console.warn('INTERIOR_LOAD_FAIL ' + (e?.message || e));
@@ -5517,34 +5687,391 @@ async function refreshPlayerInterior(group, def) {
   syncInteriorLampUi();
 }
 
-/** 室内定点视角：相机固定在舰体局部点，朝向由鼠标环视给出；无柔性跟随、无延迟、无抖动
- *  groundLift：近地时舰体被整体抬起的位移，相机要一起抬，否则会像被往前拉 */
-function updateInteriorMove(pose, dt) {
-  const held = interiorMove.held;
-  if (!dt || !interiorMove.active || !held.size) return;
-  // 前后左右：相对当前水平视线（鼠标 yaw）；上/下：沿舰体局部 Y 轴
-  const f = (held.has('arrowup') ? 1 : 0) - (held.has('arrowdown') ? 1 : 0);
-  const r = (held.has('arrowright') ? 1 : 0) - (held.has('arrowleft') ? 1 : 0);
-  const u = (held.has('n') ? 1 : 0) - (held.has('m') ? 1 : 0);
-  if (!f && !r && !u) return;
-  const len = Math.hypot(f, r, u) || 1;
-  const speed = (CONFIG.camera.interiorMoveSpeed_mps ?? 1.5) * (shiftHeld ? (CONFIG.camera.interiorMoveFastMultiplier ?? 4) : 1);
-  const step = speed * dt / len;
-  _lookMoveQ.setFromEuler(new Euler(0, interiorLook.yaw, 0, 'YXZ'));
-  _interiorMoveQ.copy(pose.quaternion).multiply(_lookMoveQ);
-  _imiF.set(0, 0, -1).applyQuaternion(_interiorMoveQ);   // three 相机默认朝 -Z
-  _imiR.set(1, 0, 0).applyQuaternion(_interiorMoveQ);
-  interiorMove.offset.addScaledVector(_imiF, f * step);
-  interiorMove.offset.addScaledVector(_imiR, r * step);
-  interiorMove.offset.y += u * step;
+// ---------------- 驾驶舱人形：座位锚点 / 地板高度图（BVH）/ 第三人称走动 / 相机
+const _cabinUp = new Vector3(0, 1, 0);
+const cabinK = () => characterHeight / HUMANOID_NOMINAL_HEIGHT;
+
+/** 由原座舱相机位（interiorCameraPose）反推座位脚底锚点与朝向：名义身高下坐姿眼位正好回到原相机位 */
+function cabinSeatAnchor(def) {
+  const pose = interiorCameraPose(def);
+  _cabinTmp.set(0, 0, -1).applyQuaternion(pose.quaternion);      // 相机视线方向 = 小人面朝方向
+  const yaw = Math.atan2(_cabinTmp.x, _cabinTmp.z);
+  const off = _cabinTmp2.set(0, HUMANOID_EYE_SIT_Y, HUMANOID_EYE_Z).applyAxisAngle(_cabinUp, yaw);
+  return { root: pose.position.clone().sub(off), yaw };
 }
 
+/** 进室内时把驾驶舱人形复位成「坐在驾驶位 · 第一人称」 */
+function cabinResetForShip(def) {
+  if (!def) return;
+  const seat = cabinSeatAnchor(def);
+  cabin.seatRoot.copy(seat.root);
+  cabin.seatYaw = seat.yaw;
+  cabin.view = 'first';
+  cabin.posture = 'sit';
+  cabin.rootPos.copy(cabin.seatRoot);
+  cabin.floorY = cabin.seatRoot.y;
+  cabin.yaw = cabin.seatYaw;
+  cabin.keys.clear();
+  cabin.moveSpeed = 0;
+  cabin.orbitYaw = 0;
+  cabin.orbitPitch = 0.2;
+  cabin.dist = 2.9;
+  cabin.ready = true;
+  if (cabin.person) {
+    cabin.person.setHeight(characterHeight);
+    cabin.person.snapSit(1);
+    cabin.person.group.position.copy(cabin.rootPos);
+    cabin.person.group.quaternion.setFromAxisAngle(_cabinUp, cabin.yaw);
+    cabin.person.group.visible = false;
+  }
+}
+
+/** 把内饰所有网格合并成一份「舰体局部坐标」几何并建 BVH：地板高度图与相机防穿墙共用 */
+function buildCabinSolid() {
+  if (!interiorGroup || !playerGroup) return null;
+  playerGroup.updateMatrixWorld(true);
+  const inv = new Matrix4().copy(playerGroup.matrixWorld).invert();
+  const rel = new Matrix4();
+  const geos = [];
+  interiorGroup.traverse((o) => {
+    if (!o.isMesh || !o.geometry?.getAttribute?.('position')) return;
+    const src = o.geometry;
+    const g = src.index ? src.toNonIndexed() : src.clone();
+    rel.multiplyMatrices(inv, o.matrixWorld);
+    g.applyMatrix4(rel);
+    for (const name of Object.keys(g.attributes)) if (name !== 'position') g.deleteAttribute(name);
+    geos.push(g);
+  });
+  if (!geos.length) return null;
+  const merged = mergeGeometries(geos, false);
+  for (const g of geos) g.dispose();
+  if (!merged) return null;
+  merged.computeBoundingBox();
+  const box = merged.boundingBox.clone();
+  const bvh = new MeshBVH(merged);
+  return { bvh, box, geometry: merged };
+}
+
+/** 地板高度图：竖向射线从顶棚上方往下打，取「朝上的表面 + 头顶净空够站人」的格子作为可走地板 */
+function buildCabinFloorMap() {
+  const solid = cabin.solid || buildCabinSolid();
+  if (!solid) return null;
+  cabin.solid = solid;
+  const box = solid.box;
+  const spanX = Math.max(0.1, box.max.x - box.min.x);
+  const spanZ = Math.max(0.1, box.max.z - box.min.z);
+  let cell = 0.08;
+  if (Math.max(spanX, spanZ) / cell > 170) cell = Math.max(spanX, spanZ) / 170;
+  const nx = Math.max(1, Math.ceil(spanX / cell));
+  const nz = Math.max(1, Math.ceil(spanZ / cell));
+  const heights = new Float32Array(nx * nz);
+  heights.fill(NaN);
+  const minX = box.min.x, minZ = box.min.z;
+  const topY = box.max.y + 0.5;
+  const H = characterHeight;                  // 站立所需净空 = 身高（身高即高度）
+  const o = new Vector3();
+  const hits = [];
+  for (let iz = 0; iz < nz; iz++) {
+    const z = minZ + (iz + 0.5) * cell;
+    for (let ix = 0; ix < nx; ix++) {
+      const x = minX + (ix + 0.5) * cell;
+      // 从舱顶上方竖直往下打（双面）：把这一列碰到的所有表面按高度从低到高排好，
+      // 取「上方净空 ≥ 身高」的最低表面 = 可站地板（甲板/台阶/高台；桌面、仪表台、椅面因净空不够被排除）。
+      // 不依赖面法线：低模内饰的斜板法线不可靠。
+      o.set(x, topY, z);
+      _cabinRay.origin.copy(o);
+      _cabinRay.direction.set(0, -1, 0);
+      const raw = solid.bvh.raycast(_cabinRay, DoubleSide, 0, Infinity);
+      if (raw.length < 2) continue;
+      hits.length = raw.length;
+      for (let i = 0; i < raw.length; i++) hits[i] = raw[i].point.y;
+      hits.sort((a, b) => a - b);
+      let y = NaN;
+      for (let i = 0; i < hits.length - 1; i++) {
+        const yy = hits[i];
+        if (yy < box.min.y - 0.01 || yy > box.max.y - 0.35) continue;
+        if (hits[i + 1] - yy >= H) { y = yy; break; }
+      }
+      if (Number.isFinite(y)) heights[ix + iz * nx] = y;
+    }
+  }
+  // 最大连通域（4 邻接 + 高差 ≤ 0.32 才连通）→ 主甲板；找站位时只认主甲板，避免站到孤立的椅面小块上
+  const label = new Int32Array(nx * nz);
+  const stack = [];
+  let bestLab = 0, bestCnt = 0, lab = 0;
+  for (let i = 0; i < heights.length; i++) {
+    if (!Number.isFinite(heights[i]) || label[i]) continue;
+    lab++;
+    let cnt = 0;
+    label[i] = lab;
+    stack.push(i);
+    while (stack.length) {
+      const cur = stack.pop();
+      cnt++;
+      const cx = cur % nx, cz = (cur - cx) / nx;
+      const hy = heights[cur];
+      for (let d = 0; d < 4; d++) {
+        const jx = cx + (d === 0 ? 1 : d === 1 ? -1 : 0);
+        const jz = cz + (d === 2 ? 1 : d === 3 ? -1 : 0);
+        if (jx < 0 || jz < 0 || jx >= nx || jz >= nz) continue;
+        const j = jx + jz * nx;
+        if (label[j] || !Number.isFinite(heights[j]) || Math.abs(heights[j] - hy) > 0.32) continue;
+        label[j] = lab;
+        stack.push(j);
+      }
+    }
+    if (cnt > bestCnt) { bestCnt = cnt; bestLab = lab; }
+  }
+  const mainMask = new Uint8Array(nx * nz);
+  let finite = 0;
+  for (let i = 0; i < heights.length; i++) {
+    if (Number.isFinite(heights[i])) finite++;
+    if (label[i] === bestLab && bestLab) mainMask[i] = 1;
+  }
+  console.log(`CABIN_FLOOR_MAP ${nx}x${nz} cell=${cell.toFixed(3)} finite=${finite}/${heights.length} main=${bestCnt} components=${lab} H=${characterHeight}`);
+  cabin.floor = { nx, nz, cell, minX, minZ, heights, mainMask };
+  return cabin.floor;
+}
+
+/** 进室内后空闲时预建地板图，避免第一次按 U 时卡一下 */
+function scheduleCabinFloorBuild() {
+  if (cabin.floorTimer) clearTimeout(cabin.floorTimer);
+  cabin.floorTimer = setTimeout(() => {
+    cabin.floorTimer = 0;
+    if (!interiorOn || !interiorAvailable()) return;
+    try {
+      if (!cabin.solid) cabin.solid = buildCabinSolid();
+      if (!cabin.floor) buildCabinFloorMap();
+    } catch (e) {
+      console.warn('CABIN_FLOOR_FAIL ' + (e?.message || e));
+    }
+  }, 80);
+}
+
+function ensureCabinFloor() {
+  if (cabin.floor) return cabin.floor;
+  if (cabin.floorTimer) { clearTimeout(cabin.floorTimer); cabin.floorTimer = 0; }
+  if (!cabin.solid) cabin.solid = buildCabinSolid();
+  return cabin.floor || buildCabinFloorMap();
+}
+
+function cabinFloorAt(x, z) {
+  const m = cabin.floor;
+  if (!m) return NaN;
+  const ix = Math.floor((x - m.minX) / m.cell);
+  const iz = Math.floor((z - m.minZ) / m.cell);
+  if (ix < 0 || iz < 0 || ix >= m.nx || iz >= m.nz) return NaN;
+  return m.heights[ix + iz * m.nx];
+}
+
+/** 以 (x,z) 为中心按身体半径采样一圈：地面连通、没有陡坎才可站；返回该点地板高度，否则 null */
+function cabinWalkableAt(x, z, fromY) {
+  const h0 = cabinFloorAt(x, z);
+  if (!Number.isFinite(h0)) return null;
+  if (Number.isFinite(fromY) && Math.abs(h0 - fromY) > 0.32) return null;
+  const r = 0.2 * cabinK();
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    const h = cabinFloorAt(x + Math.cos(a) * r, z + Math.sin(a) * r);
+    if (!Number.isFinite(h) || Math.abs(h - h0) > 0.3) return null;
+  }
+  return h0;
+}
+
+/** 座位附近找可站立的主甲板点（坐姿站起来时用；椅面孤岛/桌下等净空不够的格子会跳过） */
+function cabinOnMainDeck(x, z) {
+  const fm = cabin.floor;
+  if (!fm || !fm.mainMask) return true;
+  const ix = Math.floor((x - fm.minX) / fm.cell), iz = Math.floor((z - fm.minZ) / fm.cell);
+  if (ix < 0 || iz < 0 || ix >= fm.nx || iz >= fm.nz) return false;
+  return fm.mainMask[ix + iz * fm.nx] === 1;
+}
+function findStandSpotNear(seat) {
+  let h = cabinWalkableAt(seat.x, seat.z, NaN);
+  if (h != null && cabinOnMainDeck(seat.x, seat.z)) return { x: seat.x, y: h, z: seat.z };
+  for (let ring = 1; ring <= 12; ring++) {
+    const rr = ring * 0.12;
+    let best = null, bestD = Infinity;
+    for (let i = 0; i < 16; i++) {
+      const a = i * Math.PI / 8;
+      const x = seat.x + Math.cos(a) * rr, z = seat.z + Math.sin(a) * rr;
+      if (!cabinOnMainDeck(x, z)) continue;
+      const hh = cabinWalkableAt(x, z, NaN);
+      if (hh == null) continue;
+      const d = Math.hypot(x - seat.x, z - seat.z, hh - seat.y);
+      if (d < bestD) { bestD = d; best = { x, y: hh, z }; }
+    }
+    if (best) return best;
+  }
+  h = cabinWalkableAt(seat.x, seat.z, NaN);
+  if (h != null) return { x: seat.x, y: h, z: seat.z };
+  return { x: seat.x, y: seat.y, z: seat.z };
+}
+
+/** U 键：第一人称（坐姿=座位 / 锁定后的站位）⇄ 第三人称看小人站起、走动 */
+function toggleCabinView() {
+  if (!interiorOn || !interiorAvailable()) return;
+  if (!cabin.ready) cabinResetForShip(playerDef);
+  const person = cabin.person;
+  if (cabin.view === 'first') {
+    ensureCabinFloor();
+    if (cabin.posture === 'sit') {
+      // 从座位站起来：先以坐姿出现在座位上再起身（落脚点是座位附近可站的地板）
+      const spot = findStandSpotNear(cabin.seatRoot);
+      cabin.rootPos.set(spot.x, spot.y, spot.z);
+      cabin.floorY = spot.y;
+      cabin.posture = 'stand';
+      cabin.yaw = cabin.seatYaw;
+      if (person) {
+        person.snapSit(1);              // 先定格成坐姿（snapSit 会把 posture 设为 sit）
+        person.setPosture('stand');     // 再设目标为站姿 → 每帧 update 播放起身过渡
+        person.group.position.copy(cabin.rootPos);
+        person.group.quaternion.setFromAxisAngle(_cabinUp, cabin.yaw);
+      }
+    } else if (person) {
+      // 之前在别处按 U 锁定过位置：直接回到那个站位
+      person.setPosture('stand');
+      person.snapSit(0);
+      person.group.position.copy(cabin.rootPos);
+      person.group.quaternion.setFromAxisAngle(_cabinUp, cabin.yaw);
+    }
+    cabin.view = 'third';
+    cabin.orbitYaw = 0;
+    cabin.orbitPitch = 0.2;
+    cabin.dist = 2.9;
+    if (person) person.group.visible = true;
+    flashBanner(L('第三人称 · 方向键走动 · 拖动鼠标环绕 · 滚轮调距 · 再按 U 锁定位置回第一人称',
+      'Third-person · arrow keys walk · drag to orbit · wheel distance · U locks position & returns to first-person'));
+  } else {
+    // 锁定当前位置，切回第一人称（人眼高度按站姿 + 当前身高）
+    cabin.view = 'first';
+    cabin.keys.clear();
+    cabin.moveSpeed = 0;
+    interiorLook.yaw = 0;
+    interiorLook.pitch = 0;
+    if (person) {
+      person.setPosture('stand');
+      person.snapSit(0);
+      person.group.visible = false;
+    }
+    flashBanner(L('已锁定位置 · 第一人称视角 · 再按 U 切回第三人称走动',
+      'Position locked · first-person view · U again for third-person walking'));
+  }
+  opsMenu?.render();
+}
+
+/** 第三人称每帧：方向键按相机朝向走动（按舰桥地板高度图碰撞、不穿墙不踩空）+ 走路动画 */
+function updateCabinWalk(dt) {
+  const cb = cabin;
+  const person = cb.person;
+  let speed = 0;
+  if (cb.view === 'third') {
+    const kd = cb.keys;
+    const f = (kd.has('arrowup') ? 1 : 0) - (kd.has('arrowdown') ? 1 : 0);
+    const r = (kd.has('arrowright') ? 1 : 0) - (kd.has('arrowleft') ? 1 : 0);
+    const settling = person ? person.settling : false;
+    if ((f || r) && !settling && dt > 0 && cb.floor) {
+      // 相机在身后侧 (yaw + π + orbitYaw)；朝屏幕里走 = 相机水平反向
+      const az = cb.yaw + cb.orbitYaw;
+      const fx = Math.sin(az), fz = Math.cos(az);
+      const rx = -fz, rz = fx;
+      let mx = fx * f + rx * r, mz = fz * f + rz * r;
+      const len = Math.hypot(mx, mz) || 1;
+      mx /= len; mz /= len;
+      const step = cb.walkSpeed * dt;
+      const dx = mx * step, dz = mz * step;
+      const curY = cb.floorY;
+      // 先整步走；撞墙/台阶时分别试 X、Z 单轴滑动
+      let nx = NaN, nz = NaN, ny = NaN;
+      let h = cabinWalkableAt(cb.rootPos.x + dx, cb.rootPos.z + dz, curY);
+      if (h != null) { nx = cb.rootPos.x + dx; nz = cb.rootPos.z + dz; ny = h; }
+      else {
+        h = cabinWalkableAt(cb.rootPos.x + dx, cb.rootPos.z, curY);
+        if (h != null) { nx = cb.rootPos.x + dx; nz = cb.rootPos.z; ny = h; }
+        else {
+          h = cabinWalkableAt(cb.rootPos.x, cb.rootPos.z + dz, curY);
+          if (h != null) { nx = cb.rootPos.x; nz = cb.rootPos.z + dz; ny = h; }
+        }
+      }
+      if (Number.isFinite(nx)) {
+        cb.rootPos.x = nx;
+        cb.rootPos.z = nz;
+        cb.floorY = ny;
+        cb.rootPos.y += (ny - cb.rootPos.y) * Math.min(1, dt * 16);   // 小台阶平滑贴地
+        // 朝向平滑转到移动方向
+        const wantYaw = Math.atan2(mx, mz);
+        let dyaw = wantYaw - cb.yaw;
+        while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+        while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+        cb.yaw += dyaw * Math.min(1, dt * 11);
+        speed = cb.walkSpeed;
+      }
+    }
+    cb.moveSpeed = speed;
+    if (person) {
+      person.group.position.copy(cb.rootPos);
+      person.group.quaternion.setFromAxisAngle(_cabinUp, cb.yaw);
+    }
+  } else {
+    cb.moveSpeed = 0;
+  }
+  if (person) {
+    person.setPosture(cb.posture === 'sit' ? 'sit' : 'stand');
+    person.update(dt, { speed });
+  }
+}
+
+/** 第一人称眼睛在舰体局部坐标里的位置（坐姿=座位 / 站姿=锁定位置；随身高自然升降） */
+function cabinEyeLocal(out) {
+  const k = cabinK();
+  const sit = cabin.posture === 'sit';
+  const eyeY = (sit ? HUMANOID_EYE_SIT_Y : HUMANOID_EYE_STAND_Y) * k;
+  const eyeZ = HUMANOID_EYE_Z * k;
+  const base = sit ? cabin.seatRoot : cabin.rootPos;
+  return out.set(base.x + Math.sin(cabin.yaw) * eyeZ, base.y + eyeY, base.z + Math.cos(cabin.yaw) * eyeZ);
+}
+
+/** 第三人称环绕相机（舰体局部坐标）：绕小人头部环绕，BVH 防穿墙（撞墙自动拉近） */
+function cabinThirdPersonCamera() {
+  const cb = cabin;
+  const k = cabinK();
+  const target = _cabinTarget.set(cb.rootPos.x, cb.rootPos.y + 1.45 * k, cb.rootPos.z);
+  const az = cb.yaw + Math.PI + cb.orbitYaw;    // target → camera 的水平方位（orbitYaw=0 时在正后方）
+  const cp = Math.cos(cb.orbitPitch), sp = Math.sin(cb.orbitPitch);
+  const dx = Math.sin(az) * cp, dy = sp, dz = Math.cos(az) * cp;
+  let dist = cb.dist;
+  if (cb.solid) {
+    _cabinRay.origin.copy(target);
+    _cabinRay.direction.set(dx, dy, dz);
+    const hit = cb.solid.bvh.raycastFirst(_cabinRay, DoubleSide, 0, dist);
+    if (hit) dist = Math.max(0.4, hit.distance - 0.12);
+  }
+  const pos = _cabinCamPos.set(target.x + dx * dist, target.y + dy * dist, target.z + dz * dist);
+  _cabinLookM.lookAt(pos, target, _cabinUp);
+  _cabinCamQ.setFromRotationMatrix(_cabinLookM);
+  return pos;
+}
+
+/** 室内视角：人眼第一人称（坐/站）或第三人称看小人；groundLift = 近地抬升，相机一起抬 */
 function placeInteriorCamera(groundLift = null, dt = 0) {
   if (env._relDirty) env.resyncRel();
-  const pose = interiorCameraPose(playerDef);
-  updateInteriorMove(pose, dt);
+  const cb = cabin;
+  if (!cb.ready && playerDef) cabinResetForShip(playerDef);
+  updateCabinWalk(dt);
   const shipQ = controller.quaternion;
-  const off = _camTmp.copy(pose.position).add(interiorMove.offset).applyQuaternion(shipQ);
+  let qLocal;
+  if (cb.view === 'third') {
+    cabinThirdPersonCamera();
+    _camTmp.copy(_cabinCamPos);
+    qLocal = _cabinCamQ;
+  } else {
+    cabinEyeLocal(_cabinTmp2);
+    _camTmp.copy(_cabinTmp2);
+    _cabinBaseQ.setFromEuler(new Euler(0, cb.yaw + Math.PI, 0, 'YXZ'));
+    _lookQ.setFromEuler(new Euler(interiorLook.pitch, interiorLook.yaw, 0, 'YXZ'));
+    qLocal = _cabinLocalQ.copy(_cabinBaseQ).multiply(_lookQ);
+  }
+  const off = _camTmp.applyQuaternion(shipQ);
   let ox = off.x, oy = off.y, oz = off.z;
   if (groundLift) { ox += groundLift[0]; oy += groundLift[1]; oz += groundLift[2]; }
   // 与第三人称同样的锚点规则：天体中心 + 高精度相对偏移（见 camRender 注释）
@@ -5558,8 +6085,7 @@ function placeInteriorCamera(groundLift = null, dt = 0) {
   camRender.sx = rx; camRender.sy = ry; camRender.sz = rz;
   camRender.px = -ox; camRender.py = -oy; camRender.pz = -oz;
   camWorld.set(env.p[0] + ox, env.p[1] + oy, env.p[2] + oz);
-  _lookQ.setFromEuler(new Euler(interiorLook.pitch, interiorLook.yaw, 0, 'YXZ'));
-  _interiorQ.copy(shipQ).multiply(pose.quaternion).multiply(_lookQ);
+  _interiorQ.copy(shipQ).multiply(qLocal);
 
   camera.position.set(0, 0, 0);
   camera.quaternion.copy(_interiorQ);
@@ -5815,6 +6341,8 @@ const foot = {
   speed: 9,                // m/s
   camYaw: 0, camPitch: 0.2, camDist: 9,
   root: null,              // 小人模型（相机相对渲染，直接挂在 scene 上）
+  humanoid: null,          // Humanoid 实例（与驾驶舱同一套程序化骨架/身高）
+  firstPerson: false,      // U 切换：false = 第三人称看小人；true = 小人眼睛第一人称
   barKey: '',
 };
 const footBarEl = document.getElementById('foot-bar');
@@ -5836,21 +6364,15 @@ function footBasis() {
 
 function ensureFootAvatar() {
   if (foot.root) return;
-  const g = new Group();
-  // 简单小人：红制服躯干 + 手臂、深色裤子、肉色头；原点在脚底，面朝 +Z，身高约 1.8 m
-  const uniform = new MeshStandardMaterial({ color: 0xc0392b, roughness: 0.75, metalness: 0.08, emissive: 0x241417 });
-  const pants = new MeshStandardMaterial({ color: 0x20242e, roughness: 0.85, metalness: 0.08, emissive: 0x101217 });
-  const skin = new MeshStandardMaterial({ color: 0xd8a07a, roughness: 0.8, metalness: 0.0, emissive: 0x241a12 });
-  const add = (geo, mat, x, y, z) => { const m = new Mesh(geo, mat); m.position.set(x, y, z); g.add(m); return m; };
-  add(new BoxGeometry(0.16, 0.82, 0.2), pants, -0.11, 0.41, 0);
-  add(new BoxGeometry(0.16, 0.82, 0.2), pants, 0.11, 0.41, 0);
-  add(new BoxGeometry(0.42, 0.62, 0.24), uniform, 0, 1.05, 0);
-  add(new BoxGeometry(0.12, 0.56, 0.16), uniform, -0.28, 1.03, 0);
-  add(new BoxGeometry(0.12, 0.56, 0.16), uniform, 0.28, 1.03, 0);
-  add(new SphereGeometry(0.14, 12, 10), skin, 0, 1.52, 0);
-  g.visible = false;
-  scene.add(g);
-  foot.root = g;
+  // 出舱步行用与驾驶舱同一套程序化人形（站/走动画按速度驱动）
+  const h = new Humanoid({ height: characterHeight });
+  h.group.name = 'footHumanoid';
+  h.setPosture('stand');
+  h.snapSit(0);
+  h.group.visible = false;
+  scene.add(h.group);
+  foot.root = h.group;
+  foot.humanoid = h;
 }
 
 /** 当前附近可登舰列表（自己的船 + 范围内的 AI 舰），按距离升序 */
@@ -5926,10 +6448,12 @@ function disembark() {
   foot.camPitch = 0.2;
   foot.camDist = 9;
   foot.keys = { w: false, a: false, s: false, d: false };
+  foot.firstPerson = false;
   foot.barKey = '';
   onFoot = true;
-  flashBanner(L('已出舱 · WASD 步行 · 鼠标拖动转视角 · F 登舰 · 数字键选择附近飞船',
-    'Disembarked · WASD walk · drag to look · F to board · number keys pick a nearby ship'));
+  if (foot.humanoid) { foot.humanoid.setPosture('stand'); foot.humanoid.snapSit(0); foot.humanoid.setHeight(characterHeight); }
+  flashBanner(L('已出舱 · WASD 步行 · U 切第一人称 · 鼠标拖动转视角 · F 登舰 · 数字键选择附近飞船',
+    'Disembarked · WASD walk · U first-person · drag to look · F to board · number keys pick a nearby ship'));
   updateFootBar();
   return true;
 }
@@ -6059,7 +6583,9 @@ function updateFoot(dt) {
   const mf = (k.w ? 1 : 0) - (k.s ? 1 : 0);
   const ms = (k.d ? 1 : 0) - (k.a ? 1 : 0);
   let gr = env.surfaceRadiusOf(body, foot.dir);
+  let footSpeed = 0;
   if (mf || ms) {
+    footSpeed = foot.speed;
     let dx = look[0] * mf + right[0] * ms;
     let dy = look[1] * mf + right[1] * ms;
     let dz = look[2] * mf + right[2] * ms;
@@ -6084,8 +6610,9 @@ function updateFoot(dt) {
     gr = env.surfaceRadiusOf(body, foot.dir);
   }
 
-  // 2) 小人模型摆位（相机相对渲染：位置稍后由相机偏移算）
+  // 2) 小人模型摆位（相机相对渲染：位置稍后由相机偏移算）+ 走路动画（按移动速度驱动步频/摆臂）
   const avRel = [foot.dir[0] * gr, foot.dir[1] * gr, foot.dir[2] * gr];
+  foot.humanoid?.update(dt, { speed: footSpeed });
   if (foot.root) {
     const f = foot.face;
     const u = foot.dir;
@@ -6097,20 +6624,39 @@ function updateFoot(dt) {
     _footQuat.setFromRotationMatrix(_footMat);
   }
 
-  // 3) 第三人称环绕相机：绕小人（目标点在胸口高度），pitch 限幅，不穿地（按自身径向抬起，连续）
+  // 3) 相机：默认第三人称环绕小人（目标点在胸口高度，pitch 限幅，不穿地）；
+  //    按 U 切到小人第一人称 = 相机放在眼睛位置、沿视线方向看（地面方向为 up）
   const cp = Math.cos(foot.camPitch), sp = Math.sin(foot.camPitch);
   const dist = foot.camDist;
-  const targetRel = [avRel[0] + foot.dir[0] * 1.4, avRel[1] + foot.dir[1] * 1.4, avRel[2] + foot.dir[2] * 1.4];
-  let camRel = [
-    targetRel[0] - look[0] * cp * dist + foot.dir[0] * sp * dist,
-    targetRel[1] - look[1] * cp * dist + foot.dir[1] * sp * dist,
-    targetRel[2] - look[2] * cp * dist + foot.dir[2] * sp * dist,
-  ];
-  const camR = Math.hypot(camRel[0], camRel[1], camRel[2]) || 1;
-  const camDir = _fv.norm(camRel);
-  const minR = env.surfaceRadiusOf(body, camDir) + 2.2;
-  if (camR < minR) {
-    camRel = [camDir[0] * minR, camDir[1] * minR, camDir[2] * minR];
+  const chest = foot.humanoid ? foot.humanoid.chestHeight : 1.4;
+  const eyeY = foot.humanoid ? foot.humanoid.eyeStanding(_footX).y : 1.61;   // eyeStanding(out) 是方法，返回 Vector3
+  let targetRel;
+  let camRel;
+  if (foot.firstPerson) {
+    camRel = [
+      avRel[0] + foot.dir[0] * eyeY + look[0] * 0.07,
+      avRel[1] + foot.dir[1] * eyeY + look[1] * 0.07,
+      avRel[2] + foot.dir[2] * eyeY + look[2] * 0.07,
+    ];
+    // 拖动向下（camPitch 增大）= 低头看地面
+    targetRel = [
+      camRel[0] + look[0] * cp - foot.dir[0] * sp,
+      camRel[1] + look[1] * cp - foot.dir[1] * sp,
+      camRel[2] + look[2] * cp - foot.dir[2] * sp,
+    ];
+  } else {
+    targetRel = [avRel[0] + foot.dir[0] * chest, avRel[1] + foot.dir[1] * chest, avRel[2] + foot.dir[2] * chest];
+    camRel = [
+      targetRel[0] - look[0] * cp * dist + foot.dir[0] * sp * dist,
+      targetRel[1] - look[1] * cp * dist + foot.dir[1] * sp * dist,
+      targetRel[2] - look[2] * cp * dist + foot.dir[2] * sp * dist,
+    ];
+    const camR = Math.hypot(camRel[0], camRel[1], camRel[2]) || 1;
+    const camDir = _fv.norm(camRel);
+    const minR = env.surfaceRadiusOf(body, camDir) + 2.2;
+    if (camR < minR) {
+      camRel = [camDir[0] * minR, camDir[1] * minR, camDir[2] * minR];
+    }
   }
 
   // 4) 写入相机渲染帧（与飞船同一套「锚点天体中心 + 相对小量」高精度路径）
@@ -6139,7 +6685,7 @@ function updateFoot(dt) {
   camUp.crossVectors(camRight, camForward).normalize();
 
   if (foot.root) {
-    foot.root.visible = true;
+    foot.root.visible = !foot.firstPerson;
     foot.root.position.set(avRel[0] - camRel[0], avRel[1] - camRel[1], avRel[2] - camRel[2]);
     foot.root.quaternion.copy(_footQuat);
   }
@@ -6152,6 +6698,7 @@ function updateFoot(dt) {
 }
 window.__foot = () => ({
   onFoot,
+  firstPerson: foot.firstPerson,
   body: foot.body?.key ?? null,
   dir: foot.dir.slice(),
   face: foot.face.slice(),
@@ -7053,6 +7600,50 @@ async function boot() {
       interiorLook.yaw = 0; interiorLook.pitch = 0;
       interiorMove.held.clear();
       interiorMove.active = false;
+      cabin.view = 'first';
+      cabin.posture = 'sit';
+      cabin.keys.clear();
+      if (playerDef) cabinResetForShip(playerDef);
+    },
+    /** 地板高度图原始数据（自动化自检用） */
+    floorDump: () => {
+      const m = cabin.floor;
+      if (!m) return null;
+      return { nx: m.nx, nz: m.nz, cell: m.cell, minX: m.minX, minZ: m.minZ, heights: Array.from(m.heights, (v) => (Number.isFinite(v) ? +v.toFixed(3) : null)) };
+    },
+    /** 驾驶舱人形/视角状态（自动化自检用） */
+    get character() {
+      return {
+        height: characterHeight,
+        view: cabin.view,
+        posture: cabin.posture,
+        ready: cabin.ready,
+        rootPos: cabin.rootPos.toArray(),
+        seatRoot: cabin.seatRoot.toArray(),
+        yaw: cabin.yaw,
+        seatYaw: cabin.seatYaw,
+        orbitYaw: cabin.orbitYaw,
+        orbitPitch: cabin.orbitPitch,
+        dist: cabin.dist,
+        floorReady: !!cabin.floor,
+        solidReady: !!cabin.solid,
+        personVisible: !!cabin.person?.group.visible,
+        sitting: cabin.person?.sitBlend ?? 0,
+        moving: cabin.moveSpeed > 0.01,
+        floorInfo: (() => {
+          const m = cabin.floor;
+          if (!m) return null;
+          let finite = 0;
+          for (let i = 0; i < m.heights.length; i++) if (Number.isFinite(m.heights[i])) finite++;
+          return {
+            nx: m.nx, nz: m.nz, cell: +m.cell.toFixed(3), finite, total: m.heights.length,
+            atSeat: cabinFloorAt(cabin.seatRoot.x, cabin.seatRoot.z),
+            atRoot: cabinFloorAt(cabin.rootPos.x, cabin.rootPos.z),
+            box: cabin.solid ? { min: cabin.solid.box.min.toArray().map((v) => +v.toFixed(2)), max: cabin.solid.box.max.toArray().map((v) => +v.toFixed(2)) } : null,
+            keys: [...cabin.keys],
+          };
+        })(),
+      };
     },
     get state() {
       return {
@@ -7064,6 +7655,11 @@ async function boot() {
         look: { yaw: interiorLook.yaw, pitch: interiorLook.pitch },
         offset: interiorMove.offset.toArray(),
         active: interiorMove.active,
+        character: {
+          height: characterHeight,
+          view: cabin.view,
+          posture: cabin.posture,
+        },
       };
     },
   };

@@ -32,6 +32,9 @@
   .ops-item { display: flex; align-items: baseline; gap: 5px; white-space: nowrap; color: var(--fg); flex: none; }
   .ops-item b { color: var(--warn); font-weight: 700; }
   .ops-item.on span { color: var(--accent); }
+  /* 顶栏条目可鼠标点击（等价于按对应按键） */
+  .ops-item.clickable { cursor: pointer; }
+  .ops-item.clickable:hover span, .ops-item.clickable:hover b { color: var(--accent); }
   .ops-item.on span::after { content: ' ●'; color: var(--accent); font-size: 8px; }
   .ops-item.dot span { color: #ff8a72; }
   /* 对接口紧凑芯片：编号 + 红绿点，一排尽量多塞 */
@@ -46,7 +49,7 @@
   /* 背景音乐页：曲名太长时截断，顶栏只横向显示当前/下一首 */
   .ops-item.ops-trunc span { display: inline-block; max-width: clamp(160px, 32vw, 520px); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
   /* 背景音乐音量滑块弹层：点数字键弹出，拖动试听，保存后消失 */
-  #bgm-vol-pop {
+  #bgm-vol-pop, #char-height-pop {
     position: absolute; top: 100%; right: 8px; margin-top: 4px; z-index: 5;
     display: flex; align-items: center; gap: 8px; padding: 7px 10px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
@@ -54,27 +57,27 @@
     font: 10.5px/1 ui-monospace, Menlo, monospace; color: var(--fg);
     letter-spacing: .04em; box-shadow: 0 6px 22px rgba(0, 0, 0, .45);
   }
-  #bgm-vol-pop[hidden] { display: none; }
-  #bgm-vol-pop .bgm-vol-label { color: var(--accent); }
-  #bgm-vol-pop input[type="range"] {
+  #bgm-vol-pop[hidden], #char-height-pop[hidden] { display: none; }
+  #bgm-vol-pop .bgm-vol-label, #char-height-pop .bgm-vol-label { color: var(--accent); }
+  #bgm-vol-pop input[type="range"], #char-height-pop input[type="range"] {
     -webkit-appearance: none; appearance: none; width: 190px; height: 16px;
     background: transparent; outline: none; cursor: pointer; margin: 0;
   }
-  #bgm-vol-pop input[type="range"]::-webkit-slider-runnable-track {
+  #bgm-vol-pop input[type="range"]::-webkit-slider-runnable-track, #char-height-pop input[type="range"]::-webkit-slider-runnable-track {
     height: 3px; border-radius: 2px; background: rgba(120, 170, 220, 0.28);
   }
-  #bgm-vol-pop input[type="range"]::-webkit-slider-thumb {
+  #bgm-vol-pop input[type="range"]::-webkit-slider-thumb, #char-height-pop input[type="range"]::-webkit-slider-thumb {
     -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4.5px; border-radius: 50%;
     background: var(--accent); box-shadow: 0 0 6px rgba(127, 196, 255, .6); cursor: pointer;
   }
-  #bgm-vol-pop .bgm-vol-val { min-width: 34px; text-align: right; color: var(--warn); font-variant-numeric: tabular-nums; }
-  #bgm-vol-pop button {
+  #bgm-vol-pop .bgm-vol-val, #char-height-pop .bgm-vol-val { min-width: 46px; text-align: right; color: var(--warn); font-variant-numeric: tabular-nums; }
+  #bgm-vol-pop button, #char-height-pop button {
     cursor: pointer; padding: 4px 9px; border-radius: 6px;
     background: rgba(8, 18, 32, 0.85); border: 1px solid var(--line); color: var(--fg);
     font: 10.5px ui-monospace, Menlo, monospace;
   }
-  #bgm-vol-pop button:hover { border-color: var(--accent); color: var(--accent); }
-  #bgm-vol-pop button.save { border-color: rgba(255, 184, 107, .55); color: var(--warn); }
+  #bgm-vol-pop button:hover, #char-height-pop button:hover { border-color: var(--accent); color: var(--accent); }
+  #bgm-vol-pop button.save, #char-height-pop button.save { border-color: rgba(255, 184, 107, .55); color: var(--warn); }
   /* 另存为世界：世界名输入弹窗 */
   #world-save-pop {
     position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
@@ -1266,6 +1269,13 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
       <span id="bgm-vol-val" class="bgm-vol-val">50%</span>
       <button id="bgm-vol-save" class="save" type="button">保存</button>
       <button id="bgm-vol-cancel" type="button">取消</button>
+    </div>
+    <div id="char-height-pop" hidden>
+      <span class="bgm-vol-label">角色身高</span>
+      <input id="char-height-range" type="range" min="140" max="210" step="1" />
+      <span id="char-height-val" class="bgm-vol-val">175 cm</span>
+      <button id="char-height-save" class="save" type="button">保存</button>
+      <button id="char-height-cancel" type="button">取消</button>
     </div>
     <button id="starmap-btn" title="星图" data-en-title="Stellar map" aria-label="星图">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
