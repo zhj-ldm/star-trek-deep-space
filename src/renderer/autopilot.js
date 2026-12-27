@@ -2,6 +2,7 @@
 // 只通过 env.autoVel / env.startOrbitHold 接管推进，不改动飞行物理本身。
 import { CONFIG, warpSpeed } from '../shared/config.js';
 import { L } from '../shared/i18n.js';
+import { relIn, dPos, distP } from '../shared/coord.js';
 
 const EARTH_MU = 3.986004418e14;
 const DEG = Math.PI / 180;
@@ -47,6 +48,22 @@ export class Autopilot {
 
   get active() { return this.mode !== 'none'; }
 
+  /** 玩家高精度包装（center/relBody 供 coord 工具用） */
+  _pe() {
+    return { pos: this.env.p, center: this.env.relBase.center, relBody: this.env.rel };
+  }
+
+  /** 把玩家精确落到「目标锚天体中心 + rel」处（换算回玩家自己的锚，不走量化 p setter） */
+  _placeAtTargetRel(T, relVec) {
+    const base = this.env.relBase;
+    const tc = T.center ?? T.pos;
+    this.env.placeRel(base, [
+      (tc[0] - base.center[0]) + relVec[0],
+      (tc[1] - base.center[1]) + relVec[1],
+      (tc[2] - base.center[2]) + relVec[2],
+    ]);
+  }
+
   get statusText() {
     if (this.mode === 'orbit-transfer') return L('轨道转移中', 'Orbital transfer');
     if (this.mode === 'orbit-hold') return L('圆轨道盘旋', 'Orbit hold');
@@ -55,7 +72,7 @@ export class Autopilot {
       return L(`虫洞进近 · ${fmtDist(this.wh.dist)}`, `Wormhole approach · ${fmtDist(this.wh.dist)}`);
     }
     if (this.mode === 'warp-intercept' && this.wi?.target) {
-      const d = mag(sub(this.wi.target.pos, this.env.p));
+      const d = distP(this.wi.target, this._pe());
       return this.wi.phase === 'formation'
         ? L(`曲速伴飞 · ${fmtDist(d)}`, `Warp formation · ${fmtDist(d)}`)
         : L(`曲速拦截 · ${fmtDist(d)}`, `Warp intercept · ${fmtDist(d)}`);
@@ -66,11 +83,11 @@ export class Autopilot {
         : L(`降落 · 快速下降 ${fmtDist(Math.max(0, this.land.alt))}`, `Landing · fast descent ${fmtDist(Math.max(0, this.land.alt))}`);
     }
     if (this.mode === 'intercept-direct' && this.ic?.target) {
-      const d = mag(sub(this.ic.target.pos, this.env.p));
+      const d = distP(this.ic.target, this._pe());
       return L(`直线接近 · ${fmtDist(d)}`, `Direct approach · ${fmtDist(d)}`);
     }
     if (this.mode.startsWith('intercept') && this.ic?.target) {
-      const d = mag(sub(this.ic.target.pos, this.env.p));
+      const d = distP(this.ic.target, this._pe());
       const ph = this.mode === 'intercept-hold'
         ? L('速度匹配', 'Velocity match')
         : (this.mode === 'intercept-chase'
@@ -138,7 +155,7 @@ export class Autopilot {
     this.cancel();
     if (this.env.orbitHold) this.env.stopOrbitHold();
 
-    const rel = sub(this.env.p, body.center);
+    const rel = relIn(this._pe(), body.center);
     const maxDist = o.maxDistFromBody_m ?? o.maxDistFromEarth_m ?? 200e6;
     if (mag(rel) > maxDist) {
       this.onStatus?.(L('离最近的星球太远，无法进入轨道', 'Too far from the nearest body to enter orbit'));
@@ -231,7 +248,7 @@ export class Autopilot {
     }
 
     const center = target.center ?? this.env.nearestBody().body.center;
-    const relT = sub(target.pos, center);
+    const relT = relIn(target, center);
     const Rt = mag(relT);
     let e1 = target.e1, e2 = target.e2;
     if (!e1 || !e2) {
@@ -245,14 +262,17 @@ export class Autopilot {
       omegaT: target.omega ?? Math.sqrt(EARTH_MU / (Rt * Rt * Rt)),
       catchT: 0, holdT: 0,
     };
-    // 轨道插入点：目标轨道面上离当前方向最近的点（爬升目标）
-    const relP = sub(this.env.p, center);
+    // 轨道插入点：目标轨道面上离当前方向最近的点（爬升目标）。
+    // insertRel 是相对 center 的小量偏移，全程 rel 空间算距离（远星系绝对相减会量化）。
+    const relP = relIn(this._pe(), center);
     const phi0 = Math.atan2(dot(relP, e2), dot(relP, e1));
-    this.ic.insert = add(center, add(
+    const insertRel = add(
       scale(e1, Rt * Math.cos(phi0)),
       scale(e2, Rt * Math.sin(phi0)),
-    ));
-    const dIns = mag(sub(this.ic.insert, this.env.p));
+    );
+    this.ic.insertRel = insertRel;
+    this.ic.insert = add(center, insertRel);
+    const dIns = mag(sub(insertRel, relP));
     this.mode = dIns < (cfg.arriveDist_m ?? 5e3) ? 'intercept-chase' : 'intercept-ascent';
     if (this.mode === 'intercept-chase') {
       // 已在插入点附近：直接进入目标圆轨道
@@ -319,28 +339,36 @@ export class Autopilot {
       // 曲速伴飞：位置位移已由 physics 按「曲速基准（目标速度）+ 脉冲微调相对速度」推进。
       // 这里只校正基准速度的误差：巡逻舰到达航点瞬间会掉头，上一帧的基准方向已失效，
       // 用目标本帧实际位移替换基准位移，保证贴着目标飞；脉冲带来的相对位移原样保留。
+      // 目标位移在 rel 空间实测（远星系绝对坐标相减全是 64 m~131 km 台阶）。
+      const tc = T.center ?? T.pos;
+      const tr = relIn(T, tc);
       if (this.env.warpActive && simDt > 0) {
-        const prevT = wi.lastTargetPos ?? T.pos;
+        const prev = wi.lastTarget ?? { c: tc, r: tr };
         const follow = wi.followUsed ?? tvel;
-        const err = sub(sub(T.pos, prevT), scale(follow, simDt));
-        this.env.p = add(this.env.p, err);
+        const err = [
+          (tc[0] - prev.c[0]) + (tr[0] - prev.r[0]) - follow[0] * simDt,
+          (tc[1] - prev.c[1]) + (tr[1] - prev.r[1]) - follow[1] * simDt,
+          (tc[2] - prev.c[2]) + (tr[2] - prev.r[2]) - follow[2] * simDt,
+        ];
+        this.env.nudgeRel(err[0], err[1], err[2]);
         // 相对速度 = physics 本帧相对基准的脉冲微调速度；换到目标新速度上
         const relV = sub(this.env.v, follow);
         this.env.v = add(tvel, relV);
         this.env.warpSpeedNow = mag(tvel);
         // 防穿插：太贴近目标时沿视线推开并清掉朝目标的相对速度
-        const off = sub(this.env.p, T.pos);
+        const off = dPos(this._pe(), T);
         const dOff = mag(off);
         const minSep = Math.max(800, (Number(T.def?.length_m) || 300) * 2);
         if (dOff < minSep) {
           const u = dOff > 1e-6 ? scale(off, 1 / dOff) : [0, 1, 0];
-          this.env.p = add(T.pos, scale(u, minSep));
+          this._placeAtTargetRel(T, add(tr, scale(u, minSep)));
           const vr = dot(sub(this.env.v, tvel), u);
           if (vr < 0) this.env.v = add(this.env.v, scale(u, -vr));
         }
         this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
-        wi.formationOffset = sub(this.env.p, T.pos);
+        wi.formationOffset = dPos(this._pe(), T);
       }
+      wi.lastTarget = { c: tc.slice(), r: tr.slice() };
       wi.lastTargetPos = T.pos.slice();
       wi.lastP = this.env.p.slice();
       return;
@@ -357,10 +385,10 @@ export class Autopilot {
     // 而巡逻敌舰以 39c 巡航时每帧就会跳走 ~2e8 m —— 1× 下每帧只有 1 个子步，
     // 玩家永远只能追到目标上一帧的影子上（伴随船头转向持续左右摆、永远进不了停靠圈）。
     // 这里每帧按目标最新位置直接落位，轨迹是直线收拢，不会振荡。
-    const p0 = wi.lastP ?? this.env.p;
-    const rel = sub(T.pos, p0);
+    // 距离/位移全程 rel 小量空间（远星系绝对坐标相减/加小步全是量化台阶）。
+    const rel = dPos(T, this._pe());
     const dist = mag(rel);
-    if (!(dist > 1e-6)) { wi.lastP = p0.slice(); return; }
+    if (!(dist > 1e-6)) { wi.lastP = this.env.p.slice(); return; }
     const dir = scale(rel, 1 / dist);
     const rem = Math.max(0, dist - wi.hold);
     const maxSpeed = warpSpeed(this.env.warpFactor);
@@ -371,14 +399,13 @@ export class Autopilot {
     const vAlong = Math.max(0, dot(tvel, dir));
     const want = (vAlong + rem / tau) * simDt;
     const step = Math.min(want, maxSpeed * simDt, rem);
-    const np = add(p0, scale(dir, step));
     const speedNow = step / simDt;
-    this.env.p = np;
+    this.env.nudgeRel(dir[0] * step, dir[1] * step, dir[2] * step);
     this.env.v = scale(dir, speedNow);
     this.env.warpSpeedNow = speedNow;
     this.env.warpSpeedLimit = Math.max(1, speedNow);
-    wi.lastP = np.slice();
-    this.controller.position.set(np[0], np[1], np[2]);
+    wi.lastP = this.env.p.slice();
+    this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
 
     const newDist = dist - step;
     wi.minDist = Math.min(wi.minDist, newDist);
@@ -392,8 +419,10 @@ export class Autopilot {
     } else {
       // 目标仍在曲速：保持曲速伴飞（双方都在曲速中），玩家可用 O/L 脉冲微调相对速度
       wi.phase = 'formation';
-      wi.formationOffset = sub(np, T.pos);
-      wi.lastP = np.slice();
+      wi.formationOffset = dPos(this._pe(), T);
+      wi.lastP = this.env.p.slice();
+      const tc = T.center ?? T.pos;
+      wi.lastTarget = { c: tc.slice(), r: relIn(T, tc) };
       wi.lastTargetPos = T.pos.slice();
       wi.followUsed = tvel.slice();
       this.env.navTargetPos = null;
@@ -424,7 +453,7 @@ export class Autopilot {
     const wi = this.wi;
     const T = wi?.target;
     if (!wi || !T || T.dead || !T.pos) { this.cancel(); return; }
-    const rel = sub(T.pos, this.env.p);
+    const rel = dPos(T, this._pe());
     const dist = mag(rel) || 1;
     const los = scale(rel, 1 / dist);
     // 曲速机动可以快速把船头对准目标（镜头在船后，机头不对着目标就看不见它）
@@ -565,13 +594,14 @@ export class Autopilot {
   _updateOrbitTransfer(dt) {
     const env = this.env;
     const o = this.orbit;
-    const rel = sub(env.p, o.center);
+    const rel = relIn(this._pe(), o.center);
     const phi = Math.atan2(dot(rel, o.e2), dot(rel, o.e1));
     const c = Math.cos(phi), s = Math.sin(phi);
-    const targetPos = add(o.center, add(scale(o.e1, o.R * c), scale(o.e2, o.R * s)));
+    // 轨道目标点用「相对 center 的小量偏移」表示，误差在 rel 空间算（远星系不量化）
+    const off = add(scale(o.e1, o.R * c), scale(o.e2, o.R * s));
     const prograde = add(scale(o.e1, -s), scale(o.e2, c));
     const targetVel = scale(prograde, o.R * o.omega);
-    const err = sub(targetPos, env.p);
+    const err = sub(off, rel);
     const dErr = mag(err);
     const cfg = CONFIG.orbit ?? {};
     const close = Math.min(dErr * 0.8, cfg.transferMaxSpeed_mps ?? 60e3);
@@ -634,7 +664,7 @@ export class Autopilot {
     const hold = ic.hold ?? (cfg.directHoldMin_m ?? 2200);
     const turn = (cfg.directTurnRateDeg_s ?? 32) * DEG;
 
-    const rel = sub(T.pos, env.p);
+    const rel = dPos(T, this._pe());
     const dist = mag(rel) || 1;
     const los = n3(rel);
     const tvel = T.vel ?? [0, 0, 0];
@@ -789,14 +819,15 @@ export class Autopilot {
     const ic = this.ic;
     const cfg = CONFIG.intercept ?? {};
     const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
-    const up = n3(sub(env.p, ic.center));
-    const r = mag(sub(env.p, ic.center));
+    const relP = relIn(this._pe(), ic.center);
+    const up = n3(relP);
+    const r = mag(relP);
     const gap = ic.Rt - r;
     const vUpMax = cfg.climbMaxSpeed_mps ?? 300e3;
     // 双向径向修正：半径过冲后必须能降回来，否则会卡在轨道外永远到不了插入点
     const vUp = clamp(gap / Math.max(cfg.climbTime_s ?? 4, 0.1), -vUpMax, vUpMax);
-    // 横向转移只在离地后逐步展开，低空保持纯垂直爬升
-    const toIns = sub(ic.insert, env.p);
+    // 横向转移只在离地后逐步展开，低空保持纯垂直爬升（插入点用 rel 小量偏移）
+    const toIns = sub(ic.insertRel ?? sub(ic.insert, ic.center), relP);
     const dIns = mag(toIns);
     const lat = sub(toIns, scale(up, dot(toIns, up)));
     const f = clamp((env.altitude - (cfg.lateralFromAlt_m ?? 100e3)) / 400e3, 0, 1);
@@ -825,14 +856,15 @@ export class Autopilot {
     const cfg = CONFIG.intercept ?? {};
     const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
     const R = ic.Rt;
-    const rel = sub(env.p, ic.center);
+    const rel = relIn(this._pe(), ic.center);
     const phi = Math.atan2(dot(rel, ic.e2), dot(rel, ic.e1));
     const cphi = phi + (cfg.carrotLead_rad ?? 0.03);
-    const carrot = add(ic.center, add(
+    // “胡萝卜”与投影点都用相对 center 的小量偏移，误差在 rel 空间算
+    const carrotRel = add(
       scale(ic.e1, R * Math.cos(cphi)),
       scale(ic.e2, R * Math.sin(cphi)),
-    ));
-    const e = sub(carrot, env.p);
+    );
+    const e = sub(carrotRel, rel);
     const err = mag(e);
     const tang = add(scale(ic.e1, -Math.sin(phi)), scale(ic.e2, Math.cos(phi)));
     const aim = n3(err > 1 ? e : tang);
@@ -844,11 +876,11 @@ export class Autopilot {
     env.autoVel = this._noseVel(aim, spd);
 
     // 与目标圆轨道的距离（含轨道面外偏差）
-    const proj = add(ic.center, add(
+    const projRel = add(
       scale(ic.e1, R * Math.cos(phi)),
       scale(ic.e2, R * Math.sin(phi)),
-    ));
-    if (mag(sub(proj, env.p)) < (cfg.engageCircle_m ?? 12e3)) {
+    );
+    if (mag(sub(projRel, rel)) < (cfg.engageCircle_m ?? 12e3)) {
       env.startOrbitHold({
         center: ic.center, R, e1: ic.e1, e2: ic.e2,
         angle: phi, omega: ic.omegaT,
@@ -866,7 +898,7 @@ export class Autopilot {
     const cfg = CONFIG.intercept ?? {};
     const oh = env.orbitHold;
     if (!oh) { this.cancel(); return; }
-    const relT = sub(ic.target.pos, ic.center);
+    const relT = relIn(ic.target, ic.center);
     const phiT = Math.atan2(dot(relT, ic.e2), dot(relT, ic.e1));
     let dphi = phiT - oh.angle;
     dphi = Math.atan2(Math.sin(dphi), Math.cos(dphi));   // 相位差（-π..π）
@@ -880,13 +912,14 @@ export class Autopilot {
       -wMax * ramp, wMax * ramp,
     );
 
-    const dist = mag(sub(ic.target.pos, env.p));
+    const toT = dPos(ic.target, this._pe());
+    const dist = mag(toT);
     if (dist < (cfg.finalApproach_m ?? 60e3)) {
       env.stopOrbitHold();
       this.mode = 'intercept-hold';
       ic.holdT = 0;
       // 当帧就接管速度，避免一帧空档让脉冲引擎全速冲出去
-      const los = n3(sub(ic.target.pos, env.p));
+      const los = n3(toT);
       const hold = cfg.holdDist_m ?? 2200;
       env.autoVel = add(ic.target.vel, scale(los, clamp(
         (dist - hold) / Math.max(cfg.closeTime_s ?? 2.5, 0.1), 0, 12e3,
@@ -902,7 +935,7 @@ export class Autopilot {
     const cfg = CONFIG.intercept ?? {};
     const hold = cfg.holdDist_m ?? 2200;
     const turn = (cfg.turnRateDeg_s ?? 22) * DEG;
-    const rel = sub(T.pos, env.p);
+    const rel = dPos(T, this._pe());
     const dist = mag(rel) || 1;
     const los = n3(rel);
 

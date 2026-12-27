@@ -335,6 +335,7 @@ export function applyAiRuntimeSnapshot(ent, rt, env) {
     ent.snapshotFree = false;
     ent.static = true;
     ent.staticPos = ent.pos.slice();
+    ent.staticRel = ent.relBody ? ent.relBody.slice() : null;
     ent.staticQuat = ent.quat.clone();
     return;
   }
@@ -420,6 +421,7 @@ export function applyAiRuntimeSnapshot(ent, rt, env) {
     ent.fixedQuat = null;
     ent.static = true;
     ent.staticPos = ent.pos.slice();
+    ent.staticRel = ent.relBody ? ent.relBody.slice() : null;
     ent.staticQuat = ent.quat.clone();
     ent.orbitLike = false;
     ent.snapshotFree = false;

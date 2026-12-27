@@ -8,6 +8,7 @@ import { WebGPURenderer, RenderPipeline, PMREMGenerator } from 'three/webgpu';
 import { pass } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { CONFIG, warpSpeed } from '../shared/config.js';
+import { dPos, distP, relIn, setRel, moveBy, vsub, vadd } from '../shared/coord.js';
 import { FlightController } from '../shared/flightController.js';
 import { smoothTurnTowards } from '../shared/smoothTurn.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
@@ -786,7 +787,7 @@ function aiOrbitPose(body, R, e1, e2, omega, phase) {
   const quat = new Quaternion().setFromRotationMatrix(
     new Matrix4().makeBasis(x, y, new Vector3(...tangent).normalize()),
   );
-  return { pos, quat };
+  return { pos, quat, rel };
 }
 
 // 同型舰模型模板缓存：每个舰级/尺寸只解析一次 GLB，实例全部克隆共享几何与材质
@@ -870,14 +871,19 @@ function createAiShipEntity(def, g, metrics, aiIdx) {
     const pts = def.patrol.waypoints_helio_m.map((p) => helioToGame(p));
     const first = pts[0];
     const next = pts[1];
+    ent.bodyKey = nearestBodyKeyHelio(def.patrol.waypoints_helio_m[0]);
+    ent.center = bodyGamePos(ent.bodyKey);
+    // 航点换算成「相对锚天体中心」的小量：远域星系绝对坐标 ULP 64 m~131 km，
+    // 用绝对航点做接近判定/转向会一顿一顿甚至永远到不了（150 m 阈值 < ULP）。
     ent.patrol = {
-      pts, warpFactor: def.patrol.warpFactor ?? 0.5, i: 0, dir: 1, lastT: null,
+      pts, ptsRel: pts.map((p) => vsub(p, ent.center)),
+      warpFactor: def.patrol.warpFactor ?? 0.5, i: 0, dir: 1, lastT: null,
     };
-    ent.pos = first.slice();
+    ent.relBody = ent.patrol.ptsRel[0].slice();
+    ent.pos = vadd(ent.center, ent.relBody);
     ent.vel = [0, 0, 0];
     const up = new Vector3(...env.up);
     ent.quat.copy(aiFaceQuat(first, next, [up.x, up.y, up.z]));
-    ent.bodyKey = nearestBodyKeyHelio(def.patrol.waypoints_helio_m[0]);
     ent.orbitLike = false;
   } else if (placement === 'fixed' && !def.fixed?.bodyKey) {
     // 深空定点：存档使用日心坐标
@@ -887,10 +893,12 @@ function createAiShipEntity(def, g, metrics, aiIdx) {
     ent.vel = [0, 0, 0];
     ent.bodyKey = nearestBodyKeyHelio(hp);
     ent.center = bodyGamePos(ent.bodyKey);
-    ent.R = Math.hypot(gp[0] - ent.center[0], gp[1] - ent.center[1], gp[2] - ent.center[2]);
+    ent.relBody = vsub(gp, ent.center);
+    ent.R = Math.hypot(ent.relBody[0], ent.relBody[1], ent.relBody[2]);
     ent.quat.copy(aiFaceQuat(gp, ent.center));
     ent.static = true;
     ent.staticPos = ent.pos.slice();
+    ent.staticRel = ent.relBody.slice();
     ent.staticQuat = ent.quat.clone();
     ent.orbitLike = false;
   } else if (isStation && orbit.aboveStart && body.key === 'earth') {
@@ -910,10 +918,13 @@ function createAiShipEntity(def, g, metrics, aiIdx) {
     ent.quat.setFromRotationMatrix(_aiM.makeBasis(x, y, tangent));
     ent.static = true;
     ent.staticPos = ent.pos.slice();
+    ent.relBody = vsub(ent.pos, earth.center);
+    ent.staticRel = ent.relBody.slice();
     ent.staticQuat = ent.quat.clone();
   } else {
     const pose = aiOrbitPose(body, R, basis.e1, basis.e2, omega, ent.phase);
     ent.pos = pose.pos;
+    ent.relBody = pose.rel.slice();
     ent.vel = [
       (-basis.e1[0] * Math.sin(ent.phase) + basis.e2[0] * Math.cos(ent.phase)) * R * omega,
       (-basis.e1[1] * Math.sin(ent.phase) + basis.e2[1] * Math.cos(ent.phase)) * R * omega,
@@ -923,6 +934,7 @@ function createAiShipEntity(def, g, metrics, aiIdx) {
     ent.static = placement === 'fixed';
     if (ent.static) {
       ent.staticPos = ent.pos.slice();
+      ent.staticRel = pose.rel.slice();
       ent.staticQuat = ent.quat.clone();
       ent.orbitLike = true;
     }
@@ -1041,6 +1053,7 @@ async function applyCampaignRuntime(id) {
       aiShips, combat, fleetAI, audio: shipAudio, fx: fxLayer,
       getPlayer: () => ({
         pos: env.p, vel: env.v, quat: controller.quaternion,
+        center: env.relBase.center, relBody: env.rel,
         name: playerDef.shortName ?? playerDef.name, def: playerDef,
         group: playerGroup,
         alive: (combat?.playerHealth?.hull ?? 1) > 0, stealth: !!combat?.playerHidden,
@@ -1070,6 +1083,17 @@ function updatePatrolPose(s, t) {
   const dt = p.lastT == null ? 0 : Math.max(0, Math.min(600, t - p.lastT));
   p.lastT = t;
   const speed = warpSpeed(p.warpFactor);
+  // 全程在「锚天体中心 + relBody」小量空间里算：远域星系绝对坐标 ULP 64 m~131 km，
+  // 绝对相减会把方向/距离量化成台阶（转向一顿一顿、150 m 到达阈值永远触发不了）。
+  if (!s.relBody || !s.center) {
+    s.center = bodyGamePos(s.bodyKey ?? 'earth');
+    s.relBody = vsub(s.pos, s.center);
+  }
+  if (!p.ptsRel || p.ptsCenter !== s.center[0] + ',' + s.center[1] + ',' + s.center[2]) {
+    // 锚换了（跨星系巡逻）：航点重算到新锚的 rel 空间（中心差精确）
+    p.ptsRel = p.pts.map((pt) => vsub(pt, s.center));
+    p.ptsCenter = s.center[0] + ',' + s.center[1] + ',' + s.center[2];
+  }
   // 铁律：所有 AI 移动船头朝前、限速平滑转向，禁横向漂移/瞬间掉头/一顿一顿。
   // 曲速巡逻：到航点先平滑减速停稳，再在原点平滑转向下一段航向，对准后才重新加速；
   // 位移始终严格沿船头（s.vel = fwd * speed），不再沿直线段瞬移式改向。
@@ -1079,13 +1103,26 @@ function updatePatrolPose(s, t) {
     ti = p.i + p.dir;
   }
   if (ti < 0 || ti >= p.pts.length) return;
-  const aim = p.pts[ti];
-  const dx = aim[0] - s.pos[0], dy = aim[1] - s.pos[1], dz = aim[2] - s.pos[2];
-  const len = Math.hypot(dx, dy, dz);
+  // 锚跟随最近天体（粗判据用绝对坐标即可）；换锚时 rel 精确平移，不引入台阶
   const bodyKey = nearestBodyKeyHelio(gameToHelio(s.pos));
-  s.bodyKey = bodyKey;
-  const c = bodyGamePos(bodyKey);
-  const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
+  if (bodyKey !== s.bodyKey) {
+    const nc = bodyGamePos(bodyKey);
+    const sr0 = s.relBody;
+    s.relBody = [
+      (s.center[0] - nc[0]) + sr0[0],
+      (s.center[1] - nc[1]) + sr0[1],
+      (s.center[2] - nc[2]) + sr0[2],
+    ];
+    s.center = nc;
+    s.bodyKey = bodyKey;
+    p.ptsRel = p.pts.map((pt) => vsub(pt, nc));
+    p.ptsCenter = nc[0] + ',' + nc[1] + ',' + nc[2];
+  }
+  const aim = p.ptsRel[ti];
+  const sr = s.relBody;
+  const dx = aim[0] - sr[0], dy = aim[1] - sr[1], dz = aim[2] - sr[2];
+  const len = Math.hypot(dx, dy, dz);
+  const up = s.relBody;
   if (len < 150) {
     // 到达航点：切到下一段（原路折返/下一航点），停稳后平滑掉头（不瞬移吸附，避免任何跳变）
     p.i = ti;
@@ -1096,14 +1133,14 @@ function updatePatrolPose(s, t) {
     let ni = p.i + p.dir;
     if (ni < 0 || ni >= p.pts.length) { p.dir *= -1; ni = p.i + p.dir; }
     if (ni >= 0 && ni < p.pts.length) {
-      smoothTurnTowards(p, 'turnVel', s.quat, aiFaceQuat(s.pos, p.pts[ni], up), 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
+      smoothTurnTowards(p, 'turnVel', s.quat, aiFaceQuat(s.relBody, p.ptsRel[ni], up), 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
     } else {
       smoothTurnTowards(p, 'turnVel', s.quat, null, 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
     }
     return;
   }
   // 机头限速转向当前航点方向（带角速度惯性，不再每帧瞬间扭头或急停）
-  smoothTurnTowards(p, 'turnVel', s.quat, aiFaceQuat(s.pos, aim, up), 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
+  smoothTurnTowards(p, 'turnVel', s.quat, aiFaceQuat(s.relBody, aim, up), 0.9, dt, { tauUp: 0.36, tauDown: 0.32 });
   _aiZ.set(0, 0, 1).applyQuaternion(s.quat).normalize();
   // 机头对准航向才允许进入曲速；转弯/折返先降速停下来转；接近航点提前平滑减速
   const align = Math.max(0, Math.min(1, (_aiZ.x * dx + _aiZ.y * dy + _aiZ.z * dz) / len));
@@ -1114,7 +1151,7 @@ function updatePatrolPose(s, t) {
   p.speed = cur < targetV ? Math.min(targetV, cur + dvMax) : Math.max(targetV, cur - dvMax);
   const step = Math.min(p.speed * dt, len);
   if (step > 0) {
-    s.pos = [s.pos[0] + _aiZ.x * step, s.pos[1] + _aiZ.y * step, s.pos[2] + _aiZ.z * step];
+    moveBy(s, _aiZ.x * step, _aiZ.y * step, _aiZ.z * step);
     s.vel = [_aiZ.x * p.speed, _aiZ.y * p.speed, _aiZ.z * p.speed];
   } else {
     s.vel = [0, 0, 0];
@@ -1130,31 +1167,39 @@ function updateAiPoses(t) {
     // 母舰侧解除对接后的子船：随动保持，相对母舰位置钉住（姿态不变）
     if (s.holdTo) {
       const h = s.holdTo;
-      const parent = h.targetId === playerDef.id
-        ? { pos: env.p, vel: env.v }
+      const isPlayerParent = h.targetId === playerDef.id;
+      const parent = isPlayerParent
+        ? { pos: env.p, vel: env.v, center: env.relBase.center, relBody: env.rel }
         : aiShips.find((x) => x.id === h.targetId);
       if (parent) {
-        s.pos = [parent.pos[0] + h.offset[0], parent.pos[1] + h.offset[1], parent.pos[2] + h.offset[2]];
+        // 高精度：母舰 rel（换算到本舰锚系）+ 解锁时的小偏移，全程小量相加
+        const pr = relIn(parent, s.center ?? parent.center);
+        if (!s.center) s.center = (parent.center ?? env.relBase.center).slice();
+        s.relBody = [pr[0] + h.offset[0], pr[1] + h.offset[1], pr[2] + h.offset[2]];
+        s.pos = vadd(s.center, s.relBody);
         s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
-        s.relBody = null;
         continue;
       }
       // 母舰已不存在：就地悬停在当前位置
       s.holdTo = null;
       s.static = true;
       s.staticPos = s.pos.slice();
+      s.staticRel = s.relBody ? s.relBody.slice() : vsub(s.pos, s.center);
       s.staticQuat = s.quat.clone();
     }
     if (s.patrol) {
       updatePatrolPose(s, t);
-      s.relBody = null;
       continue;
     }
     if (s.static) {
-      s.pos = s.staticPos.slice();
+      // staticRel 是部署/解锁时的高精度偏移；staticPos 是量化后的粗绝对值，
+      // 远域星系直接 staticPos−center 会带 64 m~131 km 常量错位 + 渲染台阶
+      s.relBody = s.staticRel
+        ? s.staticRel.slice()
+        : vsub(s.staticPos, s.center);
+      s.pos = vadd(s.center, s.relBody);
       s.quat.copy(s.staticQuat);
       s.vel = [0, 0, 0];
-      s.relBody = [s.staticPos[0] - s.center[0], s.staticPos[1] - s.center[1], s.staticPos[2] - s.center[2]];
       continue;
     }
     // 从保存的世界恢复的自由位姿：AI 没有接管（或解除交战）时就停在原地，不回退到旧部署轨道
@@ -1321,21 +1366,27 @@ function resolveDockedPoses() {
   }
   for (const s of _dockOrder) {
     if (!s.dockedTo) continue;
-    const parent = s.dockedTo.targetId === playerDef.id
+    const isPlayerParent = s.dockedTo.targetId === playerDef.id;
+    const parent = isPlayerParent
       ? { id: playerDef.id, def: playerDef, pos: env.p, vel: env.v, quat: controller.quaternion }
       : aiShips.find((x) => x.id === s.dockedTo.targetId);
     if (!parent?.def) continue;
     const pose = dockingPose(parent, s.dockedTo.port ?? 0, s.def);
     if (!pose) continue;
-    s.pos = [pose.pos.x, pose.pos.y, pose.pos.z];
     s.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
     s.quat.copy(pose.quat);
-    // 高精度渲染偏移：父舰相对其天体中心的高精度偏移 + 精确的本地停靠偏移 off。
-    // 直接用绝对坐标会在远星系被量化成 64 m 台阶 —— 转动时对接艇就会一闪一闪。
-    const parentRel = s.dockedTo.targetId === playerDef.id ? env.rel : parent.relBody;
-    if (parentRel && pose.off) {
-      s.relBody = [parentRel[0] + pose.off.x, parentRel[1] + pose.off.y, parentRel[2] + pose.off.z];
+    // 高精度渲染偏移：把子船锚到母舰的锚天体上，relBody = 母舰 rel + 精确本地停靠偏移 off。
+    // 直接用绝对坐标会在远星系被量化成 64 m~131 km 台阶 —— 转动时对接艇就会一闪一闪。
+    const pc = isPlayerParent ? env.relBase.center : parent.center;
+    const pr = isPlayerParent ? env.rel : parent.relBody;
+    if (pc && pr && pose.off) {
+      s.center = pc.slice();
+      if (isPlayerParent) s.bodyKey = env.relBase.key;
+      else if (parent.bodyKey) s.bodyKey = parent.bodyKey;
+      s.relBody = [pr[0] + pose.off.x, pr[1] + pose.off.y, pr[2] + pose.off.z];
+      s.pos = vadd(s.center, s.relBody);
     } else {
+      s.pos = [pose.pos.x, pose.pos.y, pose.pos.z];
       s.relBody = null;
     }
   }
@@ -1368,9 +1419,9 @@ function flushCollisionShieldFx(cam) {
       if (now - last < COLLISION_SHIELD_FX_GAP_MS) continue;
       _collisionFxAt.set('__player', now);
       const pt = _colTmpPt.set(
-        (ev.p[0] - cam.ax) - cam.x,
-        (ev.p[1] - cam.ay) - cam.y,
-        (ev.p[2] - cam.az) - cam.z,
+        ((ev.anchor?.[0] ?? cam.ax) - cam.ax) + ev.p[0] - cam.x,
+        ((ev.anchor?.[1] ?? cam.ay) - cam.ay) + ev.p[1] - cam.y,
+        ((ev.anchor?.[2] ?? cam.az) - cam.az) + ev.p[2] - cam.z,
       );
       combat.playerShield?.impact(pt, COLLISION_SHIELD_FX_STRENGTH);
     } else {
@@ -1381,9 +1432,9 @@ function flushCollisionShieldFx(cam) {
       if (now - last < COLLISION_SHIELD_FX_GAP_MS) continue;
       _collisionFxAt.set(s, now);
       const pt = _colTmpPt.set(
-        (ev.p[0] - cam.ax) - cam.x,
-        (ev.p[1] - cam.ay) - cam.y,
-        (ev.p[2] - cam.az) - cam.z,
+        ((ev.anchor?.[0] ?? cam.ax) - cam.ax) + ev.p[0] - cam.x,
+        ((ev.anchor?.[1] ?? cam.ay) - cam.ay) + ev.p[1] - cam.y,
+        ((ev.anchor?.[2] ?? cam.az) - cam.az) + ev.p[2] - cam.z,
       );
       combat.aiShields?.get(s)?.impact(pt, COLLISION_SHIELD_FX_STRENGTH);
     }
@@ -1431,16 +1482,18 @@ function _quatApplyInv(q, x, y, z) {
 }
 function _colUpdateCenter(e) {
   _quatApply(e.quat, e.clx, e.cly, e.clz);
-  e.cx = e.pos[0] + _colRx;
-  e.cy = e.pos[1] + _colRy;
-  e.cz = e.pos[2] + _colRz;
+  // 碰撞全程在「相机锚天体中心」的 rel 小量空间里算：远域星系绝对坐标 ULP
+  // 64 m~131 km，护盾椭球（几百米）用绝对中心做差会一格一格跳 → 碰撞推开来回颤。
+  e.cx = e.rel[0] + _colRx;
+  e.cy = e.rel[1] + _colRy;
+  e.cz = e.rel[2] + _colRz;
 }
 /** 椭球在指定世界方向上的“支撑半径”（近似沿中心连线方向的有效半径，能贴合旋转后的完整椭球） */
 function _colEllRadius(e, ux, uy, uz) {
   _quatApplyInv(e.quat, ux, uy, uz);
   return Math.hypot(_colRx * e.rx, _colRy * e.ry, _colRz * e.rz);
 }
-function _colMakeEntity(kind, s, pos, quat, def, vel) {
+function _colMakeEntity(kind, s, pos, relPos, anchor, quat, def, vel) {
   const sh = def?.shield;
   const rr = sh?.radius;
   if (!rr) return null;
@@ -1451,7 +1504,7 @@ function _colMakeEntity(kind, s, pos, quat, def, vel) {
   const cc = sh.center ?? 0;
   const cl = Array.isArray(cc) ? cc : [cc, cc, cc];
   const e = {
-    kind, s, pos, quat, def, vel,
+    kind, s, pos, rel: relPos, anchor, quat, def, vel,
     rx, ry, rz,
     clx: cl[0] ?? 0, cly: cl[1] ?? 0, clz: cl[2] ?? 0,
     maxR: Math.max(rx, ry, rz),
@@ -1463,15 +1516,15 @@ function _colMakeEntity(kind, s, pos, quat, def, vel) {
 }
 function _colMove(e, dx, dy, dz) {
   if (dx === 0 && dy === 0 && dz === 0) return;
-  const p = e.pos;
-  const nx = p[0] + dx, ny = p[1] + dy, nz = p[2] + dz;
   if (e.kind === 'player') {
-    env.p = [nx, ny, nz];            // setter 会置 _relDirty，placeCamera 前自动 resyncRel
+    env.nudgeRel(dx, dy, dz);        // rel 空间小步积分，绝对坐标只做粗值回写
     e.pos = env.p;
+    e.rel = env.rel;
     e.vel = env.v;
   } else {
-    e.s.pos = [nx, ny, nz];
+    moveBy(e.s, dx, dy, dz);
     e.pos = e.s.pos;
+    e.rel = relIn(e.s, e.anchor);
     e.vel = e.s.vel ?? [0, 0, 0];
   }
   _colUpdateCenter(e);
@@ -1481,10 +1534,12 @@ function resolveShipCollisions() {
   if (env.warpActive || warpPending) return;
   const friendly = _colFriendly; friendly.length = 0;
   const enemies = _colEnemies; enemies.length = 0;
+  // 碰撞统一参考系：玩家当前锚天体中心（小量空间，全精度）
+  const colAnchor = env.relBase.center;
 
   // 玩家（友方）
   if (!playerDead && !onFoot && playerDef && !docking.busy) {
-    const e = _colMakeEntity('player', null, env.p, controller.quaternion, playerDef, env.v);
+    const e = _colMakeEntity('player', null, env.p, env.rel, colAnchor, controller.quaternion, playerDef, env.v);
     if (e) {
       // 质量 ∝ 护盾椭球体积（r0*r1*r2，省略常数）
       e.invMass = 1 / (e.rx * e.ry * e.rz);
@@ -1495,7 +1550,7 @@ function resolveShipCollisions() {
   for (const s of aiShips) {
     if (s.dead || !s.group || !s.def || s.dockedTo) continue;
     const isEnemy = s.def.role === 'enemy';
-    const e = _colMakeEntity('ai', s, s.pos, s.quat, s.def, s.vel ?? [0, 0, 0]);
+    const e = _colMakeEntity('ai', s, s.pos, relIn(s, colAnchor), colAnchor, s.quat, s.def, s.vel ?? [0, 0, 0]);
     if (!e) continue;
     // 只给“由 AI 主动机动”的舰质量：编队舰 / 轨道舰 / 停靠舰 / 空间站 / 战役脚本舰视为不可推动（无穷大质量）。
     // 战役脚本舰的位姿/速度由脚本直接驱动，被碰撞推开会和脚本每帧互相顶 → 目标来回抖。
@@ -1546,15 +1601,15 @@ function resolveShipCollisions() {
           // 双方都不可推动（空间站/静态舰/编队舰）：都不动，避免互相顶出漂移/抖动
           continue;
         }
-        // 护盾边缘撞击点（世界坐标）：两椭球沿中心连线方向表面重叠区的中点
+        // 护盾边缘撞击点（碰撞参考系小量坐标 + 锚中心）：两椭球沿中心连线方向表面重叠区的中点
         if (pen > 0.5) {
           const mx = a.cx + nx * (ra - pen * 0.5);
           const my = a.cy + ny * (ra - pen * 0.5);
           const mz = a.cz + nz * (ra - pen * 0.5);
-          if (a.kind === 'player') _collisionFxEvents.push({ player: true, p: [mx, my, mz] });
-          else if (a.s) _collisionFxEvents.push({ s: a.s, p: [mx, my, mz] });
-          if (b.kind === 'player') _collisionFxEvents.push({ player: true, p: [mx, my, mz] });
-          else if (b.s) _collisionFxEvents.push({ s: b.s, p: [mx, my, mz] });
+          if (a.kind === 'player') _collisionFxEvents.push({ player: true, p: [mx, my, mz], anchor: colAnchor });
+          else if (a.s) _collisionFxEvents.push({ s: a.s, p: [mx, my, mz], anchor: colAnchor });
+          if (b.kind === 'player') _collisionFxEvents.push({ player: true, p: [mx, my, mz], anchor: colAnchor });
+          else if (b.s) _collisionFxEvents.push({ s: b.s, p: [mx, my, mz], anchor: colAnchor });
         }
         // 按质量分配推开量（敌对双方都不可推动时各让一半，至少不穿模）
         let ia = a.invMass, ib = b.invMass;
@@ -1611,12 +1666,13 @@ function updateAiShips(cam) {
       dy = (c ? (c[1] - cam.ay) : 0) + s.renderRelBody[1] - cam.y;
       dz = (c ? (c[2] - cam.az) : 0) + s.renderRelBody[2] - cam.z;
     } else if (s.engaged && s.bodyKey) {
-      // 交战中的 AI 舰由 npcCombat 直接改 s.pos（会被碰撞推开）：渲染位置按当前 s.pos
-      // 相对所在天体中心现算，避免用到开战前的旧 relBody 残影
-      const c = bodyGamePos(s.bodyKey);
-      dx = (c[0] - cam.ax) + (s.pos[0] - c[0]) - cam.x;
-      dy = (c[1] - cam.ay) + (s.pos[1] - c[1]) - cam.y;
-      dz = (c[2] - cam.az) + (s.pos[2] - c[2]) - cam.z;
+      // 交战中的 AI 舰由 npcCombat 驱动：优先用它每帧维护的高精度 relBody
+      // （s.pos 只是粗值，远星系 pos−center 会量化成 64 m~131 km 台阶 → 抖动）
+      const c = s.center ?? bodyGamePos(s.bodyKey);
+      const rb = s.relBody ?? [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
+      dx = (c[0] - cam.ax) + rb[0] - cam.x;
+      dy = (c[1] - cam.ay) + rb[1] - cam.y;
+      dz = (c[2] - cam.az) + rb[2] - cam.z;
     } else if (s.relBody) {
       // 非编队 AI 舰：用「相对所在天体中心的高精度偏移」+（天体中心 − 相机锚点，同系统内为小量）
       // 直接 (s.pos − cam.ax) 在远星系会被量化成 64 m 台阶 → 舰体闪烁/抖动。
@@ -1835,12 +1891,14 @@ function parkedEntity(def, group, pos, quat) {
   // center 必须给：updateAiPoses / updateAiShips 的「相对天体中心」精度路径会读 s.center，
   // 缺了它换舰后每帧抛异常 → 整个渲染循环停摆（画面像卡死）
   const base = env.relBase;
+  const center = base?.center ? base.center.slice() : pos.slice();
+  const rel = vsub(pos, center);
   return {
     id: def.id, def, name: def.name, short: def.shortName ?? def.name, aliases: def.aliases ?? [],
-    group, metrics: null, bodyKey: 'earth', R: 0, e1: [1, 0, 0], e2: [0, 0, 1], omega: 0, phase: 0,
-    center: base?.center ? base.center.slice() : pos.slice(),
-    pos: pos.slice(), vel: [0, 0, 0], quat: quat.clone(),
-    static: true, staticPos: pos.slice(), staticQuat: quat.clone(),
+    group, metrics: null, bodyKey: base?.key ?? 'earth', R: 0, e1: [1, 0, 0], e2: [0, 0, 1], omega: 0, phase: 0,
+    center,
+    pos: pos.slice(), relBody: rel, vel: [0, 0, 0], quat: quat.clone(),
+    static: true, staticPos: pos.slice(), staticRel: rel.slice(), staticQuat: quat.clone(),
     dockedTo: null,
   };
 }
@@ -1848,7 +1906,13 @@ function parkedEntity(def, group, pos, quat) {
 const _pf = new Vector3();
 const _pu = new Vector3();
 function setPlayerPose(ent) {
-  env.p = ent.pos.slice();
+  // 高精度落位：目标舰带 rel 表示时直接 placeRel（远域星系绝对坐标量化会错位 64 m~131 km）
+  const body = ent.relBody && ent.center
+    ? env.bodies.find((b) => b.key === ent.bodyKey)
+      ?? env.bodies.find((b) => b.center[0] === ent.center[0] && b.center[1] === ent.center[1] && b.center[2] === ent.center[2])
+    : null;
+  if (body) env.placeRel(body, ent.relBody);
+  else env.p = ent.pos.slice();
   env.v = ent.vel.slice();
   _pf.set(0, 0, 1).applyQuaternion(ent.quat);
   _pu.set(0, 1, 0).applyQuaternion(ent.quat);
@@ -1993,6 +2057,7 @@ function switchPlayerTo(id) {
   if (oldOrbit && !oldEnt.dockedTo) {
     oldEnt.static = false;
     oldEnt.staticPos = null;
+    oldEnt.staticRel = null;
     oldEnt.staticQuat = null;
     oldEnt.center = oldOrbit.center.slice();
     if (oldOrbit.bodyKey) oldEnt.bodyKey = oldOrbit.bodyKey;
@@ -2064,6 +2129,7 @@ function onPlayerShipDestroyed() {
     s.dockedTo = null;
     s.static = true;
     s.staticPos = s.pos.slice();
+    s.staticRel = s.relBody ? s.relBody.slice() : vsub(s.pos, s.center);
     s.staticQuat = s.quat.clone();
   }
   combat?.onTorpedoUp();
@@ -6499,10 +6565,12 @@ function spawnPlayerDocked(def) {
   const idx = Math.max(0, Math.min(maxPort, Number(def.dockedTo.port) || 0));
   const pose = dockingPose(t, idx, def);
   if (!pose) return false;
-  env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
+  // 精确落位：目标 rel（换算到玩家锚系）+ 停靠偏移 off，避免远星系绝对坐标量化错位
+  const tr = relIn(t, env.relBase.center);
+  env.placeRel(env.relBase, [tr[0] + pose.off.x, tr[1] + pose.off.y, tr[2] + pose.off.z]);
   env.v = [t.vel[0], t.vel[1], t.vel[2]];
   controller.setAttitude(pose.forward, pose.up, 0);
-  controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+  controller.position.set(env.p[0], env.p[1], env.p[2]);
   env.autoVel = null;
   env.orbitHold = null;
   env.impulseActive = false;
@@ -6699,6 +6767,7 @@ async function boot() {
       pos: env.p,
       vel: env.v,
       quat: controller.quaternion,
+      center: env.relBase.center, relBody: env.rel,
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
       group: playerGroup,
@@ -6729,6 +6798,7 @@ async function boot() {
       pos: env.p,
       vel: env.v,
       quat: controller.quaternion,
+      center: env.relBase.center, relBody: env.rel,
       name: playerDef.shortName ?? playerDef.name,
       def: playerDef,
       group: playerGroup,
@@ -6784,6 +6854,7 @@ async function boot() {
       aiShips, combat, fleetAI, audio: shipAudio, fx: fxLayer,
       getPlayer: () => ({
         pos: env.p, vel: env.v, quat: controller.quaternion,
+        center: env.relBase.center, relBody: env.rel,
         name: playerDef.shortName ?? playerDef.name, def: playerDef,
         group: playerGroup,
         alive: (combat?.playerHealth?.hull ?? 1) > 0, stealth: !!combat?.playerHidden,

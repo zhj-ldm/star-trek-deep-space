@@ -17,6 +17,7 @@ import { ExplosionPool } from '../combat/explosionFx.js';
 import { getPhaserHitFlashFx } from '../combat/phaserImpactFx.js';
 import { WarpFx } from '../effects/warpFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
+import { relIn, setRel, dPos, vsub } from '../../shared/coord.js';
 import { SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../../shared/galaxy/galaxyProfiles.js';
 import {
@@ -608,7 +609,7 @@ export class FleetAI {
           st.vel.set(0, 0, 0);
           if (st.jitter) st.jitter.set(0, 0, 0);
           st.prevLead = [lead.pos[0], lead.pos[1], lead.pos[2]];
-          s.pos = [lead.pos[0] + _v.x, lead.pos[1] + _v.y, lead.pos[2] + _v.z];
+          this._placeAtLead(s, lead, _v);
           s.vel = [0, 0, 0];
           s.aiVel = [0, 0, 0];
           s.quat.copy(formQuat);
@@ -956,6 +957,10 @@ export class FleetAI {
       // 本次曲速「原地待命」的成员：位置/姿态冻结在自己原地（绝不跟到玩家身边），
       // 只在原地播放一遍启动动画的星芒；什么时候加入由 updateWarpFx 的队列决定。
       s.pos = [parked.pos[0], parked.pos[1], parked.pos[2]];
+      if (parked.center && parked.bodyRel) {
+        s.center = parked.center.slice();
+        s.relBody = parked.bodyRel.slice();
+      }
       if (parked.quat) s.quat.copy(parked.quat);
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
@@ -976,7 +981,7 @@ export class FleetAI {
       st.vel.set(0, 0, 0);
       if (st.jitter) st.jitter.set(0, 0, 0);
       st.prevLead = [lead.pos[0], lead.pos[1], lead.pos[2]];
-      s.pos = [lead.pos[0] + _v.x, lead.pos[1] + _v.y, lead.pos[2] + _v.z];
+      this._placeAtLead(s, lead, _v);
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
       s.fleetVel = [lead.vel?.[0] ?? 0, lead.vel?.[1] ?? 0, lead.vel?.[2] ?? 0];
@@ -1057,6 +1062,7 @@ export class FleetAI {
       if (drive === DRIVE_MODE.HOLD) {
         // 定点防守：指挥舰原地不动，只允许原地转向瞄准/开火
         s.pos = st.home.slice();
+        if (st.homeRel && s.center) s.relBody = [st.homeRel.x, st.homeRel.y, st.homeRel.z];
         s.vel = [0, 0, 0];
         s.aiVel = [0, 0, 0];
         s.fleetVel = [0, 0, 0];
@@ -1282,6 +1288,18 @@ export class FleetAI {
   }
 
   /**
+   * 把成员精确落到「指挥舰锚天体中心 + 指挥舰 rel + 槽位偏移」处。
+   * 全程小量相加，s.pos 只回写粗值；s.center/s.relBody 恒精确，
+   * 供碰撞 / npcCombat  targeting / engaged 渲染分支使用（远星系不量化）。
+   */
+  _placeAtLead(s, lead, off) {
+    const lc = lead.center ?? lead.pos;
+    const lr = relIn(lead, lc);
+    setRel(s, lc, [lr[0] + off.x, lr[1] + off.y, lr[2] + off.z]);
+    if (lead.bodyKey) s.bodyKey = lead.bodyKey;
+  }
+
+  /**
    * 位置伺服（锚点局部坐标积分）+ 平滑加减速 + 编队参考姿态。
    * - 位置：始终朝槽位收敛（加速度/速度受限），落在网格上就是规整阵型。
    * - 姿态：lockQuat 非空时（编队跟随）全队锁定同一个编队姿态，
@@ -1381,7 +1399,7 @@ export class FleetAI {
     if (vlen > maxSpeed) st.vel.multiplyScalar(maxSpeed / vlen);
 
     st.off.addScaledVector(st.vel, dt);
-    s.pos = [lead.pos[0] + st.off.x, lead.pos[1] + st.off.y, lead.pos[2] + st.off.z];
+    this._placeAtLead(s, lead, st.off);
     s.vel = [st.vel.x, st.vel.y, st.vel.z];
     s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
     // 真实世界速度 = 领航世界速度 + 槽位相对速度（s.pos 恒为 lead.pos + st.off）。
@@ -1450,8 +1468,6 @@ export class FleetAI {
     if (!grid || !s?.pos || !s.def) return out;
     const ws = this.getWarpState?.();
     if (ws && (ws.active === true || ws.pending === true)) return out;
-    // 远星系绝对坐标 ULP 远大于舰距：位置差不可信，跳过（不干扰现有精度工程）
-    if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
     const slen = s.def.length_m ?? 300;
     const role = s.def.role === 'enemy';
     // 查询半径 = 最大可能的 safe 距离 = 1.5×(本舰长度 + 网格内最大非空间站长度)
@@ -1467,7 +1483,9 @@ export class FleetAI {
       }
       const olen = o.def.length_m ?? 300;
       const safe = (slen + olen) * 1.5;
-      const dx = s.pos[0] - o.pos[0], dy = s.pos[1] - o.pos[1], dz = s.pos[2] - o.pos[2];
+      // 窄相位用精确 rel 差：远星系绝对相减量化成台阶 → 分离力一顿一顿
+      const dv = dPos(s, o);
+      const dx = dv[0], dy = dv[1], dz = dv[2];
       const d2 = dx * dx + dy * dy + dz * dz;
       if (d2 >= safe * safe || d2 < 1e-6) continue;
       const d = Math.sqrt(d2);
@@ -1488,7 +1506,6 @@ export class FleetAI {
     out.set(0, 0, 0);
     const bodies = this.getBodies?.();
     if (!bodies || !bodies.length || !s?.pos || !s.def) return out;
-    if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
     const myR = outerRadius(s.def);
     const sv = s.vel || s.aiVel;
     const vx = sv?.[0] || 0, vy = sv?.[1] || 0, vz = sv?.[2] || 0;
@@ -1498,10 +1515,12 @@ export class FleetAI {
       const R = b?.R ?? 0;
       if (!c || !(R > 0)) continue;
       const keep = R + 1200 + myR;
-      // 未来 3 秒的外推位置：若会擦进天体外层安全壳，就沿径向外推
-      const px = s.pos[0] + vx * 3 - c[0];
-      const py = s.pos[1] + vy * 3 - c[1];
-      const pz = s.pos[2] + vz * 3 - c[2];
+      // 未来 3 秒的外推位置（rel 小量空间）：若会擦进天体外层安全壳，就沿径向外推。
+      // 远星系绝对坐标相减会量化，改用相对天体中心的高精度偏移。
+      const sr = relIn(s, c);
+      const px = sr[0] + vx * 3;
+      const py = sr[1] + vy * 3;
+      const pz = sr[2] + vz * 3;
       const d = Math.hypot(px, py, pz);
       if (d >= keep || d < 1e-3) continue;
       const w = Math.min(950, (keep - d) * 1.6 + 60);
@@ -2440,12 +2459,18 @@ export class FleetAI {
     for (const s of list) {
       const slotIdx = (pf?.slotOf?.get(s.id) ?? 0) + 1;
       const slot = slots[slotIdx] ?? slots[slots.length - 1] ?? { x: 0, y: 0, z: 0 };
-      const to = this._slotWorld(lead, slot, formQuat);
+      // 集结航线全程在本舰锚天体中心 rel 小量空间里算：远星系绝对坐标相减/加里程
+      // 会被量化成 64 m~131 km 台阶，航线方向与 transit 位置一格一格跳。
+      const c = (s.center ?? s.pos).slice();
+      const fromRel = relIn(s, c);
+      const leadRel = relIn(lead, c);
+      const so = new Vector3(slot.x, slot.y, slot.z).applyQuaternion(formQuat);
+      const toRel = [leadRel[0] + so.x, leadRel[1] + so.y, leadRel[2] + so.z];
+      const dvx = toRel[0] - fromRel[0], dvy = toRel[1] - fromRel[1], dvz = toRel[2] - fromRel[2];
+      const d = Math.hypot(dvx, dvy, dvz);
+      const dir = d > 1e-6 ? [dvx / d, dvy / d, dvz / d] : [0, 0, 1];
+      const to = [c[0] + toRel[0], c[1] + toRel[1], c[2] + toRel[2]];
       const from = s.pos.slice();
-      const d = dist3(from, to);
-      const dir = d > 1e-6
-        ? [(to[0] - from[0]) / d, (to[1] - from[1]) / d, (to[2] - from[2]) / d]
-        : [0, 0, 1];
       // 本舰到达时长 = 基准 ± 随机漂移（下限 6 s，保证不出现瞬间到达）
       // 用 (rand*2-1) 得到 [-1,1] 的随机漂移，再乘 RALLY_JITTER_S
       const jit = (Math.random() * 2 - 1) * RALLY_JITTER_S;
@@ -2455,7 +2480,7 @@ export class FleetAI {
       const v = Math.max(2500, Math.min(vmax, d / wantDur));
       // 实际时长：封顶速度仍赶不上 wantDur（d 很远）时按 d/v；否则正好 wantDur
       const dur = Math.max(6, d / v);
-      s.rallying = { from, to, dir, dist: d, traveled: 0, dur, t: 0, v };
+      s.rallying = { from, to, fromRel, toRel, center: c, dir, dist: d, traveled: 0, dur, t: 0, v };
       eta = Math.max(eta, dur);
     }
     this.selected.clear();
@@ -2526,21 +2551,35 @@ export class FleetAI {
     const k = Math.min(1, r.t / r.dur);
     const ease = k < 0.15 ? k / 0.15 : (k > 0.85 ? (1 - k) / 0.15 : 1);
     const speed = r.v * (0.25 + 0.75 * ease);
-    // 里程用标量累加（从起点按方向 × 里程算出位置，避免大坐标逐步累加丢精度）
+    // 里程用标量累加，在 rel 小量空间积分（远星系绝对坐标加里程会量化成台阶）
     r.traveled = Math.min(r.dist, r.traveled + speed * dt);
-    s.pos = [
-      r.from[0] + r.dir[0] * r.traveled,
-      r.from[1] + r.dir[1] * r.traveled,
-      r.from[2] + r.dir[2] * r.traveled,
-    ];
+    if (r.fromRel && r.center) {
+      s.center = r.center.slice();
+      s.relBody = [
+        r.fromRel[0] + r.dir[0] * r.traveled,
+        r.fromRel[1] + r.dir[1] * r.traveled,
+        r.fromRel[2] + r.dir[2] * r.traveled,
+      ];
+      s.pos = [
+        s.center[0] + s.relBody[0], s.center[1] + s.relBody[1], s.center[2] + s.relBody[2],
+      ];
+    } else {
+      s.pos = [
+        r.from[0] + r.dir[0] * r.traveled,
+        r.from[1] + r.dir[1] * r.traveled,
+        r.from[2] + r.dir[2] * r.traveled,
+      ];
+    }
     s.vel = [r.dir[0] * speed, r.dir[1] * speed, r.dir[2] * speed];
     s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
     s.fleetVel = [s.vel[0], s.vel[1], s.vel[2]];
     st.vel.set(s.vel[0], s.vel[1], s.vel[2]);
-    // 航向：船头对准航线，上方向取当地竖直（不随上一步姿态累积翻滚）
+    // 航向：船头对准航线，上方向取当地竖直（用 rel 小量算径向，不随上一步姿态累积翻滚）
     _v.set(r.dir[0], r.dir[1], r.dir[2]);
     let upRef = [0, 1, 0];
-    if (s.bodyKey) {
+    if (s.relBody && Math.hypot(s.relBody[0], s.relBody[1], s.relBody[2]) > 1) {
+      upRef = norm3(s.relBody);
+    } else if (s.bodyKey) {
       const c = bodyGamePos(s.bodyKey);
       const up = [s.pos[0] - c[0], s.pos[1] - c[1], s.pos[2] - c[2]];
       if (Math.hypot(up[0], up[1], up[2]) > 1) upRef = norm3(up);
@@ -2548,6 +2587,10 @@ export class FleetAI {
     s.quat.rotateTowards(attitude(_v, upRef, 0), 1.2 * dt);
     if (k >= 1 || r.dist - r.traveled <= Math.max(5, (s.def?.length_m ?? 300) * 0.02)) {
       s.pos = r.to.slice();
+      if (r.toRel && r.center) {
+        s.center = r.center.slice();
+        s.relBody = r.toRel.slice();
+      }
       s.rallying = null;
       s.vel = [0, 0, 0];
       s.aiVel = [0, 0, 0];
@@ -2599,11 +2642,15 @@ export class FleetAI {
       const st = this.states.get(s);
       if (st) { st.off = null; st.vel.set(0, 0, 0); st.prevLead = null; }
       if (pr) {
-        s.pos = [cf.ax + pr[0], cf.ay + pr[1], cf.az + pr[2]];
+        const pc = this.getPlayer?.()?.center ?? [cf.ax, cf.ay, cf.az];
+        setRel(s, pc, pr);
         s.vel = [0, 0, 0]; s.aiVel = [0, 0, 0];
       } else {
         const p = this.getPlayer?.();
-        if (p?.pos) s.pos = p.pos.slice();
+        if (p?.pos) {
+          s.pos = p.pos.slice();
+          if (p.center && p.relBody) { s.center = p.center.slice(); s.relBody = p.relBody.slice(); }
+        }
       }
       s.renderRel = null;
       s.renderCamRel = null;
@@ -2646,6 +2693,8 @@ export class FleetAI {
         this.warpParked.set(s, {
           pos: s.pos.slice(),
           rel: s.renderRel ? [s.renderRel[0], s.renderRel[1], s.renderRel[2]] : null,
+          bodyRel: s.relBody ? s.relBody.slice() : null,
+          center: s.center ? s.center.slice() : null,
           quat: s.quat.clone ? s.quat.clone() : s.quat,
         });
         this.warpQueue.push({ s, at: t });

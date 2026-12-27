@@ -16,6 +16,7 @@ import { TorpedoPool, closestPointOnEllipsoid, torpedoInterceptPoint, DEFAULT_TO
 import { ExplosionPool } from './explosionFx.js';
 import { getPhaserHitFlashFx } from './phaserImpactFx.js';
 import { bodyGamePos } from '../../shared/scenario/scenario.js';
+import { dPos, distP, relIn, moveBy, setRel, vsub } from '../../shared/coord.js';
 import { allowFire, playWeapon } from './fireAudio.js';
 import { PhaserBalls } from './effects.js';
 import {
@@ -222,6 +223,9 @@ export class NpcCombat {
     st.prevPos[0] = s.pos[0];
     st.prevPos[1] = s.pos[1];
     st.prevPos[2] = s.pos[2];
+    // 高精度 rel 快照：渲染插值用它（不用量化 pos 反推）
+    st.prevRel = s.relBody ? s.relBody.slice() : null;
+    st.prevCenter = s.center ? s.center.slice() : null;
     st.prevQuat.copy(s.quat);
     st.prevOk = true;
     st.moved = true;
@@ -288,6 +292,26 @@ export class NpcCombat {
     return st.target?.ship?.pos ?? null;
   }
 
+  /** 目标实体（玩家包装或 AI 舰），供高精度坐标工具用 */
+  _targetEnt(st, player) {
+    return st.target?.type === 'player' ? player : (st.target?.ship ?? null);
+  }
+
+  /** s→目标 的精确位移向量（rel 空间小量；远星系绝对相减会量化成 64 m~131 km 台阶） */
+  _toTarget(s, st, player) {
+    const te = this._targetEnt(st, player);
+    return te?.pos ? dPos(te, s) : null;
+  }
+
+  /** 当地“上”方向（行星径向）：用 rel 小量算，远星系不量化 */
+  _upHint(s) {
+    const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
+    if (!near) return [0, 1, 0];
+    const r = relIn(s, near);
+    const l = Math.hypot(r[0], r[1], r[2]);
+    return l > 1e-6 ? [r[0] / l, r[1] / l, r[2] / l] : [0, 1, 0];
+  }
+
   /**
    * 目标的护盾椭球（场景 = 相机相对坐标）：中心 + 姿态 + 三个半轴。
    * 玩家与 AI 舰走同一套 ship.json 护盾标记，取不到时返回 null。
@@ -305,11 +329,17 @@ export class NpcCombat {
     const q = src?.quat;
     const def = src?.def;
     if (!pos || !q || !def) return null;
-    const origin = new Vector3(
-      (pos[0] - camWorld.ax) - camWorld.x,
-      (pos[1] - camWorld.ay) - camWorld.y,
-      (pos[2] - camWorld.az) - camWorld.z,
-    );
+    const origin = (src.center && src.relBody)
+      ? new Vector3(
+        (src.center[0] - camWorld.ax) + src.relBody[0] - camWorld.x,
+        (src.center[1] - camWorld.ay) + src.relBody[1] - camWorld.y,
+        (src.center[2] - camWorld.az) + src.relBody[2] - camWorld.z,
+      )
+      : new Vector3(
+        (pos[0] - camWorld.ax) - camWorld.x,
+        (pos[1] - camWorld.ay) - camWorld.y,
+        (pos[2] - camWorld.az) - camWorld.z,
+      );
     const root = isPlayer ? (player?.group ?? null) : (t?.ship?.group ?? null);
     return { origin, q, def, root };
   }
@@ -340,6 +370,13 @@ export class NpcCombat {
   }
 
   _shipCamRel(s, camWorld) {
+    if (s.center && s.relBody) {
+      return new Vector3(
+        (s.center[0] - camWorld.ax) + s.relBody[0] - camWorld.x,
+        (s.center[1] - camWorld.ay) + s.relBody[1] - camWorld.y,
+        (s.center[2] - camWorld.az) + s.relBody[2] - camWorld.z,
+      );
+    }
     return new Vector3(
       (s.pos[0] - camWorld.ax) - camWorld.x,
       (s.pos[1] - camWorld.ay) - camWorld.y,
@@ -374,14 +411,14 @@ export class NpcCombat {
     const range = F.detectRange_m ?? 50000;
     const cands = [];
     if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth) {
-      const d = dist3(s.pos, player.pos);
+      const d = distP(s, player);
       if (d <= range) cands.push({ type: 'player', d });
     }
     for (const o of this.aiShips) {
       if (o === s || !this._validShipTarget(o, s)) continue;
       // T4: 配额已满的目标不进候选（与 fleetAI 共享同一张配额表）
       if (this._quotaUsed(o.id) >= this._quotaLimitOf(o)) continue;
-      const d = dist3(s.pos, o.pos);
+      const d = distP(s, o);
       if (d <= range) cands.push({ type: 'ship', ship: o, d });
     }
     if (!cands.length) return null;
@@ -395,8 +432,8 @@ export class NpcCombat {
   /** 以受限制的角速度把船头平滑转向前方（dirArr 为场景系单位向量） */
   _steerFighter(s, dirArr, dt, upHint) {
     const F = this._aiParams(s).fighter ?? {};
-    const far = [s.pos[0] + dirArr[0] * 1000, s.pos[1] + dirArr[1] * 1000, s.pos[2] + dirArr[2] * 1000];
-    const desired = faceQuat(s.pos, far, upHint);
+    // faceQuat 只用方向差：直接传单位方向（避免 s.pos+dir*1000 在远星系被量化）
+    const desired = faceQuat([0, 0, 0], dirArr, upHint);
     smoothTurnTowards(s, '_turnVel', s.quat, desired, F.turnRate_rad_s ?? 1.9, dt, { tauUp: 0.32, tauDown: 0.28 });
   }
 
@@ -411,11 +448,7 @@ export class NpcCombat {
     st.speed = st.speed ?? 0;
     st.speed = st.speed < target ? Math.min(target, st.speed + acc) : Math.max(target, st.speed - acc);
     const fwd = _f.set(0, 0, 1).applyQuaternion(s.quat);
-    s.pos = [
-      s.pos[0] + fwd.x * st.speed * dt,
-      s.pos[1] + fwd.y * st.speed * dt,
-      s.pos[2] + fwd.z * st.speed * dt,
-    ];
+    moveBy(s, fwd.x * st.speed * dt, fwd.y * st.speed * dt, fwd.z * st.speed * dt);
     s.vel = [fwd.x * st.speed, fwd.y * st.speed, fwd.z * st.speed];
     // 记录 AI 主动机动分量：玩家的速度同步只跟轨道/惯性速度，不跟随这部分
     s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
@@ -432,35 +465,29 @@ export class NpcCombat {
 
     if (!this._validTarget(st, player)) this._setFighterTarget(st, null);
     if (st.target) {
-      const tp = this._targetPos(st, player);
-      if (!tp || dist3(s.pos, tp) > range) this._setFighterTarget(st, null);
+      const tv = this._toTarget(s, st, player);
+      if (!tv || Math.hypot(tv[0], tv[1], tv[2]) > range) this._setFighterTarget(st, null);
     }
     // 丢目标后加冷却再重选，避免在两个等距目标之间每帧随机摆头
     if (!st.target && st.retargetCd <= 0) {
       this._setFighterTarget(st, this._pickFighterTarget(s, player));
       st.retargetCd = 0.8 + Math.random() * 0.7;
     }
-    const targetPos = this._targetPos(st, player);
-
-    const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
-    const upHint = near
-      ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
-      : [0, 1, 0];
+    const toT = this._toTarget(s, st, player);
+    const upHint = this._upHint(s);
 
     // 没有目标：平滑减速到悬停（不瞬停、不原地打转，也不会一直飞离星系）
-    if (!targetPos) {
+    if (!toT) {
       this._flyFighter(s, st, dt, 1, true);
       s.engaged = true;     // 仍由 AI 接管移动，避免被轨道逻辑瞬间拉回
       return;
     }
 
-    const dist = dist3(s.pos, targetPos);
+    const dist = Math.hypot(toT[0], toT[1], toT[2]);
 
     if (st.phase === 'egress') {
       // 飞远：船头朝目标的反方向
-      const away = norm3([
-        s.pos[0] - targetPos[0], s.pos[1] - targetPos[1], s.pos[2] - targetPos[2],
-      ]);
+      const away = norm3([-toT[0], -toT[1], -toT[2]]);
       this._steerFighter(s, away, dt, upHint);
       const fwd = _u.set(0, 0, 1).applyQuaternion(s.quat);
       const aimDot = fwd.x * away[0] + fwd.y * away[1] + fwd.z * away[2];
@@ -477,9 +504,7 @@ export class NpcCombat {
     }
 
     // approach：对准并冲向目标，期间一直开火；冲到 passDistance 以内才允许转弯脱离
-    const to = norm3([
-      targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
-    ]);
+    const to = norm3(toT);
     // T3 同阵营软分离：与友机/友舰过近时把分离速度混入转向方向，避免全叠在目标附近
     let steerDir = to;
     if (this.spatialGrid) {
@@ -503,7 +528,7 @@ export class NpcCombat {
     if (!st.charge && dist <= (F.fireRange_m ?? 9000) && aimDot >= (F.aimDot ?? 0.96)
       && (st.phaserCd <= 0 || st.torpCd <= 0)) {
       // 真正开火交给 update 里的统一调度（错开 220 ms、轮转）
-      st.pendingFirePos = targetPos;
+      st.pendingFirePos = this._targetPos(st, player);
     }
 
     // 必须飞到极近距离（默认 200 m）才掉头脱离，避免远距离放一枪就跑
@@ -555,7 +580,11 @@ export class NpcCombat {
     this._spreadAutonomous.add(key);
     members.sort((a, b) => String(a.id).localeCompare(String(b.id)));
 
-    const anchor = members[0].pos.slice();       // 同编队固定部署点原本相同，取首个成员位置作为锚点
+    // 球壳摆位全程在「首成员锚天体中心」rel 小量空间里算：远星系绝对坐标加几百米偏移
+    // 会被量化成 64 m~131 km 台阶，整队铺开后位置一格一格跳。
+    const a0 = members[0];
+    const anchorC = (a0.center ?? a0.pos).slice();
+    const anchorRel = relIn(a0, anchorC);
     const n = members.length;
     const shells = Math.max(1, Math.min(6, Math.ceil(n / 8)));
     const R = Math.min(16000, Math.max(3000, fl.range_m > 0 ? fl.range_m * 0.32 : 16000));
@@ -575,14 +604,13 @@ export class NpcCombat {
       const y = shellCount > 1 ? 1 - (local + 0.5) * 2 / shellCount : 0;
       const rr = Math.sqrt(Math.max(0, 1 - y * y));
       const th = GOLDEN * (local + shell * 1.7) + phase;
-      const np = [
-        anchor[0] + Math.cos(th) * rr * sr,
-        anchor[1] + y * sr,
-        anchor[2] + Math.sin(th) * rr * sr,
+      const rel = [
+        anchorRel[0] + Math.cos(th) * rr * sr,
+        anchorRel[1] + y * sr,
+        anchorRel[2] + Math.sin(th) * rr * sr,
       ];
-      o.pos = np;
-      if (o.center) o.relBody = [np[0] - o.center[0], np[1] - o.center[1], np[2] - o.center[2]];
-      else o.relBody = null;
+      setRel(o, anchorC, rel);
+      o.bodyKey = a0.bodyKey ?? o.bodyKey;
       o.vel = [0, 0, 0];
       o.aiVel = [0, 0, 0];
       o.fleetVel = [0, 0, 0];
@@ -591,7 +619,7 @@ export class NpcCombat {
       o.static = false;          // fixed(bodyKey) 部署的 static 只是轨道定点：脱离它，允许自主移动
       o.engaged = true;          // 防止 updateAiPoses 下一帧把它们拉回同一个固定点
       const ost = this.states.get(o);
-      if (ost) { ost.prevPos = null; ost.prevOk = false; ost.moved = false; }
+      if (ost) { ost.prevPos = null; ost.prevRel = null; ost.prevOk = false; ost.moved = false; }
     }
   }
 
@@ -600,14 +628,14 @@ export class NpcCombat {
     const D = this._aiParams(s).dogfight ?? {};
     const range = D.detectRange_m ?? 14000;
     if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth) {
-      if (dist3(s.pos, player.pos) <= range) return { type: 'player' };
+      if (distP(s, player) <= range) return { type: 'player' };
     }
     let best = null, bestD = Infinity;
     for (const o of this.aiShips) {
       if (o === s || !this._validShipTarget(o, s)) continue;
       // 配额已满的目标不进候选（与战斗机/fleetAI 共享同一张配额表）
       if (this._quotaUsed(o.id) >= this._quotaLimitOf(o)) continue;
-      const d = dist3(s.pos, o.pos);
+      const d = distP(s, o);
       if (d <= range && d < bestD) { best = { type: 'ship', ship: o }; bestD = d; }
     }
     return best;
@@ -624,8 +652,8 @@ export class NpcCombat {
     // 目标保持/重选（冷却避免每帧随机换目标）
     if (!this._validTarget(st, player)) this._setFighterTarget(st, null);
     if (st.target) {
-      const tp0 = this._targetPos(st, player);
-      if (!tp0 || dist3(s.pos, tp0) > (D.loseRange_m ?? range)) this._setFighterTarget(st, null);
+      const tv0 = this._toTarget(s, st, player);
+      if (!tv0 || Math.hypot(tv0[0], tv0[1], tv0[2]) > (D.loseRange_m ?? range)) this._setFighterTarget(st, null);
     }
     if (!st.target && st.retargetCd <= 0) {
       const picked = this._pickDogfightTarget(s, player);
@@ -640,26 +668,21 @@ export class NpcCombat {
     }
     if (st.orbitSign == null) st.orbitSign = Math.random() < 0.5 ? -1 : 1;
 
-    const targetPos = this._targetPos(st, player);
+    const toT = this._toTarget(s, st, player);
     // 尚未接战且没有目标：不接管，继续原有轨道/巡逻逻辑在远处待机
-    if (!targetPos && !s.engaged) return;
+    if (!toT && !s.engaged) return;
     this._markMoveStart(s, st);
     const maxSpeed = Math.max(0, D.maxSpeed_mps ?? 150);
     const accel = Math.max(0, D.accel_mps2 ?? 55);
-    const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
-    const upHint = near
-      ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
-      : [0, 1, 0];
+    const upHint = this._upHint(s);
 
     // 期望运动方向（场景系）：进击段机头朝目标（+侧向小幅摆动）以便开火；
     // 进入近距后切脱离段（切向+外拉+上下起伏）平滑转个大弯再回来。
     // 两段都只给出「机头要朝哪转」的期望方向，位移严格沿机头 → 全程无侧移漂移。
     let wx = 0, wy = 0, wz = 0;
     let dist = 0;
-    if (targetPos) {
-      const dx = targetPos[0] - s.pos[0];
-      const dy = targetPos[1] - s.pos[1];
-      const dz = targetPos[2] - s.pos[2];
+    if (toT) {
+      const dx = toT[0], dy = toT[1], dz = toT[2];
       dist = Math.hypot(dx, dy, dz) || 1;
       const to = [dx / dist, dy / dist, dz / dist];
 
@@ -705,12 +728,7 @@ export class NpcCombat {
     let wantDir = null;
     if (wantLen > 0.5) wantDir = [wx / wantLen, wy / wantLen, wz / wantLen];
     if (wantDir) {
-      const far = [
-        s.pos[0] + wantDir[0] * 1000,
-        s.pos[1] + wantDir[1] * 1000,
-        s.pos[2] + wantDir[2] * 1000,
-      ];
-      smoothTurnTowards(st, 'turnVel', s.quat, faceQuat(s.pos, far, upHint), rate, dt, { tauUp: 0.34, tauDown: 0.3 });
+      smoothTurnTowards(st, 'turnVel', s.quat, faceQuat([0, 0, 0], wantDir, upHint), rate, dt, { tauUp: 0.34, tauDown: 0.3 });
     } else {
       smoothTurnTowards(st, 'turnVel', s.quat, null, rate, dt, { tauUp: 0.34, tauDown: 0.3 });
     }
@@ -725,26 +743,20 @@ export class NpcCombat {
     st.speed = curSpeed < targetSpeed
       ? Math.min(targetSpeed, curSpeed + maxDv)
       : Math.max(targetSpeed, curSpeed - maxDv);
-    s.pos = [
-      s.pos[0] + _u.x * st.speed * dt,
-      s.pos[1] + _u.y * st.speed * dt,
-      s.pos[2] + _u.z * st.speed * dt,
-    ];
+    moveBy(s, _u.x * st.speed * dt, _u.y * st.speed * dt, _u.z * st.speed * dt);
     s.vel = [_u.x * st.speed, _u.y * st.speed, _u.z * st.speed];
     s.aiVel = [s.vel[0], s.vel[1], s.vel[2]];
     s.engaged = true;
 
-    if (!targetPos) return;   // 无目标：沿当前航向平滑减速悬停（不侧移）
+    if (!toT) return;   // 无目标：沿当前航向平滑减速悬停（不侧移）
 
     // 开火判定：射程内且机头大致对准（真正开火由 updateWeapons 统一错开调度）
-    const toT = norm3([
-      targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2],
-    ]);
-    const aimDot = _u.x * toT[0] + _u.y * toT[1] + _u.z * toT[2];
+    const toTd = norm3(toT);
+    const aimDot = _u.x * toTd[0] + _u.y * toTd[1] + _u.z * toTd[2];
     st.lastDist = dist;
     if (!st.charge && dist <= (D.fireRange_m ?? 5500) && aimDot >= (D.aimDot ?? 0.94)
       && (st.phaserCd <= 0 || st.torpCd <= 0)) {
-      st.pendingFirePos = targetPos;
+      st.pendingFirePos = this._targetPos(st, player);
     }
   }
 
@@ -761,7 +773,6 @@ export class NpcCombat {
     out.set(0, 0, 0);
     const grid = this.spatialGrid;
     if (!grid || !s?.pos || !s.def) return out;
-    if (Math.max(Math.abs(s.pos[0]), Math.abs(s.pos[1]), Math.abs(s.pos[2])) > 1e18) return out;
     const slen = s.def.length_m ?? 300;
     const role = s.def.role === 'enemy';
     // 查询半径 = 最大可能的 safe 距离 = 1.5×(本舰长度 + 网格内最大非空间站长度)
@@ -774,7 +785,9 @@ export class NpcCombat {
       if (!o.isPlayer && o._fleetId && s._fleetId && o._fleetId === s._fleetId) continue;
       const olen = o.def.length_m ?? 300;
       const safe = (slen + olen) * 1.5;
-      const dx = s.pos[0] - o.pos[0], dy = s.pos[1] - o.pos[1], dz = s.pos[2] - o.pos[2];
+      // 窄相位用精确 rel 差（远星系绝对相减量化成台阶 → 分离力一顿一顿）
+      const dv = dPos(s, o);
+      const dx = dv[0], dy = dv[1], dz = dv[2];
       const d2 = dx * dx + dy * dy + dz * dz;
       if (d2 >= safe * safe || d2 < 1e-6) continue;
       const d = Math.sqrt(d2);
@@ -793,12 +806,12 @@ export class NpcCombat {
     // 曲速巡逻舰不追打曲速中的玩家（否则会退出巡逻并减速停机）
     if (s.def?.role === 'enemy' && player?.pos && player.alive !== false && !player.stealth
       && !(s.patrol && player.warp)) {
-      const d = dist3(s.pos, player.pos);
+      const d = distP(s, player);
       if (d <= cfg.detectRange_m) { best = { type: 'player' }; bestD = d; }
     }
     for (const o of this.aiShips) {
       if (o === s || !this._validShipTarget(o, s)) continue;
-      const d = dist3(s.pos, o.pos);
+      const d = distP(s, o);
       if (d <= cfg.detectRange_m && d < bestD) {
         best = { type: 'ship', ship: o };
         bestD = d;
@@ -859,7 +872,7 @@ export class NpcCombat {
     const ph = s.def?.phaser ?? {};
     const emitters = ph.emitter_mode === 'points' && Array.isArray(ph.emitters) ? ph.emitters : [];
     const p = this.getPlayer();
-    const camDist = p?.pos ? dist3(s.pos, p.pos) : 0;
+    const camDist = p?.pos ? distP(s, p) : 0;
     const ring = emitters.length ? null : this._ringOf(s.def);
     const prepV = Number(ph.prepare_s);
     const prep = Math.max(0.05, Math.min(10, Number.isFinite(prepV) ? prepV : 1));
@@ -992,7 +1005,7 @@ export class NpcCombat {
     const fireTarget = st.target;
     let fired = false;
     // 音效距离：舰到相机（玩家）的距离，越远越小声
-    const camDist = player?.pos ? dist3(s.pos, player.pos) : 0;
+    const camDist = player?.pos ? distP(s, player) : 0;
     // 该舰自己的武器音效集（按它的 ship.json audio 配置；没配的键回落到默认资源）
     const aset = this.audio?.combatSetFor?.(s.def) ?? null;
     const applyDamage = (shieldDmg, hullDmg, hitPoint, hullHit = false) => {
@@ -1147,15 +1160,16 @@ export class NpcCombat {
       const P = this._aiParams(s);
       if (!this._validTarget(st, playerRef)) st.target = null;
       if (st.target) {
-        const tp = this._targetPos(st, playerRef);
-        if (!tp || dist3(s.pos, tp) > P.loseRange_m) st.target = null;
+        const tv = this._toTarget(s, st, playerRef);
+        if (!tv || Math.hypot(tv[0], tv[1], tv[2]) > P.loseRange_m) st.target = null;
       }
       if (!st.target) st.target = this._pickTarget(s, playerRef);
 
       const targetPos = this._targetPos(st, playerRef);
+      const toT = this._toTarget(s, st, playerRef);
       st.phaserCd -= dt;
       st.torpCd -= dt;
-      if (!targetPos) {
+      if (!toT) {
         if (st.fixedFace && !isStation && !s.dockedTo) {
           // 定点敌舰刚丢失目标：保持当前朝向（不瞬移弹回静态姿态），继续由 AI 接管姿态
           s.aiVel = [0, 0, 0];
@@ -1170,26 +1184,23 @@ export class NpcCombat {
       }
 
       // 缓慢接近并停下开火；空间站/停靠舰保持原位
-      const dist = dist3(s.pos, targetPos);
+      const dist = Math.hypot(toT[0], toT[1], toT[2]);
       const canMove = !s.static && !s.dockedTo && s.def?.kind !== 'station';
       // 空间站不移动也不转向（保持场景姿态）；定点敌舰由 AI 接管朝向（逐渲染帧限速平滑转向），
       // 停靠舰保持对接口姿态。
       st.fixedFace = !canMove && !isStation && !s.dockedTo;
       // 机头指向目标（+Z 船头），机腹尽量朝最近天体
-      const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
-      const upHint = near
-        ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
-        : [0, 1, 0];
+      const upHint = this._upHint(s);
       if (canMove) {
         this._markMoveStart(s, st);
         // 铁律：船头即航向。①限速把机头平滑转向目标方向（不再直接朝目标平移造成斜移/侧移）
-        _f.set(targetPos[0] - s.pos[0], targetPos[1] - s.pos[1], targetPos[2] - s.pos[2]);
+        _f.set(toT[0], toT[1], toT[2]);
         if (_f.lengthSq() > 1e-12) {
-          smoothTurnTowards(st, 'turnVel', s.quat, faceQuat(s.pos, targetPos, upHint), P.turnRate_rad_s ?? 0.8, dt, { tauUp: 0.34, tauDown: 0.3 });
+          smoothTurnTowards(st, 'turnVel', s.quat, faceQuat([0, 0, 0], toT, upHint), P.turnRate_rad_s ?? 0.8, dt, { tauUp: 0.34, tauDown: 0.3 });
         }
         // ②沿船头前进：距离收敛 + 对准度调速（大角度转弯先慢速转，进入停泊距离平滑减速）
         _u.set(0, 0, 1).applyQuaternion(s.quat).normalize();
-        const tx = targetPos[0] - s.pos[0], ty = targetPos[1] - s.pos[1], tz = targetPos[2] - s.pos[2];
+        const tx = toT[0], ty = toT[1], tz = toT[2];
         const tl = Math.hypot(tx, ty, tz);
         const aimDot = tl > 1e-6 ? (_u.x * tx + _u.y * ty + _u.z * tz) / tl : 1;
         const remain = Math.max(0, dist - P.holdDistance_m);
@@ -1204,11 +1215,7 @@ export class NpcCombat {
         if (step > remain) step = remain;
         if (remain <= 1e-6) { step = 0; st.speed = 0; }
         if (step > 0) {
-          s.pos = [
-            s.pos[0] + _u.x * step,
-            s.pos[1] + _u.y * step,
-            s.pos[2] + _u.z * step,
-          ];
+          moveBy(s, _u.x * step, _u.y * step, _u.z * step);
           s.vel = [_u.x * st.speed, _u.y * st.speed, _u.z * st.speed];
         } else {
           s.vel = [0, 0, 0];
@@ -1254,15 +1261,12 @@ export class NpcCombat {
         // 战斗机/缠斗模式自行限速转向船头，不能再被定点朝向二次叠加（会突破转向角速度上限）
         if (st.mode === 'dogfight' || st.mode === 'fighter') continue;
         if (!sameAnchor(s.pos, camWorld)) continue;
-        const tp = this._targetPos(st, pl);
-        if (!tp) continue;
-        const near = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
-        const upHint = near
-          ? norm3([s.pos[0] - near[0], s.pos[1] - near[1], s.pos[2] - near[2]])
-          : [0, 1, 0];
+        const tv = this._toTarget(s, st, pl);
+        if (!tv) continue;
+        const upHint = this._upHint(s);
         // 定点敌舰转向也走限速平滑（逐渲染帧逐步转），不再瞬间扭头
         const P = this._aiParams(s);
-        _q.copy(faceQuat(s.pos, tp, upHint));
+        _q.copy(faceQuat([0, 0, 0], tv, upHint));
         smoothTurnTowards(st, 'turnVel', s.quat, _q, P.turnRate_rad_s ?? 0.8, dt, { tauUp: 0.34, tauDown: 0.3 });
       }
     }
@@ -1280,7 +1284,18 @@ export class NpcCombat {
         const c = s.bodyKey ? bodyGamePos(s.bodyKey) : null;
         if (!s.renderRelBody) s.renderRelBody = [0, 0, 0];
         const p = st.prevPos;
-        if (c) {
+        if (st.prevRel && s.relBody && s.center) {
+          // 高精度：直接插值 rel 小量（moveBy 每步维护的精确 relBody），
+          // 不用量化后的 pos−center 反推（远星系会带 64 m~131 km 台阶 → 渲染抖动）
+          const pr = st.prevRel;
+          const cr = s.relBody;
+          const dc = st.prevCenter
+            ? [s.center[0] - st.prevCenter[0], s.center[1] - st.prevCenter[1], s.center[2] - st.prevCenter[2]]
+            : [0, 0, 0];
+          s.renderRelBody[0] = (pr[0] + dc[0]) + (cr[0] - pr[0] - dc[0]) * alpha;
+          s.renderRelBody[1] = (pr[1] + dc[1]) + (cr[1] - pr[1] - dc[1]) * alpha;
+          s.renderRelBody[2] = (pr[2] + dc[2]) + (cr[2] - pr[2] - dc[2]) * alpha;
+        } else if (c) {
           const px = p[0] - c[0], py = p[1] - c[1], pz = p[2] - c[2];
           const cx = s.pos[0] - c[0], cy = s.pos[1] - c[1], cz = s.pos[2] - c[2];
           s.renderRelBody[0] = px + (cx - px) * alpha;

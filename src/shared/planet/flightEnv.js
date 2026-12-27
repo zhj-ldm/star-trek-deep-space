@@ -154,12 +154,28 @@ export class PlanetFlight {
     this.impulseBraking = false;
     this.impulseLevel = 0;
     this.syncFrameVel = false;
+    this.placeRel(body, relVec);
+    this.v = [velVec[0], velVec[1], velVec[2]];
+    this.controller.position.set(this._p[0], this._p[1], this._p[2]);
+  }
+
+  /**
+   * 高精度落位（不清任何推进/曲速状态）：对接同步、自动驾驶贴靠等每帧写位置的场景
+   * 必须走这里，不能走 p = 绝对坐标（远域星系会被量化成 64 m~131 km 台阶，
+   * resyncRel 再把台阶误差烘焙进 rel → 飞船来回颤）。
+   */
+  placeRel(body, relVec) {
     this.relBase = body;
     this.rel = [relVec[0], relVec[1], relVec[2]];
     this._p = add(body.center, this.rel);
     this._relDirty = false;
-    this.v = [velVec[0], velVec[1], velVec[2]];
-    this.controller.position.set(this._p[0], this._p[1], this._p[2]);
+  }
+
+  /** 小步位移：在当前 relBase 的 rel 空间积分（全精度），避免绝对坐标量化 */
+  nudgeRel(dx, dy, dz) {
+    this.rel = [this.rel[0] + dx, this.rel[1] + dy, this.rel[2] + dz];
+    this._p = add(this.relBase.center, this.rel);
+    this._relDirty = false;
   }
 
   /**

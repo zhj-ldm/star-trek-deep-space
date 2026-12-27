@@ -2,6 +2,7 @@
 // 只接管 env.autoVel 与 controller 姿态；不改变飞行物理本身。
 import { Vector3, Quaternion, Matrix4 } from 'three';
 import { L } from '../shared/i18n.js';
+import { relIn, dPos, distP, vsub, vadd, setRel } from '../shared/coord.js';
 
 const DETECT_R_m = 5000;
 const DOCK_GAP_m = 0.6;
@@ -129,7 +130,7 @@ export function dockingPose(target, portIndex, shipDef, myPortIndex = null) {
   // 只有船头对接口 (+Z) 才恰好等于停靠轴 F；船尾/侧面口时不能用 F，
   // 否则姿态与位置会各按一套方向摆放，船体会离对接口一段距离。
   const noseV = new Vector3(0, 0, 1).applyQuaternion(quat);
-  return { pos, off, quat, forward: noseV, up: upV, portPos: pw.Pw, portDir: pw.Dw, dockAxis: F };
+  return { pos, off, quat, forward: noseV, up: upV, portPos: pw.Pw, portDir: pw.Dw, dockAxis: F, portOff: portLocal };
 }
 
 export class DockingSystem {
@@ -156,15 +157,44 @@ export class DockingSystem {
     this._mv = null;                // { id, pos, t, vel }
   }
 
-  /** 目标当前实际速度：每 0.12s 用位移差实测一次，首次回退到实体缓存速度 */
+  /** 玩家的高精度包装（center/relBody 供 coord 工具用） */
+  _playerEnt() {
+    return { pos: this.env.p, center: this.env.relBase.center, relBody: this.env.rel };
+  }
+
+  /** 目标在「自身锚天体中心」参考系里的高精度偏移 */
+  _tRel(t) {
+    return relIn(t, t.center ?? t.pos);
+  }
+
+  /** 玩家在「目标锚天体中心」参考系里的高精度偏移 */
+  _pRelIn(t) {
+    return relIn(this._playerEnt(), t.center ?? t.pos);
+  }
+
+  /** 把玩家精确落到「目标锚系 rel」处（换算回玩家自己的锚，不走量化 p setter） */
+  _placePlayerAtTargetRel(t, relVec) {
+    const base = this.env.relBase;
+    const tc = t.center ?? t.pos;
+    const rel = [
+      (tc[0] - base.center[0]) + relVec[0],
+      (tc[1] - base.center[1]) + relVec[1],
+      (tc[2] - base.center[2]) + relVec[2],
+    ];
+    this.env.placeRel(base, rel);
+  }
+
+  /** 目标当前实际速度：每 0.12s 用位移差实测一次，首次回退到实体缓存速度。
+   *  位移差在 rel 空间算（远域星系绝对坐标 ULP 64 m~131 km，直接相减全是台阶）。 */
   measureVel(t) {
     if (!t?.pos) return [0, 0, 0];
     const now = this.env.time ?? 0;
+    const c = t.center ?? t.pos;
+    const r = relIn(t, c);
     let m = this._mv;
     if (!m || m.id !== t.id) {
       m = this._mv = {
-        id: t.id,
-        pos: [t.pos[0], t.pos[1], t.pos[2]],
+        id: t.id, c: c.slice(), r,
         t: now,
         vel: [t.vel[0] ?? 0, t.vel[1] ?? 0, t.vel[2] ?? 0],
       };
@@ -173,11 +203,12 @@ export class DockingSystem {
     const dt = now - m.t;
     if (dt >= 0.12) {
       m.vel = [
-        (t.pos[0] - m.pos[0]) / dt,
-        (t.pos[1] - m.pos[1]) / dt,
-        (t.pos[2] - m.pos[2]) / dt,
+        ((c[0] - m.c[0]) + (r[0] - m.r[0])) / dt,
+        ((c[1] - m.c[1]) + (r[1] - m.r[1])) / dt,
+        ((c[2] - m.c[2]) + (r[2] - m.r[2])) / dt,
       ];
-      m.pos = [t.pos[0], t.pos[1], t.pos[2]];
+      m.c = c.slice();
+      m.r = r;
       m.t = now;
     }
     return m.vel;
@@ -201,9 +232,10 @@ export class DockingSystem {
     if (!g) return false;
     const t = this.entityById(g.targetId);
     if (!t) { this.undockGrace = null; return false; }
-    const rx = this.env.p[0] - t.pos[0] - g.rel[0];
-    const ry = this.env.p[1] - t.pos[1] - g.rel[1];
-    const rz = this.env.p[2] - t.pos[2] - g.rel[2];
+    const d = dPos(this._playerEnt(), t);
+    const rx = d[0] - g.rel[0];
+    const ry = d[1] - g.rel[1];
+    const rz = d[2] - g.rel[2];
     if (Math.hypot(rx, ry, rz) > 600) { this.undockGrace = null; return false; }
     return true;
   }
@@ -276,10 +308,11 @@ export class DockingSystem {
   /** 5000 m 内的可对接目标（按距离排序），以及最近目标（超出范围也给出提示） */
   menuState() {
     const me = this.playerId();
+    const pe = this._playerEnt();
     const list = this.getEntities()
       .filter((e) => e.id !== me && (e.def?.dockingPorts?.length ?? 0) > 0)
       .map((e) => {
-        const d = Math.hypot(e.pos[0] - this.env.p[0], e.pos[1] - this.env.p[1], e.pos[2] - this.env.p[2]);
+        const d = distP(pe, e);
         return {
           id: e.id,
           name: e.short ?? e.name ?? e.id,
@@ -369,6 +402,7 @@ export class DockingSystem {
       t.holdTo = null;
       t.static = true;
       t.staticPos = t.pos.slice();
+      t.staticRel = t.relBody ? t.relBody.slice() : vsub(t.pos, t.center ?? t.pos);
       t.staticQuat = t.quat.clone();
     }
     const idx = clamp(portIndex, 0, t.def.dockingPorts.length - 1);
@@ -388,10 +422,16 @@ export class DockingSystem {
     const pose = dockingPose(t, idx, def, this.dockMyPortIndex);
     if (!pose) return false;
 
-    const p = new Vector3(...this.env.p);
+    // 几何全程在「目标锚天体中心」rel 小量空间里算：远域星系绝对坐标相减会被
+    // 量化成 64 m~131 km 台阶 → 接近方向/距离判定来回颤。
+    const tr = this._tRel(t);
+    const pr = this._pRelIn(t);
+    const portRel = new Vector3(
+      tr[0] + pose.portOff.x, tr[1] + pose.portOff.y, tr[2] + pose.portOff.z,
+    );
     const farDist = Math.max(500, (def?.length_m ?? 100) * 0.8, (t.def.length_m ?? 100) * 0.45 + 250);
     const minDist = Math.max(60, (def?.length_m ?? 100) * 0.15);   // 最小走廊长度
-    const toP = p.clone().sub(pose.portPos);
+    const toP = new Vector3(pr[0], pr[1], pr[2]).sub(portRel);
     const dPort = toP.length();
     const axial = toP.dot(pose.portDir);                            // >0 = 在接口外侧
     const lateral = toP.clone().addScaledVector(pose.portDir, -axial).length();
@@ -454,17 +494,21 @@ export class DockingSystem {
     this.env.impulseBraking = false;
     this.env.orbitHold = null;
     if (pose && t) {
-      const p = pose.pos;
       const tv = this.measureVel(t);
-      this.env.p = [p.x, p.y, p.z];
+      // 原地精确解锁：rel 落位到「目标 rel + off」，与停靠时每帧钉的位置完全一致
+      const tr = this._tRel(t);
+      this._placePlayerAtTargetRel(t, [
+        tr[0] + pose.off.x, tr[1] + pose.off.y, tr[2] + pose.off.z,
+      ]);
       this.env.v = [tv[0], tv[1], tv[2]];
       this.controller.setAttitude(pose.forward, pose.up, 0);
-      this.controller.position.set(p.x, p.y, p.z);
+      this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
       // 解锁时急停护盾碰撞：玩家停在接口原位（可能落在目标护盾椭球内）时不被顶开，
       // 否则解除对接后下一帧会被碰撞推开一段距离，看起来像“突然跳到接口上方”。
+      // rel 用精确的停靠偏移 off（= 玩家 − 目标），不用量化绝对坐标相减。
       this.undockGrace = {
         targetId: t.id,
-        rel: [this.env.p[0] - t.pos[0], this.env.p[1] - t.pos[1], this.env.p[2] - t.pos[2]],
+        rel: [pose.off.x, pose.off.y, pose.off.z],
       };
     }
     this.docked = null;
@@ -483,22 +527,27 @@ export class DockingSystem {
     const parent = {
       id: me, def: this.getPlayerDef(),
       pos: this.env.p, vel: this.env.v, quat: this.controller.quaternion,
+      center: this.env.relBase.center, relBody: this.env.rel,
     };
     const pose = dockingPose(parent, child.dockedTo.port ?? 0, child.def);
     child.dockedTo = null;
     if (pose) {
-      // 与子舰侧解除一致：原地解锁（位置与停靠时一致），速度与母舰完全同步
-      const p = pose.pos;
-      child.pos = [p.x, p.y, p.z];
+      // 与子舰侧解除一致：原地解锁（位置与停靠时一致），速度与母舰完全同步。
+      // 位置锚到母舰的锚天体上：rel = 母舰 rel + 精确停靠偏移 off（远星系不量化）。
+      const pr = this.env.rel;
+      const rel = [pr[0] + pose.off.x, pr[1] + pose.off.y, pr[2] + pose.off.z];
+      setRel(child, this.env.relBase.center, rel);
+      child.bodyKey = this.env.relBase.key ?? child.bodyKey;
       child.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
       child.quat.copy(pose.quat);
       child.static = true;
       child.staticPos = child.pos.slice();
+      child.staticRel = rel.slice();
       child.staticQuat = child.quat.clone();
-      // 随动保持：解除后相对母舰位置不变，不被母舰的高速飞行甩开
+      // 随动保持：解除后相对母舰位置不变，不被母舰的高速飞行甩开（偏移用精确 off）
       child.holdTo = {
         targetId: me,
-        offset: [p.x - parent.pos[0], p.y - parent.pos[1], p.z - parent.pos[2]],
+        offset: [pose.off.x, pose.off.y, pose.off.z],
       };
     }
     this.onBanner?.(L(
@@ -527,20 +576,29 @@ export class DockingSystem {
       return;
     }
 
-    const p = new Vector3(...this.env.p);
+    // 全程 rel 小量空间（目标锚系）：玩家/目标/对接口/停靠位都用高精度偏移
+    const tr = this._tRel(t);
+    const pr = this._pRelIn(t);
+    const p = new Vector3(pr[0], pr[1], pr[2]);
+    const portRel = new Vector3(
+      tr[0] + pose.portOff.x, tr[1] + pose.portOff.y, tr[2] + pose.portOff.z,
+    );
+    const dockRel = new Vector3(
+      tr[0] + pose.off.x, tr[1] + pose.off.y, tr[2] + pose.off.z,
+    );
     const fwd = this.controller.forward;
     const turn = TURN_DEG_S * Math.PI / 180 * dt;
 
     // 航点段：船头指向航点；最终段：船头平滑过渡到对接姿态。
     // 关键：停靠点/中转点始终跟随目标的“当前”对接口位姿，而不是 start() 时的快照。
     // 否则目标在轨道上以数 km/s 移动时，飞船会飞向留在原地的旧航点，永远追不上。
-    const staging = pose.portPos.clone().addScaledVector(pose.portDir, ap.stagingDist);
+    const staging = portRel.clone().addScaledVector(pose.portDir, ap.stagingDist);
     const waypoints = [];
     if (ap.detourSide) {
       let side = ap.detourSide.clone();
       side.addScaledVector(pose.portDir, -side.dot(pose.portDir));
       if (side.lengthSq() < 1e-6) side.copy(pose.up);
-      waypoints.push(pose.portPos.clone().addScaledVector(side.normalize(), ap.stagingDist));
+      waypoints.push(portRel.clone().addScaledVector(side.normalize(), ap.stagingDist));
     }
     if (!ap.direct) waypoints.push(staging);
     const wp = waypoints[ap.leg];
@@ -558,7 +616,7 @@ export class DockingSystem {
       speedTarget = Math.min(fast ? 3000 : 600, Math.max(2, dWp * 0.5)) * g;
       if (dWp < (fast ? 80 : 45)) ap.leg++;
     } else {
-      const toDock = pose.pos.clone().sub(p);
+      const toDock = dockRel.clone().sub(p);
       const d = toDock.length();
       // 距离越近速度越低：v ≈ 剩余距离 × 0.5，远段限速巡航，全程无阶跃。
       const cap = fast ? 1200 : (d > 250 ? 400 : 150);
@@ -591,7 +649,7 @@ export class DockingSystem {
     ];
 
     // 最终贴靠判定：位置、姿态、相对速度都到位才吸合
-    const dockDist = pose.pos.distanceTo(p);
+    const dockDist = dockRel.distanceTo(p);
     const dv = Math.hypot(
       this.env.v[0] - tvel[0], this.env.v[1] - tvel[1], this.env.v[2] - tvel[2],
     );
@@ -611,10 +669,11 @@ export class DockingSystem {
       && noseDot > Math.cos(10 * Math.PI / 180)
       && upDot > Math.cos(18 * Math.PI / 180)
       && dv < (fast ? 100 : 30)) {
-      this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
+      // 精确吸合：直接 rel 落位（p setter + resyncRel 会把量化误差烘焙进 rel → 停靠后船颤）
+      this._placePlayerAtTargetRel(t, [dockRel.x, dockRel.y, dockRel.z]);
       this.env.v = [tvel[0], tvel[1], tvel[2]];
       this.controller.setAttitude(pose.forward, pose.up, 0);
-      this.controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+      this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
       this.env.autoVel = [tvel[0], tvel[1], tvel[2]];
       this.docked = { targetId: this.targetId, portIndex: this.portIndex };
       this.mode = 'docked';
@@ -643,11 +702,17 @@ export class DockingSystem {
     const pose = dockingPose(t, this.docked.portIndex, this.getPlayerDef(), this.dockMyPortIndex);
     if (!pose) return;
     const tv = this.measureVel(t);
-    this.env.p = [pose.pos.x, pose.pos.y, pose.pos.z];
+    // 每帧精确钉在口上：目标 rel + 精确停靠偏移 off，全程小量相加。
+    // 旧写法 env.p = pose.pos（绝对量化）→ resyncRel 每帧把 64 m~131 km 台阶误差
+    // 烘焙进 rel，玩家船在远星系停靠时就会来回颤。
+    const tr = this._tRel(t);
+    this._placePlayerAtTargetRel(t, [
+      tr[0] + pose.off.x, tr[1] + pose.off.y, tr[2] + pose.off.z,
+    ]);
     this.env.v = [tv[0], tv[1], tv[2]];
     this.env.autoVel = [tv[0], tv[1], tv[2]];
     this.controller.setAttitude(pose.forward, pose.up, 0);
-    this.controller.position.set(pose.pos.x, pose.pos.y, pose.pos.z);
+    this.controller.position.set(this.env.p[0], this.env.p[1], this.env.p[2]);
   }
 
   // ---------------------------------------------------------------- 切换飞船
