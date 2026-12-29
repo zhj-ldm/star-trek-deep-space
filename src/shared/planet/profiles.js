@@ -152,7 +152,7 @@ function makeBodyProfile(b) {
     } : undefined,
     // 光滑球面下几何只需解析球面曲率：level 8 的网格弦高已 < 0.1 m，
     // 再细没有视觉收益；区块数因此很小，不会截断 → 无兜底补丁闪烁
-    lod: { baseLevel: 0, baseGrid: 32, maxLevel: 8, maxChunks: 1200, cacheMax: 2000 },
+    lod: { baseLevel: 0, baseGrid: 16, maxLevel: 8, maxChunks: 1200, cacheMax: 2000 },
     mapColor: b.mapColor,
     solar: b,
     detailed: false,
