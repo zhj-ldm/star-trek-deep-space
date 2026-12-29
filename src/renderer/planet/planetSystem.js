@@ -52,7 +52,10 @@ const WORKER_POOL = { list: [], next: 0 };
 export function setPlanetTerrainMode(on) {
   on = !!on;
   setTerrainEnabled(on);
-  for (const w of WORKER_POOL.list) w.postMessage({ type: 'terrainEnabled', enabled: on });
+  for (const w of WORKER_POOL.list) {
+    w.__ackedEnabled = undefined;   // 等 worker ack 之前不派区块请求
+    try { w.postMessage({ type: 'terrainEnabled', enabled: on }); } catch {}
+  }
   for (const ps of SYSTEMS.values()) ps.setTerrainSetting?.(on);
 }
 
@@ -82,6 +85,7 @@ export function probeTerrainWorkers(timeoutMs = 700) {
         got.set(idx, {
           idx, terrainEnabled: !!d.terrainEnabled, maps: d.maps ?? [],
           built: d.built ?? 0, lastError: d.lastError || '',
+          ready: !!w.__ready, ackedMaps: w.__ackedMaps ? [...w.__ackedMaps] : [], ackedEnabled: w.__ackedEnabled,
         });
         if (got.size >= pool.length) finish();
       };
@@ -92,12 +96,49 @@ export function probeTerrainWorkers(timeoutMs = 700) {
   });
 }
 
-/** 把当前地形开关与所有已装好的高度图同步给某个 worker（新建/重建时必须补发：
- *  否则新 worker 没有高度图，生成的区块退化成噪声地形，和别的块拼不上 → 随机"缺块"/地形异常） */
+/** 把当前地形开关与所有已装好的高度图同步给某个 worker（新建/重建/握手时必须补发：
+ *  否则新 worker 没有高度图，生成的区块退化成 h=0 光滑球面，和别的块拼不上 → 随机"缺块"/地形没了）。
+ *  重置 ack 记录：worker 处理完会回 stateAck，没 ack 之前 _pickWorker 不会给它派区块请求。 */
 function syncWorkerTerrain(w) {
-  w.postMessage({ type: 'terrainEnabled', enabled: isTerrainEnabled() });
+  w.__ackedEnabled = undefined;
+  if (!w.__ackedMaps) w.__ackedMaps = new Set();
+  w.__ackedMaps.clear();
+  try { w.postMessage({ type: 'terrainEnabled', enabled: isTerrainEnabled() }); } catch { return; }
   for (const ps of SYSTEMS.values()) {
-    if (ps._terrainMapPayload) w.postMessage({ type: 'terrainMap', key: ps.key, map: ps._terrainMapPayload });
+    if (ps._terrainMapPayload) {
+      try { w.postMessage({ type: 'terrainMap', key: ps.key, map: ps._terrainMapPayload }); } catch {}
+    }
+  }
+}
+
+/** 把地形开关+高度图同步给池里所有 worker（PlanetSystem.init 装好高度图后调用） */
+function syncAllWorkersTerrain() {
+  for (const w of WORKER_POOL.list) syncWorkerTerrain(w);
+}
+
+let __lastWorkerSyncCheck = 0;
+/** 兜底巡检（每秒一次）：任何 worker 只要没确认收到地形开关/某天体高度图，就补发。
+ *  实测发现：worker 刚创建、模块还在加载时发过去的消息（terrainEnabled/terrainMap/区块请求）
+ *  全部石沉大海（日志实证：6 个 worker 都 built=166 但 maps=[]，按 h=0 生成光滑球 → "地形没了只剩贴图"）。
+ *  所以不能只"发一次"，必须靠 workerReady 握手 + 每秒巡检补发，且未确认前不给它派活。 */
+export function ensureWorkerTerrainSync() {
+  const now = performance.now();
+  if (now - __lastWorkerSyncCheck < 1000) return;
+  __lastWorkerSyncCheck = now;
+  if (!WORKER_POOL.list.length) return;
+  const enabled = isTerrainEnabled();
+  for (const w of WORKER_POOL.list) {
+    if (!w.__ready) continue; // 还没握手：等 workerReady 事件里全量同步
+    if (w.__ackedEnabled !== enabled) {
+      try { w.postMessage({ type: 'terrainEnabled', enabled }); } catch {}
+    }
+    if (!enabled) continue;
+    for (const ps of SYSTEMS.values()) {
+      if (!ps._terrainMapPayload) continue;
+      if (w.__ackedMaps && w.__ackedMaps.has(ps.key)) continue;
+      console.warn('TERRAIN_WORKER_RESYNC ' + ps.key);
+      try { w.postMessage({ type: 'terrainMap', key: ps.key, map: ps._terrainMapPayload }); } catch {}
+    }
   }
 }
 
@@ -105,9 +146,24 @@ function syncWorkerTerrain(w) {
  *  会吞掉 1/N 的请求永不返回 → 那些区块反复超时重试仍随机缺失） */
 function spawnTerrainWorker() {
   const w = new Worker(new URL('./terrainWorker.js', import.meta.url), { type: 'module' });
+  w.__ready = false;
+  w.__ackedEnabled = undefined;
+  w.__ackedMaps = new Set();
   w.onmessage = (e) => {
-    const ps = SYSTEMS.get(e.data.sys);
-    if (ps) ps._onChunk(e.data);
+    const d = e.data || {};
+    // worker 模块加载完成握手：此时起消息才会被正常处理 → 立即重发地形开关+高度图，等它 ack
+    if (d.type === 'workerReady') {
+      w.__ready = true;
+      syncWorkerTerrain(w);
+      return;
+    }
+    if (d.type === 'stateAck') {
+      if (d.kind === 'enabled') w.__ackedEnabled = !!d.enabled;
+      else if (d.kind === 'map' && d.key) (w.__ackedMaps ??= new Set()).add(d.key);
+      return;
+    }
+    const ps = SYSTEMS.get(d.sys);
+    if (ps) ps._onChunk(d);
   };
   w.onerror = (e) => {
     console.error('terrainWorker error, respawn:', e?.message || e);
@@ -629,7 +685,6 @@ export class PlanetSystem {
       // 可地形行星（地球/月球/类地与岩石行星）：按自身全球贴图预烘焙一次高度图，
       // 主线程 + 所有地形 Worker 共用，渲染顶点 / 法线 / 碰撞都查同一张图。
       // 地形关闭时不烘焙高度图：所有天体按光滑球面渲染（高度场 0），碰撞也按光滑球面
-      for (const w of workerPool()) w.postMessage({ type: 'terrainEnabled', enabled: !!this.terrainOn });
       if (this.terrainOn && this.profile.terrainable) {
         // 偶发烘焙失败（启动瞬间解码/内存抖动）不能静默放过：所有星球解析振幅为 0，
         // 没有高度图 → terrainHeight 恒 0 → 整颗变光滑球（"地形直接没了"）。失败就重试几次。
@@ -644,7 +699,6 @@ export class PlanetSystem {
             data: tm.data, key: this.key, stats: tm.stats || null,
           };
           this._terrainMapPayload = payload;
-          for (const w of workerPool()) w.postMessage({ type: 'terrainMap', key: this.key, map: payload });
         } else {
           console.warn('TERRAIN_MAP_MISSING ' + this.key);
         }
@@ -652,6 +706,10 @@ export class PlanetSystem {
         this.terrainMap = null;
         this._terrainMapPayload = null;
       }
+      // 把地形开关+高度图同步给所有 worker：发完不算数，worker 回 stateAck 之前
+      // _pickWorker 不会给它派任何区块请求（杜绝按 h=0 生成光滑球面的块进缓存）；
+      // 若此刻 worker 还在加载模块（消息会丢），workerReady 握手 + 每秒巡检会补发。
+      syncAllWorkersTerrain();
       // 常驻基础覆盖层：所有面的最粗区块，内缩后长期可见，保证 LOD 缺口不会露出天空。
       // 用 level 0（六块）而不是 level 1/2：全近景后每颗天体都要常驻一层，
       // 24/96 块的基础层乘上上百颗天体就是几 GB 显存。
@@ -914,14 +972,33 @@ export class PlanetSystem {
     mat.colorNode = surf.mul(mix(float(1), dayMask, this.uNight));
   }
 
+  /** 选一个「已握手、且已确认收到地形开关/本天体高度图」的 worker；
+   *  没有一个合格就返回 null（宁可这一帧不发，也绝不把区块发给会按 h=0 生成光滑球面的 worker） */
+  _pickWorker() {
+    const pool = workerPool();
+    const n = pool.length;
+    if (!n) return null;
+    const enabled = isTerrainEnabled();
+    const needMap = this.terrainOn && !!this.profile?.terrainable && !!this._terrainMapPayload;
+    for (let i = 0; i < n; i++) {
+      const idx = (this.nextWorker + i) % n;
+      const w = pool[idx];
+      if (!w.__ready || w.__ackedEnabled !== enabled) continue;
+      if (needMap && !(w.__ackedMaps && w.__ackedMaps.has(this.key))) continue;
+      this.nextWorker = idx + 1;
+      return w;
+    }
+    return null;
+  }
+
   _request(chunk) {
-    if (this.pending.has(chunk.key)) return;
+    if (this.pending.has(chunk.key)) return false;
+    const w = this._pickWorker();
+    if (!w) return false;
     this.pending.set(chunk.key, true);
     this.pendingAt.set(chunk.key, performance.now());
-    const pool = workerPool();
-    const w = pool[this.nextWorker++ % pool.length];
     this.stats.requested++;
-    w.postMessage({
+    const ok = (() => { try { w.postMessage({
       // sys：响应回来时用它把区块派发回本天体（见 workerPool 的 onmessage）
       sys: this.key,
       id: chunk.key, key: chunk.key, face: chunk.face, level: chunk.level,
@@ -934,7 +1011,13 @@ export class PlanetSystem {
       // 基础层不再人为下沉：它只在新细节集尚未建齐时单独显示（整球兜底），
       // 或本身被选中时显示；与细节块不再重叠，因此不会从山里穿出来也不会露出深色缝。
       baseDrop: 0,
-    });
+    }); return true; } catch { return false; } })();
+    if (!ok) {
+      this.pending.delete(chunk.key);
+      this.pendingAt.delete(chunk.key);
+      return false;
+    }
+    return true;
   }
 
   /** 整球 CDLOD 切片：与流式 selectChunks 同一套"尺寸/距离"角尺寸规则，从根节点（level 0）递归，
@@ -1122,9 +1205,10 @@ export class PlanetSystem {
     cands.sort((a, b) => b.r - a.r);
     let left = Math.min(24, Math.max(0, maxPending - this.pending.size));
     for (const c of cands) {
-      if (left-- <= 0) break;
+      if (left <= 0) break;
       this._fullWanted.add(c.key);
-      this._request(c);
+      if (!this._request(c)) break; // 没有就绪 worker（未握手/未 ack 高度图）：下一拍再发
+      left--;
     }
   }
 
@@ -1214,6 +1298,8 @@ export class PlanetSystem {
     // 再画只会是一团抖动碎片 → 直接隐藏。
     if (!(dCam < MAX_RENDER_D_m)) { this.root.visible = false; return; }
     this.root.visible = true;
+    // 用地形 Worker 巡检（每秒）：补发丢了的地形开关/高度图，未 ack 的 worker 不派区块
+    ensureWorkerTerrainSync();
     // 请求看门狗（见 _sweepStaleRequests）：让丢失的 worker 响应自愈
     this._sweepStaleRequests(performance.now());
     // ---------------- 视角模式与目标区块集 ----------------
@@ -1322,11 +1408,21 @@ export class PlanetSystem {
       if (!missing.length) return left;
       missing.sort((a, b) => (a.dist ?? 0) - (b.dist ?? 0));
       for (const c of missing) {
-        if (left-- <= 0) break;
-        this._request(c);
+        if (left <= 0) break;
+        if (!this._request(c)) break;
+        left--;
       }
       return Math.max(0, left);
     };
+    // 基础覆盖层补发：worker 未握手/未 ack 时 init 里的基础块请求会被跳过（不入 pending），这里补齐
+    if (!this.baseReady) {
+      for (const key of this.baseKeys) {
+        if (this.cache.has(key) || this.pending.has(key)) continue;
+        const [f, l, ix, iy] = key.split('_').map(Number);
+        if (![f, l, ix, iy].every(Number.isFinite)) continue;
+        if (!this._request({ key, face: f, level: l, ix, iy })) break;
+      }
+    }
     requestMissing(sel.chunks, fullPin ? 24 : Math.min(40, this.lodCfg.chunkBudgetPerFrame ?? 48));
 
     // 预热下一模式：太空下降时预热近地流式集；近地上升时预热太空整球集。

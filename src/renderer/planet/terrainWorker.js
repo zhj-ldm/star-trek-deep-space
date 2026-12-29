@@ -28,8 +28,10 @@ function handleMessage(msg) {
     return;
   }
   // 地形总开关（开始界面设置；Worker 独立作用域，必须由主线程广播同步）
+  // 处理完必须回 ack：主线程在收到 ack 之前不会把任何区块请求派给这个 worker（见 planetSystem._pickWorker）
   if (msg.type === 'terrainEnabled') {
     setTerrainEnabled(!!msg.enabled);
+    self.postMessage({ type: 'stateAck', kind: 'enabled', enabled: !!msg.enabled });
     return;
   }
   // 预烘焙高度图注册/释放（主线程在 PlanetSystem.init 时广播一次）
@@ -37,6 +39,7 @@ function handleMessage(msg) {
     const prof = getProfile(msg.key);
     if (msg.map) { installTerrainMap(prof, msg.map); installedMaps.add(msg.key); }
     else if (prof?.__terrainMap?.key === msg.key) { delete prof.__terrainMap; installedMaps.delete(msg.key); }
+    self.postMessage({ type: 'stateAck', kind: 'map', key: msg.key, ok: !!(msg.map && prof?.__terrainMap) });
     return;
   }
   const { sys, id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth', lodThreshold = 0.5 } = msg;
@@ -193,3 +196,7 @@ function handleMessage(msg) {
     morphPos.buffer, morphRange.buffer,
   ]);
 }
+
+// 模块加载完成握手：主线程收到后才认为此 worker 可以接收消息，并立即重发地形开关+高度图
+// （创建瞬间发的消息可能赶在 worker 模块加载完成之前，会丢；握手后发的才有确认保障）
+self.postMessage({ type: "workerReady" });
