@@ -2535,6 +2535,7 @@ function updateTerrainFullPin() {
   if (!p) return;
   for (const [key, ps] of planets) {
     const prof = PROFILES[key];
+    if (prof?.type === 'star') { ps.setFullPin(false); continue; } // 恒星不需要整球地形预载
     const c = prof?.orbitPos_m;
     if (!c) { ps.setFullPin(false); continue; }
     const d = Math.hypot(c[0] - p[0], c[1] - p[1], c[2] - p[2]);
