@@ -1,10 +1,32 @@
 // 地形区块生成 Worker：cube-sphere 区块 → 顶点/索引/法线/颜色（区块局部 f32，原点 f64 单独返回）
-import { terrainHeight, terrainNormal, installTerrainMap, setTerrainEnabled } from '../../shared/planet/terrain.js';
+import { terrainHeight, terrainNormal, installTerrainMap, setTerrainEnabled, isTerrainEnabled } from '../../shared/planet/terrain.js';
 import { faceDir } from '../../shared/planet/cubesphere.js';
 import { getProfile, paletteColor } from '../../shared/planet/profiles.js';
 
+// 诊断用：记录这个 worker 实际收到的高度图 / 生成过的区块数 / 最近一次错误
+const installedMaps = new Set();
+let builtCount = 0;
+let lastError = '';
+
 self.onmessage = (e) => {
   const msg = e.data || {};
+  try {
+    handleMessage(msg);
+  } catch (err) {
+    lastError = String(err?.stack || err);
+    if (msg.sys) self.postMessage({ sys: msg.sys, id: msg.id, key: msg.key, error: lastError });
+  }
+};
+
+function handleMessage(msg) {
+  // 诊断探针：主线程「导出日志」时询问各 worker 状态（有没有地形开关/高度图、建了多少块、报过什么错）
+  if (msg.type === 'diag') {
+    self.postMessage({
+      type: 'diagPong', id: msg.id,
+      terrainEnabled: isTerrainEnabled(), maps: [...installedMaps], built: builtCount, lastError,
+    });
+    return;
+  }
   // 地形总开关（开始界面设置；Worker 独立作用域，必须由主线程广播同步）
   if (msg.type === 'terrainEnabled') {
     setTerrainEnabled(!!msg.enabled);
@@ -13,8 +35,8 @@ self.onmessage = (e) => {
   // 预烘焙高度图注册/释放（主线程在 PlanetSystem.init 时广播一次）
   if (msg.type === 'terrainMap') {
     const prof = getProfile(msg.key);
-    if (msg.map) installTerrainMap(prof, msg.map);
-    else if (prof?.__terrainMap?.key === msg.key) delete prof.__terrainMap;
+    if (msg.map) { installTerrainMap(prof, msg.map); installedMaps.add(msg.key); }
+    else if (prof?.__terrainMap?.key === msg.key) { delete prof.__terrainMap; installedMaps.delete(msg.key); }
     return;
   }
   const { sys, id, key, face, level, ix, iy, grid, uvTiles = 2500, uvOffsetU = 0, baseDrop = 0, skirtRatio = 0.06, planet = 'earth', lodThreshold = 0.5 } = msg;
@@ -159,6 +181,7 @@ self.onmessage = (e) => {
   let minH = Infinity, maxH = -Infinity;
   for (let i = 0; i < heights.length; i++) { minH = Math.min(minH, heights[i]); maxH = Math.max(maxH, heights[i]); }
 
+  builtCount++;
   // face/level/ix/iy 必须回传：主线程靠它们做"新块显现时隐藏被覆盖旧块"，
   // 之前漏传导致该逻辑全是 undefined、永不生效 → 新旧块重叠 z-fighting 闪烁。
   self.postMessage({
@@ -169,4 +192,4 @@ self.onmessage = (e) => {
     positions.buffer, normals.buffer, uvs.buffer, uvGs.buffer, colors.buffer, indices.buffer,
     morphPos.buffer, morphRange.buffer,
   ]);
-};
+}

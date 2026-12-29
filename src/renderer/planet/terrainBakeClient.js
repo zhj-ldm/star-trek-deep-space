@@ -88,6 +88,10 @@ async function bakeAsync(key, prof) {
     result = await bakeOnMainThread(key, prof, blob, maxH, seed);
   }
   const tm = installTerrainMap(prof, result.map);
+  if (tm) {
+    console.log('TERRAIN_MAP_READY ' + key + ' ' + tm.w + 'x' + tm.h + ' maxH=' + tm.maxH
+      + ' stats=' + JSON.stringify(result.map.stats ?? null) + ' ms=' + Math.round(performance.now() - tAll));
+  }
   if (tm && result.map.stats) {
     tm.stats = result.map.stats;
     tm.bakedMs = Math.round(performance.now() - tAll);

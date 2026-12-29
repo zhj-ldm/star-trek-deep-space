@@ -496,6 +496,11 @@ export class OpsMenu {
             run: () => this.actions.exportLog?.(),
           },
           {
+            k: '9',
+            label: L('地形诊断（导出日志到桌面）', 'Terrain diagnostics (export log)'),
+            run: () => this.actions.exportLog?.(),
+          },
+          {
             k: '8',
             label: L('开发人员选项 · 开（再按关闭）', 'Developer options · on (press again to close)'),
             on: true,

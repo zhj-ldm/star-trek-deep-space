@@ -56,6 +56,42 @@ export function setPlanetTerrainMode(on) {
   for (const ps of SYSTEMS.values()) ps.setTerrainSetting?.(on);
 }
 
+let __diagSeq = 0;
+/** 诊断探针：询问全局地形 worker 池里每个 worker 的状态（地形开关 / 已装高度图 / 已建块数 / 最近错误） */
+export function probeTerrainWorkers(timeoutMs = 700) {
+  return new Promise((resolve) => {
+    const pool = WORKER_POOL.list;
+    if (!pool.length) { resolve([]); return; }
+    const base = (++__diagSeq) * 100;
+    const got = new Map();
+    const listeners = [];
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      for (const [w, fn] of listeners) { try { w.removeEventListener('message', fn); } catch {} }
+      resolve([...got.values()].sort((a, b) => a.idx - b.idx));
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    pool.forEach((w, idx) => {
+      const wantId = base + idx;
+      const fn = (e) => {
+        const d = e?.data;
+        if (d?.type !== 'diagPong' || d.id !== wantId) return;
+        got.set(idx, {
+          idx, terrainEnabled: !!d.terrainEnabled, maps: d.maps ?? [],
+          built: d.built ?? 0, lastError: d.lastError || '',
+        });
+        if (got.size >= pool.length) finish();
+      };
+      try { w.addEventListener('message', fn); } catch {}
+      listeners.push([w, fn]);
+      try { w.postMessage({ type: 'diag', id: wantId }); } catch {}
+    });
+  });
+}
+
 /** 把当前地形开关与所有已装好的高度图同步给某个 worker（新建/重建时必须补发：
  *  否则新 worker 没有高度图，生成的区块退化成噪声地形，和别的块拼不上 → 随机"缺块"/地形异常） */
 function syncWorkerTerrain(w) {
@@ -483,6 +519,51 @@ export class PlanetSystem {
     return true;
   }
 
+  /** 导出日志用：一次性把该天体地形渲染链路的完整状态打成可读对象（定位缺块/地形消失用） */
+  diagSnapshot() {
+    const cut = this._fullCut;
+    const cutSet = cut?.set ?? null;
+    const missingCut = [];
+    if (cutSet) {
+      for (const k of cutSet) if (!this.cache.has(k)) { missingCut.push(k); if (missingCut.length >= 12) break; }
+    }
+    const now = performance.now();
+    const pendingAges = [];
+    for (const [k, t] of this.pendingAt) {
+      pendingAges.push([k, Math.round(now - t)]);
+      if (pendingAges.length >= 12) break;
+    }
+    const cacheLevels = {};
+    const visLevels = {};
+    let visN = 0;
+    for (const m of this.cache.values()) {
+      const l = m.userData.level;
+      cacheLevels[l] = (cacheLevels[l] || 0) + 1;
+      if (m.visible) { visN++; visLevels[l] = (visLevels[l] || 0) + 1; }
+    }
+    const cutLevels = {};
+    if (cut) for (const c of cut.chunks) cutLevels[c.level] = (cutLevels[c.level] || 0) + 1;
+    const tm = this.terrainMap;
+    return {
+      R: this.R, started: this.started, starting: this.starting, terrainOn: this.terrainOn,
+      terrainable: !!this.profile?.terrainable,
+      terrainMap: tm ? { w: tm.w, h: tm.h, maxH: tm.maxH, stats: tm.stats, bakedMs: tm.bakedMs, workerMs: tm.workerMs } : null,
+      profileHasMap: !!this.profile?.__terrainMap,
+      payloadReady: !!this._terrainMapPayload,
+      viewMode: this.viewMode, fullPin: this._fullPin, swapDone: this._fullSwapDone,
+      directShow: this._fullDirectShow, revealQ: this._fullRevealQ ? this._fullRevealQ.length : -1,
+      cut: cut ? { n: cut.chunks.length, levels: cutLevels } : null,
+      missingCut, wanted: this._fullWanted.size, leaves: this._fullLeaves.size,
+      cache: this.cache.size, visible: visN, visibleLevels: visLevels, cacheLevels,
+      pending: this.pending.size, pendingAges, inQueue: this.inQueue.length,
+      baseReady: this.baseReady, baseKeys: this.baseKeys.size, selection: this.selection.size,
+      keep: this._fullKeep.size, requested: this.stats.requested, built: this.stats.built, evicted: this.stats.evicted,
+      maxLevel: this.maxLevel, chunkCount: this.chunkCount,
+      lastCamAlt: this._lastCam ? Math.round(Math.hypot(this._lastCam[0], this._lastCam[1], this._lastCam[2]) - this.R) : null,
+      rootVisible: this.root?.visible,
+    };
+  }
+
   /** 运行期切换地形开关（开始界面点击后立即生效；进入游戏前只改配置，已启动则重建区块） */
   setTerrainSetting(on) {
     on = !!on;
@@ -587,6 +668,9 @@ export class PlanetSystem {
       }
       this.root.visible = true;
       this.started = true;
+      console.log('PLANET_INIT ' + this.key + ' terrainMap=' + (this.terrainMap ? 'ok' : 'NONE')
+        + ' terrainOn=' + this.terrainOn + ' R=' + Math.round(this.R) + ' workers=' + workerPool().length
+        + ' workerFlags=' + workerPool().map((w, i) => i + ':' + (w ? 'on' : 'x')).join(','));
     } finally {
       // 失败也要放开：否则一次异常会让这颗星球永远停在"启动中"，再也不重试
       this.starting = false;
@@ -884,6 +968,13 @@ export class PlanetSystem {
   }
 
   _onChunk(data) {
+    // worker 里生成某块抛异常（已在 worker 内 catch 回传 error）：清占位、记日志，等超时重试补
+    if (data.error) {
+      this.pending.delete(data.key);
+      this.pendingAt.delete(data.key);
+      console.warn('CHUNK_WORKER_ERR ' + this.key + ' ' + data.key + ' :: ' + data.error);
+      return;
+    }
     // 响应回来时区块可能已不在当前选择里（快速绕飞/转向）：直接丢弃并清占位，
     // 避免队列积压、建出无用隐藏网格；后续若再需要会重新请求
     if (!this._chunkNeeded(data.key)) {
@@ -1320,6 +1411,7 @@ export class PlanetSystem {
               this._fullLeaves = new Set(cut.set);
               this._fullSwapDone = true;
               this._fullRefineT = now;
+              console.log('PLANET_FULL_READY ' + this.key + ' cut=' + cut.chunks.length + ' cache=' + this.cache.size + ' direct=1');
             } else {
               this._fullRevealQ = cut.chunks.slice().sort((a, b) => d2(a) - d2(b)).map((c) => c.key);
             }
@@ -1340,6 +1432,7 @@ export class PlanetSystem {
             this._fullSwapDone = true;
             this._fullRevealQ = null;
             this._fullRefineT = now;
+            console.log('PLANET_FULL_READY ' + this.key + ' cut=' + cut.chunks.length + ' cache=' + this.cache.size + ' direct=0');
           }
         }
       } else if (cut) {

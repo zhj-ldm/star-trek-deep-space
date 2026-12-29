@@ -15,7 +15,7 @@ import { smoothTurnTowards } from '../shared/smoothTurn.js';
 import { OrbitCameraRig } from '../shared/cameraRig.js';
 import { loadShip, loadShipInterior, buildCarvedHull, setShipEnvironment, setShipEnvIntensity, setEmissiveScale, getEmissiveScale, getShipEnvIntensity, setShipMinRoughness, getShipMinRoughness, setHullMatteParams, getHullMatteParams, setSurfaceDimParams, getSurfaceDimParams } from './ship/shipModel.js';
 import { ShipInstancer } from './ship/shipInstancing.js';
-import { PlanetSystem, setPlanetTerrainMode } from './planet/planetSystem.js';
+import { PlanetSystem, setPlanetTerrainMode, probeTerrainWorkers } from './planet/planetSystem.js';
 import { ensurePlanetTerrainMap } from './planet/terrainBakeClient.js';
 import { PlanetFlight } from '../shared/planet/flightEnv.js';
 import { R_PLANET, SUN_DIR, AIRLESS, PROFILE, PLANET_KEY } from '../shared/planet/constants.js';
@@ -390,6 +390,12 @@ async function warmupGpu() {
       restore.push(o);
     }
   });
+  // 行星地形区块在加载阶段已经逐帧真实渲染过（对应管线早已建好），预编译时先隐藏行星根节点：
+  // 否则 900+ 块共享同一材质的网格会被 compileAsync 逐个计入进度（"预编译 1000 多"），白白拖长预热。
+  const hiddenRoots = [];
+  for (const ps of planets.values()) {
+    if (ps.root?.visible) { ps.root.visible = false; hiddenRoots.push(ps.root); }
+  }
   try {
     await renderer.compileAsync(scene, camera, null, (e) => {
       if (!e?.total) return;
@@ -400,6 +406,7 @@ async function warmupGpu() {
     console.warn('GPU_WARMUP_FAIL ' + (err?.message || err));
   } finally {
     for (const o of restore) o.frustumCulled = true;
+    for (const r of hiddenRoots) r.visible = true;
   }
   // 舰船爆炸碎片透明材质预热：提前编译透明管线，避免首次击毁敌舰时现场编译卡顿
   try {
@@ -4901,7 +4908,26 @@ opsMenu = new OpsMenu({
         for (const sh of aiShips ?? []) { if (!sh) continue; total++; if (!sh.dead) alive++; if (sh.playerFleet) { pf++; if (!sh.dead) pfAlive++; } }
         lines.push(`ships: total=${total} alive=${alive} playerFleet=${pf} (alive ${pfAlive})`);
         try { lines.push('renderer.info: ' + JSON.stringify(renderer?.info?.render ?? renderer?.info?.memory ?? null)); } catch {}
-        // 燃烧 / 烟柱诊断
+        // ---------------- 地形诊断（缺块 / 地形消失排查） ----------------
+        try {
+          lines.push('');
+          lines.push('=== TERRAIN DIAG ===');
+          let lsVal = '?';
+          try { lsVal = localStorage.getItem('planetTerrainEnabled'); } catch {}
+          lines.push(`terrainEnabled(main)=${isTerrainEnabled()} localStorage=${lsVal} PLANET_KEY=${PLANET_KEY}`);
+          const workers = await probeTerrainWorkers(800);
+          lines.push(`terrainWorkers(n=${workers.length}): ${JSON.stringify(workers)}`);
+          let listed = 0;
+          for (const [key, ps] of planets) {
+            const snap = ps.diagSnapshot?.();
+            if (!snap) continue;
+            if (!(snap.started || snap.starting || snap.cache > 0 || key === PLANET_KEY)) continue;
+            lines.push(`planet[${key}]: ${JSON.stringify(snap)}`);
+            if (++listed >= 16) break;
+          }
+          lines.push('PLANET_KEY_TERRAIN_READY=' + (planets.get(PLANET_KEY)?.isEntryTerrainReady?.() ?? false));
+        } catch (e) { lines.push('TERRAIN_DIAG_FAIL ' + (e?.message || e)); }
+        lines.push('');
         const c = combat;
         if (c) {
           const hb = await import('./combat/hullBurn.js').catch(() => null);
