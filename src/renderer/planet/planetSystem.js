@@ -470,6 +470,19 @@ export class PlanetSystem {
   /** 外部（main.js 按玩家飞船距离）设定整体预载：进入范围后全球地形建齐常显，离开恢复正常流式 */
   setFullPin(on) { this._fullPin = !!on; }
 
+  /** 建立世界/切场景前用：该天体地形是否已"完整建齐"（卡住 planetReady，
+   *  避免加载结束瞬间地形还在逐块建 → 每次进入有时完整、有时缺一块、有时几乎没建出来） */
+  isEntryTerrainReady() {
+    if (!this.terrainOn) return true;
+    if (!this.started) return false;
+    if (this.viewMode === 'full') return !!this._fullSwapDone;
+    if (this.viewMode === 'space') return !!this._frontierReady;
+    const chunks = this._sel?.chunks;
+    if (!chunks || !chunks.length) return false;
+    for (const c of chunks) if (!this.cache.has(c.key)) return false;
+    return true;
+  }
+
   /** 运行期切换地形开关（开始界面点击后立即生效；进入游戏前只改配置，已启动则重建区块） */
   setTerrainSetting(on) {
     on = !!on;
@@ -537,7 +550,12 @@ export class PlanetSystem {
       // 地形关闭时不烘焙高度图：所有天体按光滑球面渲染（高度场 0），碰撞也按光滑球面
       for (const w of workerPool()) w.postMessage({ type: 'terrainEnabled', enabled: !!this.terrainOn });
       if (this.terrainOn && this.profile.terrainable) {
-        this.terrainMap = await ensurePlanetTerrainMap(this.key, this.profile);
+        // 偶发烘焙失败（启动瞬间解码/内存抖动）不能静默放过：所有星球解析振幅为 0，
+        // 没有高度图 → terrainHeight 恒 0 → 整颗变光滑球（"地形直接没了"）。失败就重试几次。
+        for (let attempt = 0; attempt < 2 && !this.terrainMap; attempt++) {
+          this.terrainMap = await ensurePlanetTerrainMap(this.key, this.profile);
+          if (!this.terrainMap && attempt < 1) await new Promise((r) => setTimeout(r, 200));
+        }
         if (this.terrainMap) {
           const tm = this.terrainMap;
           const payload = {
@@ -546,6 +564,8 @@ export class PlanetSystem {
           };
           this._terrainMapPayload = payload;
           for (const w of workerPool()) w.postMessage({ type: 'terrainMap', key: this.key, map: payload });
+        } else {
+          console.warn('TERRAIN_MAP_MISSING ' + this.key);
         }
       } else {
         this.terrainMap = null;
@@ -939,10 +959,20 @@ export class PlanetSystem {
     this._fullLeaves.delete(pk);
     const pm = this.cache.get(pk);
     if (pm) pm.visible = false;
+    // 触发点可能在 update 的 place 循环之后（_fullRefineTick）：新显示的块必须立即摆到相机相对位置，
+    // 否则会有一帧停在旧位置（表现为闪一下/缺一角）
+    const cam = this._lastCam;
     for (const [k, m] of kids) {
       this._fullWanted.add(k);
       this._fullKeep.add(k);
-      if (!m.visible) m.visible = true; // 位置由本帧稍后的 place 循环统一摆好
+      if (!m.visible) {
+        m.visible = true;
+        if (cam) {
+          const o = m.userData.origin;
+          m.position.set(o[0] - cam[0], o[1] - cam[1], o[2] - cam[2]);
+          m.updateMatrix();
+        }
+      }
       this._fullLeaves.add(k);
     }
   }
@@ -1085,6 +1115,7 @@ export class PlanetSystem {
       (camWorldPos.ay - this.center[1]) + camWorldPos.y,
       (camWorldPos.az - this.center[2]) + camWorldPos.z,
     ];
+    this._lastCam = cam;
     const dCam = Math.hypot(cam[0], cam[1], cam[2]);
     // 星球中心在相机相对坐标（= -cam）：fx 特效用它摆球形深度代理
     this.camRel = [-cam[0], -cam[1], -cam[2]];

@@ -68,7 +68,19 @@ async function bakeAsync(key, prof) {
     const w = ensureWorker();
     const id = ++seq;
     result = await new Promise((resolve, reject) => {
-      jobs.set(id, { resolve, reject });
+      // worker 偶发无响应（崩溃但没触发 onerror）：超时兜底 → 重建 worker 并走主线程兜底/重试，
+      // 避免 ensurePlanetTerrainMap 永远 pending → init() 永远不完成（整颗行星不显示/没地形）
+      const timer = setTimeout(() => {
+        if (!jobs.has(id)) return;
+        jobs.delete(id);
+        reject(new Error('terrain bake timeout'));
+        try { w.terminate(); } catch { /* 忽略 */ }
+        if (worker === w) worker = null;
+      }, 20000);
+      jobs.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
       w.postMessage({ id, key, blob, W: 2048, H: 1024, maxH, seed });
     });
   } catch (e) {
@@ -90,12 +102,25 @@ export function ensurePlanetTerrainMap(key, prof) {
   if (!prof?.terrainable) return Promise.resolve(null);
   if (terrainMapOf(prof)) return Promise.resolve(terrainMapOf(prof));
   if (pending.has(key)) return pending.get(key);
-  const p = bakeAsync(key, prof)
-    .catch((e) => {
-      console.warn('TERRAIN_BAKE_FAIL ' + key + ' :: ' + (e?.message || e));
-      return null;
-    })
-    .finally(() => { pending.delete(key); });
+  const p = (async () => {
+    let lastErr = null;
+    // 失败重试 3 次（含主线程兜底）：启动瞬间偶发失败不能直接给出 null，
+    // 否则整颗星球没有高度图 → 全变平滑球
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const tm = await bakeAsync(key, prof);
+        if (tm) return tm;
+        if (!prof?.textures?.global) return null; // 无全球贴图可烘：本来就没有高度图（合法）
+        lastErr = new Error('bake returned null');
+      } catch (e) {
+        lastErr = e;
+        console.warn(`TERRAIN_BAKE_FAIL ${key} try${attempt + 1} :: ${e?.message || e}`);
+      }
+      await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+    }
+    console.warn('TERRAIN_BAKE_GIVEUP ' + key + ' :: ' + (lastErr?.message || ''));
+    return null;
+  })().finally(() => { pending.delete(key); });
   pending.set(key, p);
   return p;
 }

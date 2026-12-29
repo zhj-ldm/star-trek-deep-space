@@ -2545,6 +2545,25 @@ function updateTerrainFullPin() {
   }
 }
 
+/** 等待出生天体地形完整建齐（加载阶段帧循环里持续建块；带超时兜底，避免卡死启动） */
+async function waitEntryTerrainReady(key, maxMs = 90000) {
+  if (!isTerrainEnabled()) return;
+  const ps = planets.get(key);
+  if (!ps) return;
+  const t0 = performance.now();
+  while (performance.now() - t0 < maxMs) {
+    if (ps.isEntryTerrainReady?.()) {
+      console.log('TERRAIN_ENTRY_READY ' + key + ' ms=' + Math.round(performance.now() - t0)
+        + ' cache=' + ps.cache.size + ' mode=' + ps.viewMode);
+      return;
+    }
+    await new Promise((r) => requestAnimationFrame(() => r()));
+  }
+  console.warn('TERRAIN_ENTRY_TIMEOUT ' + key + ' cache=' + ps.cache.size + ' mode=' + ps.viewMode
+    + ' swapDone=' + ps._fullSwapDone + ' cut=' + (ps._fullCut?.chunks?.length ?? 0)
+    + ' leaves=' + ps._fullLeaves.size + ' pending=' + ps.pending.size);
+}
+
 let shipReady = false;
 let axisLine = null;
 let colliderGroup = null;
@@ -7152,6 +7171,11 @@ async function boot() {
     vgerNebula = null;
     window.__vgerNebula = null;
   }
+
+  // 等出生天体地形完整建齐再进世界（加载阶段的帧循环会持续建块）：
+  // 不把"地形还没建完"带进可操作阶段，否则每次进入全靠加载耗时碰运气 →
+  // 有时完整、有时缺一块、有时几乎看不到地形。
+  await waitEntryTerrainReady(PLANET_KEY);
 
   // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
   renderer.setAnimationLoop(null);
