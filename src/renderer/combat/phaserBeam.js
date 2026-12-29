@@ -68,9 +68,31 @@ export function setBeamView(heightPx, fovDeg) {
 // 由 onObjectUpdate 从 mesh.userData.__beamLayer 写进共享 uniform（object 组按对象独立上传）。
 const _matCache = new Map();
 
-/** 一层光柱的材质（顶点扰动 + 噪声条带），按 cfg 缓存复用 */
-function beamMaterial(cfg) {
-  const cached = _matCache.get(cfg);
+// ===== 脉冲光束样式（phaser.beam_style = 'pulse'）=====
+// 连续光束：整条光柱一次点亮（默认）。
+// 脉冲光束：光柱沿轴向切成一段段纺锤形光段——每段头尾收细成尖端、中段饱满，整段沿 from→to 方向前飞，
+// 看着像一串一段段的光线“嗖嗖”射向目标。纯着色器实现：顶点半径按段相位缩放（间隙处半径收为 0），
+// 不新增网格、不改发射/命中/坐标链路。
+export const BEAM_STYLE_CONTINUOUS = 'continuous';
+export const BEAM_STYLE_PULSE = 'pulse';
+export function normalizeBeamStyle(s) {
+  return s === BEAM_STYLE_PULSE ? BEAM_STYLE_PULSE : BEAM_STYLE_CONTINUOUS;
+}
+// 旧版基准：周期 = 外层光晕半径 R × 13，其中亮段 72%（9.36R）、间隙 28%（3.64R）。
+// 现在默认值：亮段（段长）= 旧亮段 × 3/4（7.02R），间隙 = 旧间隙 × 3（10.92R）。
+const PULSE_SEG_LEN_BASE_K = 13 * 0.72;
+const PULSE_GAP_BASE_K = 13 * 0.28;
+const PULSE_SEG_LEN_SCALE = 0.75;
+const PULSE_GAP_SCALE = 3;
+const PULSE_RATE_DEFAULT = 2.6;       // 每秒向前推进多少段
+const PULSE_TAPER_DEFAULT = 0.85;     // 头尾收细曲线：sin(π·t)^pow，越大越尖
+const PULSE_GAIN = 1.38;              // 分段后平均亮度补偿
+
+/** 一层光柱的材质（顶点扰动 + 噪声条带），按 cfg + 样式缓存复用 */
+function beamMaterial(cfg, pulse = false) {
+  let byStyle = _matCache.get(cfg);
+  if (!byStyle) { byStyle = new Map(); _matCache.set(cfg, byStyle); }
+  const cached = byStyle.get(pulse);
   if (cached) return cached;
 
   const uTime = uniform(0);
@@ -91,19 +113,27 @@ function beamMaterial(cfg) {
   // 避免外层光晕在球外露出一截平切断面（只作用于视觉几何，不改变发射/端点坐标）
   const capRatio = cfg.k > 0 ? Math.min(1, CAP_K / cfg.k) : 1;
   const uTaper = uniform(0.0001);
+  const uPulseSegCount = uniform(4);
+  const uPulseRate = uniform(PULSE_RATE_DEFAULT);
+  const uPulseDuty = uniform(0.39);
+  const uPulsePow = uniform(PULSE_TAPER_DEFAULT);
   const taperT = clamp(uv().x.div(uTaper.max(1e-4)), 0, 1);
   // 圆弧剖面：sqrt(1-(1-t)^2)，t=0 处与金球相切，向外平滑张开到完整半径
   const taperArc = sqrt(float(1).sub(float(1).sub(taperT).mul(float(1).sub(taperT))));
   const taperF = mix(float(capRatio), float(1), taperArc);
-  const taperedLocal = vec3(positionLocal.x.mul(taperF), positionLocal.y.mul(taperF), positionLocal.z);
+  // 脉冲样式：局部段相位 0..1，sin(π·t)^pow 让每段两头收细成尖、中段饱满，段间相位收为 0 形成空隙
+  const pulseF = pulse
+    ? pow(clamp(sin(clamp(fract(uv().x.mul(uPulseSegCount).sub(uTime.mul(uPulseRate))).div(uPulseDuty), 0, 1).mul(Math.PI)), 0, 1), uPulsePow)
+    : float(1);
+  const radialF = taperF.mul(pulseF);
+  const taperedLocal = vec3(positionLocal.x.mul(radialF), positionLocal.y.mul(radialF), positionLocal.z);
 
   const material = new NodeMaterial();
-  // 沿轴向的高频扰动：让柱体轮廓像流动的火焰，而不是一根塑料管
-  material.positionNode = taperedLocal.add(normalLocal.mul(
-    sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
-      .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
-      .mul(uWobble),
-  ));
+  // 沿轴向的高频扰动：让柱体轮廓像流动的火焰，而不是一根塑料管（脉冲样式随段轮廓一起收细）
+  const wobbleTerm = sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
+    .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
+    .mul(uWobble);
+  material.positionNode = taperedLocal.add(normalLocal.mul(pulse ? wobbleTerm.mul(radialF) : wobbleTerm));
 
   const t = uTime.mul(uSpeed);
   // 用 (cos, sin) 代替 uv.y，保证柱体周向采样无缝
@@ -159,7 +189,7 @@ function beamMaterial(cfg) {
     ? mix(colBase, vec3(1.0, 0.97, 0.88), smoothstep(0.42, 0.98, grain).mul(0.62))
     : colBase;
 
-  material.colorNode = vec4(col.mul(uTint).mul(a).mul(grainMul).mul(uIntensity), 1);
+  material.colorNode = vec4(col.mul(uTint).mul(a).mul(grainMul).mul(uIntensity).mul(float(pulse ? PULSE_GAIN : 1.0)), 1);
   if (cfg.solid) {
     // 实心层：不透明实体（非加法混合、写深度）——内部不透光，像一根有颗粒质感的实体光柱
     material.transparent = false;
@@ -183,10 +213,14 @@ function beamMaterial(cfg) {
     uWobble.value = st.wobble;
     uTint.value.copy(st.tint);
     uTaper.value = st.taper ?? 0.0001;
+    uPulseSegCount.value = st.segCount ?? 4;
+    uPulseRate.value = st.rate ?? PULSE_RATE_DEFAULT;
+    uPulseDuty.value = st.duty ?? 0.39;
+    uPulsePow.value = st.pow ?? PULSE_TAPER_DEFAULT;
   });
 
   const entry = { material };
-  _matCache.set(cfg, entry);
+  byStyle.set(pulse, entry);
   return entry;
 }
 
@@ -197,16 +231,16 @@ const LAYERS = [
   // 实心芯：细而亮的实体圆柱（不透明、强颗粒漫反射），半径约占参照图光柱亮线的宽度
   // 实心芯：哑光金黄的漫反射实体（不追白亮，峰值压在泛光阈值下，远看也不刺眼），强颗粒
   { k: 0.11, solid: true, grain: 1.20, a: '#ffe2a0', b: '#b8781e', intensity: 0.94, noise: 26, speed: 1.6,
-    wobble: 0.004, edge: 1.10, fill: 0.55, bandMix: 0.10, radial: 14, seg: 150 },
+    wobble: 0.004, edge: 1.10, fill: 0.55, bandMix: 0.10, radial: 14, seg: 260 },
   // 外面按参照图做多层由亮到暗、逐层变宽的柔和光晕（金棕色，向外平滑淡出）；光晕半径 = 原值 ×2，实心芯不变
   { k: 0.68, grain: 0.30, a: '#f0bc64', b: '#e09430', intensity: 0.20, noise: 16, speed: 1.2,
-    wobble: 0.012, edge: 1.55, fill: 0.0, bandMix: 0.25, radial: 12, seg: 130 },
+    wobble: 0.012, edge: 1.55, fill: 0.0, bandMix: 0.25, radial: 12, seg: 220 },
   { k: 1.12, grain: 0.25, a: '#d99436', b: '#a86c1c', intensity: 0.10, noise: 10, speed: 0.9,
-    wobble: 0.020, edge: 1.90, fill: 0.0, bandMix: 0.35, radial: 12, seg: 120 },
+    wobble: 0.020, edge: 1.90, fill: 0.0, bandMix: 0.35, radial: 12, seg: 200 },
   { k: 1.84, grain: 0.20, a: '#c28530', b: '#8a5c16', intensity: 0.045, noise: 8, speed: 0.7,
-    wobble: 0.026, edge: 2.30, fill: 0.0, bandMix: 0.40, radial: 12, seg: 110 },
+    wobble: 0.026, edge: 2.30, fill: 0.0, bandMix: 0.40, radial: 12, seg: 180 },
   { k: 2.90, grain: 0.15, a: '#a86e22', b: '#6e460e', intensity: 0.02, noise: 6, speed: 0.6,
-    wobble: 0.028, edge: 2.60, fill: 0.0, bandMix: 0.45, radial: 10, seg: 100 },
+    wobble: 0.028, edge: 2.60, fill: 0.0, bandMix: 0.45, radial: 10, seg: 160 },
 ];
 
 // 发射端金球：半径与实心光柱层（LAYERS[CAP_LAYER_INDEX]）完全一致，位置直接跟随该层光柱的起点，
@@ -283,7 +317,7 @@ function sharedUnitTube(seg, radial) {
 // 逐光束动态状态（时间/前沿/强度/染色）仍由 object 组 uniform 更新，坐标与发射链路完全不变。
 // 这样每条光束的 draw call 从 7 次降到 4 次（实心芯 1 + 合并光晕 1 + 发射端金球 1 + 前端球 1）。
 let _haloGeo = null;
-let _haloMat = null;
+const _haloMats = new Map();
 
 // WebGPU 顶点缓冲上限 8 个：position/normal/uv 已占 3 个，剩余参数必须打包进 vec4 属性（共 4 个）
 function _addVec4Attr(g, name, n, v) {
@@ -313,8 +347,9 @@ function sharedHaloGeometry() {
   return _haloGeo;
 }
 
-function haloBeamMaterial() {
-  if (_haloMat) return _haloMat;
+function haloBeamMaterial(pulse = false) {
+  const cached = _haloMats.get(pulse);
+  if (cached) return cached;
   const uTime = uniform(0);
   const uIntensity = uniform(0);
   const uHead = uniform(0);
@@ -323,6 +358,10 @@ function haloBeamMaterial() {
   const uTint = uniform(new Color(1, 1, 1));
   const uTaperBase = uniform(0.0001);
   const uWobbleBase = uniform(0);
+  const uPulseSegCount = uniform(4);
+  const uPulseRate = uniform(PULSE_RATE_DEFAULT);
+  const uPulseDuty = uniform(0.39);
+  const uPulsePow = uniform(PULSE_TAPER_DEFAULT);
 
   const aParams = attribute('aParams', 'vec4');
   const aParams2 = attribute('aParams2', 'vec4');
@@ -345,14 +384,17 @@ function haloBeamMaterial() {
   const taperT = clamp(uv().x.div(clamp(uTaperBase.mul(aK), 0.01, 0.5).max(1e-4)), 0, 1);
   const taperArc = sqrt(float(1).sub(float(1).sub(taperT).mul(float(1).sub(taperT))));
   const taperF = mix(aCapRatio, float(1), taperArc);
-  const taperedLocal = vec3(positionLocal.x.mul(taperF), positionLocal.y.mul(taperF), positionLocal.z);
+  const pulseF = pulse
+    ? pow(clamp(sin(clamp(fract(uv().x.mul(uPulseSegCount).sub(uTime.mul(uPulseRate))).div(uPulseDuty), 0, 1).mul(Math.PI)), 0, 1), uPulsePow)
+    : float(1);
+  const radialF = taperF.mul(pulseF);
+  const taperedLocal = vec3(positionLocal.x.mul(radialF), positionLocal.y.mul(radialF), positionLocal.z);
 
   const material = new NodeMaterial();
-  material.positionNode = taperedLocal.add(normalLocal.mul(
-    sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
-      .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
-      .mul(uWobbleBase.mul(aWobble)),
-  ));
+  const wobbleTerm = sin(uv().x.mul(41).sub(uTime.mul(29))).mul(0.55)
+    .add(sin(uv().x.mul(17).add(uTime.mul(11))).mul(0.45))
+    .mul(uWobbleBase.mul(aWobble));
+  material.positionNode = taperedLocal.add(normalLocal.mul(pulse ? wobbleTerm.mul(radialF) : wobbleTerm));
 
   const t = uTime.mul(aSpeed);
   const ang = uv().y.mul(6.2831853);
@@ -387,7 +429,7 @@ function haloBeamMaterial() {
     .mul(float(0.90).add(n.mul(0.20)))
     .mul(float(1).add(uFlicker.mul(0.25)));
 
-  material.colorNode = vec4(col.mul(uTint).mul(a).mul(grainMul).mul(uIntensity).mul(aIntensity), 1);
+  material.colorNode = vec4(col.mul(uTint).mul(a).mul(grainMul).mul(uIntensity).mul(aIntensity).mul(float(pulse ? PULSE_GAIN : 1.0)), 1);
   material.transparent = true;
   material.blending = AdditiveBlending;
   material.depthWrite = false;
@@ -403,9 +445,13 @@ function haloBeamMaterial() {
     uWobbleBase.value = st.wobble;
     uTaperBase.value = st.taper;
     uTint.value.copy(st.tint);
+    uPulseSegCount.value = st.segCount ?? 4;
+    uPulseRate.value = st.rate ?? PULSE_RATE_DEFAULT;
+    uPulseDuty.value = st.duty ?? 0.39;
+    uPulsePow.value = st.pow ?? PULSE_TAPER_DEFAULT;
   });
 
-  _haloMat = material;
+  _haloMats.set(pulse, material);
   return material;
 }
 
@@ -442,10 +488,15 @@ export class PhaserBeam extends Group {
    * @param {number} o.width    外层光晕半径（世界单位），默认 0.24
    * @param {number} o.duration 默认开火时长（秒），默认 1.15
    */
-  constructor({ width = 0.24, duration = 1.15 } = {}) {
+  constructor({ width = 0.24, duration = 1.15, style = BEAM_STYLE_CONTINUOUS } = {}) {
     super();
     this.width = width;
     this.defaultDuration = duration;
+    // 光束样式：continuous = 连续光束（默认），pulse = 脉冲光束（分段纺锤光段前飞）
+    this.style = normalizeBeamStyle(style);
+    this._segCount = 4;
+    // 脉冲样式参数（来自 ship.json 的 phaser.pulse；未设置时用默认：段长 7.02R、间隙 10.92R）
+    this._pulse = { segLen: 0, gap: -1, rate: PULSE_RATE_DEFAULT, taper: PULSE_TAPER_DEFAULT };
     this.time = 0;
     this.fireTime = -1e9;
     this.duration = duration;
@@ -461,13 +512,14 @@ export class PhaserBeam extends Group {
 
     // 实心芯单独一张网格（不透明、写深度）
     const coreL = LAYERS[CAP_LAYER_INDEX];
-    const { material: coreMat } = beamMaterial(coreL);
+    const pulse0 = this.style === BEAM_STYLE_PULSE;
+    const { material: coreMat } = beamMaterial(coreL, pulse0);
     const coreMesh = new Mesh(sharedUnitTube(coreL.seg, coreL.radial), coreMat);
     coreMesh.frustumCulled = false;
     coreMesh.visible = false;
     const coreState = {
       time: 0, intensity: 0, head: 0, flicker: 0, lod: 1, wobble: coreL.wobble, tint: new Color(1, 1, 1),
-      taper: 0.0001,
+      taper: 0.0001, segCount: 4, rate: PULSE_RATE_DEFAULT, duty: 0.39, pow: PULSE_TAPER_DEFAULT,
     };
     coreMesh.userData.__beamLayer = coreState;
     this.add(coreMesh);
@@ -476,8 +528,9 @@ export class PhaserBeam extends Group {
     // 4 层光晕合并为一张网格（各层参数在顶点属性里）
     const haloState = {
       time: 0, intensity: 0, head: 0, flicker: 0, lod: 1, wobble: 0, taper: 0.0001, tint: new Color(1, 1, 1),
+      segCount: 4, rate: PULSE_RATE_DEFAULT, duty: 0.39, pow: PULSE_TAPER_DEFAULT,
     };
-    const haloMesh = new Mesh(sharedHaloGeometry(), haloBeamMaterial());
+    const haloMesh = new Mesh(sharedHaloGeometry(), haloBeamMaterial(pulse0));
     haloMesh.frustumCulled = false;
     haloMesh.visible = false;
     haloMesh.userData.__beamHalo = haloState;
@@ -505,6 +558,30 @@ export class PhaserBeam extends Group {
 
     this.visible = false;
     this._tint = new Color(1, 1, 1);
+  }
+
+  /** 脉冲样式参数（米 / 段每秒 / 收尖指数）；传入 ship.json 的 phaser.pulse */
+  setPulse(cfg) {
+    if (!cfg) return;
+    const seg = Number(cfg.seg_len_m), gap = Number(cfg.gap_m), rate = Number(cfg.rate), taper = Number(cfg.taper);
+    this._pulse = {
+      segLen: Number.isFinite(seg) && seg > 0 ? seg : 0,
+      gap: Number.isFinite(gap) && gap >= 0 ? gap : -1,
+      rate: Number.isFinite(rate) && rate > 0 ? rate : PULSE_RATE_DEFAULT,
+      taper: Number.isFinite(taper) && taper > 0 ? taper : PULSE_TAPER_DEFAULT,
+    };
+    if (this.visible) this._rebuild();
+  }
+
+  /** 切换光束样式：'continuous'（连续光束，默认）/ 'pulse'（脉冲光束） */
+  setStyle(style) {
+    const s = normalizeBeamStyle(style);
+    if (this.style === s) return;
+    this.style = s;
+    const pulse = s === BEAM_STYLE_PULSE;
+    this._core.mesh.material = beamMaterial(this._core.L, pulse).material;
+    this._halo.mesh.material = haloBeamMaterial(pulse);
+    if (this.visible) this._rebuild();
   }
 
   /** 舰船配置的光束颜色（默认黄色不加偏移） */
@@ -593,6 +670,19 @@ export class PhaserBeam extends Group {
     core.state.taper = 0.0001;
     // 合并光晕：几何已按各层 k 烘焙半径，整张网格统一缩放 R = width * boost（Z 拉伸到光束长度）
     const R = Math.max(1e-5, this.width * boost);
+    // 脉冲样式：段长/间隙由 ship.json 的 phaser.pulse 给出（米），远距屏幕保底 boost 时同步放大保持比例；
+    // 段数按光束总长自动算，占空比 duty = 段长 / (段长 + 间隙)
+    const segLenM = Math.max(0.2, (this._pulse.segLen > 0 ? this._pulse.segLen : this.width * PULSE_SEG_LEN_BASE_K * PULSE_SEG_LEN_SCALE) * boost);
+    const gapM = Math.max(0, (this._pulse.gap >= 0 ? this._pulse.gap : this.width * PULSE_GAP_BASE_K * PULSE_GAP_SCALE) * boost);
+    const period = segLenM + gapM;
+    this._segCount = Math.max(1, Math.min(160, Math.round(Math.max(len, 1e-3) / Math.max(period, 1e-3))));
+    const duty = period > 1e-6 ? segLenM / period : 1;
+    for (const st of [this._core.state, this._halo.state]) {
+      st.segCount = this._segCount;
+      st.duty = duty;
+      st.rate = this._pulse.rate;
+      st.pow = this._pulse.taper;
+    }
     const halo = this._halo;
     halo.mesh.position.copy(this.from);
     halo.mesh.quaternion.copy(_beamQuat);

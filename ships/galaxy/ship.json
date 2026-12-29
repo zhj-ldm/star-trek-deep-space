@@ -13,6 +13,7 @@
   "sceneDefault": true,
   "kind": "ship",
   "interior_lights": true,
+  "lighting": {},
   "cloak": {
     "capable": true
   },
@@ -88,6 +89,13 @@
     "emitter_mode": "ring",
     "emitters": [],
     "color": "#ffd147",
+    "beam_style": "continuous",
+    "pulse": {
+      "seg_len_m": 62.997479999999996,
+      "gap_m": 97.99608,
+      "rate": 2.6,
+      "taper": 0.85
+    },
     "ring": {
       "center": [
         1.1,
@@ -191,11 +199,11 @@
     "pulse": ""
   },
   "interior": {
-    "configured": false,
-    "model": "",
+    "configured": true,
+    "model": "DBridge.glb",
     "position": [
       -0.16,
-      64.388,
+      64.933,
       119.363
     ],
     "rotation_deg": [
@@ -203,12 +211,12 @@
       0,
       0
     ],
-    "scale": 0.04,
+    "scale": 0.1,
     "camera": {
       "position": [
         0,
         42.2,
-        -81.4
+        38
       ],
       "yaw_deg": 0,
       "pitch_deg": 0

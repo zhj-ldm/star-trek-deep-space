@@ -455,6 +455,8 @@ export class CampaignRuntime {
           self.beams.set(beamKey, beam);
         }
         const shotColor = opts.color ?? s.def?.phaser?.color ?? '#ffd66b';
+        beam.setStyle(opts.beamStyle ?? s.def?.phaser?.beam_style ?? 'continuous');
+        beam.setPulse(s.def?.phaser?.pulse);
         beam.setColor(shotColor);
         // 瞄点：护盾还在且双方护盾椭球不重叠 → 护盾表面最近点；
         // 护盾掉了 / 双方护盾椭球相交 → 舰体表面预采样点里离发射点最近的一点（防光束反向）

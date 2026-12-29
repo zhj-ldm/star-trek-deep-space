@@ -688,6 +688,24 @@ ipcMain.handle('dialog:pick-file', async (e, options = {}) => {
   }
 });
 
+// 一键导出日志：写到桌面（没有桌面则下载/主目录），并在访达/资源管理器里定位该文件
+ipcMain.handle('log:export', async (_e, text = '') => {
+  try {
+    let dir = '';
+    try { dir = app.getPath('desktop'); } catch {}
+    if (!dir || !fs.existsSync(dir)) { try { dir = app.getPath('downloads'); } catch {} }
+    if (!dir || !fs.existsSync(dir)) dir = app.getPath('home');
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const name = `游戏日志_${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.txt`;
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, String(text ?? ''), 'utf8');
+    try { shell.showItemInFolder(file); } catch {}
+    return { ok: true, path: file };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
 ipcMain.handle('ships:open-folder', () => { ensureShipsDir(); shell.openPath(SHIPS_DIR); return { ok: true }; });
 ipcMain.handle('ships:dir', () => ({ ok: true, dir: SHIPS_DIR }));
 

@@ -97,7 +97,8 @@ export const CONFIG = {
     rimLocalOffset: [0.55, 0.55, 1.4],     // 舰体局部方向
 
     // IBL 环境贴图强度（只挂舰船/站点/内饰材质）：给暗面金属一点星光冷反射
-    environmentIntensity: 0.2,
+    // 金属度拉满后船壳主要靠环境反射成像，强度太低会变成一片发黑的金属，故提到 1.0
+    environmentIntensity: 1.0,
 
     // 自发光总倍率（乘模型原始 emissive 基准）：提亮窗灯与曲速格栅，形成“暗舰亮窗”
     emissiveScale: 0.25,
@@ -105,17 +106,17 @@ export const CONFIG = {
     // 舰体粗糙度下限：温和拆开尖锐点高光白斑，又保留金属光泽（0 = 不干预）
     minRoughness: 0.45,
 
-    // 船壳表面材质（总开关 + 预设 + 细调；默认值 = "军规哑光漆" 预设）
+    // 船壳表面材质（总开关 + 预设 + 细调；默认值 = "拉丝裸金属" 预设：金属度拉满 + 中等粗糙度）
     // true = 新材质（按下面参数算）；false = 旧版船壳（金属度/高光/颜色贴图照旧，只保留上面的粗糙度下限）
     hullMatte: true,
-    hullRoughPush: 0.85,       // 粗糙度往 1 推（0=保留贴图原样，1=全推成 1）
-    hullRoughFlat: 0.3,        // 粗糙度抹平：贴图纹理向 0.5 收（0=保留纹理，1=全抹平）
-    hullRoughFloor: 0.9,       // 粗糙度下限（仅新材质开时生效）
-    hullMetalScale: 0.02,      // 金属度倍率：乘到材质/贴图原有金属度上
-    hullMetalCap: 0.05,        // 金属度上限：封顶值（金属类材质可调到 1）
-    hullSpecScale: 0.1,        // KHR_materials_specular 高光强度倍率（仅带该扩展的 MeshPhysicalMaterial）
-    hullAlbedoScale: 0.92,     // 明度（反照率）倍率：<1 压暗，>1 提亮
-    hullTint: 0xffffff,        // 色调乘色（hex）
+    hullRoughPush: 0.25,       // 粗糙度往 1 推（0=保留贴图原样，1=全推成 1）
+    hullRoughFlat: 0.35,       // 粗糙度抹平：贴图纹理向 0.5 收（0=保留纹理，1=全抹平）
+    hullRoughFloor: 0.38,      // 粗糙度下限（仅新材质开时生效）
+    hullMetalScale: 1,         // 金属度倍率：乘到材质/贴图原有金属度上
+    hullMetalCap: 1,           // 金属度上限：=1 表示直接拉满（成品金属度 1.0 纯金属，无视模型原金属度）
+    hullSpecScale: 1,          // KHR_materials_specular 高光强度倍率（仅带该扩展的 MeshPhysicalMaterial）
+    hullAlbedoScale: 1.1,      // 明度（反照率）倍率：<1 压暗，>1 提亮
+    hullTint: 0xe6ebf2,        // 色调乘色（hex）
 
     // 表面调光开关（只压飞船 + 空间站模型表面，不影响场景灯光/行星/星空）
     surfaceDim: false,         // 开关：true = 按下面两个倍率压暗表面
@@ -125,7 +126,9 @@ export const CONFIG = {
     // 主画面 HDR Bloom：阈值 1.5 让普通舰面不进泛光，只有灯带/强高光轻微发光
     bloom: {
       enabled: true,
-      samples: 0,            // 场景离屏目标不开 MSAA
+      samples: 0,            // 场景离屏目标不开 MSAA（HalfFloat 多重采样带宽太贵）
+      // 抗锯齿走最终 LDR 画面上的单趟 FXAA（sRGB 空间，1 次全屏 pass，代价远低于 MSAA）
+      aa: true,
       strength: 0.10,
       radius: 0.30,
       threshold: 1.5,
@@ -430,10 +433,18 @@ export const CONFIG = {
       // 隐形开关音效：过渡时长直接取这两段音频的长度
       cloakOn: 'app://bundle/assets/audio/cloak_on.wav',
       cloakOff: 'app://bundle/assets/audio/cloak_off.wav',
+      // 警报 / 通信音效（只对玩家飞船触发）
+      redAlert: 'app://bundle/assets/audio/COMMON_Red_Alert_TNG.wav',      // R 键开启红色警报时播一遍
+      redAlertLoop: 'app://bundle/assets/audio/redalert.wav',             // 舰体 < 40% 持续警报（循环）
+      redAlertDown: 'app://bundle/assets/audio/red.wav',                  // 护盾被打没时播一遍
+      shieldHit10: 'app://bundle/assets/audio/console_explo_03.wav',      // 护盾每掉 10% 播一次
+      yellowAlert: 'app://bundle/assets/audio/yellow.wav',                // 40 km 内出现敌舰播一次
+      hail: 'app://bundle/assets/audio/hail.wav',                         // 菜单「通信 → 呼叫」播一次
     },
     volume: {
       warpEngage: 0.85, warpExit: 0.85, engine: 0.30, rcs: 0.42, opsButton: 0.55,
       shieldDown: 0.9, shipExplode: 1.0, cloakOn: 0.9, cloakOff: 0.9,
+      redAlert: 0.9, redAlertLoop: 0.55, redAlertDown: 0.85, shieldHit10: 0.6, yellowAlert: 0.8, hail: 0.9,
     },
     fade: { oneShotIn_s: 0.12, loopIn_s: 0.3, loopOut_s: 0.25 },
   },
@@ -466,6 +477,9 @@ export const CONFIG = {
     threshold: 0.5,
     // 配额必须盖住贴地峰值需求，否则截断 → 地平线空洞靠基础层补丁 → 闪烁
     maxChunks: 1200,
+    // 整体预载（玩家进入 6×直径内）时"整球固定集"的层级：6 面 × 2^L × 2^L 块一次覆盖整球。
+    // 4 → 1536 块（一次性全建齐、之后定死不再按相机换块，杜绝缺块）
+    fullBaseLevel: 4,
     grid: 32,           // 每区块网格段数（32 → 33×33 顶点 + 裙边）
     workers: 6,         // 全局共享的地形线程数（所有天体共用这一个池，见 planetSystem.js）
     chunkBudgetPerFrame: 48,

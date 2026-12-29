@@ -5,8 +5,9 @@ import {
   Mesh, SphereGeometry, BoxGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
 } from 'three';
 import { WebGPURenderer, RenderPipeline, PMREMGenerator } from 'three/webgpu';
-import { pass } from 'three/tsl';
+import { pass, renderOutput } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { CONFIG, warpSpeed } from '../shared/config.js';
 import { dPos, distP, relIn, setRel, moveBy, vsub, vadd } from '../shared/coord.js';
 import { FlightController } from '../shared/flightController.js';
@@ -62,6 +63,32 @@ import { runPhaserTest } from './perf/phaserTest.js';
 import {
   captureRuntimeScene, applyAiRuntimeSnapshot, applyPlayerRuntimeSnapshot, applySnapshotHealth, getShipActualPose,
 } from './sceneSnapshot.js';
+
+// ---------------- 运行日志环形缓冲（「一键导出日志」用） ----------------
+const __logRing = [];
+const __LOG_MAX = 3000;
+function __fmtLogArg(a) {
+  if (typeof a === 'string') return a;
+  if (a instanceof Error) return a.stack || a.message;
+  if (a && typeof a === 'object') { try { return JSON.stringify(a); } catch { return String(a); } }
+  return String(a);
+}
+function __pushLog(level, args) {
+  try {
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    __logRing.push(`[${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}] [${level}] ${args.map(__fmtLogArg).join(' ')}`);
+    if (__logRing.length > __LOG_MAX) __logRing.splice(0, __logRing.length - __LOG_MAX);
+  } catch {}
+}
+try {
+  for (const lvl of ['log', 'info', 'warn', 'error', 'debug']) {
+    const orig = console[lvl].bind(console);
+    console[lvl] = (...args) => { __pushLog(lvl, args); orig(...args); };
+  }
+  window.addEventListener('error', (e) => __pushLog('uncaught', [e.message || 'error', e.filename || '', e.lineno || '', e.error?.stack || '']));
+  window.addEventListener('unhandledrejection', (e) => __pushLog('unhandledrejection', [e.reason?.stack || String(e.reason)]));
+} catch {}
 
 // 星球表面地形总开关：开始界面永久设置，默认关闭（关=只画 6 块低模光滑球面，不烘焙地形）
 setPlanetTerrainMode(readTerrainEnabled());
@@ -202,6 +229,11 @@ let renderPipeline = null;       // 主画面 HDR 管线：scenePass(HalfFloat) 
 let mainPassColor = null;        // 主画面离屏场景颜色节点（bloomStrength=0 时直接输出它，不跑 Bloom）
 let mainBloomOut = null;         // sceneColor + bloomNode（预建一次，切换时复用节点树，不重复编译）
 let mainBloomActive = false;     // 当前输出节点是否挂着 Bloom
+let mainOutNodes = null;         // { bloom, plain }：最终输出节点（含 FXAA 抗锯齿包装；aa 关时就是裸场景色）
+function mainOutNode(useBloom) {
+  if (mainOutNodes) return useBloom && mainOutNodes.bloom ? mainOutNodes.bloom : mainOutNodes.plain;
+  return useBloom ? mainBloomOut : mainPassColor;
+}
 let backendName = 'unknown';
 async function createRenderer() {
   try {
@@ -313,18 +345,26 @@ function createMainPipeline() {
     fxLayer?.setMainDepth(scenePass.renderTarget.depthTexture ?? null);
     const sceneColor = scenePass.getTextureNode('output');
     mainPassColor = sceneColor;
+    // 抗锯齿：主画面离屏 RT 不开 MSAA（HalfFloat 多重采样带宽太贵），改为在最终 LDR 画面上做 1 趟 FXAA：
+    // renderOutput 先做 ACES 色调映射 + sRGB 编码，FXAA 在 sRGB 空间平滑高对比硬边（舰体轮廓/行星亮环/灯带），
+    // 之后管线不再重复做色彩变换（outputColorTransform=false）。代价 = 1 次全屏 pass，远低于 MSAA。
+    const aaOn = b.aa !== false;
+    const mkOut = (col) => (aaOn ? fxaa(renderOutput(col, renderer.toneMapping, renderer.outputColorSpace)) : col);
+    rp.outputColorTransform = !aaOn;
     if (b.enabled === false) {
       mainBloomOut = null;
       mainBloomActive = false;
-      rp.outputNode = sceneColor;
-      console.log('MAIN_PIPELINE_READY (pass-through, bloom off) ' + JSON.stringify({ samples }));
+      mainOutNodes = { bloom: null, plain: mkOut(sceneColor) };
+      rp.outputNode = mainOutNodes.plain;
+      console.log('MAIN_PIPELINE_READY (pass-through, bloom off) ' + JSON.stringify({ samples, aa: aaOn ? 'fxaa' : 'off' }));
     } else {
       const bloomNode = bloom(sceneColor, b.strength ?? 0.22, b.radius ?? 0.36, b.threshold ?? 1.5);
       mainBloomOut = sceneColor.add(bloomNode);
       mainBloomActive = (b.strength ?? 0.22) > 0.0005;
-      rp.outputNode = mainBloomActive ? mainBloomOut : mainPassColor;
+      mainOutNodes = { bloom: mkOut(mainBloomOut), plain: mkOut(mainPassColor) };
+      rp.outputNode = mainOutNode(mainBloomActive);
       window.__bloomNode = bloomNode;
-      console.log('MAIN_PIPELINE_READY ' + JSON.stringify({ samples, strength: b.strength, radius: b.radius, threshold: b.threshold, bloomActive: mainBloomActive }));
+      console.log('MAIN_PIPELINE_READY ' + JSON.stringify({ samples, strength: b.strength, radius: b.radius, threshold: b.threshold, bloomActive: mainBloomActive, aa: aaOn ? 'fxaa' : 'off' }));
     }
     renderPipeline = rp;
     window.__renderPipeline = rp;
@@ -375,11 +415,10 @@ async function warmupGpu() {
     try {
       renderPipeline.render();
       if (mainBloomOut && mainPassColor) {
-        const cur = mainBloomActive ? mainBloomOut : mainPassColor;
-        const alt = mainBloomActive ? mainPassColor : mainBloomOut;
-        renderPipeline.outputNode = alt;
+        // 把 Bloom 开/关两套输出节点（各自带 FXAA 包装）都提前跑一遍，首次切换不现场编译管线
+        renderPipeline.outputNode = mainOutNode(!mainBloomActive);
         renderPipeline.render();
-        renderPipeline.outputNode = cur;
+        renderPipeline.outputNode = mainOutNode(mainBloomActive);
         renderPipeline.render();
       }
     } catch (err) { console.warn('MAIN_PIPELINE_WARMUP_FAIL ' + (err?.message || err)); }
@@ -545,14 +584,14 @@ const LOOK_TUNED = {
   bloomThreshold: LOOK.bloom?.threshold ?? 1.5,
   minRoughness: LOOK.minRoughness ?? 0,
   hullMatte: LOOK.hullMatte === false ? 0 : 1,
-  hullRoughPush: LOOK.hullRoughPush ?? 0.85,
-  hullRoughFlat: LOOK.hullRoughFlat ?? 0.3,
-  hullRoughFloor: LOOK.hullRoughFloor ?? 0.9,
-  hullMetalScale: LOOK.hullMetalScale ?? 0.02,
-  hullMetalCap: LOOK.hullMetalCap ?? 0.05,
-  hullSpecScale: LOOK.hullSpecScale ?? 0.1,
-  hullAlbedoScale: LOOK.hullAlbedoScale ?? 0.92,
-  hullTint: LOOK.hullTint ?? 0xffffff,
+  hullRoughPush: LOOK.hullRoughPush ?? 0.25,
+  hullRoughFlat: LOOK.hullRoughFlat ?? 0.35,
+  hullRoughFloor: LOOK.hullRoughFloor ?? 0.38,
+  hullMetalScale: LOOK.hullMetalScale ?? 1,
+  hullMetalCap: LOOK.hullMetalCap ?? 1,
+  hullSpecScale: LOOK.hullSpecScale ?? 1,
+  hullAlbedoScale: LOOK.hullAlbedoScale ?? 1.1,
+  hullTint: LOOK.hullTint ?? 0xe6ebf2,
   surfaceDim: LOOK.surfaceDim ? 1 : 0,
   surfaceExposure: LOOK.surfaceExposure ?? 0.7,
   surfaceLight: LOOK.surfaceLight ?? 0.7,
@@ -579,14 +618,14 @@ const LOOK_ORIGINAL = {
   bloomThreshold: LOOK.bloom?.threshold ?? 1.5,
   minRoughness: 0,
   hullMatte: 0,
-  hullRoughPush: LOOK.hullRoughPush ?? 0.85,
-  hullRoughFlat: LOOK.hullRoughFlat ?? 0.3,
-  hullRoughFloor: LOOK.hullRoughFloor ?? 0.9,
-  hullMetalScale: LOOK.hullMetalScale ?? 0.02,
-  hullMetalCap: LOOK.hullMetalCap ?? 0.05,
-  hullSpecScale: LOOK.hullSpecScale ?? 0.1,
-  hullAlbedoScale: LOOK.hullAlbedoScale ?? 0.92,
-  hullTint: LOOK.hullTint ?? 0xffffff,
+  hullRoughPush: LOOK.hullRoughPush ?? 0.25,
+  hullRoughFlat: LOOK.hullRoughFlat ?? 0.35,
+  hullRoughFloor: LOOK.hullRoughFloor ?? 0.38,
+  hullMetalScale: LOOK.hullMetalScale ?? 1,
+  hullMetalCap: LOOK.hullMetalCap ?? 1,
+  hullSpecScale: LOOK.hullSpecScale ?? 1,
+  hullAlbedoScale: LOOK.hullAlbedoScale ?? 1.1,
+  hullTint: LOOK.hullTint ?? 0xe6ebf2,
   surfaceDim: 0,
   surfaceExposure: LOOK.surfaceExposure ?? 0.7,
   surfaceLight: LOOK.surfaceLight ?? 0.7,
@@ -599,6 +638,19 @@ const toRuntimeParams = (preset) => {
   return o;
 };
 const lookParams = toRuntimeParams(LOOK_TUNED);
+// 默认值迁移：外观默认从"哑光船壳"改为"金属拉满"后，旧存档里存的还是当时的旧默认值 →
+// 丢掉这几项让新默认生效（只做一次；之后面板里的手动调整照常保存生效）。
+const LOOK_DEFAULTS_VER = 2;
+try {
+  if (+(localStorage.getItem('lookDefaultsVer') || '1') < LOOK_DEFAULTS_VER) {
+    localStorage.setItem('lookDefaultsVer', String(LOOK_DEFAULTS_VER));
+    const old = JSON.parse(localStorage.getItem(LOOK_STORAGE_KEY) || 'null');
+    if (old && typeof old === 'object' && !Array.isArray(old)) {
+      for (const k of ['hullMatte', 'hullRoughPush', 'hullRoughFlat', 'hullRoughFloor', 'hullMetalScale', 'hullMetalCap', 'hullSpecScale', 'hullAlbedoScale', 'hullTint', 'envIntensity']) delete old[k];
+      localStorage.setItem(LOOK_STORAGE_KEY, JSON.stringify(old));
+    }
+  }
+} catch (_) { /* 忽略存储异常 */ }
 // 面板永久保存：启动时把上次调好并自动保存的参数（localStorage）覆盖到 CONFIG.look 默认值上
 try {
   const saved = JSON.parse(localStorage.getItem(LOOK_STORAGE_KEY) || 'null');
@@ -671,7 +723,7 @@ function applyLook(p) {
   if (renderPipeline && mainPassColor && mainBloomOut) {
     const want = p.bloomStrength > 0.0005;
     if (want !== mainBloomActive) {
-      renderPipeline.outputNode = want ? mainBloomOut : mainPassColor;
+      renderPipeline.outputNode = mainOutNode(want);
       mainBloomActive = want;
     }
   }
@@ -2002,6 +2054,14 @@ function adoptPinnedHold(ent) {
   return true;
 }
 
+/** R 键 / 顶部菜单「通信」：切换红色警报（开启时播一遍红色警报音效） */
+function toggleRedAlert() {
+  if (!combat) return;
+  const on = combat.toggleRedAlert();
+  flashBanner(on ? L('红色警报 · 开启', 'Red alert · engaged') : L('红色警报 · 关闭', 'Red alert · off'));
+  opsMenu?.render();
+}
+
 function rebuildCombat() {
   // 换舰重建战斗系统时保留所有 AI 舰的当前血量/护盾（世界进度不重置）
   const prevHealth = combat ? new Map([...combat.aiHealth].map(([s, h]) => [s, { ...h }])) : null;
@@ -2023,8 +2083,9 @@ function rebuildCombat() {
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
     // 着火/留焦痕前把实例化 AI 舰摘出批次（火斑/焦痕画在它自己的舰体材质上才看得到）；两者都淡去后放回
-    onHullBurn: (t) => shipInstancer.detach(t),
+    onHullBurn: (t) => shipInstancer.burnOn(t),
     onHullBurnExpire: (t) => {
+      shipInstancer.burnOff(t);
       if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
     },
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
@@ -4659,6 +4720,14 @@ opsMenu = new OpsMenu({
   root: document.getElementById('ops-menu'),
   actions: {
     campaignApply: (id) => { void applyCampaignRuntime(id); },
+    // 通信：呼叫（暂时只播音效）/ 红色警报开关（同 R 键）
+    hail: () => {
+      shipAudio.resume();
+      shipAudio.play('hail', 0.9, 0.02);
+      flashBanner(L('呼叫已发送（暂仅音效）', 'Hail sent (sound only)'));
+      opsMenu.render();
+    },
+    redAlert: () => toggleRedAlert(),
     stop: () => { setRcsGear(0); setImpulseLevel(0); },
     mode: (m) => setImpulseMode(m),
     gear: (n) => setImpulseLevel(n),
@@ -4766,6 +4835,111 @@ opsMenu = new OpsMenu({
       if (on) flashBanner(L('⚠ 强制友军交火已开启（测试模式）', '⚠ Forced friendly fire ON (test mode)'));
       opsMenu.render();
     },
+    // 【临时测试】一键把当前编队队友全部打残到舰体 10%（护盾清零，按正常受击流程长出燃烧斑）
+    crippleFleet: () => {
+      // 目标 = 玩家编队里的所有友舰（playerFleet），再加上星图手动选中的船
+      const ids = fleetAI?.selectedIds?.();
+      let n = 0;
+      for (const s of aiShips) {
+        if (!s) continue;
+        if (!s.playerFleet && !(ids && ids.has(s.id))) continue;
+        combat?.registerAiShip?.(s);   // 后加入的舰（生成/编队后才进 aiShips）可能还没有血量记录
+        const hp = combat?.aiHealth?.get(s);
+        if (!hp || hp.hull <= 0) continue;
+        const maxHull = combat.aiMaxHealth?.get(s)?.hull ?? hp.hull;
+        const hullDmg = Math.max(0, hp.hull - maxHull * 0.1);
+        // _damage 的结算规则：舰体伤害只在「本次伤害打穿护盾」时生效（hull -= hullDmg + 溢出量），
+        // 单独传 shieldDmg=hp.shield 刚好打空护盾、溢出为 0 → 舰体一点不掉。把舰体伤害叠进同一次结算里。
+        combat.damageShip(s, hp.shield + hullDmg, 0, null, null, true);
+        n++;
+      }
+      flashBanner(n
+        ? L(`已把 ${n} 艘队友打残到舰体 10%`, `Crippled ${n} fleet ships to 10% hull`)
+        : L('没有已编队的队友可打残', 'No fleet ships to cripple'));
+      opsMenu.render();
+    },
+    // 一键导出日志：当前状态 + 燃烧/烟柱诊断 + 控制台日志 → 桌面文本文件（并自动在访达/资源管理器里定位）
+    exportLog: async () => {
+      try {
+        const now = new Date();
+        const lines = [];
+        lines.push('=== Enterprise-D Flight 日志导出 ' + now.toLocaleString() + ' ===');
+        lines.push(`world: ${activeWorldInfo?.name ?? ''} (${activeWorldInfo?.id ?? ''})`);
+        lines.push(`ship: ${playerDef?.classId ?? ''} / ${playerDef?.name ?? ''}   interior=${interiorOn}   cameraMode=${cameraMode}`);
+        lines.push(`screen: ${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio}`);
+        lines.push(`ua: ${navigator.userAgent}`);
+        // 帧率采样（1.5 秒）
+        const fps = await new Promise((res) => {
+          let n = 0; const t0 = performance.now(); let last = t0, worst = 0;
+          const tick = () => { const t = performance.now(); worst = Math.max(worst, t - last); last = t; n++;
+            if (t - t0 < 1500) requestAnimationFrame(tick); else res({ avg: +(n / ((t - t0) / 1000)).toFixed(1), worstFrameMs: +worst.toFixed(1) }); };
+          requestAnimationFrame(tick);
+        });
+        lines.push(`fps: avg=${fps.avg} worstFrameMs=${fps.worstFrameMs}`);
+        // 舰船统计
+        let total = 0, alive = 0, pf = 0, pfAlive = 0;
+        for (const sh of aiShips ?? []) { if (!sh) continue; total++; if (!sh.dead) alive++; if (sh.playerFleet) { pf++; if (!sh.dead) pfAlive++; } }
+        lines.push(`ships: total=${total} alive=${alive} playerFleet=${pf} (alive ${pfAlive})`);
+        try { lines.push('renderer.info: ' + JSON.stringify(renderer?.info?.render ?? renderer?.info?.memory ?? null)); } catch {}
+        // 燃烧 / 烟柱诊断
+        const c = combat;
+        if (c) {
+          const hb = await import('./combat/hullBurn.js').catch(() => null);
+          const camObj = c.camera ?? camera;
+          try { camObj?.updateMatrixWorld?.(); } catch {}
+          const fovTan = Math.tan(((camObj?.fov ?? 50) * Math.PI) / 360);
+          const halfH = (window.innerHeight || 1080) * 0.5;
+          let patchesTotal = 0, failDist = 0, failPx = 0, offscreen = 0, ok = 0;
+          const near = [];
+          for (const [frame, info] of c._burning ?? []) {
+            let patches = [];
+            try { patches = (hb?.getHullBurnPatches?.(frame) ?? (frame.userData?.__hullBurn ? [] : [])); } catch {}
+            if (!Array.isArray(patches) || !patches.length) continue;
+            try { frame.updateWorldMatrix?.(true, false); } catch {}
+            const L = Math.max(1, info?.length_m || 300);
+            for (const pt of patches) {
+              patchesTotal++;
+              const wp = pt.pos.clone().applyMatrix4(frame.matrixWorld);
+              const dist = wp.length();
+              if (dist > L * 180) { failDist++; continue; }
+              const pxR = (pt.r / Math.max(1, dist)) / fovTan * halfH;
+              if (pxR < 1.6) { failPx++; continue; }
+              let ndc = null;
+              try { const q = wp.clone().project(camObj); ndc = [q.x, q.y, q.z]; } catch {}
+              if (ndc && (Math.abs(ndc[0]) > 1.35 || Math.abs(ndc[1]) > 1.35 || ndc[2] > 1)) { offscreen++; continue; }
+              ok++;
+              near.push({ cls: frame.userData?.__shipClass ?? frame.name ?? '', dist: +dist.toFixed(0), r: +pt.r.toFixed(1), pxR: +pxR.toFixed(1), puffs: pxR > 26 ? 76 : pxR > 9 ? 40 : 16, ndc: ndc ? ndc.map((v) => +v.toFixed(2)) : null });
+            }
+          }
+          near.sort((a, b) => a.dist - b.dist);
+          lines.push(`burn: burningShips=${c._burning?.size ?? 0} patches=${patchesTotal} pass=[ok=${ok} offscreen=${offscreen} far=${failDist} tooSmall=${failPx}]`);
+          const sm = c.burnSmoke;
+          const sps = sm?.sprites ?? [];
+          const vis = sps.filter((sp) => sp.visible);
+          lines.push(`burnSmoke: pool=${sps.length} visible=${vis.length} assigned=${sm?._n ?? 0}`);
+          if (vis[0]) {
+            const st = vis[0].userData?.__burnPlume ?? {};
+            lines.push(`burnSmoke[0]: pos=${vis[0].position.toArray().map((v) => +v.toFixed(1))} scale=${+vis[0].scale.x.toFixed(1)} puffs=${st.puffs} power=${+(st.power ?? 0).toFixed(2)}`);
+          }
+          lines.push(`nearestQualifiedPatches: ${JSON.stringify(near.slice(0, 12))}`);
+          lines.push(`camera: pos=${camObj?.position?.toArray?.().map((v) => +v.toFixed(1))} fov=${camObj?.fov}`);
+        }
+        lines.push('');
+        lines.push('=== console logs (' + __logRing.length + ' lines, last 800) ===');
+        for (const ln of __logRing.slice(-800)) lines.push(ln);
+        const text = lines.join('\n');
+        const res = await window.shipAPI?.exportLog?.(text);
+        if (res?.ok) {
+          flashBanner(L(`日志已导出：${res.path}`, `Log exported: ${res.path}`));
+        } else {
+          try { await navigator.clipboard.writeText(text); } catch {}
+          flashBanner(L('导出失败，日志已复制到剪贴板', 'Export failed, log copied to clipboard'));
+        }
+        opsMenu.render();
+      } catch (err) {
+        flashBanner(L(`导出日志失败：${err?.message || err}`, `Export log failed: ${err?.message || err}`));
+      }
+    },
     // 游戏内并发光束上限（永久保存）
     salvoLimit: (v) => { combat?.setSalvoLimit(v); opsMenu.render(); },
     // 背景音乐：下一首 / 弹出音量滑块 / 打开 music 文件夹 / 重新扫描
@@ -4831,6 +5005,7 @@ opsMenu = new OpsMenu({
       dock: docking.menuState(),
       switchOptions: docking.switchOptions(playerDef?.id),
       soundOn: opsSoundOn,
+      redAlert: !!combat?.redAlertOn,
       bgm: {
         count: bgmPlayer.tracks.length,
         current: bgmPlayer.currentName,
@@ -5122,6 +5297,7 @@ window.addEventListener('keydown', (e) => {
       combat.firePhaser();
     }
   }
+  else if (k === 'r') toggleRedAlert();
   else if (k === 'x') combat?.toggleCloak();
   else if (k === 'm') toggleVelSync();
   else if (k === 'n') {
@@ -6809,8 +6985,9 @@ async function boot() {
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
     // 着火/留焦痕前把实例化 AI 舰摘出批次（火斑/焦痕画在它自己的舰体材质上才看得到）；两者都淡去后放回
-    onHullBurn: (t) => shipInstancer.detach(t),
+    onHullBurn: (t) => shipInstancer.burnOn(t),
     onHullBurnExpire: (t) => {
+      shipInstancer.burnOff(t);
       if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
     },
     onPlayerDestroyed: () => onPlayerShipDestroyed(),

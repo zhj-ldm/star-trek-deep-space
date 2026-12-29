@@ -191,7 +191,8 @@ export class OpsMenu {
           { k: '3', label: L('导航', 'Navigation'), to: 'nav' },
           { k: '4', label: L('系统', 'Systems'), to: 'system' },
           { k: '5', label: L('对接', 'Docking'), to: 'dock', on: !!s.dock?.docked },
-          ...(s.switchOptions?.length ? [{ k: '6', label: L('切换飞船', 'Switch Ship'), to: 'switch' }] : []),
+          // 通信：呼叫（暂时只播音效）+ 红色警报开关（切换飞船放到「5 对接」页里，保持 7 虫洞 / 8 舰队 / 9 战役 的数字不变）
+          { k: '6', label: L('通信', 'Communications'), to: 'comm', on: !!s.redAlert },
           // 虫洞：进到 1000 km 内才出现，选中后自动驾驶对准盘面飞过去（不会提前开启）
           ...(s.wormhole?.visible
             ? [{
@@ -237,6 +238,22 @@ export class OpsMenu {
             title: c.description || '',
             run: () => this.actions.campaignApply?.(c.id),
           })),
+        ],
+      },
+      comm: {
+        title: L('通信', 'Communications'),
+        note: L(
+          `呼叫（暂仅音效）· 红色警报 ${s.redAlert ? '开' : '关'}（R）· 舰体低于 40% 自动循环红警 · 40 km 内出现敌舰自动黄警`,
+          `Hail (sound only) · Red alert ${s.redAlert ? 'on' : 'off'} (R) · hull <40% auto red-alert loop · enemy within 40 km auto yellow alert`,
+        ),
+        items: [
+          { k: '1', label: L('呼叫', 'Hail'), run: () => this.actions.hail?.() },
+          {
+            k: '2',
+            label: s.redAlert ? L('红色警报 · 开（R）', 'Red alert · on (R)') : L('红色警报 · 关（R）', 'Red alert · off (R)'),
+            on: !!s.redAlert,
+            run: () => this.actions.redAlert?.(),
+          },
         ],
       },
       fleet: {
@@ -337,6 +354,8 @@ export class OpsMenu {
             },
           },
           { k: '7', label: L(`强制友军交火（测试）${s.allowFriendlyFire ? ' · 开' : ' · 关'}`, `Forced friendly fire (test) ${s.allowFriendlyFire ? '· on' : '· off'}`), on: !!s.allowFriendlyFire, run: () => this.actions.allowFriendlyFire?.() },
+          { k: '8', label: L('一键打残队友（测试 · 舰体 10%）', 'Cripple fleet ships (test · 10% hull)'), run: () => this.actions.crippleFleet?.() },
+          { k: '9', label: L('一键导出日志', 'Export log'), run: () => this.actions.exportLog?.() },
         ],
       },
       nav: {
@@ -465,6 +484,16 @@ export class OpsMenu {
               : L('帧率显示与布光按钮 · 关', 'FPS readout & lighting button · off'),
             on: !!s.dev?.hudTools,
             run: () => this.actions.toggleDevHud?.(),
+          },
+          {
+            k: '6',
+            label: L('一键打残队友（测试 · 舰体 10%）', 'Cripple fleet ships (test · 10% hull)'),
+            run: () => this.actions.crippleFleet?.(),
+          },
+          {
+            k: '7',
+            label: L('一键导出日志', 'Export log'),
+            run: () => this.actions.exportLog?.(),
           },
           {
             k: '8',

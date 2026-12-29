@@ -120,6 +120,9 @@ export class FxLayer {
         }
         const d = _sphere.center.length();
         if (d - _sphere.radius > FX_NEAR_DIST) return false;
+        // 实例化 Sprite（烟柱粒子等）：多个实例在着色器里偏移/放大，矩阵包围球只覆盖原点附近，
+        // 不能拿它做视锥剔除（烟柱根部在屏幕外但烟飘在屏幕内时会被误判成没内容→整层跳过不渲染）
+        if (o.isSprite && o.count > 1) return true;
         if (_sphere.radius > 0 && !_frustum.intersectsSphere(_sphere)) return false;
         return true;
       }

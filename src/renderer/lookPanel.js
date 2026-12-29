@@ -49,7 +49,7 @@ const CSS = `
 // 船壳表面材质预设：选中即把 values 写进对应滑杆参数（之后可继续手动细调）
 export const HULL_PRESETS = [
   {
-    id: 'matte', name: '军规哑光漆（默认）',
+    id: 'matte', name: '军规哑光漆',
     values: { hullMatte: 1, hullRoughPush: 0.85, hullRoughFlat: 0.3, hullRoughFloor: 0.9, hullMetalScale: 0.02, hullMetalCap: 0.05, hullSpecScale: 0.1, hullAlbedoScale: 0.92, hullTint: 0xffffff },
   },
   {

@@ -1133,6 +1133,14 @@ function renderInspector() {
         </select>
       </div>
     </div>
+    <div class="row2">
+      ${numberRow(L('开火距离 km（0 = 默认 9 km）', 'Fire range km (0 = default 9 km)'),
+        Math.round(Number(f.fire_range_km ?? 0)), (v) => { ensureFleet(inst).fire_range_km = Math.max(0, v); },
+        { step: 1, min: 0, max: 200 })}
+      ${numberRow(L('阵型间距倍率（1 = 标准）', 'Formation spacing (1 = standard)'),
+        Math.round(Number(f.spacing ?? 1) * 100) / 100, (v) => { ensureFleet(inst).spacing = Math.min(8, Math.max(0.5, v)); },
+        { step: 0.1, min: 0.5, max: 8 })}
+    </div>
     <div class="note">${L(
       '编队编号留空 = 该舰是独立单舰，不参与任何编队。<br/>填入编号后，同编号的舰船组成一个编队：指挥舰带路，成员按长方体阵列跟随（横向三列、上下两层、纵深拉长），开局首帧即按阵列排好，不需要再集结。对局中玩家不可修改敌舰编队参数。',
       'Empty Fleet ID = this is an independent single ship outside any fleet.<br/>Ships sharing a Fleet ID form one fleet: the leader leads, members hold a box formation (three lateral columns, two vertical layers, stretched in depth) and are pre-arranged on the first frame — no rally needed. Enemy fleet settings cannot be changed in-game.',

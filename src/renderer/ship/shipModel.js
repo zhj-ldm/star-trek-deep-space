@@ -3,7 +3,7 @@ import {
   Group, Box3, Vector3, BufferGeometry, LineSegments, LineBasicMaterial, EdgesGeometry,
   Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler, Color,
 } from 'three';
-import { materialRoughness, materialMetalness, materialSpecularIntensity, materialColor, materialEmissive, materialEnvIntensity, uniform, max, min, mix, vec3, vec4 } from 'three/tsl';
+import { materialRoughness, materialMetalness, materialSpecularIntensity, materialColor, materialEmissive, materialEnvIntensity, uniform, max, min, mix, vec3, vec4, float, select } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
 import { CONFIG } from '../../shared/config.js';
@@ -157,7 +157,11 @@ function applyShipSpec(root, { lighting = null } = {}) {
       if (!m?.isMeshStandardMaterial || SPEC_MATS.has(m)) continue;
       // 粗糙度：抹平贴图纹理 → 往 1 推 → 抬下限；金属度：乘倍率再封上限；物理材质压 specular 高光；反照率乘色调/明度/表面调光
       m.roughnessNode = max(mix(mix(materialRoughness, 0.5, flatEff), 1.0, pushEff), floorEff);
-      m.metalnessNode = min(materialMetalness.mul(metalMul), metalCap);
+      // 金属度：新材质下 = 原金属度 × 倍率、封顶；上限 = 1 视为"直接拉满" → 成品 1.0 纯金属（无视模型原金属度）。
+      // 旧版船壳（on=0）保持模型原始金属度不受影响。
+      const metalCapped = min(materialMetalness.mul(metalMul), metalCap);
+      const metalOn = select(metalCap.greaterThanEqual(0.999), float(1.0), metalCapped);
+      m.metalnessNode = mix(materialMetalness, metalOn, on);
       // 只改 RGB、alpha 固定 1：不能用 materialColor 整体（带贴图 alpha 时会把船壳 alpha 拉低，
       // 隐形装置舰（银河级等）材质是 transparent=true，会直接变成半透明）；透明度只交给材质 opacity / 隐形节点
       m.colorNode = vec4(materialColor.rgb.mul(tintMul).mul(albedoMul).mul(dimAlbedo), 1.0);

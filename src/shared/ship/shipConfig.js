@@ -174,6 +174,11 @@ export function normalizeShipDef(raw = {}) {
   const id = String(def.id ?? '').trim() || 'unnamed';
   const classId = String(def.classId ?? id);
   const phaser = def.phaser ?? {};
+  const lengthM = Math.max(1, num(def.length_m, 300));
+  const pulse = phaser.pulse ?? {};
+  // 脉冲光束默认值：基准光束宽 = max(length_m*0.014, 2.5)（与玩家光束 width 一致）
+  // 旧版：周期 13R，亮段 9.36R、间隙 3.64R；新默认：段长(亮段) = 9.36R × 3/4 = 7.02R，间隙 = 3.64R × 3 = 10.92R
+  const pulseBaseW = Math.max(lengthM * 0.014, 2.5);
   const torpedo = def.torpedo ?? {};
   const shield = def.shield ?? {};
   return {
@@ -269,6 +274,15 @@ export function normalizeShipDef(raw = {}) {
         .map((p) => vec3(p, [0, 0, 0])),
       // 武器颜色（光束 / 汇聚球），默认黄色
       color: String(phaser.color ?? phaser.ring?.color ?? DEFAULT_PHASER_COLOR),
+      // 光束样式：continuous = 连续光束（默认）；pulse = 脉冲光束（分段纺锤光段沿光束前飞）
+      beam_style: phaser.beam_style === 'pulse' ? 'pulse' : 'continuous',
+      // 脉冲光束参数（编辑器可调）：段长/间隙单位米，rate = 每秒前飞多少段，taper = 头尾收尖指数
+      pulse: {
+        seg_len_m: Math.max(0.5, num(pulse.seg_len_m, pulseBaseW * 9.36 * 0.75)),
+        gap_m: Math.max(0, num(pulse.gap_m, pulseBaseW * 3.64 * 3)),
+        rate: Math.max(0.05, Math.min(30, num(pulse.rate, 2.6))),
+        taper: Math.max(0.2, Math.min(4, num(pulse.taper, 0.85))),
+      },
       // 发射阵列：一个完整的环面网格，躺在自己的本地 XY 平面，法线是本地 Z 轴
       ring: {
         center: vec3(phaser.ring?.center, [0, 0, 0]),

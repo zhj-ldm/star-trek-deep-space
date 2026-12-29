@@ -21,10 +21,10 @@ import { relIn, setRel, dPos, vsub } from '../../shared/coord.js';
 import { SOLAR_BY_KEY } from '../../shared/solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../../shared/galaxy/galaxyProfiles.js';
 import {
-  ATTACK_MODE, ATTACK_MODE_LIST, DRIVE_MODE, formationSlots, FORM_LAYERS_MAX, FORM_COLS_MAX,
+  ATTACK_MODE, ATTACK_MODE_LIST, DRIVE_MODE, formationSlots, normalizeFleet, FORM_LAYERS_MAX, FORM_COLS_MAX,
   FORM_SPACING_MIN, FORM_SPACING_MAX, FORM_SPACING_DEFAULT, FORM_SCATTER_DEFAULT,
 } from '../../shared/fleet/formation.js';
-import { allowFire, playWeapon } from '../combat/fireAudio.js';
+import { allowFire, playWeapon, GAP_S } from '../combat/fireAudio.js';
 import { PhaserBalls } from '../combat/effects.js';
 import { DEFAULT_PHASER_COLOR } from '../../shared/ship/shipConfig.js';
 import {
@@ -733,7 +733,9 @@ export class FleetAI {
       const id = inPlayer ? 'player' : cfg.id;
       let f = map.get(id);
       if (!f) {
-        f = { id, cfg: cfg ?? {}, ships: [], leaderId: null, leaderShip: null };
+        // 实例上的 fleet 是原始 JSON 字段（range_km / fire_range_km / speed_mps…），
+        // 统一规范化成 range_m / fireRange_m / spacing / cols / layers 等，供 AI 直接使用。
+        f = { id, cfg: (cfg ? (normalizeFleet(cfg) ?? cfg) : {}), ships: [], leaderId: null, leaderShip: null };
         map.set(id, f);
       }
       f.ships.push(s);
@@ -824,18 +826,31 @@ export class FleetAI {
     // 新指挥舰旧槽位偏移（= 它相对旧指挥舰的位置）
     const d = nst.off;
     const dx = d ? d.x : 0, dy = d ? d.y : 0, dz = d ? d.z : 0;
-    if (pst?.homeRel && pst.off) {
-      nst.homeRel = new Vector3(
-        pst.homeRel.x + pst.off.x + dx,
-        pst.homeRel.y + pst.off.y + dy,
-        pst.homeRel.z + pst.off.z + dz,
-      );
-    } else if (!nst.homeRel) {
-      nst.homeRel = next.relBody
-        ? new Vector3(next.relBody[0], next.relBody[1], next.relBody[2])
-        : (next.center
-          ? new Vector3(next.pos[0] - next.center[0], next.pos[1] - next.center[1], next.pos[2] - next.center[2])
-          : new Vector3(0, 0, 0));
+    const handoffHold = (fleet.cfg?.driveMode ?? DRIVE_MODE.FOLLOW) === DRIVE_MODE.HOLD;
+    if (handoffHold) {
+      // 定点防守：指挥舰不机动，center 一直停在旧指挥舰的位置，新指挥舰的 center 也还是那里；
+      // homeRel 必须 = 相对该 center 的偏移（渲染/落位都是 center + homeRel），所以照旧累加。
+      if (pst?.homeRel && pst.off) {
+        nst.homeRel = new Vector3(
+          pst.homeRel.x + pst.off.x + dx,
+          pst.homeRel.y + pst.off.y + dy,
+          pst.homeRel.z + pst.off.z + dz,
+        );
+      } else if (!nst.homeRel) {
+        nst.homeRel = next.relBody
+          ? new Vector3(next.relBody[0], next.relBody[1], next.relBody[2])
+          : (next.center
+            ? new Vector3(next.pos[0] - next.center[0], next.pos[1] - next.center[1], next.pos[2] - next.center[2])
+            : new Vector3(0, 0, 0));
+      }
+    } else {
+      // 跟随/自由巡航：新指挥舰的 center 每帧由 _placeAtLead 置成 home（= 它接任时的绝对位置），
+      // 渲染是「(center − 相机锚点) + homeRel + off」，所以 homeRel 必须为 0。
+      // 旧代码把「旧指挥舰 homeRel(≈0) + 它当指挥舰时的游走偏移 pst.off + 槽位差 d」写进 homeRel，
+      // 但这段其实是旧指挥舰相对 home 的小量，却又一次叠在 (center − 锚点) 上：
+      // 指挥舰一被打掉，整支编队的渲染位置就一次性偏出「旧指挥舰游走偏移 + d」（可达几公里~活动半径 20+ km），
+      // 而且之后每次换指挥舰继续累加 —— 表现就是「打着打着全队突然跳远了一大截」。
+      nst.homeRel = new Vector3(0, 0, 0);
     }
     nst.home = next.pos.slice();
     if (!nst.off) nst.off = new Vector3();
@@ -1151,7 +1166,7 @@ export class FleetAI {
       if (st.phaserCd > 0 && st.torpCd > 0) continue;     // 全部在冷却
       const tp = this._targetPos(st.target, player);
       if (!tp) continue;
-      if (dist3(s.pos, tp) > FIRE_RANGE) continue;
+      if (dist3(s.pos, tp) > this._fireRangeOf(s._fleetId ?? 'player')) continue;
       // 攻击范围：目标必须仍在指挥舰的攻击范围内才允许开火
       const rng = this._attackRangeOf(s._fleetId ?? 'player');
       if (rng != null) {
@@ -1189,7 +1204,12 @@ export class FleetAI {
         if (this._targetFireAllowed(r.st.target, now)) { pick = r; break; }
       }
       if (!pick) continue;
-      if (!allowFire(fid)) continue;
+      // 错峰间隔按编队规模摊薄：4 艘以内沿用 0.22 s；舰越多间隔越短（40 艘 ≈ 0.022 s）。
+      // 原先是整队共用 0.22 s 的硬闸门（全队锁死在 ~4.5 发/秒），大舰队里大多数舰永远轮不到开火。
+      const fl = this.fleets.find((f) => f.id === fid);
+      const nShips = fl?.ships?.length ?? 1;
+      const gap = Math.max(0.02, GAP_S / Math.max(1, Math.ceil(nShips / 4)));
+      if (!allowFire(fid, gap)) continue;
       // 与玩家一致：先充能（环上汇聚 1 s），充能结束才真正亮光束
       if (this._startCharge(pick.s, pick.st, camRender, player)) {
         pick.st.lastShotAt = this.time;
@@ -1680,7 +1700,7 @@ export class FleetAI {
     // 但环的远端仍应留在武器射程内（保证绕行全程能开火）。
     // 开火判定是「本舰到目标中心的 3D 距离 ≤ FIRE_RANGE」：不再按 targetRad 扣面内半径
     // （那样博格方块这种大目标只剩一条窄环，十几艘舰根本排不开），只预留高度偏移余量。
-    const fire3 = FIRE_RANGE * 0.94;
+    const fire3 = this._fireRangeOf(fleetId) * 0.94;
     const hCut = ORBIT_BAND * 1.2;
     const fireMax = Math.sqrt(Math.max(1, fire3 * fire3 - hCut * hCut));
     return Math.max(ORBIT_RADIUS_MIN + 100, Math.min(maxR, fireMax));
@@ -2179,6 +2199,16 @@ export class FleetAI {
     return r > 0 ? r : null;
   }
 
+  /**
+   * 编队开火距离（本舰到目标的 3D 距离上限）：取该编队 fleet 配置里的 fireRange_m
+   * （ship.json / index.json 的 fleet.fire_range_km，km→m）；0/缺省 → 全局默认 FIRE_RANGE（9 km）。
+   */
+  _fireRangeOf(fleetId) {
+    const fl = this.fleets?.find?.((f) => f.id === fleetId);
+    const r = Number(fl?.cfg?.fireRange_m) || 0;
+    return r > 0 ? r : FIRE_RANGE;
+  }
+
   /** 攻击范围内自动攻击、出范围不攻击：以指挥舰位置算距离（范围内的敌舰才会被选中/开火） */
   _inAttackRange(s, st, fleetId, lead, tp) {
     if (!tp) return false;
@@ -2298,7 +2328,7 @@ export class FleetAI {
     const tp = this._targetPos(st.target, player);
     if (!tp) return false;
     const d = dist3(s.pos, tp);
-    if (d > FIRE_RANGE) return false;
+    if (d > this._fireRangeOf(s._fleetId ?? 'player')) return false;
     const fwd = _f.set(0, 0, 1).applyQuaternion(s.quat);
     const worldTo = new Vector3(
       (tp[0] - camRender.ax) - camRender.x,
@@ -3139,6 +3169,8 @@ export class FleetAI {
     if (st) return st;
     const len = s.def?.length_m ?? 300;
     const beam = new PhaserBeam({ width: 8, duration: 1.15 });
+    beam.setStyle(s.def?.phaser?.beam_style ?? 'continuous');
+    beam.setPulse(s.def?.phaser?.pulse);
     beam.setColor(s.def?.phaser?.color ?? (s.def?.role === 'enemy' ? '#ff6b6b' : DEFAULT_PHASER_COLOR));
     this.fx?.scene?.add(beam);
     st = {

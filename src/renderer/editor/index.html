@@ -446,6 +446,18 @@
   <!-- 相位炮参数 -->
   <section class="page" data-page="phaser">
     <div class="section">
+      <div class="prop-row"><label data-en="Beam Style">光束样式</label>
+        <select id="phaser-beam-style">
+          <option value="continuous" data-en="Continuous Beam">连续光束</option>
+          <option value="pulse" data-en="Pulse Beam">脉冲光束</option>
+        </select>
+      </div>
+      <div class="hint tight" data-en="Continuous Beam (default): the whole beam lights up as one solid column. Pulse Beam: the beam is split into spindle-shaped segments — each segment tapers to a point at both head and tail — and the segments keep flying forward along the beam toward the target.">连续光束（默认）：整条光柱一次点亮；脉冲光束：光柱分成一段段纺锤形光段，每段头尾都收细变尖，整段沿光束方向朝目标连续前飞。</div>
+      <div class="prop-row"><label data-en="Pulse Segment Length (m)">脉冲段长（米）</label><input id="phaser-pulse-seglen" type="number" step="1" min="0.5" /></div>
+      <div class="prop-row"><label data-en="Pulse Gap (m)">脉冲间隙（米）</label><input id="phaser-pulse-gap" type="number" step="1" min="0" /></div>
+      <div class="prop-row"><label data-en="Pulse Speed (segments/s)">前飞速度（段/秒）</label><input id="phaser-pulse-rate" type="number" step="0.1" min="0.05" max="30" /></div>
+      <div class="prop-row"><label data-en="Pulse Taper Exponent">收尖指数</label><input id="phaser-pulse-taper" type="number" step="0.05" min="0.2" max="4" /></div>
+      <div class="hint tight" data-en="Pulse Beam only. Segment Length is the bright part of each segment; Gap is the dark space between two segments (both in metres, scaled with beam width at distance). Defaults: segment length = old × 3/4, gap = old × 3. Higher Taper Exponent means sharper, thinner ends.">仅脉冲光束使用。段长是每段亮光部分的长度，间隙是两段之间的暗空隙（单位米，远处屏幕保底时按比例同步放大）。默认：段长 = 原版 × 3/4，间隙 = 原版 × 3。收尖指数越大，每段头尾越尖细。</div>
       <div class="prop-row"><label data-en="Reload (s)">装填（秒）</label><input id="phaser-reload" type="number" step="0.1" min="0.1" /></div>
       <div class="prop-row"><label data-en="Beam Duration (s, max 10)">开火持续（秒，最长 10）</label><input id="phaser-duration" type="number" step="0.1" min="0.2" max="10" /></div>
       <div class="prop-row"><label data-en="Prepare Time (s)">准备时间（秒）</label><input id="phaser-prepare" type="number" step="0.1" min="0.05" max="10" /></div>

@@ -288,6 +288,9 @@ export class WarpFx {
     this.flashLocal = new Vector3(); // 飞走瞬间的星芒位置（舰体本地坐标，随舰体锚定，拖视角不跑偏）
     this.burstLocal = new Vector3(); // 当前星芒的舰体本地坐标
     this._anchorOffset = new Vector3(); // 当前视觉位移（拉伸锚点补偿/滑入偏移）：星芒锚定要扣掉它
+    // 玩家本舰：飞走瞬间星芒的固定锚点（定格镜头坐标系下的位置）。
+    // 进入曲速后物理位置立刻按曲速飞走，不能再拿实时 shipRoot.position 当星芒锚点。
+    this._flashBasePos = new Vector3();
     this.dropT = -1;
     this.exitStretching = false;
     this.arriveBurstDone = false;
@@ -822,7 +825,10 @@ export class WarpFx {
   _spawnFlyFlash(local = this.flashLocal) {
     const cfg = this.cfg.burst;
     this.burstLocal.copy(local);
-    TMP.copy(this.burstLocal).applyQuaternion(this.shipRoot.quaternion).add(this.shipRoot.position).sub(this._anchorOffset);
+    // 玩家本舰：锚在飞走瞬间记下的固定点（此时物理已进曲速，live shipRoot.position 每帧飞走几千公里，
+    // 用它当锚点会把星芒拖到极远处缩成看不见的一点 = "飞走后的星芒没了"）
+    const anchorPos = this.manageCamera ? this._flashBasePos : this.shipRoot.position;
+    TMP.copy(this.burstLocal).applyQuaternion(this.shipRoot.quaternion).add(anchorPos).sub(this._anchorOffset);
     const dist = TMP.length();
     this.burstK = Math.max(0.35, Math.min(4.8,
       dist / (cfg.refCamDist_m ?? 380) * (cfg.flyK ?? 0.3))) * (cfg.flyScale ?? 1);
@@ -881,9 +887,14 @@ export class WarpFx {
       this.burstGroup.visible = false;
       return;
     }
-    // 星芒位置始终锚在舰体本地偏移上：拖视角 / 舰体移动 / 镜头从定格切回追尾都不会错位
+    // 位置锚在舰体本地偏移上：拖视角 / 舰体移动 / 镜头从定格切回追尾都不会错位。
+    // 玩家本舰的启动星芒（burstShrink）：锚在飞走瞬间的固定点（物理曲速一开跑 shipRoot 就飞走了，不能跟）。
     TMP.copy(this.burstLocal).applyQuaternion(this.shipRoot.quaternion);
-    this.burstGroup.position.copy(this.shipRoot.position).sub(this._anchorOffset).add(TMP);
+    if (this.manageCamera && this.burstShrink) {
+      this.burstGroup.position.copy(this._flashBasePos).sub(this._anchorOffset).add(TMP);
+    } else {
+      this.burstGroup.position.copy(this.shipRoot.position).sub(this._anchorOffset).add(TMP);
+    }
     this.burstGroup.quaternion.copy(this.camera.quaternion);
 
     const grow = Math.max(0.03, this.burstGrow);
@@ -1017,6 +1028,7 @@ export class WarpFx {
         this.shipRoot.scale.set(1, 1, 1);
         // 星芒锚在「飞出去的那个远端位置」：舰体本地 +Z 前方偏移（每帧随舰体基准重算）
         this.flashLocal.set(0, 0, (c.launchDist_m ?? 12000) + 2 * (S - 1) * pivot);
+        this._flashBasePos.copy(this.shipRoot.position);   // 此刻 shipRoot 还在定格镜头系里：记下飞走远端位置
         this._anchorOffset.set(0, 0, 0);
         this.state = 'flash';
         this.t = 0;

@@ -1780,6 +1780,13 @@ function syncClassFields() {
   $('ship-length').value = String(state.def.length_m);
   for (const b of $('nose-btns').children) b.classList.toggle('on', b.dataset.nose === state.def.orientation.nose);
   for (const b of $('up-btns').children) b.classList.toggle('on', b.dataset.up === (state.def.orientation.up ?? '+Y'));
+  if ($('phaser-beam-style')) $('phaser-beam-style').value = state.def.phaser.beam_style === 'pulse' ? 'pulse' : 'continuous';
+  const pp = state.def.phaser.pulse ?? {};
+  const pulseBaseW = Math.max((state.def.length_m ?? 300) * 0.014, 2.5);
+  if ($('phaser-pulse-seglen')) $('phaser-pulse-seglen').value = String(round(pp.seg_len_m ?? pulseBaseW * 9.36 * 0.75, 1));
+  if ($('phaser-pulse-gap')) $('phaser-pulse-gap').value = String(round(pp.gap_m ?? pulseBaseW * 3.64 * 3, 1));
+  if ($('phaser-pulse-rate')) $('phaser-pulse-rate').value = String(round(pp.rate ?? 2.6, 2));
+  if ($('phaser-pulse-taper')) $('phaser-pulse-taper').value = String(round(pp.taper ?? 0.85, 2));
   $('phaser-reload').value = String(state.def.phaser.reload_s);
   if ($('phaser-duration')) $('phaser-duration').value = String(round(state.def.phaser.duration_s ?? 3.5, 1));
   if ($('phaser-prepare')) $('phaser-prepare').value = String(round(state.def.phaser.prepare_s ?? 0.6, 1));
@@ -2080,6 +2087,27 @@ function bindClassFields() {
       ));
     });
   }
+  $('phaser-beam-style')?.addEventListener('change', () => {
+    // 光束样式：连续光束（默认）/ 脉冲光束
+    state.def.phaser.beam_style = $('phaser-beam-style').value === 'pulse' ? 'pulse' : 'continuous';
+    syncClassFields();
+    markDirty();
+  });
+  const pulseField = (id, key, lo, hi, def) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('change', () => {
+      const v = Number(el.value);
+      state.def.phaser.pulse = state.def.phaser.pulse ?? {};
+      state.def.phaser.pulse[key] = Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : def));
+      syncClassFields();
+      markDirty();
+    });
+  };
+  pulseField('phaser-pulse-seglen', 'seg_len_m', 0.5, 100000, Math.max((state.def?.length_m ?? 300) * 0.014, 2.5) * 7.02);
+  pulseField('phaser-pulse-gap', 'gap_m', 0, 100000, Math.max((state.def?.length_m ?? 300) * 0.014, 2.5) * 10.92);
+  pulseField('phaser-pulse-rate', 'rate', 0.05, 30, 2.6);
+  pulseField('phaser-pulse-taper', 'taper', 0.2, 4, 0.85);
   $('phaser-reload').addEventListener('change', () => {
     state.def.phaser.reload_s = Math.max(0.1, Number($('phaser-reload').value) || 2);
     markDirty();
@@ -2728,7 +2756,7 @@ function bindNewClass() {
       model: 'model.glb', length_m,
       orientation: { nose: '+Z', up: '+Y' },
       warp: { nacelles: [] },
-      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: DEFAULT_PHASER_COLOR }, reload_s: 2, duration_s: 3.5, prepare_s: 0.6 },
+      phaser: { ring: { center: [0, 0, 0], rotation_deg: [-90, 0, 0], radius_m: 150, tube_m: 2.4, color: DEFAULT_PHASER_COLOR }, beam_style: 'continuous', reload_s: 2, duration_s: 3.5, prepare_s: 0.6 },
       torpedo: { launchers: [], reload_s: 8, magazine: 5, burstInterval_s: 1, reserve: 100, speed_mps: 6000 },
       shield: { center: [0, 0, 0], radius: [255, 105, 348], color: '#4d8dff' },
       audio: {}, colliders: [],

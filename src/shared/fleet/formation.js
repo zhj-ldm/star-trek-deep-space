@@ -42,7 +42,13 @@ export function normalizeFleet(raw) {
   if (!f || typeof f !== 'object') return null;
   const id = String(f.id ?? '').trim();
   if (!id) return null;
+  // 幂等：实例配置里是 range_km / fire_range_km；已经规范化过一次的对象里是 range_m / fireRange_m
+  // （主进程 listShips → 渲染层 normalizeShipDef 会对同一份 fleet 规范化两次，必须两种写法都认）
   const rangeKm = Number(f.range_km ?? f.rangeKm ?? 0);
+  const rangeMRaw = Number(f.range_m ?? 0);
+  const range_m = Number.isFinite(rangeKm) && rangeKm > 0
+    ? rangeKm * 1000
+    : (Number.isFinite(rangeMRaw) && rangeMRaw > 0 ? rangeMRaw : 0);
   const lp = Number(f.leaderPos ?? f.leader_pos);
   const layers = Math.min(FORM_LAYERS_MAX, Math.max(1, Math.round(Number(f.layers) || FORMATION_SPEC.rows)));
   const cols = Math.min(FORM_COLS_MAX, Math.max(1, Math.round(Number(f.cols) || FORMATION_SPEC.cols)));
@@ -52,6 +58,12 @@ export function normalizeFleet(raw) {
   // 编队巡航速度上限（m/s）：0/缺省 = 沿用默认低速脉冲巡航档（600 m/s）
   const speedRaw = Number(f.speed_mps ?? f.speedMps ?? 0);
   const speed_mps = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.min(1000, Math.max(10, speedRaw)) : 0;
+  // 编队开火距离 km（0/缺省 = 沿用全局默认 9 km；1~200 km）
+  const fireKmRaw = Number(f.fire_range_km ?? f.fireRangeKm ?? 0);
+  const fireMRaw = Number(f.fireRange_m ?? 0);
+  const fireRange_m = Number.isFinite(fireKmRaw) && fireKmRaw > 0
+    ? Math.min(200, Math.max(1, fireKmRaw)) * 1000
+    : (Number.isFinite(fireMRaw) && fireMRaw > 0 ? Math.min(200e3, Math.max(1000, fireMRaw)) : 0);
   return {
     id,
     leader: f.leader === true,
@@ -62,7 +74,8 @@ export function normalizeFleet(raw) {
     attackMode: ATTACK_MODE_LIST.includes(f.attackMode) ? f.attackMode : ATTACK_MODE.GUARD,
     layers, cols, spacing,
     // 活动范围：0 = 无限制；>0 = 限定半径（米）
-    range_m: Number.isFinite(rangeKm) && rangeKm > 0 ? rangeKm * 1000 : 0,
+    range_m,
+    fireRange_m,
     speed_mps,
   };
 }

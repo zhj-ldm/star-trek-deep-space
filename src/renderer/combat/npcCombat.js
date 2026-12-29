@@ -171,6 +171,8 @@ export class NpcCombat {
   _initState(s) {
     const len = s.def?.length_m ?? 300;
     const beam = new PhaserBeam({ width: 8, duration: 1.15 });
+    beam.setStyle(s.def?.phaser?.beam_style ?? 'continuous');
+    beam.setPulse(s.def?.phaser?.pulse);
     beam.setColor(s.def?.phaser?.color ?? '#ff6b6b');
     this.fx.scene.add(beam);
     const st = {
