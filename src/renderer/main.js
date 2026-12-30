@@ -788,6 +788,8 @@ let interiorFov = CONFIG.camera.fovDeg;   // 室内视角滚轮缩放（视野�
 const interiorMove = { offset: new Vector3(), held: new Set(), active: false };
 // 第一人称走路起伏：水平移动时相机沿舰体局部上方向轻微上下浮动，停下平滑淡出
 const interiorBob = { phase: 0, amp: 0 };
+let interiorPointerLook = false;        // U 解锁后第一人称环视中（指针锁定/隐藏光标）
+let interiorPointerSavedCursor = '';
 let interiorUCount = 0;
 let interiorULast = 0;
 let interiorUIgnoreUntil = 0;   // 复位后短时间忽略多余的 U 点按
@@ -5245,13 +5247,18 @@ window.addEventListener('keydown', (e) => {
           interiorBob.amp = 0;
           interiorMove.active = false;
           interiorMove.held.clear();
+          stopInteriorPointerLook();
           flashBanner(L('室内视角已复位并锁定', 'Interior view reset & locked'));
         } else {
           interiorMove.active = !interiorMove.active;
-          if (!interiorMove.active) interiorMove.held.clear();
-          flashBanner(interiorMove.active
-            ? L('室内移动已解锁 · WASD 走动 · N/M 上下 · Shift 加速 · U 锁定', 'Interior move unlocked · WASD walk · N/M up/down · Shift fast · U lock')
-            : L('室内移动已锁定', 'Interior move locked'));
+          if (interiorMove.active) {
+            startInteriorPointerLook();       // 隐藏鼠标、指针锁定：直接移动鼠标转视角（第一人称）
+            flashBanner(L('室内移动已解锁 · 移动鼠标环视 · WASD 走动 · N/M 上下 · Shift 加速 · U 锁定', 'Interior unlocked · move mouse to look · WASD walk · N/M up/down · Shift fast · U lock'));
+          } else {
+            interiorMove.held.clear();
+            stopInteriorPointerLook();        // 锁定并恢复光标
+            flashBanner(L('室内移动已锁定', 'Interior move locked'));
+          }
         }
       } else if (interiorMove.active) {
         interiorMove.held.add(k);
@@ -5431,6 +5438,7 @@ window.addEventListener('blur', () => {
   foot.keys = { w: false, a: false, s: false, d: false };
   interiorMove.held.clear();
   shiftHeld = false;
+  stopInteriorPointerLook();
   combat?.onPhaserUp();
   combat?.onTorpedoUp();
 });
@@ -5444,6 +5452,7 @@ let sawPressed = false;
 let lastMouse = { x: 0, y: 0 };
 window.addEventListener('mousedown', (e) => {
   if (NO_INPUT || playerDead || e.button !== 0 || isUiEvent(e)) return;
+  if (interiorOn && interiorAvailable() && interiorMove.active) return;   // 室内第一人称环视中：点击不拖动/不开火
   shipAudio.resume();
   bgmPlayer.resume();
   dragging = true;
@@ -5465,6 +5474,15 @@ window.addEventListener('blur', () => { dragging = false; pressAt = null; });
 window.addEventListener('mousemove', (e) => {
   if (NO_INPUT) return;
   combat?.onPointerMove(e.clientX, e.clientY);
+  if (interiorOn && interiorAvailable() && interiorMove.active) {
+    // U 解锁后的第一人称环视：光标已隐藏（优先指针锁定），直接移动鼠标即转视角，无需按住左键
+    const sens = CONFIG.camera.dragYawSensitivity_degPerPx * Math.PI / 180;
+    interiorLook.yaw -= (e.movementX ?? 0) * sens;
+    interiorLook.pitch -= (e.movementY ?? 0) * sens;
+    const lim = Math.PI / 2 - 0.02;
+    interiorLook.pitch = Math.max(-lim, Math.min(lim, interiorLook.pitch));
+    return;
+  }
   if (!dragging) return;
   // 视角拖动任何时候都允许（包括虫洞管道内）——不再因穿越而锁视角
   // 在窗口外松开左键时收不到 mouseup：靠 buttons 判断，避免"没按键也在转视角"
@@ -5677,6 +5695,32 @@ el.interiorLampBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
 onLangChange(() => syncInteriorLampUi());
 syncInteriorLampUi();
 
+/** U 解锁进入第一人称环视：隐藏鼠标并尽量请求 Pointer Lock；
+ *  即使锁定失败也靠隐藏光标 + movementX/Y 转视角（见 mousemove） */
+function startInteriorPointerLook() {
+  if (interiorPointerLook) return;
+  interiorPointerLook = true;
+  const cv = renderer?.domElement ?? document.querySelector('canvas');
+  if (cv) { interiorPointerSavedCursor = cv.style.cursor; cv.style.cursor = 'none'; }
+  document.body.style.cursor = 'none';
+  try {
+    if (!document.pointerLockElement && cv?.requestPointerLock) {
+      const p = cv.requestPointerLock();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  } catch {}
+}
+
+/** 再按 U 锁定（或退出室内/失焦）：释放指针锁定并恢复光标 */
+function stopInteriorPointerLook() {
+  if (!interiorPointerLook) return;
+  interiorPointerLook = false;
+  try { if (document.pointerLockElement) document.exitPointerLock?.(); } catch {}
+  const cv = renderer?.domElement;
+  if (cv) cv.style.cursor = interiorPointerSavedCursor || '';
+  document.body.style.cursor = '';
+}
+
 /** I 键：室内 / 室外。没有内饰配置的飞船不允许切室内 */
 function toggleInteriorView(force) {
   const want = force === undefined ? !interiorOn : !!force;
@@ -5685,6 +5729,7 @@ function toggleInteriorView(force) {
     return interiorOn;
   }
   if (want === interiorOn) return interiorOn;
+  stopInteriorPointerLook();
   interiorOn = want;
   interiorMove.held.clear();
   interiorMove.active = false;        // 每次进室内都先锁定移动，按 U 解锁
@@ -5707,7 +5752,7 @@ function toggleInteriorView(force) {
     applyInteriorLampState();          // 舱内补光（不改模型材质）+ 暖灯初始关闭 + 按钮显示
     camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
-    flashBanner(L('室内视角 · 拖动鼠标环视 · 按 U 解锁移动（WASD / N-M · Shift 加速）· 三按 U 复位 · I 切回室外', 'Interior · drag to look · U unlock move (WASD / N-M · Shift fast) · triple U reset · I exterior'));
+    flashBanner(L('室内视角 · 按 U 进入第一人称移动（移动鼠标环视 · WASD / N-M · Shift 加速）· 再按 U 锁定 · 三按 U 复位 · I 切回室外', 'Interior · U: first-person move & look (mouse look · WASD / N-M · Shift fast) · U again locks · triple U reset · I exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);

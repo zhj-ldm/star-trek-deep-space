@@ -230,10 +230,16 @@ function makeRingMesh(inner, outer, tex, color) {
   }
   uvA.needsUpdate = true;
   const mat = new MeshBasicMaterial({
-    map: tex ?? null, color, transparent: false, alphaTest: 0.02,
+    map: tex ?? null, color, transparent: true, alphaTest: 0.02,
     side: DoubleSide, toneMapped: false,
+    // 不透明星环会把像素写入深度缓冲，随后的大气天穹（renderOrder=1，附加混合的临边辉光）
+    // 深度测试失败 → 辉光加不到环上，看起来像星环硬压在星球亮边"外壳"上面。
+    // 改成透明+不写深度： opaque 行星先写深度把环的远侧正确遮住；环在透明队列里先画（renderOrder 0）、
+    // 云层(0.5)、大气天穹(1) 最后叠加辉光 → 环位于临边辉光之下，衔接自然。
+    depthWrite: false, depthTest: true,
   });
   const mesh = new Mesh(geo, mat);
+  mesh.renderOrder = 0;               // 必须小于大气天穹(1)：让辉光叠在环上
   mesh.rotation.x = -Math.PI / 2;     // 铺在赤道面（XZ）
   mesh.frustumCulled = false;
   return mesh;
