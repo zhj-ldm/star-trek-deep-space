@@ -5221,49 +5221,53 @@ window.addEventListener('keydown', (e) => {
     if (k === 'escape') closeWorldSaveAsDialog();
     return;
   }
-  // 室内第一人称（无人物模型）：进入后先锁定移动，按 U 解锁/再按锁定（解锁后不用按住任何键即可走动）；
-  // 解锁后 WASD 前后左右、N/M 上下、Shift 加速；连按 3 次 U 复位视角/位移。
-  // 这里的按键不再触发飞船 RCS / 速度同步 / 手动瞄准。
+  // 室内第一人称（无人物模型）：U 切换解锁/锁定（解锁后不用按住任何键即可走动，再按锁定）；
+  // 只有处于解锁的第一人称移动状态时 WASD/方向键/N-M 才拦截给室内走动（Shift 加速）；
+  // 未解锁 / 已按 U 退出第一人称移动时，WASD、方向键等照常控制飞船，不受室内模式影响。
+  // 连按 3 次 U 复位室内视角/位移并锁定。
   if (interiorOn && interiorAvailable()) {
     if (k === 'shift') return;
-    const moveKeys = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
-      || k === 'w' || k === 'a' || k === 's' || k === 'd'
-      || k === 'n' || k === 'm' || k === 'u';
-    if (moveKeys) {
-      if (k.startsWith('arrow')) e.preventDefault();
-      if (k === 'u') {
-        const now = performance.now();
-        if (now < interiorUIgnoreUntil) return;
-        if (now - interiorULast <= 600) interiorUCount += 1;
-        else interiorUCount = 1;
-        interiorULast = now;
-        if (interiorUCount >= 3) {
-          interiorUCount = 0;
-          interiorUIgnoreUntil = now + 700;   // 复位后连点余波不再触发
-          interiorMove.offset.set(0, 0, 0);
-          interiorLook.yaw = 0;
-          interiorLook.pitch = 0;
-          interiorBob.phase = 0;
-          interiorBob.amp = 0;
-          interiorMove.active = false;
-          interiorMove.held.clear();
-          stopInteriorPointerLook();
-          flashBanner(L('室内视角已复位并锁定', 'Interior view reset & locked'));
+    if (k === 'u') {
+      e.preventDefault();
+      const now = performance.now();
+      if (now < interiorUIgnoreUntil) return;
+      if (now - interiorULast <= 600) interiorUCount += 1;
+      else interiorUCount = 1;
+      interiorULast = now;
+      if (interiorUCount >= 3) {
+        interiorUCount = 0;
+        interiorUIgnoreUntil = now + 700;   // 复位后连点余波不再触发
+        interiorMove.offset.set(0, 0, 0);
+        interiorLook.yaw = 0;
+        interiorLook.pitch = 0;
+        interiorBob.phase = 0;
+        interiorBob.amp = 0;
+        interiorMove.active = false;
+        interiorMove.held.clear();
+        stopInteriorPointerLook();
+        flashBanner(L('室内视角已复位并锁定', 'Interior view reset & locked'));
+      } else {
+        interiorMove.active = !interiorMove.active;
+        if (interiorMove.active) {
+          startInteriorPointerLook();       // 隐藏鼠标、指针锁定：直接移动鼠标转视角（第一人称）
+          flashBanner(L('室内移动已解锁 · 移动鼠标环视 · WASD 走动 · N/M 上下 · Shift 加速 · U 锁定', 'Interior unlocked · move mouse to look · WASD walk · N/M up/down · Shift fast · U lock'));
         } else {
-          interiorMove.active = !interiorMove.active;
-          if (interiorMove.active) {
-            startInteriorPointerLook();       // 隐藏鼠标、指针锁定：直接移动鼠标转视角（第一人称）
-            flashBanner(L('室内移动已解锁 · 移动鼠标环视 · WASD 走动 · N/M 上下 · Shift 加速 · U 锁定', 'Interior unlocked · move mouse to look · WASD walk · N/M up/down · Shift fast · U lock'));
-          } else {
-            interiorMove.held.clear();
-            stopInteriorPointerLook();        // 锁定并恢复光标
-            flashBanner(L('室内移动已锁定', 'Interior move locked'));
-          }
+          interiorMove.held.clear();
+          stopInteriorPointerLook();        // 锁定并恢复光标
+          flashBanner(L('室内移动已锁定 · 恢复正常飞船操控', 'Interior move locked · ship controls active'));
         }
-      } else if (interiorMove.active) {
-        interiorMove.held.add(k);
       }
       return;
+    }
+    if (interiorMove.active) {
+      const moveKeys = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
+        || k === 'w' || k === 'a' || k === 's' || k === 'd'
+        || k === 'n' || k === 'm';
+      if (moveKeys) {
+        if (k.startsWith('arrow')) e.preventDefault();
+        interiorMove.held.add(k);
+        return;
+      }
     }
   }
   // 出舱步行模式：WASD 走小人 · F 登舰 · 数字键选附近飞船；不再触发飞船按键与数字菜单
@@ -5407,7 +5411,8 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Shift') shiftHeld = false;
   const k = e.key.toLowerCase();
-  if (interiorOn && interiorAvailable()
+  // 只有第一人称移动解锁时（或该键正被室内走动持有）才把 keyup 拦给室内；否则放行给飞船按键正常松开
+  if (interiorOn && interiorAvailable() && (interiorMove.active || interiorMove.held.has(k))
     && (k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
       || k === 'w' || k === 'a' || k === 's' || k === 'd'
       || k === 'n' || k === 'm' || k === 'u' || k === 'shift')) {
