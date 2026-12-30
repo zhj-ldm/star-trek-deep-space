@@ -46,9 +46,12 @@ export const CONFIG = {
     shakeAmplitude_deg: 0.012,
     shakeSpeedGain: 0,
     near: 0.5,
-    // 驾驶舱内自由移动：U 键解锁/锁定，解锁后方向键前后左右、N/M 上下；默认很慢，按住 Shift 加速；连按 3 次 U 复位
+    // 驾驶舱内第一人称自由视角（无人物模型）：WASD 前后左右、N/M 上下；按住 Shift 隐藏鼠标并直接移动鼠标环视
     interiorMoveSpeed_mps: 1.5,
     interiorMoveFastMultiplier: 4,
+    // 第一人称走路起伏：水平移动时镜头沿舱体上下的轻微浮动（振幅 m / 步频 Hz）
+    interiorBobAmp_m: 0.035,
+    interiorBobHz: 1.85,
     // reversedDepthBuffer（depth32float）下远平面可以开得很大且不损失精度：
     // 深度是"相对距离"精度（δ≈6e-8·d），与 far 无关，所以 far 直接开到 4e13：
     // 太阳系尺度（30 AU ≈ 4.5e12）内的天体全部按真实距离渲染，不需要任何压缩距离的远景层。

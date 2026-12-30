@@ -783,12 +783,17 @@ let interiorCarved = null;         // 挖空后的舰体（替换原舰体显示
 let interiorOn = false;            // 当前是否处于室内视角
 const interiorLook = { yaw: 0, pitch: 0 };
 let interiorFov = CONFIG.camera.fovDeg;   // 室内视角滚轮缩放（视野角）
-// 驾驶舱内自由移动：U 解锁/锁定；offset 为舰体局部坐标偏移（随船移动/转动），held 记录当前按住的方向键
+// 驾驶舱内自由视角（无人物模型）：WASD 前后左右 · N/M 上下 · 按住 Shift 隐藏鼠标并直接移动鼠标环视；
+// offset 为舰体局部坐标偏移（随船移动/转动），held 记录当前按住的移动键
 const interiorMove = { offset: new Vector3(), held: new Set(), active: false };
+// 第一人称走路起伏：水平移动时相机沿舰体局部上方向轻微上下浮动，停下平滑淡出
+const interiorBob = { phase: 0, amp: 0 };
+let interiorShiftLook = false;          // 按住 Shift 环视中（指针锁定/隐藏光标）
+let interiorShiftSavedCursor = '';
 let interiorUCount = 0;
 let interiorULast = 0;
 let interiorUIgnoreUntil = 0;   // 复位后短时间忽略多余的 U 点按
-let shiftHeld = false;          // 全局 Shift 状态（驾驶舱移动加速用）
+let shiftHeld = false;          // 全局 Shift 状态
 // 座舱补光：只给室内视角用。渲染是“相机在原点”，所以灯放在原点就等于放在镜头位置；
 // 只照亮舱内附近，不改任何模型材质（内饰模型保持原样）。
 const interiorCabLight = new PointLight(0xdfe9ff, 0, 45, 2);
@@ -5216,11 +5221,16 @@ window.addEventListener('keydown', (e) => {
     if (k === 'escape') closeWorldSaveAsDialog();
     return;
   }
-  // 驾驶舱内自由移动：U 解锁/锁定（再按一次锁定），解锁后方向键前后左右、N/M 上下；连按 3 次 U 复位。
-  // 这些键在室内视角下不再触发飞船 RCS / 速度同步 / 手动瞄准。
+  // 室内第一人称（无人物模型）：进入即可移动 —— WASD 前后左右、N/M 上下；
+  // 按住 Shift 隐藏鼠标并直接移动鼠标转视角（松开 Shift 恢复光标）；
+  // 连按 3 次 U 复位视角/位移。这里的按键不再触发飞船 RCS / 速度同步 / 手动瞄准。
   if (interiorOn && interiorAvailable()) {
-    if (k === 'shift') return;
+    if (k === 'shift' || e.key === 'Shift') {
+      startInteriorShiftLook();
+      return;
+    }
     const moveKeys = k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
+      || k === 'w' || k === 'a' || k === 's' || k === 'd'
       || k === 'n' || k === 'm' || k === 'u';
     if (moveKeys) {
       if (k.startsWith('arrow')) e.preventDefault();
@@ -5236,17 +5246,12 @@ window.addEventListener('keydown', (e) => {
           interiorMove.offset.set(0, 0, 0);
           interiorLook.yaw = 0;
           interiorLook.pitch = 0;
-          interiorMove.active = false;
+          interiorBob.phase = 0;
+          interiorBob.amp = 0;
           interiorMove.held.clear();
-          flashBanner(L('驾驶舱视角已复位并锁定', 'Cockpit view reset & locked'));
-        } else {
-          interiorMove.active = !interiorMove.active;
-          if (!interiorMove.active) interiorMove.held.clear();
-          flashBanner(interiorMove.active
-            ? L('驾驶舱移动已解锁 · 方向键移动 · N/M 上下 · Shift 加速 · U 锁定', 'Cockpit move unlocked · arrows / N-M · Shift fast · U to lock')
-            : L('驾驶舱移动已锁定', 'Cockpit move locked'));
+          flashBanner(L('室内视角已复位', 'Interior view reset'));
         }
-      } else if (interiorMove.active) {
+      } else {
         interiorMove.held.add(k);
       }
       return;
@@ -5391,10 +5396,11 @@ window.addEventListener('keydown', (e) => {
 });
 
 window.addEventListener('keyup', (e) => {
-  if (e.key === 'Shift') shiftHeld = false;
+  if (e.key === 'Shift') { shiftHeld = false; stopInteriorShiftLook(); }
   const k = e.key.toLowerCase();
   if (interiorOn && interiorAvailable()
     && (k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
+      || k === 'w' || k === 'a' || k === 's' || k === 'd'
       || k === 'n' || k === 'm' || k === 'u' || k === 'shift')) {
     interiorMove.held.delete(k);
     return;
@@ -5423,6 +5429,7 @@ window.addEventListener('blur', () => {
   foot.keys = { w: false, a: false, s: false, d: false };
   interiorMove.held.clear();
   shiftHeld = false;
+  stopInteriorShiftLook();
   combat?.onPhaserUp();
   combat?.onTorpedoUp();
 });
@@ -5436,6 +5443,7 @@ let sawPressed = false;
 let lastMouse = { x: 0, y: 0 };
 window.addEventListener('mousedown', (e) => {
   if (NO_INPUT || playerDead || e.button !== 0 || isUiEvent(e)) return;
+  if (interiorOn && interiorAvailable() && interiorShiftLook) return;   // Shift 环视模式：点击不拖动/不开火
   shipAudio.resume();
   bgmPlayer.resume();
   dragging = true;
@@ -5457,6 +5465,15 @@ window.addEventListener('blur', () => { dragging = false; pressAt = null; });
 window.addEventListener('mousemove', (e) => {
   if (NO_INPUT) return;
   combat?.onPointerMove(e.clientX, e.clientY);
+  if (interiorOn && interiorAvailable() && interiorShiftLook) {
+    // 按住 Shift：光标已隐藏（优先指针锁定），直接移动鼠标即转视角，无需按住左键
+    const sens = CONFIG.camera.dragYawSensitivity_degPerPx * Math.PI / 180;
+    interiorLook.yaw -= (e.movementX ?? 0) * sens;
+    interiorLook.pitch -= (e.movementY ?? 0) * sens;
+    const lim = Math.PI / 2 - 0.02;
+    interiorLook.pitch = Math.max(-lim, Math.min(lim, interiorLook.pitch));
+    return;
+  }
   if (!dragging) return;
   // 视角拖动任何时候都允许（包括虫洞管道内）——不再因穿越而锁视角
   // 在窗口外松开左键时收不到 mouseup：靠 buttons 判断，避免"没按键也在转视角"
@@ -5569,6 +5586,7 @@ let camGroundT = 1;                     // 旧版相机贴地夹取比例（保�
 let camGroundLastH = [0, 0, 1];         // 相机贴地限位用的上一水平方位（极端正下方时兜底）
 let camFovDeg = CONFIG.camera.fovDeg;
 const _camTmp = new Vector3();
+const _camOff = new Vector3();
 const _camRelArr = [0, 0, 0];          // 复用：相机相对偏移（避免每帧 new 数组）
 const _camFwdArr = [0, 0, 0];          // 复用：相机视线方向
 
@@ -5668,6 +5686,31 @@ el.interiorLampBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
 onLangChange(() => syncInteriorLampUi());
 syncInteriorLampUi();
 
+/** 按住 Shift 进入环视：隐藏光标并尽量请求 Pointer Lock（锁定失败也能靠 movementX/Y 转视角） */
+function startInteriorShiftLook() {
+  if (interiorShiftLook) return;
+  interiorShiftLook = true;
+  const cv = renderer?.domElement ?? document.querySelector('canvas');
+  if (cv) { interiorShiftSavedCursor = cv.style.cursor; cv.style.cursor = 'none'; }
+  document.body.style.cursor = 'none';
+  try {
+    if (!document.pointerLockElement && cv?.requestPointerLock) {
+      const p = cv.requestPointerLock();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  } catch {}
+}
+
+/** 松开 Shift（或失焦/退出室内）：释放指针锁定并恢复光标 */
+function stopInteriorShiftLook() {
+  if (!interiorShiftLook) return;
+  interiorShiftLook = false;
+  try { if (document.pointerLockElement) document.exitPointerLock?.(); } catch {}
+  const cv = renderer?.domElement;
+  if (cv) cv.style.cursor = interiorShiftSavedCursor || '';
+  document.body.style.cursor = '';
+}
+
 /** I 键：室内 / 室外。没有内饰配置的飞船不允许切室内 */
 function toggleInteriorView(force) {
   const want = force === undefined ? !interiorOn : !!force;
@@ -5676,9 +5719,12 @@ function toggleInteriorView(force) {
     return interiorOn;
   }
   if (want === interiorOn) return interiorOn;
+  stopInteriorShiftLook();
   interiorOn = want;
   interiorMove.held.clear();
-  interiorMove.active = false;
+  interiorMove.active = want;
+  interiorBob.phase = 0;
+  interiorBob.amp = 0;
   interiorUCount = 0;
   interiorWarmLampOn = false;         // 每次进出室内都从关灯开始，离开室内必关
   if (want) {
@@ -5696,7 +5742,7 @@ function toggleInteriorView(force) {
     applyInteriorLampState();          // 舱内补光（不改模型材质）+ 暖灯初始关闭 + 按钮显示
     camera.near = 0.05;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
-    flashBanner(L('室内视角 · 拖动鼠标环视 · U 解锁移动 · 方向键/N/M 移动 · Shift 加速 · 三按 U 复位 · I 切回室外', 'Interior view · drag to look · U unlock move · arrows/N-M move · Shift fast · triple U resets · I exterior'));
+    flashBanner(L('室内视角 · 按住 Shift 隐藏鼠标环视 · WASD 移动 · N/M 上下 · 滚轮变焦 · 三按 U 复位 · I 切回室外', 'Interior · hold Shift to lock & look · WASD move · N/M up/down · wheel zoom · triple U reset · I exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);
@@ -5739,18 +5785,23 @@ async function refreshPlayerInterior(group, def) {
   syncInteriorLampUi();
 }
 
-/** 室内定点视角：相机固定在舰体局部点，朝向由鼠标环视给出；无柔性跟随、无延迟、无抖动
- *  groundLift：近地时舰体被整体抬起的位移，相机要一起抬，否则会像被往前拉 */
+/** 室内第一人称移动：W/S 前后、A/D 左右（均相对鼠标 yaw 水平视线）、N/M 沿舰体上/下；
+ *  水平移动时推进走路起伏相位，停下时幅度平滑淡出（见 interiorBob / placeInteriorCamera） */
 function updateInteriorMove(pose, dt) {
   const held = interiorMove.held;
-  if (!dt || !interiorMove.active || !held.size) return;
-  // 前后左右：相对当前水平视线（鼠标 yaw）；上/下：沿舰体局部 Y 轴
-  const f = (held.has('arrowup') ? 1 : 0) - (held.has('arrowdown') ? 1 : 0);
-  const r = (held.has('arrowright') ? 1 : 0) - (held.has('arrowleft') ? 1 : 0);
+  const f = ((held.has('w') || held.has('arrowup')) ? 1 : 0) - ((held.has('s') || held.has('arrowdown')) ? 1 : 0);
+  const r = ((held.has('d') || held.has('arrowright')) ? 1 : 0) - ((held.has('a') || held.has('arrowleft')) ? 1 : 0);
   const u = (held.has('n') ? 1 : 0) - (held.has('m') ? 1 : 0);
-  if (!f && !r && !u) return;
+  const horiz = !!(f || r);
+  // 走路起伏幅度：只在水平移动时出现，停下平滑淡出（dt<=0 直接冻结）
+  if (dt > 0) {
+    const targetAmp = horiz ? (CONFIG.camera.interiorBobAmp_m ?? 0.035) : 0;
+    interiorBob.amp += (targetAmp - interiorBob.amp) * Math.min(1, dt * 8);
+    if (interiorBob.amp < 1e-5) interiorBob.amp = 0;
+  }
+  if (!(dt > 0) || (!horiz && !u)) return;
   const len = Math.hypot(f, r, u) || 1;
-  const speed = (CONFIG.camera.interiorMoveSpeed_mps ?? 1.5) * (shiftHeld ? (CONFIG.camera.interiorMoveFastMultiplier ?? 4) : 1);
+  const speed = CONFIG.camera.interiorMoveSpeed_mps ?? 1.5;
   const step = speed * dt / len;
   _lookMoveQ.setFromEuler(new Euler(0, interiorLook.yaw, 0, 'YXZ'));
   _interiorMoveQ.copy(pose.quaternion).multiply(_lookMoveQ);
@@ -5759,6 +5810,7 @@ function updateInteriorMove(pose, dt) {
   interiorMove.offset.addScaledVector(_imiF, f * step);
   interiorMove.offset.addScaledVector(_imiR, r * step);
   interiorMove.offset.y += u * step;
+  if (horiz) interiorBob.phase += dt * Math.PI * 2 * (CONFIG.camera.interiorBobHz ?? 1.85);
 }
 
 function placeInteriorCamera(groundLift = null, dt = 0) {
@@ -5766,7 +5818,11 @@ function placeInteriorCamera(groundLift = null, dt = 0) {
   const pose = interiorCameraPose(playerDef);
   updateInteriorMove(pose, dt);
   const shipQ = controller.quaternion;
-  const off = _camTmp.copy(pose.position).add(interiorMove.offset).applyQuaternion(shipQ);
+  // 人走路时头部轻微上下起伏：沿舰体局部上方向叠加在镜头上
+  const bobY = (dt > 0 && interiorBob.amp > 0) ? Math.sin(interiorBob.phase) * interiorBob.amp : 0;
+  _camTmp.copy(pose.position).add(interiorMove.offset);
+  _camTmp.y += bobY;
+  const off = _camOff.copy(_camTmp).applyQuaternion(shipQ);
   let ox = off.x, oy = off.y, oz = off.z;
   if (groundLift) { ox += groundLift[0]; oy += groundLift[1]; oz += groundLift[2]; }
   // 与第三人称同样的锚点规则：天体中心 + 高精度相对偏移（见 camRender 注释）
@@ -7279,6 +7335,7 @@ async function boot() {
     reset: () => {
       interiorMove.offset.set(0, 0, 0);
       interiorLook.yaw = 0; interiorLook.pitch = 0;
+      interiorBob.phase = 0; interiorBob.amp = 0;
       interiorMove.held.clear();
       interiorMove.active = false;
     },
