@@ -46,7 +46,7 @@ export const CONFIG = {
     shakeAmplitude_deg: 0.012,
     shakeSpeedGain: 0,
     near: 0.5,
-    // 驾驶舱内第一人称自由视角（无人物模型）：WASD 前后左右、N/M 上下；按住 Shift 隐藏鼠标并直接移动鼠标环视
+    // 驾驶舱内第一人称自由视角（无人物模型）：按 U 解锁/锁定移动；解锁后 WASD 前后左右、N/M 上下、Shift 加速
     interiorMoveSpeed_mps: 1.5,
     interiorMoveFastMultiplier: 4,
     // 第一人称走路起伏：水平移动时镜头沿舱体上下的轻微浮动（振幅 m / 步频 Hz）
