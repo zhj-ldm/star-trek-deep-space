@@ -155,6 +155,7 @@ export class CombatSystem {
     // 手动瞄准：不需要锁定，鼠标位置即武器指向
     this.manualAim = false;
     this.manualPoint = new Vector3(0, 0, -30000);
+    this.manualAimShip = null;          // 手动瞄准光标当前指到的舰（用于牵引光束）
     // 舰体预采样命中点判定：每帧同一目标的护盾椭球相交结果只算一次（多束齐射共享）
     this._frameSeq = 0;
     this._hullAimCache = null;
@@ -634,6 +635,7 @@ export class CombatSystem {
       this._updateManualAim();
       this.el.manualReticle?.classList.add('show');
     } else {
+      this.manualAimShip = null;
       this.el.manualReticle?.classList.remove('show');
     }
     this._refreshHud();
@@ -661,6 +663,7 @@ export class CombatSystem {
     const d = this._manualRay.ray.direction;
     // 不限距离：远处的舰只要被光标射线扫到护盾，瞄点就落在它上面
     const hit = this._firstShieldHit(o, d, Infinity, this.manualPoint);
+    this.manualAimShip = (hit && !hit.dead) ? hit : null;
     if (!hit) {
       this.manualPoint.copy(o).addScaledVector(d, 30000);
     } else if (this._useHullAim(hit)) {

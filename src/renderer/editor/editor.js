@@ -104,6 +104,7 @@ const state = {
   def: null,
   rawInstances: [],
   instanceIdx: -1,
+  instanceAudioSources: {},
   modelGroup: null,
   pickMeshes: [],
   bbox: new THREE.Box3(),
@@ -288,6 +289,7 @@ async function openClass(classId) {
     state.def = normalizeShipDef({ ...r.classDef, id: classId, classId });
     state.rawInstances = r.instances || [];
     state.instanceIdx = 0;
+    state.instanceAudioSources = {};
     state.selected = null;
     state.audioSources = {};
     state.newClassModelPath = null;
@@ -499,6 +501,23 @@ function buildMarkers() {
     state.markerProxies.push({ kind: 'pulse', index: i, proxy });
   });
 
+  // 牵引光束发射点：蓝色发光球，点击选中/拖动或点击舰体重新放置
+  if (state.def.tractor) {
+    const proxy = new THREE.Group();
+    proxy.position.fromArray(state.def.tractor.emitter);
+    const r = Math.max(3, state.def.length_m * 0.012);
+    const ball = solidMarker({ kind: 'tractor', index: 0 },
+      new THREE.SphereGeometry(r, 20, 14), state.def.tractor.color || '#4db8ff',
+      new THREE.Vector3());
+    const halo = markerMesh({ kind: 'tractor', index: 0 },
+      new THREE.SphereGeometry(r * 1.9, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x4db8ff, transparent: true, opacity: 0.16, depthWrite: false }),
+      new THREE.Vector3());
+    proxy.add(ball, halo);
+    g.add(proxy);
+    state.markerProxies.push({ kind: 'tractor', index: 0, proxy });
+  }
+
   refreshSelectables();
   applyPageVisibility();
 }
@@ -635,6 +654,7 @@ function rotateShipDef(q) {
   const em = new THREE.Euler().setFromQuaternion(qNew, 'XYZ');
   d.model_rotation_deg = [round(em.x * R2D, 2), round(em.y * R2D, 2), round(em.z * R2D, 2)];
 
+  if (d.tractor?.emitter) rotPos(d.tractor.emitter);
   for (const n of d.warp.nacelles) rotPos(n.position);
   for (const l of d.torpedo.launchers) {
     rotPos(l.position);
@@ -999,7 +1019,7 @@ function configureTC() {
   if (!state.selected) return;
   const kind = state.selected.kind;
   let mode = state.gizmo;
-  if (kind === 'warp' || kind === 'torpedo' || kind === 'emitter' || kind === 'pulse' || (kind === 'dock' && mode === 'scale')) mode = 'translate';
+  if (kind === 'warp' || kind === 'torpedo' || kind === 'emitter' || kind === 'pulse' || kind === 'tractor' || (kind === 'dock' && mode === 'scale')) mode = 'translate';
   if (kind === 'shield' && mode === 'rotate') mode = 'translate';
   tc.setMode(mode);
   tc.setRotationSnap(null);
@@ -1059,6 +1079,13 @@ function applyGizmo() {
     state.def.pulse.pairs[sel.index].position = [
       round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2),
     ];
+  } else if (sel.kind === 'tractor') {
+    const mp = state.markerProxies.find((m) => m.kind === 'tractor' && m.index === 0);
+    if (!mp || !state.def.tractor) return;
+    state.def.tractor.emitter = [
+      round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2),
+    ];
+    syncTractorFields();
   } else if (sel.kind === 'interior') {
     const g = state.interiorGroup;
     if (!g) return;
@@ -1160,6 +1187,12 @@ const PAGES = {
     mode: 'pulse',
     kind: 'pulse',
   },
+  tractor: {
+    title: ['牵引光束', 'Tractor Beam'],
+    sub: ['牵引光束发射点（点击舰体设置）、颜色与音量；默认蓝色，音效在“音频”页选择。', 'Tractor beam emitter (click the hull to place), colour and volume; blue by default, sound is picked on the Audio page.'],
+    mode: 'tractor',
+    kind: 'tractor',
+  },
   audio: {
     title: ['音频', 'Audio'],
     sub: ['这一类飞船用的音效。', 'Sound effects used by this ship class.'],
@@ -1175,7 +1208,7 @@ const PAGES = {
 /** 3D 视口只显示当前这一页要编辑的辅助物体，其余的收起来，避免全叠在舰体上 */
 function applyPageVisibility() {
   const page = state.page;
-  const show = { warp: page === 'warp', torpedo: page === 'torpedo', ring: page === 'ring', emitter: page === 'ring', shield: page === 'shield', dock: page === 'dock', pulse: page === 'pulseParams' };
+  const show = { warp: page === 'warp', torpedo: page === 'torpedo', ring: page === 'ring', emitter: page === 'ring', shield: page === 'shield', dock: page === 'dock', pulse: page === 'pulseParams', tractor: page === 'tractor' };
   for (const mp of state.markerProxies ?? []) mp.proxy.visible = !!show[mp.kind];
   const ringMode = state.def?.phaser?.emitter_mode !== 'points';
   if (state.ringProxy) state.ringProxy.visible = show.ring && ringMode;
@@ -1358,8 +1391,8 @@ function updateProperties() {
   body.innerHTML = '';
   if (!show) return;
   title.textContent = L(
-    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', interior: '舰桥内饰模型', attach: '附加模型' }[sel.kind] ?? sel.kind,
-    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', interior: 'Bridge Interior Model', attach: 'Attached Model' }[sel.kind] ?? sel.kind,
+    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', tractor: '牵引光束发射点', interior: '舰桥内饰模型', attach: '附加模型' }[sel.kind] ?? sel.kind,
+    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', tractor: 'Tractor Beam Emitter', interior: 'Bridge Interior Model', attach: 'Attached Model' }[sel.kind] ?? sel.kind,
   );
   if (sel.kind === 'attach') {
     const a = state.def.attachments[sel.index];
@@ -1416,6 +1449,17 @@ function updateProperties() {
       updateProperties();
       markDirty();
     }, 'danger']]);
+  } else if (sel.kind === 'tractor') {
+    const mp = state.markerProxies.find((m) => m.kind === 'tractor' && m.index === 0);
+    if (!state.def.tractor) return;
+    addVecRow(body, L('发射点位置', 'Emitter Position'), state.def.tractor.emitter, () => {
+      if (mp) mp.proxy.position.fromArray(state.def.tractor.emitter);
+    }, 0.5);
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = L(
+      '光束从该点朝目标发射；也可以直接点击舰体表面重新放置，或拖动手柄微调。',
+      'The beam fires from this point toward the target; click the hull surface to re-place it, or drag the gizmo to fine-tune.',
+    );
   } else if (sel.kind === 'pulse') {
     const mp = state.markerProxies.find((m) => m.kind === 'pulse' && m.index === sel.index);
     const pair = state.def.pulse.pairs[sel.index];
@@ -1641,6 +1685,14 @@ function placeAt(hit) {
       markDirty();
       setStatus(L('相位环中心已移到该处；用旋转/缩放手柄调整朝向与半径', 'Phaser ring center moved here; use the rotate/scale gizmo to adjust orientation and radius'));
     }
+  } else if (state.mode === 'tractor') {
+    state.def.tractor = state.def.tractor ?? {};
+    state.def.tractor.emitter = [round(point.x, 1), round(point.y, 1), round(point.z, 1)];
+    buildMarkers();
+    selectSel({ kind: 'tractor', index: 0 });
+    syncTractorFields();
+    markDirty();
+    setStatus(L('牵引光束发射点已更新', 'Tractor beam emitter updated'));
   } else if (state.mode === 'pulse') {
     state.def.pulse.pairs.push({
       position: [round(point.x, 1), round(point.y, 1), round(point.z, 1)],
@@ -1662,7 +1714,7 @@ renderer.domElement.addEventListener('pointermove', (e) => {
     renderer.domElement.style.cursor = 'default';
     return;
   }
-  if (state.mode === 'warp' || state.mode === 'torpedo' || state.mode === 'ring' || state.mode === 'dock' || state.mode === 'pulse') {
+  if (state.mode === 'warp' || state.mode === 'torpedo' || state.mode === 'ring' || state.mode === 'dock' || state.mode === 'pulse' || state.mode === 'tractor') {
     const hit = pickModel(e);
     if (hit) {
       ghost.visible = true;
@@ -1707,6 +1759,18 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
     if (hits.length) {
       e.stopPropagation();
       selectSel({ kind: 'dock', index: hits[0].object.userData.sel.index });
+      return;
+    }
+  }
+  if (state.mode === 'tractor') {
+    updateNdc(e);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObjects(
+      state.selectables.filter((o) => o.userData.sel?.kind === 'tractor'), false,
+    );
+    if (hits.length) {
+      e.stopPropagation();
+      selectSel({ kind: 'tractor', index: 0 });
       return;
     }
   }
@@ -1758,6 +1822,17 @@ function syncEmitterFields() {
   applyPageVisibility();
 }
 
+function syncTractorFields() {
+  if (!state.def) return;
+  const t = state.def.tractor ?? (state.def.tractor = { emitter: [0, 0, 0], color: '#4db8ff' });
+  if ($('tractor-color')) $('tractor-color').value = t.color || '#4db8ff';
+  if ($('tractor-volume')) $('tractor-volume').value = String(state.def.audio?.tractorVolume ?? 0.55);
+  const em = t.emitter ?? [0, 0, 0];
+  if ($('tractor-ex')) $('tractor-ex').value = String(round(em[0], 2));
+  if ($('tractor-ey')) $('tractor-ey').value = String(round(em[1], 2));
+  if ($('tractor-ez')) $('tractor-ez').value = String(round(em[2], 2));
+}
+
 function syncPulseFields() {
   if (!state.def.pulse) return;
   const p = state.def.pulse;
@@ -1806,6 +1881,7 @@ function syncClassFields() {
   if ($('torp-color')) $('torp-color').value = state.def.torpedo.color || DEFAULT_TORPEDO_COLOR;
   syncEmitterFields();
   syncPulseFields();
+  syncTractorFields();
 }
 
 /* ---------------------------------------------------------------- 单舰光照特调 */
@@ -2232,7 +2308,7 @@ function bindClassFields() {
     inp.closest('.prop-row')?.insertAdjacentElement('afterend', box);
     refresh();
   };
-  for (const id of ['phaser-color', 'phaser-color2', 'torp-color', 'pulse-color']) attachColorSwatches(id);
+  for (const id of ['phaser-color', 'phaser-color2', 'torp-color', 'pulse-color', 'tractor-color']) attachColorSwatches(id);
 
   // 相位发射方式 / 颜色 / 阵列生成
   $('phaser-mode')?.addEventListener('change', () => {
@@ -2283,6 +2359,39 @@ function bindClassFields() {
     setStatus(L('已清空相位发射点', 'Phaser emitters cleared'));
   });
 
+  // 牵引光束：颜色 / 音量 / 发射点坐标
+  $('tractor-color')?.addEventListener('change', () => {
+    state.def.tractor = state.def.tractor ?? {};
+    state.def.tractor.color = $('tractor-color').value || '#4db8ff';
+    const keep = state.selected ? { ...state.selected } : null;
+    buildMarkers();
+    if (keep) selectSel(keep);
+    markDirty();
+  });
+  $('tractor-volume')?.addEventListener('change', () => {
+    const v = Math.min(1, Math.max(0, Number($('tractor-volume').value)));
+    if (!Number.isFinite(v)) return;
+    state.def.audio = state.def.audio ?? {};
+    state.def.audio.tractorVolume = v;
+    syncTractorFields();
+    markDirty();
+  });
+  for (const [id, idx] of [['tractor-ex', 0], ['tractor-ey', 1], ['tractor-ez', 2]]) {
+    $(id)?.addEventListener('change', () => {
+      const v = Number($(id).value);
+      if (!Number.isFinite(v)) return;
+      state.def.tractor = state.def.tractor ?? {};
+      const em = state.def.tractor.emitter ?? [0, 0, 0];
+      em[idx] = round(v, 2);
+      state.def.tractor.emitter = em;
+      const keep = state.selected ? { ...state.selected } : null;
+      buildMarkers();
+      if (keep) selectSel(keep);
+      syncTractorFields();
+      markDirty();
+    });
+  }
+
   // 脉冲炮
   $('pulse-add')?.addEventListener('click', () => {
     state.def.pulse.pairs.push({ position: [...state.def.phaser.ring.center] });
@@ -2332,6 +2441,7 @@ const AUDIO_KEYS = [
   ['torpedoLaunch', ['鱼雷发射', 'Torpedo launch']],
   ['torpedoHit', ['鱼雷命中', 'Torpedo impact']],
   ['pulse', ['脉冲炮开火（一轮时长）', 'Pulse cannon fire (burst length)']],
+  ['tractor', ['牵引光束循环音', 'Tractor beam looping hum']],
 ];
 
 function renderAudioFields() {
@@ -2425,7 +2535,19 @@ function renderInstanceFields() {
     <div class="prop-row"><label>${L('脉冲舰体伤害', 'Pulse Hull Dmg')}</label><input id="ie-pulse-hull-dmg" type="number" step="1" value="${round(eff.pulse.hullDamage, 0)}" /></div>
     <div class="prop-row"><label>${L('护盾 HP', 'Shield HP')}</label><input id="ie-shield" type="number" step="100" value="${round(eff.health.shield, 0)}" /></div>
     <div class="prop-row"><label>${L('舰体 HP', 'Hull HP')}</label><input id="ie-hull" type="number" step="100" value="${round(eff.health.hull, 0)}" /></div>
+    <div class="prop-row"><label>${L('牵引光束颜色', 'Tractor Color')}</label><input id="ie-tractor-color" type="color" value="${eff.tractor?.color || '#4db8ff'}" /></div>
+    <div class="prop-row"><label>${L('牵引音效', 'Tractor Sound')}</label><button id="ie-tractor-audio">${L('选择音频…', 'Choose audio…')}</button></div>
+    <div class="path" id="ie-tractor-audio-path">${state.instanceAudioSources.tractor || eff.audio?.tractor || L('默认资源', 'Default asset')}</div>
   `;
+  $('ie-tractor-audio')?.addEventListener('click', async () => {
+    if (!API?.pickFile) { setStatus(L('浏览器模式不支持文件选择', 'File picking is not available in browser mode'), false); return; }
+    const r = await API.pickFile({ filters: [{ name: L('音频', 'Audio'), extensions: ['mp3', 'wav', 'ogg', 'm4a'] }] });
+    if (r?.ok && r.path) {
+      state.instanceAudioSources.tractor = r.path;
+      if ($('ie-tractor-audio-path')) $('ie-tractor-audio-path').textContent = r.path;
+      setStatus(L('已选择单舰牵引音效，保存实例后生效', 'Per-ship tractor sound chosen; save the instance to apply'));
+    }
+  });
   $('inst-hint').textContent = L(
     `当前：${eff.name} · classId=${eff.classId} · 实例只保存差异，不改动其它同级舰。`,
     `Current: ${eff.name} · classId=${eff.classId} · an instance only stores overrides and never changes sister ships.`,
@@ -2488,12 +2610,23 @@ async function saveCurrentInstance() {
   if (Number.isFinite(shp) && Math.round(shp) !== state.def.health.shield) health.shield = Math.max(1, Math.round(shp));
   if (Number.isFinite(hhp) && Math.round(hhp) !== state.def.health.hull) health.hull = Math.max(1, Math.round(hhp));
   if (Object.keys(health).length) ov.health = health;
+  // 单舰牵引覆盖：颜色 / 牵引循环音
+  const trColor = $('ie-tractor-color')?.value;
+  const trOv = {};
+  if (trColor && trColor.toLowerCase() !== String(state.def.tractor?.color || '#4db8ff').toLowerCase()) trOv.color = trColor;
+  if (Object.keys(trOv).length) ov.tractor = trOv;
   if (Object.keys(ov).length) next.overrides = ov;
   else next.overrides = null;
+  if (state.instanceAudioSources.tractor) {
+    next.instanceAudioSource = { tractor: state.instanceAudioSources.tractor };
+  } else if ('instanceAudioSource' in next) {
+    delete next.instanceAudioSource;
+  }
 
   const r = await API.saveInstance(next);
   if (!r?.ok) { setStatus(L('保存实例失败：', 'Failed to save instance: ') + (r?.error || L('未知错误', 'unknown error')), false); return; }
   state.rawInstances[state.instanceIdx] = r.instance;
+  state.instanceAudioSources = {};
   renderInstanceSelect();
   renderInstanceFields();
   setStatus(L(`<b>${name}</b> 的单舰参数已保存（只影响这一艘）`, `Per-ship parameters for <b>${name}</b> saved (this ship only)`));
@@ -3410,6 +3543,7 @@ function bindUI() {
   });
   $('inst-select').addEventListener('change', (e) => {
     state.instanceIdx = Number(e.target.value) || 0;
+    state.instanceAudioSources = {};
     renderInstanceFields();
   });
   $('btn-new-inst').addEventListener('click', () => $('inst-new-form').classList.toggle('hidden'));

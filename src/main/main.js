@@ -591,14 +591,36 @@ ipcMain.handle('ships:save-instance', (_e, instance = {}) => {
     const classId = String(instance.classId ?? '');
     if (!SAFE_ID.test(id)) throw new Error(L('舰名 id 只能包含字母/数字/-/_', 'Ship id may only contain letters/digits/-/_'));
     if (!SAFE_ID.test(classId)) throw new Error(L('非法 classId', 'Invalid classId'));
-    if (!fs.existsSync(path.join(SHIPS_DIR, classId, 'ship.json'))) throw new Error(L('飞船类不存在：', 'Ship class not found: ') + classId);
+    const classDir = path.join(SHIPS_DIR, classId);
+    if (!fs.existsSync(path.join(classDir, 'ship.json'))) throw new Error(L('飞船类不存在：', 'Ship class not found: ') + classId);
+    const clean = { ...instance };
+    // 单舰牵引循环音：选中文件复制到 ships/<classId>/audio/，在 overrides.audio.tractor 记录相对路径
+    const instAudio = clean.instanceAudioSource;
+    delete clean.instanceAudioSource;
+    if (instAudio && typeof instAudio === 'object' && instAudio.tractor && fs.existsSync(instAudio.tractor)) {
+      const rawName = safeName(instAudio.tractor, 'tractor.wav');
+      const ext = path.extname(rawName) || '.wav';
+      const fileName = `tractor-${id}${ext}`;
+      fs.mkdirSync(path.join(classDir, 'audio'), { recursive: true });
+      fs.copyFileSync(instAudio.tractor, path.join(classDir, 'audio', fileName));
+      const ov = { ...(clean.overrides ?? {}) };
+      ov.audio = { ...(ov.audio ?? {}), tractor: `audio/${fileName}` };
+      clean.overrides = ov;
+    }
     const list = readManifest();
     const i = list.findIndex((s) => s.id === id);
     if (i >= 0) {
-      const merged = { ...list[i], ...instance };
-      if ('overrides' in instance && !instance.overrides) delete merged.overrides;
+      const merged = { ...list[i], ...clean };
+      // 覆盖项合并：本次表单没写的旧覆盖（例如单舰牵引音效）继续保留
+      const oldOv = list[i].overrides ?? {};
+      const newOv = clean.overrides ?? {};
+      const mergedOv = { ...oldOv, ...newOv };
+      if (oldOv.audio || newOv.audio) mergedOv.audio = { ...(oldOv.audio ?? {}), ...(newOv.audio ?? {}) };
+      if (oldOv.tractor || newOv.tractor) mergedOv.tractor = { ...(oldOv.tractor ?? {}), ...(newOv.tractor ?? {}) };
+      if (Object.keys(mergedOv).length) merged.overrides = mergedOv;
+      else delete merged.overrides;
       list[i] = merged;
-    } else list.push(instance);
+    } else list.push(clean);
     writeManifest(list);
     return { ok: true, instance: list.find((s) => s.id === id) };
   } catch (e) {

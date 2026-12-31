@@ -20,6 +20,8 @@ export const SHIP_SCHEMA_VERSION = 1;
 export const DEFAULT_TORPEDO_COLOR = '#ff490a';
 // 相位光束默认颜色：黄色（改过色的舰仍用各自 ship.json 里的颜色）
 export const DEFAULT_PHASER_COLOR = '#ffd147';
+// 牵引光束默认颜色：蓝色
+export const DEFAULT_TRACTOR_COLOR = '#4db8ff';
 
 export const DEFAULT_AUDIO_URLS = {
   phaser: 'app://bundle/assets/audio/PhaserFire_20s.wav',
@@ -28,6 +30,7 @@ export const DEFAULT_AUDIO_URLS = {
   torpedoLaunch: 'app://bundle/assets/audio/TorpedoLaunch.mp3',
   torpedoHit: 'app://bundle/assets/audio/TorpedoHit.mp3',
   pulse: 'app://bundle/assets/audio/PulseCannon.wav',
+  tractor: 'app://bundle/assets/audio/TractorBeamLoop.wav',
 };
 
 export const DEFAULT_AUDIO_VOLUMES = {
@@ -36,6 +39,7 @@ export const DEFAULT_AUDIO_VOLUMES = {
   torpedoLaunch: 2.4,
   torpedoHit: 0.5,
   pulse: 0.55,
+  tractor: 0.55,
 };
 
 const num = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -352,11 +356,25 @@ export function normalizeShipDef(raw = {}) {
       energyRegen: Math.max(0, num(def.pulse?.energyRegen, 5)),
       duration_s: Math.max(0.2, num(def.pulse?.duration_s, 1.28)),
     },
+    // 牵引光束（F 键）：发射点（舰体局部坐标 +Z 船头、米）、颜色（默认蓝色）；
+    // 没配的旧舰按舰体长度给一个船艏偏下的默认发射点，不用手动配置也能直接用
+    tractor: {
+      emitter: vec3(def.tractor?.emitter, [
+        0,
+        -Math.max(0.5, lengthM * 0.06),
+        Math.max(1, lengthM * 0.36),
+      ]),
+      color: /^#[0-9a-fA-F]{6}$/.test(String(def.tractor?.color ?? ''))
+        ? String(def.tractor.color)
+        : DEFAULT_TRACTOR_COLOR,
+    },
     audio: {
       phaser: String(def.audio?.phaser ?? ''),
       torpedoLaunch: String(def.audio?.torpedoLaunch ?? ''),
       torpedoHit: String(def.audio?.torpedoHit ?? ''),
       pulse: String(def.audio?.pulse ?? ''),
+      tractor: String(def.audio?.tractor ?? ''),
+      tractorVolume: Math.min(1, Math.max(0, num(def.audio?.tractorVolume, DEFAULT_AUDIO_VOLUMES.tractor))),
     },
     // 舰桥内饰 / 室内视角（类级：模型文件在类文件夹里）
     interior: normalizeInterior(def.interior),
@@ -405,6 +423,11 @@ export function mergeShipInstance(classDef = {}, instance = {}) {
       ...classDef.pulse,
       ...(instance.pulse ?? {}),
       ...(o.pulse ?? {}),
+    },
+    tractor: {
+      ...(classDef.tractor ?? {}),
+      ...(instance.tractor ?? {}),
+      ...(o.tractor ?? {}),
     },
     health: {
       ...classDef.health,

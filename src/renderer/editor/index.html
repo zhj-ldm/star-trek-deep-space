@@ -206,6 +206,7 @@
   </div>
   <div class="nav-group">
     <div class="sec-title" data-en="Resources">资源</div>
+    <button data-page="tractor" data-en="Tractor Beam">牵引光束</button>
     <button data-page="audio" data-en="Audio">音频</button>
   </div>
 </div>
@@ -502,6 +503,19 @@
     <div class="section">
       <div class="sec-title"><span data-en="Emitter Pairs">发射口对</span> <span id="pulse-count">0</span></div>
       <div id="pulse-list" class="chips"></div>
+    </div>
+  </section>
+
+  <!-- 牵引光束 -->
+  <section class="page" data-page="tractor">
+    <div class="section">
+      <div class="hint tight" data-en="Click the hull surface to set the tractor beam emitter point; the blue ball marks the emitter. Press F in game to toggle the beam on a locked / manually aimed target.">点击舰体表面选择牵引光束的发射点，蓝色球是发射位置标记。游戏中按 F 对锁定或 N 手动瞄准的目标开启/关闭牵引光束。</div>
+      <div class="prop-row"><label data-en="Beam Color">光束颜色</label><input id="tractor-color" type="color" /></div>
+      <div class="prop-row"><label data-en="Volume">音量</label><input id="tractor-volume" type="number" step="0.05" min="0" max="1" /></div>
+      <div class="prop-row"><label data-en="Emitter X m">发射点 X m</label><input id="tractor-ex" type="number" step="0.5" /></div>
+      <div class="prop-row"><label data-en="Emitter Y m">发射点 Y m</label><input id="tractor-ey" type="number" step="0.5" /></div>
+      <div class="prop-row"><label data-en="Emitter Z m">发射点 Z m</label><input id="tractor-ez" type="number" step="0.5" /></div>
+      <div class="hint" data-en="Default colour is blue. The looping tractor sound is picked on the Audio page; each sister ship can override colour and tractor sound on the Sister Ships page.">默认颜色为蓝色。循环音效在“音频”页选择；同级舰可在“同级舰实例”页单独覆盖颜色与牵引音效。</div>
     </div>
   </section>
 

@@ -43,6 +43,7 @@ import { loadShipCatalog, presentStartScreen } from './startScreen.js';
 import { prepareCampaign, readCampaign, listCampaigns } from './campaign/campaignRuntime.js';
 import { CombatSystem } from './combat/CombatSystem.js';
 import { NpcCombat } from './combat/npcCombat.js';
+import { TractorBeamSystem } from './tractorBeam.js';
 import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { SpatialGrid } from './combat/spatialGrid.js';
@@ -773,6 +774,7 @@ let playerGroup = null;
 let combat = null;
 let npcCombat = null;
 let fleetAI = null;              // 编队 AI（敌我共用）：集结 / 驾驶模式 / 攻击模式
+let tractorBeam = null;           // 牵引光束（F 键开关）
 // 战役（JSON 叠加层）：运行时可在开始界面或游戏内菜单即时切换
 let campaignRuntime = null;
 let campaignList = [];
@@ -1253,6 +1255,7 @@ function updatePatrolPose(s, t) {
 function updateAiPoses(t) {
   for (const s of aiShips) {
     if (s.dockedTo) continue;
+    if (s._tractorHeld) continue;     // 被牵引光束接管：位置/速度由牵引系统驱动
     if (s.engaged) continue;          // 敌舰交战移动由 npcCombat 接管
     if (aiFrozen && (s.frozenKeepPose || s.patrol)) continue;   // 冻结 AI：停在原地，轨道/固定位姿不受影响
     // 母舰侧解除对接后的子船：随动保持，相对母舰位置钉住（姿态不变）
@@ -2181,6 +2184,7 @@ function rebuildCombat() {
 function switchPlayerTo(id) {
   if (!playerDef || !playerGroup) return false;
   if (docking.isApproaching) docking.cancelApproach();
+  tractorBeam?.stop(true);
   const opt = docking.switchOptions(playerDef.id).find((o) => o.id === id);
   if (!opt) { flashBanner(L('无法切换 · 只能沿停靠关系切换', 'Cannot switch · only along docking links')); return false; }
   const target = aiShips.find((s) => s.id === id);
@@ -5375,6 +5379,23 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (k === 'f') {
+    // F：牵引光束开关（已开启就直接关；未开启时锁定目标或手动瞄准指到目标才开启）。
+    // 没有目标且在贴地状态时仍保留原出舱功能（空中无目标则提示无法开启，不触发下船）。
+    if (tractorBeam && tractorBeam.active) {
+      e.preventDefault();
+      tractorBeam.toggle();
+      return;
+    }
+    if (tractorBeam && tractorBeam.resolveTarget()) {
+      e.preventDefault();
+      tractorBeam.toggle();
+      return;
+    }
+    if (!(env.groundContact || env.altitude < 3)) {
+      e.preventDefault();
+      flashBanner(L('未锁定目标（或手动瞄准目标），无法开启牵引光束', 'No locked target (or manual-aim target) — cannot engage tractor beam'));
+      return;
+    }
     e.preventDefault();
     disembark();
     return;
@@ -6546,6 +6567,7 @@ function disembark() {
 /** 换乘到一艘 AI 舰（不依赖停靠关系）：旧玩家舰留原地成为停放实体 */
 function boardAiShip(target) {
   if (!playerDef || !playerGroup || !target) return false;
+  tractorBeam?.stop(true);
   autopilot.cancel();
   autopilot.stopOrbit();
   if (env.orbitHold) env.stopOrbitHold();
@@ -7335,11 +7357,15 @@ function frame(now) {
   }
   // 战役脚本逻辑已在碰撞阶段之前以 simDt 推进；这里只更新光束表现（逐渲染帧 raw dt 淡出）
   campaignRuntime?.updateVisuals?.(raw, camRender);
+  // 牵引光束物理：在 AI 位姿写入前平滑推进被牵引目标（接管其位置/速度，不走 AI/轨道/编队）
+  if (!aiFrozen && !cineActive) tractorBeam?.updatePhysics(simDt);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。
   if (!aiFrozen && !cineActive) fleetAI?.updateRenderRel?.();
   // AI 舰（相机相对渲染）
   updateAiShips(camRender);
+  // 牵引光束视觉/音效：等 shipRoot 与目标 group 位置都写好后再摆光束
+  if (!cineActive) tractorBeam?.updateVisual(raw);
   // 护盾-护盾碰撞的轻微护盾受击亮斑（碰撞阶段已记录世界坐标接触点，此时 camRender 已就绪）
   flushCollisionShieldFx(camRender);
   // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）
@@ -7813,6 +7839,20 @@ async function boot() {
     onBanner: (msg) => flashBanner(msg),
   });
   window.__fleetAI = fleetAI;
+  // 牵引光束：F 开关，作用于锁定目标 / N 手动瞄准指到的舰；左侧滑块控制同步/牵引/推斥
+  tractorBeam = new TractorBeamSystem({
+    scene,
+    audio: shipAudio,
+    getPlayerDef: () => playerDef,
+    getCombat: () => combat,
+    getShipRoot: () => shipRoot,
+    getController: () => controller,
+    getEnv: () => env,
+    getCamRender: () => camRender,
+    onBanner: (msg) => flashBanner(msg),
+    getPlayerAlive: () => !playerDead && (combat?.playerHealth?.hull ?? 1) > 0,
+  });
+  window.__tractorBeam = tractorBeam;
   // T4: 敌舰战斗机与编队共用同一张目标配额表
   if (npcCombat) npcCombat.targetQuota = fleetAI.targetQuota;
   // 战役运行时挂载：确保战役舰都在场景里（模型缺失的直接跳过），挂 AI 脚本与 HUD 覆盖

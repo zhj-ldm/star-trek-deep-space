@@ -1,0 +1,446 @@
+// 牵引光束（F 键）：玩家开启后持续牵引当前锁定目标（或 N 手动瞄准指到的舰）。
+// 视觉：从舰体发射点射向目标、向远端逐渐变宽的锥形光束，内部多层半透明纵向条带层层叠叠；
+// 行为：左侧出现 LCARS 长条滑动按钮（默认中位 = 速度同步；右拉 = 把目标拉向本舰；左拉 = 向外推），
+//       全程用有限加速度的平滑速度伺服驱动目标舰，不做硬锁定/瞬移。
+import * as THREE from 'three/webgpu';
+import {
+  uniform, uv, vec3, float, sin, abs, dot, mix, pow, clamp, smoothstep,
+  positionView, normalView,
+} from 'three/tsl';
+import { DEFAULT_TRACTOR_COLOR } from '../shared/ship/shipConfig.js';
+import { L } from '../shared/i18n.js';
+
+const _axisZ = new THREE.Vector3(0, 0, 1);
+const _dir = new THREE.Vector3();
+const _start = new THREE.Vector3();
+const _end = new THREE.Vector3();
+
+function makeBeamGeometry(seg = 64, rings = 18) {
+  const pos = [];
+  const uvs = [];
+  const idx = [];
+  for (let j = 0; j <= rings; j++) {
+    const z = j / rings;
+    const r = 0.045 + 0.955 * Math.pow(z, 0.92);
+    for (let i = 0; i <= seg; i++) {
+      const a = (i / seg) * Math.PI * 2;
+      pos.push(Math.cos(a) * r, Math.sin(a) * r, z);
+      uvs.push(i / seg, z);
+    }
+  }
+  const row = seg + 1;
+  for (let j = 0; j < rings; j++) {
+    for (let i = 0; i < seg; i++) {
+      const a = j * row + i;
+      const b = a + 1;
+      const c = a + row;
+      const d = c + 1;
+      idx.push(a, c, b, b, c, d);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+function makeBeamMaterial({ phase = 0, freq = 6, core = 0.12, gain = 0.35, flow = 1 }) {
+  const uTime = uniform(0);
+  const uColor = uniform(new THREE.Color(DEFAULT_TRACTOR_COLOR));
+  const uAlpha = uniform(0);
+  const uPhase = uniform(phase);
+  const uFreq = uniform(freq);
+  const uCore = uniform(core);
+  const uGain = uniform(gain);
+  const uFlow = uniform(flow);
+  const mat = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  const U = uv();
+  const ang = U.x.mul(Math.PI * 2);
+  const along = U.y;
+  // 沿周向的几组不同频率条带叠加：从侧面看就是一条条纵向亮纹，层与层之间相位错开
+  const b1 = sin(ang.mul(uFreq).add(uPhase).add(along.mul(2.4))).mul(0.5).add(0.5);
+  const b2 = sin(ang.mul(uFreq.mul(2.17)).sub(uPhase.mul(1.6)).add(along.mul(5.2))).mul(0.5).add(0.5);
+  const b3 = sin(ang.mul(uFreq.mul(3.7)).add(uPhase.mul(2.1)).sub(along.mul(7.8))).mul(0.5).add(0.5);
+  const strands = b1.mul(0.50).add(b2.mul(0.32)).add(b3.mul(0.18));
+  const lines = pow(clamp(strands, 0, 1), 1.65);
+  const pulse = sin(along.mul(30.0).sub(uTime.mul(4.2)).add(ang.mul(1.4))).mul(0.5).add(0.5);
+  const facing = abs(dot(normalView.normalize(), positionView.normalize().negate()));
+  const softEdge = pow(clamp(facing, 0, 1), 1.35);
+  const rootSoft = smoothstep(0.0, 0.035, along);
+  const tipSoft = float(1).sub(smoothstep(0.9, 1.0, along).mul(0.55));
+  const base = float(0.20).add(lines.mul(0.80));
+  const flicker = float(0.86).add(pulse.mul(0.14).mul(uFlow));
+  const a = uAlpha.mul(softEdge).mul(rootSoft).mul(tipSoft).mul(base).mul(flicker).mul(uGain);
+  const hot = smoothstep(0.55, 1.0, lines).mul(uCore);
+  const col = mix(uColor, vec3(0.82, 0.94, 1.0), clamp(hot, 0, 1));
+  // colorNode 必须是 vec3；加色混合下预乘亮度即可得到透明渐隐（默认不透明度 1）
+  mat.colorNode = col.mul(a);
+  mat.userData = { uTime, uColor, uAlpha, uPhase, uFreq, uCore, uGain, uFlow };
+  return mat;
+}
+
+export class TractorBeamSystem {
+  constructor({
+    scene, audio, getPlayerDef, getCombat, getShipRoot, getController, getEnv,
+    getCamRender, onBanner, getPlayerAlive,
+  }) {
+    this.scene = scene;
+    this.audio = audio;
+    this.getPlayerDef = getPlayerDef;
+    this.getCombat = getCombat;
+    this.getShipRoot = getShipRoot;
+    this.getController = getController;
+    this.getEnv = getEnv;
+    this.getCamRender = getCamRender;
+    this.onBanner = onBanner || (() => {});
+    this.getPlayerAlive = getPlayerAlive || (() => true);
+
+    this.active = false;
+    this.target = null;
+    this.targetName = '';
+    this.u = 0;             // -1 推斥 … 0 速度同步 … +1 牵引
+    this.time = 0;
+    this.alpha = 0;         // 视觉淡入淡出
+    this.emitterColor = new THREE.Color(DEFAULT_TRACTOR_COLOR);
+    this.visualActive = false;
+    this._lastStart = [0, 0, 0];
+    this._lastEnd = [0, 0, 0];
+    this._lastEndR = 4;
+
+    this._initUi();
+    this._initFx();
+  }
+
+  _initUi() {
+    this.ui = {
+      panel: document.getElementById('tractor-panel'),
+      slider: document.getElementById('tractor-slider'),
+      value: document.getElementById('tractor-value'),
+      mode: document.getElementById('tractor-mode'),
+    };
+    if (this.ui.slider) {
+      this.ui.slider.value = '0';
+      this.ui.slider.addEventListener('input', () => {
+        this.setSlider(Number(this.ui.slider.value) / 100);
+      });
+      this.ui.slider.addEventListener('dblclick', () => {
+        this.ui.slider.value = '0';
+        this.setSlider(0);
+      });
+    }
+    this._syncUi();
+  }
+
+  _syncUi() {
+    const { panel, slider, value, mode } = this.ui;
+    if (panel) panel.hidden = !this.active;
+    if (slider && Math.abs(Number(slider.value) / 100 - this.u) > 1e-4) {
+      slider.value = String(Math.round(this.u * 100));
+    }
+    const pct = Math.round(Math.abs(this.u) * 100);
+    if (mode) mode.textContent = this.u > 0.005 ? L('牵引', 'PULL') : (this.u < -0.005 ? L('推斥', 'PUSH') : L('速度同步', 'VEL SYNC'));
+    if (value) value.textContent = pct <= 0 ? L('同步', 'SYNC') : `${this.u > 0 ? '+' : '-'}${pct}%`;
+  }
+
+  _initFx() {
+    this.coneGroup = new THREE.Group();
+    this.coneGroup.visible = false;
+    this.scene.add(this.coneGroup);
+    this.coneGeo = makeBeamGeometry();
+    this.layers = [
+      { scale: 1.0,  phase: 0.0, freq: 4.5, core: 0.04, gain: 0.26, flow: 0.7 },
+      { scale: 0.70, phase: 1.9, freq: 7.0, core: 0.18, gain: 0.30, flow: 0.9 },
+      { scale: 0.40, phase: 3.3, freq: 10.5, core: 0.50, gain: 0.36, flow: 1.0 },
+    ].map((cfg) => {
+      const mat = makeBeamMaterial(cfg);
+      const mesh = new THREE.Mesh(this.coneGeo, mat);
+      mesh.scale.set(cfg.scale, cfg.scale, 1);
+      mesh.frustumCulled = false;
+      mesh.renderOrder = 12;
+      this.coneGroup.add(mesh);
+      return { mesh, mat, cfg };
+    });
+
+    const glowGeo = new THREE.SphereGeometry(1, 20, 14);
+    const glowMat = (opacity) => new THREE.MeshBasicMaterial({
+      color: DEFAULT_TRACTOR_COLOR, transparent: true, opacity,
+      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true, toneMapped: false,
+    });
+    this.impactGlow = new THREE.Mesh(glowGeo, glowMat(0.5));
+    this.emitterGlow = new THREE.Mesh(glowGeo, glowMat(0.75));
+    this.impactGlow.visible = false;
+    this.emitterGlow.visible = false;
+    this.impactGlow.renderOrder = 14;
+    this.emitterGlow.renderOrder = 14;
+    this.impactGlow.frustumCulled = false;
+    this.emitterGlow.frustumCulled = false;
+    this.scene.add(this.impactGlow, this.emitterGlow);
+  }
+
+  resolveTarget() {
+    const c = this.getCombat();
+    if (!c) return null;
+    if (c.manualAim) return c.manualAimShip ?? null;   // N 手动瞄准：光标指到的舰
+    return c.lock ?? null;                             // 普通锁定目标
+  }
+
+  _targetDisplayName(s) {
+    return s?.short ?? s?.name ?? s?.def?.shortName ?? s?.def?.name ?? s?.id ?? 'TARGET';
+  }
+
+  toggle() {
+    if (this.active) {
+      this.stop(false, L('牵引光束已关闭', 'Tractor beam off'));
+      return true;
+    }
+    const t = this.resolveTarget();
+    if (!t) {
+      this.onBanner(L('未锁定目标（或手动瞄准目标），无法开启牵引光束', 'No locked target (or manual-aim target) — cannot engage tractor beam'));
+      return false;
+    }
+    return this.start(t);
+  }
+
+  start(target) {
+    if (!target || target.dead || !target.group) {
+      this.onBanner(L('未锁定目标（或手动瞄准目标），无法开启牵引光束', 'No locked target (or manual-aim target) — cannot engage tractor beam'));
+      return false;
+    }
+    if (target.def?.kind === 'station') {
+      this.onBanner(L('空间站无法牵引', 'Stations cannot be tractored'));
+      return false;
+    }
+    if (target.dockedTo) {
+      this.onBanner(L('目标已对接，无法牵引', 'Target is docked — cannot tractor'));
+      return false;
+    }
+    const env = this.getEnv();
+    if (!target.center) target.center = env.relBase.center.slice();
+    if (!target.relBody) {
+      target.relBody = [
+        target.pos[0] - target.center[0],
+        target.pos[1] - target.center[1],
+        target.pos[2] - target.center[2],
+      ];
+    }
+    if (!Array.isArray(target.vel)) target.vel = [0, 0, 0];
+    // 接管：暂停它的 AI/编队/轨道更新，由本系统平滑驱动
+    target._tractorHeld = true;
+    target.snapshotFree = true;      // 松开后停在当前拖到的位置，不被旧轨道/部署点瞬间拉回
+    target.renderRel = null;
+    target.renderCamRel = null;
+    target.renderRelBody = null;
+    target.renderQuat = null;
+    target.aiVel = [0, 0, 0];
+
+    this.target = target;
+    this.targetName = this._targetDisplayName(target);
+    this.active = true;
+    this.u = 0;
+    this.visualActive = true;
+    const def = this.getPlayerDef();
+    const col = def?.tractor?.color || DEFAULT_TRACTOR_COLOR;
+    this.emitterColor.set(col);
+    // 开启瞬间光束从 0 淡入
+    if (this.alpha <= 0.001) this.alpha = 0.001;
+    this._syncUi();
+    this.audio?.startTractorLoop?.(def);
+    this.onBanner(L(`牵引光束已开启 · ${this.targetName} · 滑块居中 = 速度同步，右拉牵引，左拉推斥`,
+      `Tractor beam engaged · ${this.targetName} · slider center = velocity sync, right pulls, left pushes`));
+    return true;
+  }
+
+  stop(silent = false, msg = '') {
+    if (!this.active) return;
+    const t = this.target;
+    if (t) {
+      t._tractorHeld = false;
+      t.snapshotFree = true;
+      // 不清理速度：目标带着被牵引后的动量平滑继续飞
+    }
+    this.active = false;
+    this.visualActive = false;
+    this.audio?.stopTractorLoop?.(0.25);
+    this._syncUi();
+    if (!silent) this.onBanner(msg || L('牵引光束已关闭', 'Tractor beam off'));
+  }
+
+  setSlider(u) {
+    const v = Math.max(-1, Math.min(1, Number(u) || 0));
+    this.u = Math.abs(v) < 0.005 ? 0 : v;
+    this._syncUi();
+  }
+
+  /** 物理：每帧在 AI 位置写入前调用（simDt 为真实推进的物理时间） */
+  updatePhysics(dt) {
+    if (!this.active) return;
+    const t = this.target;
+    const env = this.getEnv();
+    if (!t || t.dead || t._tractorHeld !== true || !t.group) {
+      this.stop(true);
+      this.onBanner(L('牵引目标已损毁，牵引光束关闭', 'Tractor target destroyed — beam off'));
+      return;
+    }
+    if (!this.getPlayerAlive() || env.warpActive || env.warpPending) {
+      this.stop(false, L('进入曲速/本舰失效，牵引光束已关闭', 'Warp / ship lost — tractor beam off'));
+      return;
+    }
+    const cam = this.getCamRender();
+    const camAx = cam?.ax ?? 0, camAy = cam?.ay ?? 0, camAz = cam?.az ?? 0;
+    const camX = cam?.x ?? 0, camY = cam?.y ?? 0, camZ = cam?.z ?? 0;
+    const shipRoot = this.getShipRoot();
+    const c = t.center;
+    const rb = t.relBody;
+    // 相机相对小量（与 updateAiShips 的渲染位置同一坐标系）：避免 1e17 m 级绝对坐标量化抖动
+    const tx = (c[0] - camAx) + rb[0] - camX;
+    const ty = (c[1] - camAy) + rb[1] - camY;
+    const tz = (c[2] - camAz) + rb[2] - camZ;
+    const px = shipRoot.position.x;
+    const py = shipRoot.position.y;
+    const pz = shipRoot.position.z;
+    let rx = tx - px, ry = ty - py, rz = tz - pz;
+    let d = Math.hypot(rx, ry, rz);
+    if (!Number.isFinite(d) || d < 1e-4) return;
+    const dx = rx / d, dy = ry / d, dz = rz / d;
+
+    const def = this.getPlayerDef();
+    const lenT = Math.max(20, Number(t.def?.length_m) || 120);
+    const lenP = Math.max(20, Number(def?.length_m) || 300);
+    const vmax = Math.min(220, Math.max(28, lenT * 0.28));     // 滑块满档时的相对推/拉速度
+    const u = this.u;
+
+    // 速度同步基底 = 玩家速度；u>0 叠加朝玩家方向（-dir）；u<0 叠加远离玩家（+dir）
+    const pv = env.v || [0, 0, 0];
+    let relX = 0, relY = 0, relZ = 0;
+    if (Math.abs(u) > 1e-4) {
+      let sp = u * vmax;
+      if (u > 0) {
+        // 靠近到两舰安全间距附近平滑解除径向拉力，并把被拉进安全区的目标轻轻推回，避免撞穿本舰
+        const minD = (lenT + lenP) * 0.55;
+        if (d < minD) {
+          sp = -Math.min(vmax, (minD - d) * 1.4);
+        } else if (d < minD * 1.45) {
+          sp *= smooth01((d - minD) / (minD * 0.45));
+        }
+      }
+      relX = -dx * sp; relY = -dy * sp; relZ = -dz * sp;
+    }
+    const desVx = pv[0] + relX, desVy = pv[1] + relY, desVz = pv[2] + relZ;
+    const cur = t.vel;
+    const cvx = Number.isFinite(cur[0]) ? cur[0] : 0;
+    const cvy = Number.isFinite(cur[1]) ? cur[1] : 0;
+    const cvz = Number.isFinite(cur[2]) ? cur[2] : 0;
+    // 一阶速度伺服：速度差按固定时间常数指数收敛（不是瞬间锁速），滑块改变也平滑跟手。
+    // 加速度上限只约束滑块推/拉时的相对加速；初速差可能达数 km/s（玩家开着推进器/轨道速度不同），
+    // 不能按固定小加速度慢慢追几十秒，否则同步要等一分钟。
+    const K = 0.9;                                    // 1/s（约 1.1 s 时间常数）
+    let ax = (desVx - cvx) * K;
+    let ay = (desVy - cvy) * K;
+    let az = (desVz - cvz) * K;
+    const aLen = Math.hypot(ax, ay, az);
+    const aCap = Math.max(80, vmax * 3.0, aLen);
+    if (aLen > aCap) {
+      const s = aCap / aLen;
+      ax *= s; ay *= s; az *= s;
+    }
+    const nvx = cvx + ax * dt, nvy = cvy + ay * dt, nvz = cvz + az * dt;
+    cur[0] = nvx; cur[1] = nvy; cur[2] = nvz;
+    rb[0] += nvx * dt; rb[1] += nvy * dt; rb[2] += nvz * dt;
+    if (!t.pos) t.pos = [0, 0, 0];
+    t.pos[0] = c[0] + rb[0];
+    t.pos[1] = c[1] + rb[1];
+    t.pos[2] = c[2] + rb[2];
+    t.aiVel = [0, 0, 0];
+    // 牵引期间强制用高精度 relBody 直接渲染，不让插值/旧状态盖回去
+    t.renderRel = null;
+    t.renderCamRel = null;
+    t.renderRelBody = null;
+    t.renderQuat = null;
+  }
+
+  /** 视觉：每帧在 shipRoot 与 AI 组位置都写好之后调用 */
+  updateVisual(dt) {
+    this.time += dt;
+    if (this.visualActive) {
+      this.alpha = Math.min(1, this.alpha + dt / 0.22);
+    } else {
+      this.alpha = Math.max(0, this.alpha - dt / 0.26);
+    }
+    const show = this.alpha > 0.002 && (this.active || this.target);
+    if (!show) {
+      this.coneGroup.visible = false;
+      this.impactGlow.visible = false;
+      this.emitterGlow.visible = false;
+      if (!this.active) this.target = null;
+      return;
+    }
+    const def = this.getPlayerDef();
+    const local = def?.tractor?.emitter ?? [0, 0, 30];
+    const shipRoot = this.getShipRoot();
+    const q = this.getController().quaternion;
+    _start.set(local[0], local[1], local[2]).applyQuaternion(q).add(shipRoot.position);
+    const t = this.target;
+    if (t?.group) {
+      _end.copy(t.group.position);
+      const targetR = Math.max(2, (Number(t.def?.length_m) || 120) * 0.25);
+      _dir.subVectors(_end, _start);
+      const dist = _dir.length();
+      if (dist > 1e-3) {
+        _dir.multiplyScalar(1 / dist);
+        const hitBack = Math.min(targetR, dist * 0.42);
+        _end.addScaledVector(_dir, -hitBack);
+      } else _dir.copy(_axisZ);
+      this._lastStart = [_start.x, _start.y, _start.z];
+      this._lastEnd = [_end.x, _end.y, _end.z];
+      const endR = Math.min(dist * 0.06, Math.max(targetR * 0.85, dist * 0.022));
+      this._lastEndR = Math.max(0.6, endR);
+    } else {
+      _start.fromArray(this._lastStart);
+      _end.fromArray(this._lastEnd);
+      _dir.subVectors(_end, _start);
+      if (_dir.lengthSq() < 1e-8) _dir.copy(_axisZ); else _dir.normalize();
+    }
+    const dist = _start.distanceTo(_end);
+    if (dist < 1e-3) {
+      this.coneGroup.visible = false;
+      this.impactGlow.visible = false;
+      this.emitterGlow.visible = false;
+      return;
+    }
+    const endR = this._lastEndR * (0.94 + 0.06 * Math.sin(this.time * 8.5));
+    this.coneGroup.position.copy(_start);
+    this.coneGroup.quaternion.setFromUnitVectors(_axisZ, _dir);
+    this.coneGroup.scale.set(endR, endR, dist);
+    this.coneGroup.visible = true;
+    for (const { mat } of this.layers) {
+      const u = mat.userData;
+      u.uTime.value = this.time;
+      u.uAlpha.value = this.alpha;
+      u.uColor.value.copy(this.emitterColor);
+    }
+    this.impactGlow.material.color.copy(this.emitterColor);
+    this.emitterGlow.material.color.copy(this.emitterColor);
+    this.impactGlow.material.opacity = 0.55 * this.alpha;
+    this.emitterGlow.material.opacity = 0.8 * this.alpha;
+    this.impactGlow.visible = true;
+    this.emitterGlow.visible = true;
+    this.impactGlow.position.copy(_end);
+    this.impactGlow.scale.setScalar(Math.max(0.5, endR * 0.55));
+    this.emitterGlow.position.copy(_start);
+    this.emitterGlow.scale.setScalar(Math.max(0.3, endR * 0.22));
+  }
+}
+
+function smooth01(x) {
+  const t = Math.max(0, Math.min(1, x));
+  return t * t * (3 - 2 * t);
+}

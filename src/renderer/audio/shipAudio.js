@@ -21,6 +21,11 @@ export class ShipAudio {
     this.phaserSrc = null;
     this.torpedoSrc = null;
     this.pulseSrc = null;
+    this._tractorNode = null;
+    this._tractorBuf = null;
+    this._tractorUrl = '';
+    this._tractorToken = 0;
+    this._tractorWanted = false;
     this.ready = false;
     this._warned = new Set();
   }
@@ -125,12 +130,101 @@ export class ShipAudio {
     }
   }
 
+  // ---------------------------------------------------------------- 牵引光束循环音（按舰配置取音效，首尾交叉淡化后无缝循环）
+  _makeSeamlessLoopBuffer(buf) {
+    const sr = buf.sampleRate;
+    const N = buf.length;
+    const F = Math.min(Math.floor(sr * 0.03), Math.floor(N / 4));
+    if (F < 8) return buf;
+    const out = this.ctx.createBuffer(buf.numberOfChannels, N - F, sr);
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const src = buf.getChannelData(c);
+      const dst = out.getChannelData(c);
+      for (let i = 0; i < N - F; i++) {
+        if (i < F) {
+          // 等功率交叉淡化：尾部旧段淡出、头部新段淡入，首尾衔接处连续无爆音/无空隙
+          const w = (i / F) * Math.PI * 0.5;
+          dst[i] = src[i] * Math.sin(w) + src[N - F + i] * Math.cos(w);
+        } else {
+          dst[i] = src[i];
+        }
+      }
+    }
+    return out;
+  }
+
+  async _tractorBufferFor(def) {
+    if (!this.ctx) return null;
+    const url = resolveShipAudioUrl(def, 'tractor', (msg) => this._warnOnce('tractor', msg));
+    if (this._tractorUrl === url && this._tractorBuf) return this._tractorBuf;
+    const raw = await this._loadUrl(url);
+    const buf = this._makeSeamlessLoopBuffer(raw);
+    this._tractorUrl = url;
+    this._tractorBuf = buf;
+    return buf;
+  }
+
+  /** 开启牵引循环音：AudioBufferSourceNode.loop=true + 交叉淡化缓冲，循环处零间隙 */
+  async startTractorLoop(def) {
+    const token = ++this._tractorToken;
+    this._tractorWanted = true;
+    await this.init();
+    if (!this.ctx || !this.master) return;
+    this.resume();
+    let buf = null;
+    try {
+      buf = await this._tractorBufferFor(def);
+    } catch (e) {
+      this._warnOnce('tractor:fail', 'AUDIO_TRACTOR_FAIL ' + (e?.message || e));
+      return;
+    }
+    if (!buf || token !== this._tractorToken || !this._tractorWanted) return;
+    this._stopTractorNode(0.08);
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const g = this.ctx.createGain();
+    const t0 = this.ctx.currentTime;
+    const tv = Number(def?.audio?.tractorVolume);
+    const vol = Number.isFinite(tv)
+      ? Math.min(1, Math.max(0, tv))
+      : (this.cfg.volume?.tractor ?? 0.55);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol, t0 + 0.18);
+    src.connect(g).connect(this.master);
+    src.start(t0);
+    this._tractorNode = { src, gain: g };
+    src.onended = () => {
+      if (this._tractorNode?.src === src) this._tractorNode = null;
+    };
+  }
+
+  _stopTractorNode(fade = 0.25) {
+    const node = this._tractorNode;
+    if (!node || !this.ctx) return;
+    this._tractorNode = null;
+    const t0 = this.ctx.currentTime;
+    try {
+      node.gain.gain.cancelScheduledValues(t0);
+      node.gain.gain.setValueAtTime(Math.max(0.0001, node.gain.gain.value), t0);
+      node.gain.gain.linearRampToValueAtTime(0, t0 + fade);
+      node.src.stop(t0 + fade + 0.03);
+    } catch { /* 已停止 */ }
+  }
+
+  stopTractorLoop(fade = 0.25) {
+    this._tractorToken++;
+    this._tractorWanted = false;
+    this._stopTractorNode(fade);
+  }
+
   /** 一次性音效的实际时长（秒）：隐形过渡时长就按它算；没加载到音频时用兜底值 */
   clipDuration(name, fallback = 2.2) {
     return this.buffers.get(name)?.duration ?? fallback;
   }
 
   stopAll() {
+    this.stopTractorLoop(0.05);
     for (const [name, l] of this.loops) {
       try { l.src.stop(); } catch { /* 已停止 */ }
       this.loops.delete(name);

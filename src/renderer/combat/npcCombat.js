@@ -1122,6 +1122,22 @@ export class NpcCombat {
 
     for (const s of this.aiShips) {
       if (!s || s.dead) continue;
+      // 被牵引光束接管：暂停 AI 移动/开火，位置速度由牵引系统驱动
+      if (s._tractorHeld) {
+        const st0 = this.states.get(s);
+        if (st0) {
+          st0.charge?.soundStop?.();
+          st0.charge = null;
+          st0.pendingFirePos = null;
+          st0.wantFire = false;
+          st0.aim = null;
+          st0.moved = false;
+          if (st0.beam) st0.beam.stopNow();
+        }
+        if (s.renderRelBody) s.renderRelBody = null;
+        if (s.renderQuat) s.renderQuat = null;
+        continue;
+      }
       const isStation = s.def?.kind === 'station';
       // 空间站也接入武器 AI（敌友都会自动对敌对目标开火）；未武装的空间站不参战
       if (isStation) {
@@ -1263,7 +1279,7 @@ export class NpcCombat {
     {
       const pl = this.getPlayer();
       for (const [s, st] of this.states) {
-        if (!st.fixedFace || s.dead) continue;
+        if (!st.fixedFace || s.dead || s._tractorHeld) continue;
         // 战斗机/缠斗模式自行限速转向船头，不能再被定点朝向二次叠加（会突破转向角速度上限）
         if (st.mode === 'dogfight' || st.mode === 'fighter') continue;
         if (!sameAnchor(s.pos, camWorld)) continue;
@@ -1283,7 +1299,7 @@ export class NpcCombat {
       const rawA = this.renderAlpha ?? 1;
       const alpha = rawA < 0 ? 0 : (rawA > 1 ? 1 : rawA);
       for (const [s, st] of this.states) {
-        if (s.dead || !st.moved || !st.prevOk) {
+        if (s.dead || s._tractorHeld || !st.moved || !st.prevOk) {
           if (s.renderRelBody || s.renderQuat) { s.renderRelBody = null; s.renderQuat = null; }
           continue;
         }

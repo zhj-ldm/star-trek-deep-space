@@ -882,6 +882,28 @@
 #fleet-dock .fh-actions button:hover{ filter:brightness(1.08); }
 #fleet-dock .fh-head{ background:linear-gradient(180deg,#838cde 0%,#6e78cb 62%,#5b62a8 100%); color:#141a5c; border:none; font:italic 800 15px/1 var(--font); }
 
+
+/* ===== 牵引光束左侧滑动条（LCARS 长条按钮即滑动条，默认中位） ===== */
+#tractor-panel[hidden]{ display:none !important; }
+#tractor-panel #tractor-inner{ padding:5px 8px 7px 8px; display:flex; flex-direction:column; gap:4px; }
+#tractor-panel .tr-head{ display:flex; align-items:center; justify-content:space-between; gap:8px;
+  font:italic 700 13px/1 var(--font); letter-spacing:.4px; color:#f7d480; }
+#tractor-panel .tr-head b{ font-weight:700; color:#cfe2ff; font-variant-numeric:tabular-nums; }
+#tractor-slider{
+  -webkit-appearance:none; appearance:none; width:100%; height:24px; margin:0; padding:0; border:0; outline:none;
+  border-radius:0 12px 12px 0; cursor:ew-resize;
+  background:linear-gradient(180deg,#5f6ab8 0%,#4a559e 46%,#333c78 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.25), inset 0 -1px 0 rgba(0,0,0,.28);
+}
+#tractor-slider::-webkit-slider-thumb{
+  -webkit-appearance:none; appearance:none; width:9px; height:24px; border-radius:4px;
+  background:linear-gradient(180deg,#fbe29e 0%,#f7d480 55%,#c79f4c 100%);
+  box-shadow:0 0 0 1px rgba(0,0,0,.55), 0 0 6px rgba(247,212,128,.55); cursor:ew-resize;
+}
+#tractor-panel .tr-scale{ display:flex; justify-content:space-between; color:#a99e86;
+  font:italic 600 11px/1 var(--font); letter-spacing:.3px; padding:0 1px; }
+#tractor-panel .tr-hint{ color:#8f8876; font:10px/1.25 ui-monospace, Menlo, monospace; }
+
 /* ===== 右侧星图：LCARS 框 ===== */
 #starmap.sm-lcars{
   position:fixed; top:52px; right:16px; width:540px; z-index:3; padding:0;
@@ -1417,6 +1439,29 @@ body.cinematic-mode{ cursor:none; }
             <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">时间</span><span class="lr-v" id="hud-time">1×</span></span></div></div>
             <div class="lcars-row" id="hud-fps-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">帧率</span><span class="lr-v" id="hud-fps">—</span></span></div></div>
             <button class="lcars-row interior-lamp-btn" id="btn-interior-lamp" type="button" hidden aria-pressed="false"><span class="btn-cap cap-gray"></span><span class="btn-spacer a"></span><span class="btn-spacer b"></span><span class="btn-main th-gray"><span class="btn-text"><span class="lr-k" id="hud-interior-lamp-k">室内灯</span><span class="lr-v" id="hud-interior-lamp-v">关</span></span></span></button>
+          </div>
+        </div>
+      </div>
+      <div class="f-foot"><div class="f-curve"></div><div class="f-bar"></div></div>
+    </section>
+    <section id="tractor-panel" class="lcars-frame" hidden style="--fw:200px;--tan:#b3a37d;--title-color:#7f84d6;--title-w:78px;--elbow-out:16px;--elbow-in-x:20px;--elbow-in-y:26px;--corner-w:26px">
+      <div class="f-corner"></div>
+      <div class="f-head">
+        <div class="f-corner-sp"></div>
+        <div class="f-title">TRACTOR</div>
+        <div class="f-fill"></div>
+      </div>
+      <div class="f-body">
+        <div class="f-rail"></div>
+        <div class="f-inner">
+          <div id="tractor-inner">
+            <div class="tr-head">
+              <span id="tractor-mode">速度同步</span>
+              <b id="tractor-value">同步</b>
+            </div>
+            <input id="tractor-slider" type="range" min="-100" max="100" step="1" value="0" aria-label="牵引/推斥 / Tractor-Push" />
+            <div class="tr-scale"><span>推斥</span><span>同步</span><span>牵引</span></div>
+            <div class="tr-hint">F 关闭 · 双击滑条回中位</div>
           </div>
         </div>
       </div>
