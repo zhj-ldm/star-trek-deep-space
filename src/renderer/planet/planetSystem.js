@@ -312,13 +312,9 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     const tFar = hitGround.select(tGround.min(tExit), tExit);
     const tEnd = max(tFar.sub(tStart), 0.0);
     const out = vec3(0, 0, 0).toVar();
-    // 高空/太空：只有"未命中地面且视线确实穿过大气壳"的像素才跑积分，被地表覆盖的像素跳过 20 步循环。
-    // 近地/贴地：命中参考球面的射线也要积分到 tGround —— 地形网格只画到视野边缘，更远的地平线
-    // 由天穹补上大气霾，否则参考球面方向输出 0，会在地形与天空之间露出一整条纯黑带（天穹深度测试
-    // 仍在，地形实际覆盖的像素会被地形挡住，不会叠加）。
-    const altAboveG = a.sub(float(R));
-    const nearGround = altAboveG.lessThan(float(R * 0.012));
-    If(tEnd.greaterThan(0.0).and(not(hitGround).or(nearGround)), () => {
+    // 只有"未命中地面且视线确实穿过大气壳"的像素才跑积分。背向星球/纯太空、以及被地表覆盖的像素
+    // 直接跳过 20 步循环（原来整屏无条件跑满，行星在镜头后方也会消耗整帧 20 步积分）。
+    If(tEnd.greaterThan(0.0).and(not(hitGround)), () => {
     const steps = 20;
     // 非线性区间边界（近相机稠密气层加密）+ 指数密度精确区间平均：
     // 前 30 km 稠密大气不会被大步长跳过，粗步长落在稠密段也不会把辐射亮度冲爆 ACES。
@@ -408,22 +404,6 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     const limb = outerLimbGlow({ ro, rd, uSun, R, A }).mul(limbAltK);
     out.assign(skyTotal.add(limb).mul(uSkyK));
     });
-    // 太空视角下地表命中方向：在星球轮廓最外缘（切线附近）补一层与外侧临边同色的大气薄边，
-    // 填掉地形边缘与大气亮带之间偶尔露出的细黑弧（不改变地形网格本身）
-    const bC = dot(ro, rd);
-    const tC = max(bC.negate(), float(0));
-    const pC = ro.add(rd.mul(tC));
-    const dIn = max(float(R).sub(length(pC)), float(0));
-    // 宽度与开启高度都按星球半径缩放（不能挂在大气厚度 top_m 上：金星等厚大气星球
-    // 在低轨道时 altitude < 1.2×top 会被直接关掉，临边又露出黑缝）；
-    // 贴地/近地由上面的完整积分负责，这里仅在高空（>0.8%~2% R）补临边细边
-    const rimWidth = max(float(A.hR_m * 3.0), float(R * 0.006));
-    const rimMask = float(1).sub(smoothstep(float(0), rimWidth, dIn));
-    // 全高度生效：天穹有深度测试，地形实际覆盖的像素会被挡住，只有地形边缘/地平线
-    // 空隙才会露出这层临边辉光；贴地时加亮一些，压住地平线处残留的暗带
-    const rimK = nearGround.select(float(1.8), float(0.9));
-    const rimFill = outerLimbGlow({ ro, rd, uSun, R, A }).mul(rimMask).mul(rimK);
-    out.addAssign(rimFill.mul(hitGround.select(float(1), float(0))));
     return out;
   })();
 

@@ -2,8 +2,6 @@
 // 取数口径：半径、重力、引力常数用真实值；大气是视觉可调参数。
 //
 // palette：从低到高排列，命中规则为 h < entry.h → 使用该颜色（最后一个必须覆盖全部）。
-// 颜色策略：只有类地行星（地球及六星系的类地类）用写死的绿+灰白/雪线调色板；
-// 其它行星统一由 terrainPalette.js 按主色+key 生成多色层次调色板（只改顶点色调，不改地形渲染方式）。
 // terrain：高度场振幅（米）。craterAmp > 0 时叠加碗状撞击坑。
 // atmo.top_m = 0 表示无大气（天空纯黑、不做空气透视）。
 import { SOLAR_BODIES, SOLAR_BY_KEY } from '../solar/solarBodies.js';
@@ -11,7 +9,6 @@ import { GALAXY_PROFILES } from '../galaxy/galaxyProfiles.js';
 import { atmoPreset } from './atmoPresets.js';
 import { surfaceDetailTextures, EARTH_DETAIL_PARAMS } from './surfaceDetail.js';
 import { cloudAltitudeFor } from './terrainScale.js';
-import { nonEarthlikePalette } from './terrainPalette.js';
 
 export const PROFILES = {
   earth: {
@@ -81,11 +78,11 @@ export const PROFILES = {
       craterAmp: 0,
     },
     palette: [
-      { h: -200, rgb: [0.36, 0.39, 0.47] },   // 月海（偏冷蓝的暗玄武岩）
-      { h: 150, rgb: [0.47, 0.49, 0.54] },
-      { h: 700, rgb: [0.57, 0.57, 0.57] },
-      { h: 1600, rgb: [0.66, 0.62, 0.56] },   // 高地（偏暖的月壤）
-      { h: 1e9, rgb: [0.80, 0.77, 0.71] },    // 峰顶浅暖灰
+      { h: -200, rgb: [0.44, 0.44, 0.46] },   // 月海（较暗的玄武岩）
+      { h: 150, rgb: [0.52, 0.52, 0.53] },
+      { h: 700, rgb: [0.58, 0.578, 0.565] },
+      { h: 1600, rgb: [0.66, 0.655, 0.64] },
+      { h: 1e9, rgb: [0.76, 0.755, 0.74] },
     ],
     // 月面：8K 实拍反照率（SSC 等距圆柱）+ 程序化撞击坑细节 + 岩石法线
     // 近景精细层与地球同步（8K 月面大图保留真实月海与环形山，近景叠地球同款 4K 细节与岩石法线）
@@ -99,6 +96,19 @@ export const PROFILES = {
 
 // ---------------- 太阳系其余天体：由真实数据表生成 profile（物理 / 导航 / 星图共用）
 const GAS_KEYS = new Set(['jupiter', 'saturn', 'uranus', 'neptune']);
+
+/** 由贴图主色生成明暗分带调色板（顶点色 = 高度分带，与贴图相乘） */
+function paletteFromColor(rgb) {
+  const c = (rgb ?? [0.6, 0.6, 0.6]).map((v) => Math.max(0, Math.min(1, v)));
+  const mul = (k) => c.map((v) => Math.min(1, v * k));
+  return [
+    { h: -300, rgb: mul(0.72) },
+    { h: 250, rgb: mul(0.88) },
+    { h: 1200, rgb: c },
+    { h: 3200, rgb: mul(1.10) },
+    { h: 1e9, rgb: mul(1.18) },
+  ];
+}
 
 // 太阳系其余天体的大气类型（没有列出的都是无大气岩体）
 const SOLAR_ATMO_KIND = {
@@ -130,8 +140,7 @@ function makeBodyProfile(b) {
     sunDir: [0.62, 0.32, 0.72],
     orbitPos_m: b.orbitPos_m,
     terrain,
-    // 非类地行星：多色层次调色板（按星球 key 抖动，不再整颗一个色）
-    palette: nonEarthlikePalette(b.mapColor, b.key),
+    palette: paletteFromColor(b.mapColor),
     // 星环（土星）与自转轴倾角：由近景 PlanetSystem 直接按真实半径画
     ring: b.ring,
     tilt_deg: b.tilt_deg,
