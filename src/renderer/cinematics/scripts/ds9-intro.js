@@ -1489,6 +1489,19 @@ function buildShuttleTuner(st, stage) {
     <textarea id="dst-out" readonly style="margin-top:6px;width:100%;height:46px;box-sizing:border-box;background:#0b1220;color:#bfe3ff;border:1px solid #2b4468;border-radius:6px;font:12px/1.4 Menlo,monospace;resize:vertical;"></textarea>
   `;
   document.body.appendChild(div);
+  // 开场模式默认 cursor:none，这里在调姿时强制恢复鼠标指针（并给圆环加 hover 光标）
+  let styleEl = document.getElementById('ds9-shuttle-tuner-style');
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = 'ds9-shuttle-tuner-style';
+    styleEl.textContent = `
+      body.ds9-tune-cursor, body.ds9-tune-cursor * { cursor: default !important; }
+      body.ds9-tune-cursor #ds9-shuttle-tuner, body.ds9-tune-cursor #ds9-shuttle-tuner * { cursor: auto !important; }
+      body.ds9-tune-cursor #ds9-shuttle-tuner button { cursor: pointer !important; }
+      body.ds9-tune-cursor #ds9-shuttle-tuner input[type=range] { cursor: ew-resize !important; }
+    `;
+    document.head.appendChild(styleEl);
+  }
   SHUTTLE_TUNE.overlay = div;
   const $ = (id) => div.querySelector(id);
   SHUTTLE_TUNE.slider = $('#dst-slider');
@@ -1600,6 +1613,7 @@ function buildShuttleTuner(st, stage) {
     e.preventDefault();
     SHUTTLE_TUNE.dragging = { axis: mesh.userData.tuneAxis.axis, index: mesh.userData.tuneAxis.key, normal: n, prev: p.sub(SHUTTLE_TUNE.group.position) };
     try { cin().paused = true; SHUTTLE_TUNE.playBtn.textContent = '播放'; } catch { /* 忽略 */ }
+    document.body.style.cursor = 'grabbing';
   };
   SHUTTLE_TUNE.moveHandler = (e) => {
     const d = SHUTTLE_TUNE.dragging;
@@ -1618,7 +1632,9 @@ function buildShuttleTuner(st, stage) {
     d.prev.copy(p).sub(SHUTTLE_TUNE.group.position);
     SHUTTLE_TUNE.refreshOut?.();
   };
-  SHUTTLE_TUNE.upHandler = () => { SHUTTLE_TUNE.dragging = null; };
+  SHUTTLE_TUNE.upHandler = () => {
+    if (SHUTTLE_TUNE.dragging) { SHUTTLE_TUNE.dragging = null; document.body.style.cursor = ''; }
+  };
   window.addEventListener('pointerdown', SHUTTLE_TUNE.downHandler, true);
   window.addEventListener('pointermove', SHUTTLE_TUNE.moveHandler, true);
   window.addEventListener('pointerup', SHUTTLE_TUNE.upHandler, true);
@@ -1628,6 +1644,8 @@ function setTunerOn(on, refreshOut, seekTo) {
   SHUTTLE_TUNE.on = !!on;
   if (SHUTTLE_TUNE.overlay) SHUTTLE_TUNE.overlay.style.display = on ? 'block' : 'none';
   if (SHUTTLE_TUNE.group) SHUTTLE_TUNE.group.visible = !!on;
+  document.body.classList.toggle('ds9-tune-cursor', !!on);
+  if (on) { try { document.exitPointerLock?.(); } catch { /* 忽略 */ } }
   const c = window.__cinematic;
   if (on && c) {
     c.paused = true;
@@ -1658,6 +1676,7 @@ function destroyShuttleTuner() {
   if (T.upHandler) window.removeEventListener('pointerup', T.upHandler, true);
   try { T.overlay?.remove(); } catch { /* 忽略 */ }
   try { if (T.group) { T.group.parent?.remove(T.group); } } catch { /* 忽略 */ }
+  try { document.body.classList.remove('ds9-tune-cursor'); } catch { /* 忽略 */ }
   T.on = false; T.built = false; T.group = null; T.rings = []; T.overlay = null; T.dragging = null;
 }
 
