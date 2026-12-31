@@ -3805,6 +3805,9 @@ async function createWindow() {
   if (shipArg) q.push('ship=' + encodeURIComponent(shipArg));
   const campaignArg = (process.argv.find((a) => a.startsWith('--campaign=')) || '').split('=')[1];
   if (campaignArg) q.push('campaign=' + encodeURIComponent(campaignArg));
+  // --cinematic=<脚本id>：启动后直接播放程序化影片（配合 --ship=<id> 可跳过开始界面直接进影片）
+  const cinematicArg = (process.argv.find((a) => a.startsWith('--cinematic=')) || '').split('=')[1];
+  if (cinematicArg) q.push('cinematic=' + encodeURIComponent(cinematicArg));
   await win.loadURL('app://bundle/src/renderer/index.html' + (q.length ? '?' + q.join('&') : ''));
   if (SMOKE) {
     // 兜底：90 s 未就绪则失败退出（附带页面诊断，方便云端排查）
