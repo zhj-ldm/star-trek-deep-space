@@ -9,6 +9,7 @@ import { GALAXY_SYSTEMS } from './galaxyData.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../solar/solarBodies.js';
 import { atmoPreset, atmoKindOf } from '../planet/atmoPresets.js';
 import { surfaceDetailTextures, SURFACE_DETAIL_DIFF } from '../planet/surfaceDetail.js';
+import { nonEarthlikePalette } from '../planet/terrainPalette.js';
 
 export const LY_m = 9.4607304725808e15;
 
@@ -21,18 +22,6 @@ const SUN_GAME = [
 function hexRgb(hex) {
   const n = parseInt(String(hex).replace('#', ''), 16);
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
-}
-
-function paletteFromColor(rgb) {
-  const c = rgb.map((v) => Math.max(0, Math.min(1, v)));
-  const mul = (k) => c.map((v) => Math.min(1, v * k));
-  return [
-    { h: -300, rgb: mul(0.72) },
-    { h: 250, rgb: mul(0.88) },
-    { h: 1200, rgb: c },
-    { h: 3200, rgb: mul(1.1) },
-    { h: 1e9, rgb: mul(1.18) },
-  ];
 }
 
 const ATMO_NONE = atmoPreset(null);
@@ -159,7 +148,7 @@ export const GALAXY_PROFILES = (() => {
       terrain: {
         continentAmp: 0, ridgeBias: 0.3, mountainAmp: 0, detailAmp: 0, seed: 7, craterAmp: 0,
       },
-      palette: paletteFromColor(sys.star.color),
+      palette: nonEarthlikePalette(sys.star.color, sys.star.key),
       mapColor: sys.star.color,
       type: 'star',
       solar: { key: sys.star.key, name: sys.star.name, radius_m: sys.star.radius, mapColor: sys.star.color, type: 'star' },
@@ -191,7 +180,8 @@ export const GALAXY_PROFILES = (() => {
         terrain: earthLike ? { ...EARTH_TERRAIN } : {
           continentAmp: 0, ridgeBias: 0.3, mountainAmp: 0, detailAmp: 0, seed: 7, craterAmp: 0,
         },
-        palette: earthLike ? EARTH_PALETTE.map((v) => ({ ...v })) : paletteFromColor(p.color),
+        // 类地行星保持地球的绿+灰白调色板；其它行星按主色+key 生成多色层次（不千篇一律一个色）
+        palette: earthLike ? EARTH_PALETTE.map((v) => ({ ...v })) : nonEarthlikePalette(p.color, p.key),
         mapColor: p.color,
         type: 'planet',
         // 近景精细层（4K 细节 + 4K 岩石法线 + 参数）与地球/太阳系完全同步，只保留各星球自己的全球颜色大图
