@@ -63,6 +63,7 @@ const DOCKSTERNTEST = process.argv.includes('--dockstern-test');
 const SHIPMANAGERTEST = process.argv.includes('--shipmanager-test');
 const JITTERTEST = process.argv.includes('--jitter-test');
 const PLANETFLICKERTEST = process.argv.includes('--planetflicker-test');
+const RENDER_INTRO = process.argv.includes('--render-intro');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1100,6 +1101,34 @@ function outDir() {
   const dir = path.join(ROOT, 'tests/output');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+// 无窗离线渲染完整开场：逐帧 seek → 直接从渲染器抓帧（不走屏幕录制），输出 JPEG 序列给 ffmpeg 压制
+async function renderIntro(win) {
+  const outDir = process.env.EDF_INTRO_OUT || path.join(ROOT, 'tests/output/ds9_intro_frames');
+  fs.mkdirSync(outDir, { recursive: true });
+  const fps = Number(process.env.EDF_INTRO_FPS || 24);
+  const [t0, t1] = (process.env.EDF_INTRO_RANGE || '0,114').split(',').map(Number);
+  const exec = (js) => win.webContents.executeJavaScript(js).catch(() => null);
+  for (let k = 0; k < 900; k++) {
+    const ok = await exec(`!!(window.__cinematic && window.__cinematic._ready)`);
+    if (ok) break;
+    await sleep(200);
+  }
+  await exec(`window.__cinematic.paused = true`);
+  await sleep(400);
+  const n = Math.round((t1 - t0) * fps);
+  for (let i = 0; i < n; i++) {
+    const t = t0 + i / fps;
+    await exec(`window.__cinematic.seek(${t}); window.__cinematic.paused = true;`);
+    await exec(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    await sleep(8);
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(outDir, `f_${String(i).padStart(5, '0')}.jpg`), img.toJPEG(95));
+    if (i % 120 === 0) console.log('INTRO_RENDER', i, '/', n, 't=' + t.toFixed(2));
+  }
+  console.log('INTRO_RENDER_DONE', n);
+  app.exit(0);
 }
 
 async function captureAndExit(win, logs, metrics, name = 'smoke') {
@@ -3731,15 +3760,18 @@ async function runJitterTest(win) {
 
 async function createWindow() {
   const win = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    width: RENDER_INTRO ? 1920 : 1440,
+    height: RENDER_INTRO ? 1080 : 900,
+    useContentSize: RENDER_INTRO,
+    frame: !RENDER_INTRO,
     backgroundColor: '#05070d',
     acceptFirstMouse: true,   // 窗口不在前台时，第一次点击也要真的按到按钮
-    show: !SMOKE ? true : true,
+    show: RENDER_INTRO ? false : true,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
+      offscreen: RENDER_INTRO,
       preload: path.join(ROOT, 'src/main/preload.cjs'),
     },
   });
@@ -3778,6 +3810,7 @@ async function createWindow() {
       else if (JITTERTEST) runJitterTest(win);
       else if (PLANETFLICKERTEST) runPlanetFlickerTest(win);
       else if (NPCTEST) runNpcTest(win);
+      else if (RENDER_INTRO) renderIntro(win);
       else if (SMOKE) captureAndExit(win, logs, message.slice('SHIP_READY '.length));
     }
     if (PHASERTEST && (message.startsWith('PHASER_REPORT') || message.startsWith('PHASER_FAIL'))) {

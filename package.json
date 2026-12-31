@@ -24,7 +24,8 @@
     "test:ring": "node tests/phaser_ring.mjs",
     "check": "node --check src/main/main.js && node --check src/main/preload.cjs && node --check src/renderer/main.js && node --check src/renderer/startScreen.js && node --check src/renderer/autopilot.js && node --check src/renderer/docking.js && node --check src/renderer/opsMenu.js && node --check src/renderer/combat/CombatSystem.js && node --check src/renderer/combat/npcCombat.js && node --check src/renderer/combat/fireAudio.js && node --check src/renderer/combat/spatialGrid.js && node --check src/renderer/fleet/fleetAI.js && node --check src/renderer/campaign/campaignRuntime.js && node --check src/renderer/combat/shipExplosion.js && node --check src/renderer/editor/editor.js && node --check src/renderer/scene-editor/sceneEditor.js && node --check src/renderer/starmap/galaxyMap.js && node --check src/shared/galaxy/galaxyData.js && node --check src/shared/galaxy/galaxyLoader.js && node --check src/shared/scenario/scenario.js && node --check src/renderer/cinematics/director.js && node --check src/renderer/cinematics/tracks.js && node --check src/renderer/cinematics/scripts/index.js && node --check src/renderer/cinematics/scripts/demo-enterprise-orbit.js && node --check src/renderer/cinematics/scripts/ds9-intro.js && node --check src/shared/planet/terrainPalette.js",
     "dist:mac": "electron-builder --mac --arm64 --publish never",
-    "dist:win": "electron-builder --win nsis --publish never"
+    "dist:win": "electron-builder --win nsis --publish never",
+    "render:intro": "electron . --render-intro --cinematic=ds9-intro --ship=enterprise-d"
   },
   "dependencies": {
     "three": "^0.187.0",
