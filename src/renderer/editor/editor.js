@@ -342,6 +342,11 @@ async function loadModel() {
   state.pickMeshes = [];
   group.traverse((o) => { if (o.isMesh) state.pickMeshes.push(o); });
   state.bbox.setFromObject(group);
+  // 牵引光束自动默认点：没有手动配置时，按真实舰体网格重新找靠近中心的表面点
+  if (state.def?.tractor?.auto && state.pickMeshes.length) {
+    const pt = computeAutoTractorSurfacePoint();
+    if (pt) state.def.tractor.emitter = pt;
+  }
   buildNavLabels();
   resetCamera();
   applyLightingPreview();
@@ -699,6 +704,41 @@ function rotateShipDef(q) {
       if (Array.isArray(c.b)) rotPos(c.b);
     }
   }
+}
+
+/** 自动默认牵引发射点：从舰体下方往上打网格射线，取靠近水平/长度中心、贴着下表面的第一个命中点 */
+const _autoTractorRC = new THREE.Raycaster();
+function computeAutoTractorSurfacePoint() {
+  if (!state.def || !state.pickMeshes?.length || state.bbox.isEmpty()) return null;
+  state.modelGroup?.updateMatrixWorld(true);
+  const b = state.bbox;
+  const c = b.getCenter(new THREE.Vector3());
+  const w = Math.max(1e-3, b.max.x - b.min.x);
+  const h = Math.max(1e-3, b.max.y - b.min.y);
+  const l = Math.max(1e-3, b.max.z - b.min.z);
+  const margin = Math.max(1, h * 0.25 + Math.max(w, l) * 0.05);
+  _autoTractorRC.far = h + margin * 2 + Math.max(w, l);
+  let best = null;
+  let bestScore = Infinity;
+  const dzList = [0, 0.05, -0.05, 0.1, -0.1, 0.16, -0.16, 0.22, -0.22];
+  const dxList = [0, 0.05, -0.05, 0.1, -0.1];
+  for (const dz of dzList) {
+    for (const dx of dxList) {
+      const x = c.x + dx * w;
+      const z = c.z + dz * l;
+      _autoTractorRC.set(new THREE.Vector3(x, b.min.y - margin, z), new THREE.Vector3(0, 1, 0));
+      const hits = _autoTractorRC.intersectObjects(state.pickMeshes, false);
+      if (!hits.length) continue;
+      const p = hits[0].point;
+      const score = Math.hypot(p.x - c.x, p.z - c.z) + Math.abs(p.y - c.y) * 0.03;
+      if (score < bestScore) {
+        bestScore = score;
+        best = p.clone();
+      }
+    }
+  }
+  if (!best) return [round(c.x, 2), round(b.min.y, 2), round(c.z, 2)];
+  return [round(best.x, 2), round(best.y, 2), round(best.z, 2)];
 }
 
 function rebuildBBox() {
@@ -1085,6 +1125,7 @@ function applyGizmo() {
     state.def.tractor.emitter = [
       round(mp.proxy.position.x, 2), round(mp.proxy.position.y, 2), round(mp.proxy.position.z, 2),
     ];
+    state.def.tractor.auto = false;
     syncTractorFields();
   } else if (sel.kind === 'interior') {
     const g = state.interiorGroup;
@@ -1688,6 +1729,7 @@ function placeAt(hit) {
   } else if (state.mode === 'tractor') {
     state.def.tractor = state.def.tractor ?? {};
     state.def.tractor.emitter = [round(point.x, 1), round(point.y, 1), round(point.z, 1)];
+    state.def.tractor.auto = false;   // 手动表面取点：不再跟随自动默认点
     buildMarkers();
     selectSel({ kind: 'tractor', index: 0 });
     syncTractorFields();
@@ -1824,13 +1866,18 @@ function syncEmitterFields() {
 
 function syncTractorFields() {
   if (!state.def) return;
-  const t = state.def.tractor ?? (state.def.tractor = { emitter: [0, 0, 0], color: '#4db8ff' });
+  const t = state.def.tractor ?? (state.def.tractor = { emitter: [0, 0, 0], color: '#4db8ff', auto: true });
   if ($('tractor-color')) $('tractor-color').value = t.color || '#4db8ff';
   if ($('tractor-volume')) $('tractor-volume').value = String(state.def.audio?.tractorVolume ?? 0.55);
   const em = t.emitter ?? [0, 0, 0];
   if ($('tractor-ex')) $('tractor-ex').value = String(round(em[0], 2));
   if ($('tractor-ey')) $('tractor-ey').value = String(round(em[1], 2));
   if ($('tractor-ez')) $('tractor-ez').value = String(round(em[2], 2));
+  if ($('tractor-state')) {
+    $('tractor-state').textContent = t.auto
+      ? L('当前：自动默认点（靠近舰体中心、贴着舰体表面）· 点击舰体表面可手动覆盖', 'Current: automatic default point (near hull centre, on the hull surface) · click the hull surface to override')
+      : L('当前：手动表面点 · 可点击舰体表面重新取点，或删除点恢复自动默认', 'Current: manual surface point · click the hull surface to re-pick, or delete it to restore the automatic default');
+  }
 }
 
 function syncPulseFields() {
@@ -2384,6 +2431,7 @@ function bindClassFields() {
       const em = state.def.tractor.emitter ?? [0, 0, 0];
       em[idx] = round(v, 2);
       state.def.tractor.emitter = em;
+      state.def.tractor.auto = false;
       const keep = state.selected ? { ...state.selected } : null;
       buildMarkers();
       if (keep) selectSel(keep);
@@ -2391,6 +2439,19 @@ function bindClassFields() {
       markDirty();
     });
   }
+
+  $('tractor-delete')?.addEventListener('click', () => {
+    state.def.tractor = state.def.tractor ?? {};
+    state.def.tractor.auto = true;
+    const pt = computeAutoTractorSurfacePoint();
+    if (pt) state.def.tractor.emitter = pt;
+    selectSel(null);
+    buildMarkers();
+    syncTractorFields();
+    markDirty();
+    setStatus(L('已删除手动点位，恢复自动默认点（靠近舰体中心、贴着舰体表面）',
+      'Manual point deleted; restored the automatic default point near the hull centre on the surface'));
+  });
 
   // 脉冲炮
   $('pulse-add')?.addEventListener('click', () => {

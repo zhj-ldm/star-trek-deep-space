@@ -13,6 +13,7 @@
 
 import { defaultOrbitKm } from '../scenario/scenario.js';
 import { normalizeFleet } from '../fleet/formation.js';
+import { collidersLocalAABB } from '../colliders.js';
 
 export const SHIP_SCHEMA_VERSION = 1;
 
@@ -47,6 +48,23 @@ const vec3 = (v, d) => (Array.isArray(v) && v.length === 3
   ? v.map((x, i) => num(x, d[i]))
   : d.slice());
 
+
+/** 自动默认牵引发射点：靠近舰体中心、贴着下表面的点（无碰撞体时按舰长给中心偏下兜底） */
+function autoTractorEmitter(def, lengthM) {
+  try {
+    if (Array.isArray(def.colliders) && def.colliders.length) {
+      const b = collidersLocalAABB(def.colliders);
+      if (Number.isFinite(b.min[0]) && Number.isFinite(b.max[0])) {
+        return [
+          (b.min[0] + b.max[0]) * 0.5,
+          b.min[1],
+          (b.min[2] + b.max[2]) * 0.5,
+        ];
+      }
+    }
+  } catch { /* 用兜底 */ }
+  return [0, -Math.max(0.5, lengthM * 0.08), 0];
+}
 
 /** 单舰光照特调（只列对「单艘船的材质/发光」有意义的布光参数；场景级灯光/曝光/Bloom 不在其中）。
  *  未写的键 = 跟随游戏里布光面板（场景）当前值；写了 = 这艘船固定用这个数，不受场景布光改动影响。 */
@@ -356,18 +374,28 @@ export function normalizeShipDef(raw = {}) {
       energyRegen: Math.max(0, num(def.pulse?.energyRegen, 5)),
       duration_s: Math.max(0.2, num(def.pulse?.duration_s, 1.28)),
     },
-    // 牵引光束（F 键）：发射点（舰体局部坐标 +Z 船头、米）、颜色（默认蓝色）；
-    // 没配的旧舰按舰体长度给一个船艏偏下的默认发射点，不用手动配置也能直接用
-    tractor: {
-      emitter: vec3(def.tractor?.emitter, [
-        0,
-        -Math.max(0.5, lengthM * 0.06),
-        Math.max(1, lengthM * 0.36),
-      ]),
-      color: /^#[0-9a-fA-F]{6}$/.test(String(def.tractor?.color ?? ''))
-        ? String(def.tractor.color)
-        : DEFAULT_TRACTOR_COLOR,
-    },
+    // 牵引光束（F 键）：发射点（舰体局部坐标 +Z 船头、米）、颜色（默认蓝色）。
+    // 没手动配置时自动取「靠近舰体中心、贴着下表面」的默认点，不配置也能直接使用；
+    // 编辑器里可以用表面取点覆盖，或删除自定义点恢复自动默认点。
+    tractor: (() => {
+      const raw = def.tractor ?? {};
+      const hasPt = Array.isArray(raw.emitter) && raw.emitter.length === 3
+        && raw.emitter.every((v) => Number.isFinite(Number(v)));
+      const auto = raw.auto === true || !hasPt;
+      let emitter;
+      if (hasPt) {
+        emitter = vec3(raw.emitter, [0, -Math.max(0.5, lengthM * 0.08), 0]);
+      } else {
+        emitter = autoTractorEmitter(def, lengthM);
+      }
+      return {
+        emitter,
+        auto,
+        color: /^#[0-9a-fA-F]{6}$/.test(String(raw.color ?? ''))
+          ? String(raw.color)
+          : DEFAULT_TRACTOR_COLOR,
+      };
+    })(),
     audio: {
       phaser: String(def.audio?.phaser ?? ''),
       torpedoLaunch: String(def.audio?.torpedoLaunch ?? ''),
