@@ -1465,7 +1465,7 @@ function buildShuttleTuner(st, stage) {
   ];
   for (const a of axes) {
     const mat = new THREE.MeshBasicMaterial({ color: a.color, transparent: true, opacity: 0.9, depthTest: false, toneMapped: false });
-    const mesh = new THREE.Mesh(new THREE.TorusGeometry(RING_R, 0.75, 8, 96), mat);
+    const mesh = new THREE.Mesh(new THREE.TorusGeometry(RING_R, 1.15, 10, 96), mat);
     mesh.rotation.set(a.rot[0], a.rot[1], a.rot[2]);
     mesh.renderOrder = 30;
     mesh.userData.tuneAxis = a;
@@ -1579,14 +1579,20 @@ function buildShuttleTuner(st, stage) {
     camObj.fov = cam.fov || 33;
     camObj.aspect = window.innerWidth / Math.max(1, window.innerHeight);
     camObj.updateProjectionMatrix();
-    camObj.position.set(0, 0, 0);
+    // 舞台局部坐标 = 相机相对坐标 + cam.pos（舞台根整体平移了 -cam.pos），所以这里的相机位置就是 cam.pos、看向 cam.look
+    camObj.position.set(cam.pos[0], cam.pos[1], cam.pos[2]);
     camObj.up.set(0, 1, 0);
-    camObj.lookAt(cam.look[0] - cam.pos[0], cam.look[1] - cam.pos[1], cam.look[2] - cam.pos[2]);
+    camObj.lookAt(cam.look[0], cam.look[1], cam.look[2]);
     camObj.updateMatrixWorld(true);
     return camObj;
   };
   const pointerNdc = (e) => {
-    const r = document.querySelector('canvas')?.getBoundingClientRect?.() || { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    let best = null;
+    for (const cv of document.querySelectorAll('canvas')) {
+      const r = cv.getBoundingClientRect();
+      if (r.width * r.height > (best ? best.width * best.height : 0)) best = r;
+    }
+    const r = best && best.width > 1 && best.height > 1 ? best : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
     ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   };
   const planeNormal = (axis) => {
@@ -1598,38 +1604,115 @@ function buildShuttleTuner(st, stage) {
     plane.setFromNormalAndCoplanarPoint(n, SHUTTLE_TUNE.group.position);
     return ray.ray.intersectPlane(plane, hitP.clone());
   };
+  // 屏幕空间拾取/拖动：把每个圆环采样投影成屏幕上的折线，按到折线的像素距离选中；
+  // 拖动时用鼠标位移在当前采样点切线方向的投影 / 屏幕半径 换算角度增量 —— 圆环侧对镜头（看成一条线）时也照样能拖
+  const ringBasis = { x: [[0, 1, 0], [0, 0, 1]], y: [[0, 0, 1], [1, 0, 0]], z: [[1, 0, 0], [0, 1, 0]] };
+  const canvasRect = () => {
+    let best = null;
+    for (const cv of document.querySelectorAll('canvas')) {
+      const r = cv.getBoundingClientRect();
+      if (r.width * r.height > (best ? best.width * best.height : 0)) best = r;
+    }
+    return best && best.width > 1 && best.height > 1 ? best : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+  };
+  const projPx = (v, c, r) => {
+    const q = v.clone().project(c);
+    return [(q.x * 0.5 + 0.5) * r.width + r.left, (-q.y * 0.5 + 0.5) * r.height + r.top];
+  };
+  window.__ds9TuneInfo = () => {
+    const c = getCamera(), grp = SHUTTLE_TUNE.group;
+    if (!c || !grp) return null;
+    const r = canvasRect();
+    const cpx = projPx(grp.position, c, r);
+    const out = { center: cpx, canvas: [r.left, r.top, r.width, r.height], win: [window.innerWidth, window.innerHeight], rings: {} };
+    for (const mesh of SHUTTLE_TUNE.rings) {
+      const info = mesh.userData.tuneAxis;
+      const [uA, vA] = ringBasis[info.axis];
+      const u = new THREE.Vector3(...uA).applyQuaternion(grp.quaternion);
+      const v = new THREE.Vector3(...vA).applyQuaternion(grp.quaternion);
+      const p0 = projPx(new THREE.Vector3().copy(grp.position).addScaledVector(u, RING_R), c, r);
+      const p1 = projPx(new THREE.Vector3().copy(grp.position).addScaledVector(v, RING_R), c, r);
+      out.rings[info.key] = { p0, p1, rpx: Math.hypot(p0[0] - cpx[0], p0[1] - cpx[1]) };
+    }
+    return out;
+  };
   SHUTTLE_TUNE.downHandler = (e) => {
     if (!SHUTTLE_TUNE.on || e.target?.tagName === 'TEXTAREA' || e.target?.tagName === 'INPUT' || e.target?.tagName === 'BUTTON') return;
     const c = getCamera();
-    if (!c || !SHUTTLE_TUNE.group?.visible) return;
+    const grp = SHUTTLE_TUNE.group;
+    if (!c || !grp?.visible) return;
     pointerNdc(e);
     ray.setFromCamera(ndc, c);
-    const hits = ray.intersectObjects(SHUTTLE_TUNE.rings, false);
-    if (!hits.length) return;
-    const mesh = hits[0].object;
-    const n = planeNormal(mesh.userData.tuneAxis.axis);
-    const p = rayPlanePoint(n);
-    if (!p) return;
+    const r = canvasRect();
+    const ctr = grp.position;
+    const N = 64;
+    const tmpV = new THREE.Vector3();
+    let best = null;
+    for (const mesh of SHUTTLE_TUNE.rings) {
+      const info = mesh.userData.tuneAxis;
+      const [uA, vA] = ringBasis[info.axis];
+      const u = new THREE.Vector3(...uA).applyQuaternion(grp.quaternion);
+      const v = new THREE.Vector3(...vA).applyQuaternion(grp.quaternion);
+      let prev = null;
+      const pts = [];
+      for (let i = 0; i <= N; i++) {
+        const a = (i / N) * Math.PI * 2;
+        tmpV.copy(ctr).addScaledVector(u, Math.cos(a) * RING_R).addScaledVector(v, Math.sin(a) * RING_R);
+        const px = projPx(tmpV, c, r);
+        pts.push(px);
+        if (prev) {
+          const dx = px[0] - prev[0], dy = px[1] - prev[1];
+          const segLen2 = dx * dx + dy * dy;
+          let tt = segLen2 > 1e-4 ? ((e.clientX - prev[0]) * dx + (e.clientY - prev[1]) * dy) / segLen2 : 0;
+          tt = Math.max(0, Math.min(1, tt));
+          const qx = prev[0] + dx * tt, qy = prev[1] + dy * tt;
+          const dist = Math.hypot(e.clientX - qx, e.clientY - qy);
+          if (!best || dist < best.dist) {
+            const cpx = projPx(ctr, c, r);
+            const rpx = Math.max(10, Math.hypot(qx - cpx[0], qy - cpx[1]));
+            const tlen = Math.sqrt(segLen2) || 1;
+            best = { info, dist, tangent: [dx / tlen, dy / tlen], rpx, prevX: e.clientX, prevY: e.clientY };
+          }
+        }
+        prev = px;
+      }
+    }
+    if (!best || best.dist > 26) return;
     e.preventDefault();
-    SHUTTLE_TUNE.dragging = { axis: mesh.userData.tuneAxis.axis, index: mesh.userData.tuneAxis.key, normal: n, prev: p.sub(SHUTTLE_TUNE.group.position) };
+    SHUTTLE_TUNE.dragging = best;
     try { cin().paused = true; SHUTTLE_TUNE.playBtn.textContent = '播放'; } catch { /* 忽略 */ }
     document.body.style.cursor = 'grabbing';
+    console.log('[ds9-tune] drag', best.info.key, 'dist', best.dist.toFixed(1));
   };
   SHUTTLE_TUNE.moveHandler = (e) => {
     const d = SHUTTLE_TUNE.dragging;
     if (!d) return;
+    const dx = e.clientX - d.prevX, dy = e.clientY - d.prevY;
+    d.prevX = e.clientX; d.prevY = e.clientY;
+    // 屏幕切向单位向量（随拖动时圆环自身也会转，但小步长下保持初始切向足够平滑；每步重新投影一次即可）
     const c = getCamera();
-    if (!c) return;
-    pointerNdc(e);
-    ray.setFromCamera(ndc, c);
-    const p = rayPlanePoint(d.normal);
-    if (!p) return;
-    v0.copy(d.prev);
-    v1.copy(p).sub(SHUTTLE_TUNE.group.position);
-    v0.normalize(); v1.normalize();
-    let ang = Math.atan2(new THREE.Vector3().crossVectors(v0, v1).dot(d.normal), v0.dot(v1));
-    SHUTTLE_TRIM[d.index] += ang;
-    d.prev.copy(p).sub(SHUTTLE_TUNE.group.position);
+    const grp = SHUTTLE_TUNE.group;
+    if (c && grp) {
+      const r = canvasRect();
+      const cpx = projPx(grp.position, c, r);
+      // 用当前鼠标位置相对圆心的方向重建切向，保证拖动任意角度都连续
+      const [uA, vA] = ringBasis[d.info.axis];
+      const u = new THREE.Vector3(...uA).applyQuaternion(grp.quaternion);
+      const v = new THREE.Vector3(...vA).applyQuaternion(grp.quaternion);
+      const dirPx = [e.clientX - cpx[0], e.clientY - cpx[1]];
+      const dr = Math.hypot(dirPx[0], dirPx[1]);
+      if (dr > 8) {
+        // 屏幕切向 = 圆心→鼠标方向的垂直方向（顺/逆时针由初始拾取时的切向决定）
+        let tx = -dirPx[1] / dr, ty = dirPx[0] / dr;
+        if (tx * d.tangent[0] + ty * d.tangent[1] < 0) { tx = -tx; ty = -ty; }
+        const rpx = Math.max(12, dr);
+        SHUTTLE_TRIM[d.info.key] += (dx * tx + dy * ty) / rpx;
+        d.tangent = [tx, ty];
+        SHUTTLE_TUNE.refreshOut?.();
+        return;
+      }
+    }
+    SHUTTLE_TRIM[d.info.key] += (dx * d.tangent[0] + dy * d.tangent[1]) / Math.max(12, d.rpx);
     SHUTTLE_TUNE.refreshOut?.();
   };
   SHUTTLE_TUNE.upHandler = () => {
