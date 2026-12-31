@@ -9,6 +9,8 @@ Fly a starship from the surface, reach orbit, go to warp, intercept targets and 
 
 [中文说明](README.md) | **English**
 
+> **Official site: <https://zhj-ldm.github.io/STDS/>**
+
 ---
 
 ## Features
