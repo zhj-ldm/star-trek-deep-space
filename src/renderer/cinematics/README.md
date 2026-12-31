@@ -85,3 +85,11 @@ export default {
 - 改脚本 → 保存 → 播放中按 `R` 重播；按 `←/→`（Shift 0.1s/步）跳时间；`空格`暂停；`H` 显隐底部提示；`Esc` 退回驾驶舱。
 - 用 `?cinematic=<id>` 直接进影片，省去点界面。
 - 录屏/截图用系统 OBS 即可；画面逐帧只由 `t` 决定，暂停后拖时间可反复检查同一构图。
+
+## 内置脚本：`ds9-intro`（游戏开场 · 深空九号）
+
+- 位置：`src/renderer/cinematics/scripts/ds9-intro.js`，时长约 114 秒，音轨 `assets/audio/ds9-intro.m4a`。
+- 内容：程序化建模的蓝色彗星（位移冰岩核 + 彗发 + 粒子彗尾 + 蓝色星云云团）高速穿越 → 星空远景 DS9 推进与 `STAR TREK / DEEP SPACE` 标题卡 → DS9 多机位环绕 + 演职员字卡 → 低位环前景剪影 + 虫洞展开、runabout 飞入 → `Created By` 字卡淡出。
+- 入口：开始界面最左侧 CONTROL 面板的「游戏开场 · 全屏播放」按钮（等价于 `?cinematic=ds9-intro`）；进入后窗口全屏，`Esc` 退出并恢复窗口模式。
+- 舞台：放在远离主天体的独立锚点偏移（约 2e12 m），舞台根每帧移到 `-相机本地坐标`，相机用 `api.camera.anchor` 指向舞台偏移；模型来自 `ships/ds9` 与 `ships/danube`，加载后恢复 `CONFIG.ship`，不影响玩家舰船。
+- 导演新增能力：异步 `setup()`（Promise 完成前黑场等待、不推进时间）、`api.scene`、`api.paused`、`api.overlay.custom(id)` 自管 DOM 叠层；影片期间自动静音游戏 BGM/舰船音效并在 `finishStop` 恢复。

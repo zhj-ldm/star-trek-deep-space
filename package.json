@@ -1,6 +1,6 @@
 {
-  "name": "enterprise-d-flight",
-  "productName": "Enterprise-D Flight",
+  "name": "star-trek-deep-space",
+  "productName": "Star Trek Deep Space",
   "version": "1.2.0",
   "private": true,
   "description": "Star Trek: Deep Space — WebGPU space flight, orbital combat and a built-in ship editor.",
@@ -22,7 +22,7 @@
     "test:phase1": "node tests/phase1_acceptance.mjs",
     "test:phase2": "node tests/phase2_acceptance.mjs",
     "test:ring": "node tests/phaser_ring.mjs",
-    "check": "node --check src/main/main.js && node --check src/main/preload.cjs && node --check src/renderer/main.js && node --check src/renderer/startScreen.js && node --check src/renderer/autopilot.js && node --check src/renderer/docking.js && node --check src/renderer/opsMenu.js && node --check src/renderer/combat/CombatSystem.js && node --check src/renderer/combat/npcCombat.js && node --check src/renderer/combat/fireAudio.js && node --check src/renderer/combat/spatialGrid.js && node --check src/renderer/fleet/fleetAI.js && node --check src/renderer/campaign/campaignRuntime.js && node --check src/renderer/combat/shipExplosion.js && node --check src/renderer/editor/editor.js && node --check src/renderer/scene-editor/sceneEditor.js && node --check src/renderer/starmap/galaxyMap.js && node --check src/shared/galaxy/galaxyData.js && node --check src/shared/galaxy/galaxyLoader.js && node --check src/shared/scenario/scenario.js && node --check src/renderer/cinematics/director.js && node --check src/renderer/cinematics/tracks.js && node --check src/renderer/cinematics/scripts/index.js && node --check src/renderer/cinematics/scripts/demo-enterprise-orbit.js && node --check src/shared/planet/terrainPalette.js",
+    "check": "node --check src/main/main.js && node --check src/main/preload.cjs && node --check src/renderer/main.js && node --check src/renderer/startScreen.js && node --check src/renderer/autopilot.js && node --check src/renderer/docking.js && node --check src/renderer/opsMenu.js && node --check src/renderer/combat/CombatSystem.js && node --check src/renderer/combat/npcCombat.js && node --check src/renderer/combat/fireAudio.js && node --check src/renderer/combat/spatialGrid.js && node --check src/renderer/fleet/fleetAI.js && node --check src/renderer/campaign/campaignRuntime.js && node --check src/renderer/combat/shipExplosion.js && node --check src/renderer/editor/editor.js && node --check src/renderer/scene-editor/sceneEditor.js && node --check src/renderer/starmap/galaxyMap.js && node --check src/shared/galaxy/galaxyData.js && node --check src/shared/galaxy/galaxyLoader.js && node --check src/shared/scenario/scenario.js && node --check src/renderer/cinematics/director.js && node --check src/renderer/cinematics/tracks.js && node --check src/renderer/cinematics/scripts/index.js && node --check src/renderer/cinematics/scripts/demo-enterprise-orbit.js && node --check src/renderer/cinematics/scripts/ds9-intro.js && node --check src/shared/planet/terrainPalette.js",
     "dist:mac": "electron-builder --mac --arm64 --publish never",
     "dist:win": "electron-builder --win nsis --publish never"
   },
@@ -37,7 +37,7 @@
   },
   "build": {
     "appId": "com.zhjldm.enterprisedflight",
-    "productName": "Enterprise-D Flight",
+    "productName": "Star Trek Deep Space",
     "asar": false,
     "directories": {
       "output": "dist"
@@ -78,7 +78,7 @@
       "identity": null
     },
     "dmg": {
-      "title": "Enterprise-D Flight ${version}"
+      "title": "Star Trek Deep Space ${version}"
     },
     "win": {
       "target": [
@@ -89,7 +89,7 @@
           ]
         }
       ],
-      "artifactName": "Enterprise-D-Flight-${version}-win-${arch}-setup.${ext}"
+      "artifactName": "Star-Trek-Deep-Space-${version}-win-${arch}-setup.${ext}"
     },
     "nsis": {
       "oneClick": false,

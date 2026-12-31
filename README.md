@@ -1,4 +1,4 @@
-# Enterprise-D Flight · Star Trek: Deep Space
+# Star Trek Deep Space · Star Trek: Deep Space
 
 一个基于 **Electron + three.js（WebGPU / WebGL2）** 的《星际迷航》风格太空飞行 / 轨道战斗 / 飞船编辑器项目。
 
@@ -40,15 +40,15 @@ https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
 
 | 资产 | 说明 |
 | --- | --- |
-| `Enterprise-D-Flight-<版本>-mac-arm64.dmg` | macOS（Apple Silicon）安装镜像 |
-| `Enterprise-D-Flight-<版本>-mac-arm64.zip` | macOS 便携压缩包 |
-| `Enterprise-D-Flight-<版本>-win-x64-setup.exe` | Windows 安装包（由 GitHub Actions 构建） |
+| `Star-Trek-Deep-Space-<版本>-mac-arm64.dmg` | macOS（Apple Silicon）安装镜像 |
+| `Star-Trek-Deep-Space-<版本>-mac-arm64.zip` | macOS 便携压缩包 |
+| `Star-Trek-Deep-Space-<版本>-win-x64-setup.exe` | Windows 安装包（由 GitHub Actions 构建） |
 
 ### 1. 安装程序
 
-- **macOS**：打开 DMG，把 `Enterprise-D Flight.app` 拖入「应用程序」。首次打开若被 Gatekeeper 拦截，右键 →「打开」，或在终端执行：
+- **macOS**：打开 DMG，把 `Star Trek Deep Space.app` 拖入「应用程序」。首次打开若被 Gatekeeper 拦截，右键 →「打开」，或在终端执行：
   ```bash
-  xattr -dr com.apple.quarantine "/Applications/Enterprise-D Flight.app"
+  xattr -dr com.apple.quarantine "/Applications/Star Trek Deep Space.app"
   ```
 - **Windows**：运行 `...-setup.exe`，按向导安装。
 
@@ -62,8 +62,8 @@ https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
 
 | 系统 | 路径 |
 | --- | --- |
-| macOS | `~/Library/Application Support/Enterprise-D Flight/ships/` |
-| Windows | `%APPDATA%\Enterprise-D Flight\ships\` |
+| macOS | `~/Library/Application Support/Star Trek Deep Space/ships/` |
+| Windows | `%APPDATA%\Star Trek Deep Space\ships\` |
 | 开发模式（源码运行） | 项目根目录的 `ships/` |
 
 也可以设置环境变量 `ENTERPRISE_SHIPS_DIR` 强制指定飞船目录（便携版/测试用）。

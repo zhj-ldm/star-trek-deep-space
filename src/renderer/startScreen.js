@@ -394,6 +394,10 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     const enter = (arg) => {
       if (!selected) return;
       const cinematic = typeof arg === 'string' && arg ? arg : '';
+      // 游戏开场：直接切成窗口全屏播放完整片头（结束/Esc 时由 main.js 的 finishCinematic 恢复窗口）
+      if (cinematic === 'ds9-intro') {
+        try { window.shipAPI?.setFullscreen?.(true); } catch { /* 忽略 */ }
+      }
       root.style.display = 'none';
       window.removeEventListener('focus', onFocus);
       window.shipAPI?.focusWindow?.();
@@ -748,6 +752,18 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
           if (!sel.value) return;
           enter(sel.value);
         });
+      }
+    }
+
+    // 游戏开场（CONTROL 面板最左侧）：点一下全屏直接播放完整片头动画
+    {
+      const row = document.getElementById('ss-intro-row');
+      const btn = document.getElementById('ss-intro-btn');
+      const enabled = CONFIG.cinematics?.enabled !== false && CONFIG.cinematics?.startScreenEntry !== false;
+      if (!enabled) {
+        row?.classList.add('hidden');
+      } else if (btn) {
+        btn.addEventListener('click', () => enter('ds9-intro'));
       }
     }
 

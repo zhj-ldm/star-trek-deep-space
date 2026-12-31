@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('shipAPI', {
   getShipsDir: () => ipcRenderer.invoke('ships:dir'),
   exportLog: (text) => ipcRenderer.invoke('log:export', text),
   closeWindow: () => ipcRenderer.invoke('window:close'),
+  setFullscreen: (on) => ipcRenderer.invoke('window:fullscreen', !!on),
   focusWindow: () => ipcRenderer.invoke('window:focus'),
 });
 

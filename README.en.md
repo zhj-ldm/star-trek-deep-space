@@ -1,4 +1,4 @@
-# Enterprise-D Flight · Star Trek: Deep Space
+# Star Trek Deep Space · Star Trek: Deep Space
 
 An Electron + three.js (WebGPU / WebGL2) Star Trek–style space flight, orbital combat and **ship editor** project.
 
@@ -33,15 +33,15 @@ Get the builds from the GitHub **Releases** page:
 
 | Asset | Description |
 | --- | --- |
-| `Enterprise-D-Flight-<version>-mac-arm64.dmg` | macOS (Apple Silicon) disk image |
-| `Enterprise-D-Flight-<version>-mac-arm64.zip` | macOS portable archive |
-| `Enterprise-D-Flight-<version>-win-x64-setup.exe` | Windows installer (built by GitHub Actions) |
+| `Star-Trek-Deep-Space-<version>-mac-arm64.dmg` | macOS (Apple Silicon) disk image |
+| `Star-Trek-Deep-Space-<version>-mac-arm64.zip` | macOS portable archive |
+| `Star-Trek-Deep-Space-<version>-win-x64-setup.exe` | Windows installer (built by GitHub Actions) |
 
 ### 1. Install the app
 
-- **macOS**: open the DMG and drag `Enterprise-D Flight.app` into Applications. If Gatekeeper blocks the first launch, right-click → Open, or run:
+- **macOS**: open the DMG and drag `Star Trek Deep Space.app` into Applications. If Gatekeeper blocks the first launch, right-click → Open, or run:
   ```bash
-  xattr -dr com.apple.quarantine "/Applications/Enterprise-D Flight.app"
+  xattr -dr com.apple.quarantine "/Applications/Star Trek Deep Space.app"
   ```
 - **Windows**: run `...-setup.exe` and follow the wizard.
 
@@ -55,8 +55,8 @@ Ship folder locations:
 
 | System | Path |
 | --- | --- |
-| macOS | `~/Library/Application Support/Enterprise-D Flight/ships/` |
-| Windows | `%APPDATA%\Enterprise-D Flight\ships\` |
+| macOS | `~/Library/Application Support/Star Trek Deep Space/ships/` |
+| Windows | `%APPDATA%\Star Trek Deep Space\ships\` |
 | Dev mode (from source) | `ships/` in the project root |
 
 You can also set `ENTERPRISE_SHIPS_DIR` to force a ships directory (portable builds / testing).

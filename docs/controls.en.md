@@ -1,4 +1,4 @@
-# Enterprise-D Flight — Controls & Quick Guide
+# Star Trek Deep Space — Controls & Quick Guide
 
 English quick reference. The long-form Chinese guide (with every menu page and editor tutorial) is in [操作指南](操作指南.md).
 
@@ -16,8 +16,8 @@ Ship folder locations:
 
 | System | Path |
 | --- | --- |
-| macOS | `~/Library/Application Support/Enterprise-D Flight/ships/` |
-| Windows | `%APPDATA%\Enterprise-D Flight\ships\` |
+| macOS | `~/Library/Application Support/Star Trek Deep Space/ships/` |
+| Windows | `%APPDATA%\Star Trek Deep Space\ships\` |
 | Dev mode | `ships/` in the project root |
 
 ---

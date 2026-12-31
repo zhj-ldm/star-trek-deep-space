@@ -25,6 +25,9 @@ export class CinematicDirector {
     this.shipVisible = true;
     this.uiVisible = false;       // 影片模式下 UI（HUD/菜单）是否显示，由脚本或 api.ui 随时控制
     this._lastTs = 0;
+    this._ready = false;
+    this._setupToken = 0;
+    this._customEls = new Map();
     this._overlay = null;
     this._fade = { cur: 0, from: 0, to: 0, dur: 0, el: 0 };
     this._title = { el: null, textEl: null, subEl: null, hideAt: 0, visibleUntil: 0 };
@@ -60,9 +63,27 @@ export class CinematicDirector {
     this._setFade(script.fadeIn ? 1 : 0, 0);
     this._title.visibleUntil = 0;
     this._captionShowUntil = 4;
-    try { script.setup?.(this.api); } catch (err) { console.error('[cinematic] setup error:', err); }
+    // 清掉上一次脚本留下的自定义 DOM 叠层
+    if (this._overlay) this._overlay.root.querySelectorAll('.cine-custom').forEach((el) => el.remove());
+    this._customEls.clear();
+    // 允许脚本异步 setup（例如先加载模型/贴图）：Promise 未完成前时间轴暂停推进，黑场遮住加载过程
+    const token = ++this._setupToken;
+    this._ready = false;
+    let ret = null;
+    try { ret = script.setup?.(this.api); } catch (err) { console.error('[cinematic] setup error:', err); }
     this.active = true;
     this._lastTs = performance.now();
+    if (ret && typeof ret.then === 'function') {
+      this._setupPromise = ret
+        .then(() => { if (token === this._setupToken && this.active) this._ready = true; })
+        .catch((err) => {
+          console.error('[cinematic] async setup error:', err);
+          if (token === this._setupToken && this.active) this.stop();
+        });
+    } else {
+      this._ready = true;
+      this._setupPromise = null;
+    }
     return true;
   }
 
@@ -72,9 +93,14 @@ export class CinematicDirector {
     const script = this.script;
     this.active = false;
     this.paused = false;
+    this._setupToken++;
+    this._ready = false;
+    this._setupPromise = null;
     try { script?.teardown?.(this.api); } catch (err) { console.error('[cinematic] teardown error:', err); }
     this._setFade(0, 0);
     this._title.visibleUntil = 0;
+    if (this._overlay) this._overlay.root.querySelectorAll('.cine-custom').forEach((el) => el.remove());
+    this._customEls.clear();
     document.body.classList.remove('cinematic-mode', 'cinematic-ui-hidden');
     if (this._overlay) this._overlay.root.style.display = 'none';
     this.cameraSpec = null;
@@ -108,6 +134,11 @@ export class CinematicDirector {
     const now = performance.now();
     const realDt = Math.max(0, Math.min(0.25, (now - this._lastTs) / 1000 || rawDt || 0));
     this._lastTs = now;
+    // 异步脚本还在准备（加载模型等）：保持黑场，不推进时间
+    if (!this._ready) {
+      this._updateOverlay(realDt);
+      return;
+    }
     const sdt = this.paused ? 0 : realDt * this.speed;
     if (sdt > 0) this.t += sdt;
     const dur = finite(this.script.duration, 10);
@@ -173,6 +204,9 @@ export class CinematicDirector {
       time: 0,
       duration: 0,
       env,
+      scene: this.hooks.scene ?? null,
+      get paused() { return self.paused; },
+      get active() { return self.active; },
       controller: this.hooks.controller,
       aiShips: this.hooks.aiShips ?? [],
       listScripts: () => self.list(),
@@ -287,6 +321,19 @@ export class CinematicDirector {
         caption(on) {
           self._captionShowUntil = on === false ? 0 : 1e9;
         },
+        /** 脚本自管的自定义 DOM 叠层：返回一个挂在导演叠层根节点里的绝对定位容器，退出影片自动清理 */
+        custom(id) {
+          self._ensureOverlay();
+          let el = self._customEls.get(id);
+          if (!el) {
+            el = document.createElement('div');
+            el.className = 'cine-custom';
+            el.dataset.cineCustom = String(id);
+            self._overlay.root.appendChild(el);
+            self._customEls.set(String(id), el);
+          }
+          return el;
+        },
         clear() {
           self._title.visibleUntil = 0;
           self._setFade(0, 0);
@@ -343,7 +390,7 @@ export class CinematicDirector {
     }
     const showTitle = this.t <= this._title.visibleUntil;
     this._title.el.style.opacity = showTitle ? '1' : '0';
-    const showCaption = this.t <= this._captionShowUntil || this.paused;
+    const showCaption = this._captionShowUntil > 0 && (this.t <= this._captionShowUntil || this.paused);
     this._captionEl.style.opacity = showCaption ? '1' : '0';
     if (showCaption) {
       const dur = finite(this.script?.duration, 10);

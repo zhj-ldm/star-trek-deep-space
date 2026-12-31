@@ -75,7 +75,7 @@ jobs:
       - name: Packaged exe smoke test
         shell: pwsh
         run: |
-          $exe = Resolve-Path 'dist/win-unpacked/Enterprise-D Flight.exe'
+          $exe = Resolve-Path 'dist/win-unpacked/Star Trek Deep Space.exe'
           $env:ENTERPRISE_SHIPS_DIR = (Resolve-Path 'ships').Path
           $p = Start-Process -FilePath $exe -ArgumentList '--smoke','--nocloud','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-gpu-sandbox' -PassThru -Wait -RedirectStandardOutput 'packaged_stdout.txt' -RedirectStandardError 'packaged_stderr.txt'
           if (Test-Path 'packaged_stdout.txt') { '--- packaged stdout (tail)'; Get-Content 'packaged_stdout.txt' -Tail 80 }
@@ -105,7 +105,7 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: enterprise-d-flight-windows
+          name: star-trek-deep-space-windows
           path: dist/*.exe
           if-no-files-found: error
           # 旧构建产物只保留 7 天，自动清掉废弃版本

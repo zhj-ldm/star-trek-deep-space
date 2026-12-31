@@ -17,6 +17,17 @@ for (const stream of [process.stdout, process.stderr]) {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
+// 品牌改名（Enterprise-D Flight → Star Trek Deep Space）后兼容旧存档目录：
+// 已有旧 userData（包装版 "Enterprise-D Flight" 或开发版 "enterprise-d-flight"）就直接沿用，避免本地世界/飞船丢失；
+// 全新安装才使用新目录 "Star Trek Deep Space"。
+try {
+  const appData = app.getPath('appData');
+  const oldDirs = ['Enterprise-D Flight', 'enterprise-d-flight']
+    .map((d) => path.join(appData, d))
+    .filter((d) => fs.existsSync(d));
+  if (oldDirs.length) app.setPath('userData', oldDirs[0]);
+} catch { /* 忽略，退回默认目录 */ }
+
 const SMOKE = process.argv.includes('--smoke');
 const SELFTEST = process.argv.includes('--selftest');
 const SHOTS = process.argv.includes('--shots');
@@ -1060,6 +1071,14 @@ ipcMain.handle('campaigns:read', (_e, id) => {
 ipcMain.handle('window:close', (e) => {
   BrowserWindow.fromWebContents(e.sender)?.close();
   return { ok: true };
+});
+
+// 窗口全屏开关：游戏开场动画进入全屏播放、退出/结束时恢复窗口
+ipcMain.handle('window:fullscreen', (e, on) => {
+  const win = BrowserWindow.fromWebContents(e.sender);
+  if (!win || win.isDestroyed()) return { ok: false, fullscreen: false };
+  win.setFullScreen(!!on);
+  return { ok: true, fullscreen: win.isFullScreen() };
 });
 
 // 把窗口拉到最前：恢复/显示 + 同应用内提到最上层（不主动"抢别的应用"的激活权，避免反被系统打回后面）

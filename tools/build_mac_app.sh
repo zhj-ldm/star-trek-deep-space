@@ -3,15 +3,15 @@
 # 安装包里不带 ships；飞船包单独发布，放到用户数据目录的 ships/ 下。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="Enterprise-D Flight"
+APP_NAME="Star Trek Deep Space"
 BUNDLE_ID="com.zhjldm.enterprisedflight"
 VERSION="$(node -p "require('$ROOT/package.json').version")"
 ARCH="$(uname -m)"
 OUT="$ROOT/dist"
 STAGE="$OUT/_stage"
 APP="$OUT/$APP_NAME.app"
-DMG="$OUT/Enterprise-D-Flight-${VERSION}-mac-${ARCH}.dmg"
-ZIP="$OUT/Enterprise-D-Flight-${VERSION}-mac-${ARCH}.zip"
+DMG="$OUT/Star-Trek-Deep-Space-${VERSION}-mac-${ARCH}.dmg"
+ZIP="$OUT/Star-Trek-Deep-Space-${VERSION}-mac-${ARCH}.zip"
 
 rm -rf "$OUT"
 mkdir -p "$STAGE"

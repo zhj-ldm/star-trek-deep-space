@@ -4952,7 +4952,7 @@ opsMenu = new OpsMenu({
       try {
         const now = new Date();
         const lines = [];
-        lines.push('=== Enterprise-D Flight 日志导出 ' + now.toLocaleString() + ' ===');
+        lines.push('=== Star Trek Deep Space 日志导出 ' + now.toLocaleString() + ' ===');
         lines.push(`world: ${activeWorldInfo?.name ?? ''} (${activeWorldInfo?.id ?? ''})`);
         lines.push(`ship: ${playerDef?.classId ?? ''} / ${playerDef?.name ?? ''}   interior=${interiorOn}   cameraMode=${cameraMode}`);
         lines.push(`screen: ${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio}`);
@@ -7038,6 +7038,8 @@ function applyCinematicCameraSpec(spec) {
   return true;
 }
 
+let cineSavedAudio = null;
+
 /** 影片开场前：退出室内/出舱等一切玩家控制态，冻结 AI，清空按键与自动驾驶 */
 function prepareCinematicStart() {
   if (onFoot) {
@@ -7065,6 +7067,15 @@ function prepareCinematicStart() {
   env.orbitHold = false;
   env.autoVel = null;
   setAiFrozenState(true, { announce: false });
+  // 影片期间静音游戏内 BGM 与舰船音效，避免和影片音轨叠加（退出时恢复原增益）
+  if (!cineSavedAudio) {
+    cineSavedAudio = {
+      ship: shipAudio?.master?.gain?.value,
+      bgm: bgmPlayer?.gain?.gain?.value,
+    };
+    if (shipAudio?.master?.gain) shipAudio.master.gain.value = 0;
+    if (bgmPlayer?.gain?.gain) bgmPlayer.gain.gain.value = 0;
+  }
 }
 
 /** 影片结束：恢复相机 FOV / 船体显示 / AI，静止归位；后续主循环自然接管 */
@@ -7087,6 +7098,13 @@ function finishCinematic() {
   camFovDeg = CONFIG.camera.fovDeg;
   camera.updateProjectionMatrix();
   setAiFrozenState(false, { announce: false });
+  if (cineSavedAudio) {
+    if (shipAudio?.master?.gain && Number.isFinite(cineSavedAudio.ship)) shipAudio.master.gain.value = cineSavedAudio.ship;
+    if (bgmPlayer?.gain?.gain && Number.isFinite(cineSavedAudio.bgm)) bgmPlayer.gain.gain.value = cineSavedAudio.bgm;
+    cineSavedAudio = null;
+  }
+  // 从「游戏开场」进入时开的是窗口全屏；影片结束/按 Esc 退出时恢复窗口模式
+  try { window.shipAPI?.setFullscreen?.(false); } catch { /* 忽略 */ }
   acc = 0;
 }
 
@@ -7864,7 +7882,7 @@ async function boot() {
   // 程序化影片 / 开场动画导演：CONFIG.cinematics.enabled=false 时完全不启用
   if (CONFIG.cinematics?.enabled !== false) {
     cinematic = new CinematicDirector({
-      env, controller, aiShips,
+      env, controller, aiShips, scene,
       applyCameraSpec: applyCinematicCameraSpec,
       prepareStart: prepareCinematicStart,
       finishStop: finishCinematic,
@@ -7873,6 +7891,7 @@ async function boot() {
     });
     window.__cinematic = cinematic;
     if (pendingCinematic) {
+      // 从「游戏开场」入口进入时已请求窗口全屏；其它方式带参数启动则不强求
       const started = cinematic.start(pendingCinematic);
       console.log('CINEMATIC_START ' + JSON.stringify({ id: pendingCinematic, started }));
     }

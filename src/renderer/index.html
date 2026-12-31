@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<title>Enterprise-D Flight</title>
+<title>Star Trek Deep Space</title>
 <style>
   :root {
     --bg: #05070d;
@@ -1087,6 +1087,78 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
 .ss-cine-line{ display:flex; gap:5px; align-items:center; }
 .ss-cine-line #ss-cinematic-select{ flex:1; min-width:0; }
 #start-screen #ss-cinematic-play{ width:auto; min-width:56px; border-left-color:#e05a4f; }
+#start-screen #ss-intro-btn{
+  width:100%; min-width:0; height:30px; padding:0 10px; text-align:left; cursor:pointer;
+  color:#fff3d6; background:linear-gradient(180deg,rgba(92,44,24,.55),rgba(34,18,12,.65));
+  border:1px solid rgba(224,150,90,.65); border-left:5px solid #e0703f;
+  border-radius:2px 10px 10px 2px; font:italic 700 14px/1 var(--font); letter-spacing:.4px; outline:none;
+}
+#start-screen #ss-intro-btn:hover{ filter:brightness(1.16); }
+#start-screen #ss-intro-btn:active{ transform:translateY(1px); }
+/* ---- 游戏开场 · DS9 片头叠层（由 ds9-intro 脚本自管透明度） ---- */
+#cinematic-overlay .cine-custom{ position:absolute; inset:0; pointer-events:none; }
+#cinematic-overlay .ds9-flash{ position:absolute; inset:0; background:#e6f1ff; opacity:0; mix-blend-mode:screen; }
+#cinematic-overlay .ds9-title{
+  position:absolute; left:50%; top:17%; transform:translateX(-50%);
+  display:flex; flex-direction:column; align-items:center; opacity:0; white-space:nowrap;
+  font-family:"Arial Black","Helvetica Neue",Impact,var(--font),sans-serif;
+  filter:drop-shadow(0 6px 14px rgba(0,0,0,.85)) drop-shadow(0 0 22px rgba(90,140,255,.22));
+}
+#cinematic-overlay .ds9-title .st{
+  font-size:clamp(30px,5vw,80px); font-weight:900; font-style:italic; letter-spacing:.10em;
+  line-height:1.02; padding-right:.10em;
+  background:linear-gradient(180deg,#fff7d2 0%,#ffdf86 20%,#e3a536 46%,#9a6416 64%,#e8b94d 82%,#fff2c2 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+}
+#cinematic-overlay .ds9-title .bar{
+  width:min(540px,62vw); height:clamp(2px,.28vw,4px); margin:clamp(4px,.7vw,10px) 0;
+  background:linear-gradient(90deg,rgba(230,176,74,0) 0%,#f3cd7a 12%,#b97f22 50%,#f3cd7a 88%,rgba(230,176,74,0) 100%);
+  box-shadow:0 0 10px rgba(240,190,90,.35);
+}
+#cinematic-overlay .ds9-title .sub{
+  font-size:clamp(27px,4.45vw,72px); font-weight:900; font-style:italic; letter-spacing:.075em;
+  line-height:1.02; padding-right:.075em;
+  background:linear-gradient(180deg,#ffffff 0%,#d5e8ff 26%,#84a9d8 52%,#eef7ff 72%,#8db0dc 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+  filter:drop-shadow(0 2px 0 rgba(30,55,110,.55));
+}
+#cinematic-overlay .ds9-credit{
+  position:absolute; left:50%; top:43%; transform:translate(-50%,-50%);
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  text-align:center; opacity:0; white-space:nowrap; width:92vw;
+  font-family:"Trebuchet MS","Avenir Next","Helvetica Neue",Arial,var(--font),sans-serif;
+  text-shadow:0 2px 10px rgba(0,0,0,.9), 0 0 22px rgba(0,0,0,.6);
+}
+#cinematic-overlay .ds9-credit .small{
+  color:#f2f0ea; font-size:clamp(13px,1.55vw,24px); font-weight:500; letter-spacing:.24em;
+  line-height:1.55; text-transform:none;
+}
+#cinematic-overlay .ds9-credit .small.as{ margin-top:clamp(4px,.8vw,12px); letter-spacing:.20em; }
+#cinematic-overlay .ds9-credit .actor{
+  margin-top:clamp(3px,.5vw,8px);
+  font-size:clamp(25px,4.1vw,60px); font-weight:800; letter-spacing:.11em; line-height:1.12;
+  background:linear-gradient(180deg,#ffe3a0 0%,#e9aa3a 38%,#c9841f 70%,#f0bd54 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+  filter:drop-shadow(0 2px 2px rgba(0,0,0,.65));
+}
+#cinematic-overlay .ds9-credit .role{
+  margin-top:clamp(2px,.3vw,6px);
+  color:#eef0f5; font-size:clamp(16px,2.25vw,34px); font-weight:500; letter-spacing:.10em; line-height:1.2;
+}
+#cinematic-overlay .ds9-credit .duo{
+  display:flex; align-items:center; justify-content:center; gap:clamp(14px,2.4vw,36px);
+  margin-top:clamp(6px,1vw,14px);
+}
+#cinematic-overlay .ds9-credit .duo .name{
+  font-size:clamp(22px,3.35vw,50px); font-weight:800; letter-spacing:.10em; line-height:1.16;
+  background:linear-gradient(180deg,#ffe3a0 0%,#e9aa3a 38%,#c9841f 70%,#f0bd54 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+  filter:drop-shadow(0 2px 2px rgba(0,0,0,.65));
+}
+#cinematic-overlay .ds9-credit .duo .amp{
+  color:#f2f0ea; font-size:clamp(15px,2vw,30px); font-weight:500; align-self:center; padding-top:.3em;
+}
+
 body.cinematic-mode #start-screen{ display:none !important; }
 /* UI 显隐由影片脚本/导演程序化控制（api.ui.hide()/show()/set(bool)，见 director.js 的 setUiVisible） */
 body.cinematic-mode.cinematic-ui-hidden #ops-menu,
@@ -1441,7 +1513,7 @@ body.cinematic-mode{ cursor:none; }
         <div class="f-corner"></div>
         <div class="f-head">
           <div class="f-corner-sp"></div>
-          <div class="f-title">U.S.S. ENTERPRISE · MAIN COMPUTER</div>
+          <div class="f-title">STAR TREK · DEEP SPACE · MAIN COMPUTER</div>
           <div class="f-fill"></div>
         </div>
         <div class="f-body">
@@ -1497,6 +1569,10 @@ body.cinematic-mode{ cursor:none; }
                 <div class="ss-world">
                   <span class="ss-world-label" data-en="PLANET TERRAIN">星球表面地形</span>
                   <button id="ss-terrain-toggle" type="button" aria-pressed="false" title="关闭时只渲染低模光滑球面，不烘焙地形；开启后按星球贴图生成地形起伏">星球表面地形：关闭（默认）</button>
+                </div>
+                <div class="ss-world" id="ss-intro-row">
+                  <span class="ss-world-label" data-en="GAME INTRO">游戏开场</span>
+                  <button id="ss-intro-btn" type="button" title="全屏播放完整游戏开场动画（Star Trek Deep Space 开场片头；Esc 可随时退出）" data-en-title="Play the full game intro cinematic in fullscreen (Esc exits)" data-en="Game Intro · Fullscreen">▶ 游戏开场 · 全屏播放</button>
                 </div>
                 <div class="ss-world" id="ss-cinematic-row">
                   <span class="ss-world-label" data-en="CINEMATIC">影片 / 开场动画</span>
