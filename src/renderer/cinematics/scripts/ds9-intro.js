@@ -648,7 +648,8 @@ function panCam(t) {
 
 const STATION_SHOTS = [
   // CUT_T-47.5：高机位俯视站体上部（环面 + 弧形 pylons + 对接的星云级/挑战号），幅度收小、转速放慢
-  { t0: CUT_T, t1: 47.5, look: [0, 70, 0], fov: 38, d0: 1520, d1: 1330, az0: 22, az1: 36, el0: 12, el1: 18 },
+  // 硬切进来就不是正面：斜侧上方约 52° 方位、24° 俯角，并且一进来就用线性速度立刻斜着环绕+下压（不缓入）
+  { t0: CUT_T, t1: 47.5, look: [0, 30, 0], fov: 40, d0: 1320, d1: 1130, az0: 88, az1: 110, el0: 34, el1: 27, roll0: -15, roll1: -5, linear: true },
   // 47.5-60.0：中高机位绕到侧上方看核心与对接口一侧
   { t0: 47.5, t1: 60.0, look: [60, -10, 40], fov: 41, d0: 1260, d1: 1100, az0: 118, az1: 128, el0: 15, el1: 19 },
   // 60.0-72.5：绕外侧看对接环与停靠飞船
@@ -673,12 +674,14 @@ function stationCam(t) {
   for (const sh of STATION_SHOTS) {
     if (t >= sh.t0 && t < sh.t1) { shot = sh; break; }
   }
-  const u = smooth(clamp01((t - shot.t0) / (shot.t1 - shot.t0)));
+  const uRaw = clamp01((t - shot.t0) / (shot.t1 - shot.t0));
+  const u = shot.linear ? uRaw : smooth(uRaw);
   const dist = lerp(shot.d0, shot.d1, u);
   const az = lerp(shot.az0, shot.az1, u);
   const el = lerp(shot.el0, shot.el1, u);
+  const roll = lerp(shot.roll0 ?? 0, shot.roll1 ?? 0, u);
   const pos = sph(dist, az, el, shot.look[1]);
-  return { pos, look: shot.look, fov: shot.fov, roll: 0, up: [0, 1, 0] };
+  return { pos, look: shot.look, fov: shot.fov, roll, up: [0, 1, 0] };
 }
 
 // 彗星段的舞台基点：让 13s 时彗星机位正好落在 DS9 远景观测轨道起点上，转镜时相机位置零跳变
@@ -1503,6 +1506,15 @@ function buildShuttleTuner(st, stage) {
     document.head.appendChild(styleEl);
   }
   SHUTTLE_TUNE.overlay = div;
+  // 每个圆环上的数字标签（跟着环走，实时显示当前角度）
+  SHUTTLE_TUNE.labels = {};
+  for (const a of axes) {
+    const lab = document.createElement('div');
+    lab.id = 'dst-lab-' + a.key;
+    lab.style.cssText = 'position:fixed;z-index:100000;display:none;pointer-events:none;transform:translate(-50%,-50%);padding:2px 7px;border-radius:10px;font:12px/1.2 -apple-system,"PingFang SC",sans-serif;color:#eaf4ff;background:rgba(8,14,24,.82);border:1px solid ' + '#' + a.color.toString(16).padStart(6, '0') + ';white-space:nowrap;font-variant-numeric:tabular-nums;';
+    document.body.appendChild(lab);
+    SHUTTLE_TUNE.labels[a.key] = lab;
+  }
   const $ = (id) => div.querySelector(id);
   SHUTTLE_TUNE.slider = $('#dst-slider');
   SHUTTLE_TUNE.timeEl = $('#dst-time');
@@ -1552,7 +1564,7 @@ function buildShuttleTuner(st, stage) {
     setTimeout(() => { btn.textContent = '复制数据'; }, 1200);
   });
   $('#dst-reset').addEventListener('click', () => {
-    SHUTTLE_TRIM.yaw = 0; SHUTTLE_TRIM.pitch = 0; SHUTTLE_TRIM.roll = Math.PI * 0.88;
+    SHUTTLE_TRIM.yaw = 0; SHUTTLE_TRIM.pitch = 0.0124; SHUTTLE_TRIM.roll = 1.36606;
     refreshOut();
   });
 
@@ -1636,6 +1648,28 @@ function buildShuttleTuner(st, stage) {
     }
     return out;
   };
+  const RING_NAMES = { pitch: '俯仰', yaw: '偏航', roll: '横滚' };
+  SHUTTLE_TUNE.updateLabels = () => {
+    const c = getCamera(), grp = SHUTTLE_TUNE.group;
+    if (!c || !grp) return;
+    const r = canvasRect();
+    for (const mesh of SHUTTLE_TUNE.rings) {
+      const info = mesh.userData.tuneAxis;
+      const lab = SHUTTLE_TUNE.labels?.[info.key];
+      if (!lab) continue;
+      const [uA, vA] = ringBasis[info.axis];
+      const u = new THREE.Vector3(...uA).applyQuaternion(grp.quaternion);
+      const v = new THREE.Vector3(...vA).applyQuaternion(grp.quaternion);
+      const ang = (info.key === 'roll' ? Math.PI * 0.5 : info.key === 'yaw' ? 0 : Math.PI * 0.25);
+      const p = new THREE.Vector3().copy(grp.position).addScaledVector(u, Math.cos(ang) * RING_R).addScaledVector(v, Math.sin(ang) * RING_R);
+      const px = projPx(p, c, r);
+      const deg = SHUTTLE_TRIM[info.key] * 180 / Math.PI;
+      lab.textContent = `${RING_NAMES[info.key]} ${deg.toFixed(1)}°`;
+      lab.style.left = px[0].toFixed(1) + 'px';
+      lab.style.top = px[1].toFixed(1) + 'px';
+      lab.style.display = 'block';
+    }
+  };
   SHUTTLE_TUNE.downHandler = (e) => {
     if (!SHUTTLE_TUNE.on || e.target?.tagName === 'TEXTAREA' || e.target?.tagName === 'INPUT' || e.target?.tagName === 'BUTTON') return;
     const c = getCamera();
@@ -1708,12 +1742,12 @@ function buildShuttleTuner(st, stage) {
         const rpx = Math.max(12, dr);
         SHUTTLE_TRIM[d.info.key] += (dx * tx + dy * ty) / rpx;
         d.tangent = [tx, ty];
-        SHUTTLE_TUNE.refreshOut?.();
+        SHUTTLE_TUNE.refreshOut?.(); SHUTTLE_TUNE.updateLabels?.();
         return;
       }
     }
     SHUTTLE_TRIM[d.info.key] += (dx * d.tangent[0] + dy * d.tangent[1]) / Math.max(12, d.rpx);
-    SHUTTLE_TUNE.refreshOut?.();
+    SHUTTLE_TUNE.refreshOut?.(); SHUTTLE_TUNE.updateLabels?.();
   };
   SHUTTLE_TUNE.upHandler = () => {
     if (SHUTTLE_TUNE.dragging) { SHUTTLE_TUNE.dragging = null; document.body.style.cursor = ''; }
@@ -1727,6 +1761,7 @@ function setTunerOn(on, refreshOut, seekTo) {
   SHUTTLE_TUNE.on = !!on;
   if (SHUTTLE_TUNE.overlay) SHUTTLE_TUNE.overlay.style.display = on ? 'block' : 'none';
   if (SHUTTLE_TUNE.group) SHUTTLE_TUNE.group.visible = !!on;
+  if (SHUTTLE_TUNE.labels) for (const k of Object.keys(SHUTTLE_TUNE.labels)) SHUTTLE_TUNE.labels[k].style.display = on ? 'block' : 'none';
   document.body.classList.toggle('ds9-tune-cursor', !!on);
   if (on) { try { document.exitPointerLock?.(); } catch { /* 忽略 */ } }
   const c = window.__cinematic;
@@ -1744,6 +1779,7 @@ function syncShuttleTuner(st, t) {
     T.group.position.set(T.pos[0], T.pos[1], T.pos[2]);
     if (T.baseQ) T.group.quaternion.copy(T.baseQ);
   }
+  if (T.on) T.updateLabels?.();
   if (T.slider && document.activeElement !== T.slider) {
     const v = Math.max(33, Math.min(37.2, t));
     T.slider.value = String(v);
@@ -1758,6 +1794,8 @@ function destroyShuttleTuner() {
   if (T.moveHandler) window.removeEventListener('pointermove', T.moveHandler, true);
   if (T.upHandler) window.removeEventListener('pointerup', T.upHandler, true);
   try { T.overlay?.remove(); } catch { /* 忽略 */ }
+  try { if (T.labels) for (const k of Object.keys(T.labels)) T.labels[k]?.remove(); } catch { /* 忽略 */ }
+  T.labels = null;
   try { if (T.group) { T.group.parent?.remove(T.group); } } catch { /* 忽略 */ }
   try { document.body.classList.remove('ds9-tune-cursor'); } catch { /* 忽略 */ }
   T.on = false; T.built = false; T.group = null; T.rings = []; T.overlay = null; T.dragging = null;
@@ -1869,7 +1907,7 @@ const SHUTTLE_DZ = [5200, 3200, 1600, 760, 390, 200, 110, 70, 52, 42];
 const SHUTTLE_YAW = [0.20, 0.30, 0.24, 0.08, -0.08, -0.28, -0.50, -0.68, -0.78, -0.84];
 const SHUTTLE_PIT = [-0.04, -0.10, -0.10, -0.04, 0.08, 0.20, 0.30, 0.38, 0.42, 0.44];
 // 调姿工具：绕飞船自身三轴的微调（弧度）。飞行方向始终 = 轨迹切线（机头 +Z 永远沿速度方向，平滑转向）
-const SHUTTLE_TRIM = { yaw: 0, pitch: 0, roll: Math.PI * 0.88 };
+const SHUTTLE_TRIM = { yaw: 0, pitch: 0.0124, roll: 1.36606 };
 const SHUTTLE_TUNE = {
   on: false, built: false, group: null, rings: [], overlay: null,
   slider: null, timeEl: null, out: null, playBtn: null,
