@@ -910,7 +910,7 @@ function buildBoxEngineGlow(shipGroup, tex) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({
       map: tex.dot, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x8fc4ff, opacity: 0.95,
     }));
-    sp.position.set(ctr.x + sx * size.x * 0.26, ctr.y, box.max.z - size.z * 0.12);
+    sp.position.set(ctr.x + sx * size.x * 0.26, ctr.y, box.min.z + size.z * 0.12);
     const gs = L * 0.34;
     sp.scale.set(gs, gs, 1);
     sp.renderOrder = 15;
@@ -920,7 +920,7 @@ function buildBoxEngineGlow(shipGroup, tex) {
   const halo = new THREE.Sprite(new THREE.SpriteMaterial({
     map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x6fa8ff, opacity: 0.34,
   }));
-  halo.position.set(ctr.x, ctr.y, box.max.z);
+  halo.position.set(ctr.x, ctr.y, box.min.z);
   halo.scale.set(L * 1.15, L * 0.62, 1);
   halo.renderOrder = 14;
   shipGroup.add(halo);
@@ -1294,6 +1294,8 @@ export default {
       st.shuttleEngineLocals = st.shuttleGlows.slice(0, 2).map((sp) => sp.position.clone());
       console.log('DS9_INTRO_SHUTTLE_OK danube');
     }
+    // 调姿工具：开局后按 T 呼出（进度条 + 三轴可拖动圆环 + 复制数据）
+    buildShuttleTuner(st, stage);
 
     // 影片期间屏蔽主场景原有物体（主世界星云/星系团等会串进纯黑星空背景），退出时原样恢复
     st.hiddenMain = [];
@@ -1406,6 +1408,7 @@ export default {
 
 function cleanupStage(st = S) {
   if (!st) return;
+  destroyShuttleTuner();
   const stage = st.stage;
   const hole = st.worm;
   st.worm = null;
@@ -1440,6 +1443,222 @@ function cleanupStage(st = S) {
   st.shuttleRig = null;
   st.shuttleTrail = null;
   st.shuttleGlows = [];
+}
+
+// ============================================================================
+// 穿梭机调姿工具（按 T 开关）：可拖动进度条 + 附着在穿梭机上的三轴调姿圆环 + 复制数据
+// 红=X(俯仰 pitch) 绿=Y(偏航 yaw) 蓝=Z(横滚 roll)，拖动圆环直接在模型上旋转；数据可一键复制
+// ============================================================================
+function buildShuttleTuner(st, stage) {
+  if (SHUTTLE_TUNE.built) return;
+  SHUTTLE_TUNE.built = true;
+  const RING_R = 34;
+  const group = new THREE.Group();
+  group.name = 'shuttleTuneRings';
+  group.visible = false;
+  stage.add(group);
+  SHUTTLE_TUNE.group = group;
+  const axes = [
+    { key: 'pitch', axis: 'x', color: 0xff5a5a, rot: [0, Math.PI / 2, 0] },
+    { key: 'yaw', axis: 'y', color: 0x5cff8a, rot: [Math.PI / 2, 0, 0] },
+    { key: 'roll', axis: 'z', color: 0x4da6ff, rot: [0, 0, 0] },
+  ];
+  for (const a of axes) {
+    const mat = new THREE.MeshBasicMaterial({ color: a.color, transparent: true, opacity: 0.9, depthTest: false, toneMapped: false });
+    const mesh = new THREE.Mesh(new THREE.TorusGeometry(RING_R, 0.75, 8, 96), mat);
+    mesh.rotation.set(a.rot[0], a.rot[1], a.rot[2]);
+    mesh.renderOrder = 30;
+    mesh.userData.tuneAxis = a;
+    group.add(mesh);
+    SHUTTLE_TUNE.rings.push(mesh);
+  }
+
+  // ---- DOM 叠层 ----
+  const div = document.createElement('div');
+  div.id = 'ds9-shuttle-tuner';
+  div.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;display:none;padding:10px 14px 12px;background:rgba(8,12,20,.86);border-top:1px solid rgba(120,180,255,.35);font:13px/1.4 -apple-system,"PingFang SC",sans-serif;color:#dbe8ff;user-select:none;';
+  div.innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <button id="dst-play" style="padding:4px 12px;border-radius:6px;border:1px solid #4da6ff;background:#123055;color:#dbe8ff;cursor:pointer;">暂停</button>
+      <input id="dst-slider" type="range" min="33" max="37.2" step="0.01" value="35.95" style="flex:1;min-width:240px;accent-color:#4da6ff;">
+      <span id="dst-time" style="width:64px;text-align:right;font-variant-numeric:tabular-nums;">35.95s</span>
+      <button id="dst-copy" style="padding:4px 12px;border-radius:6px;border:1px solid #5cff8a;background:#123d2a;color:#d8ffe6;cursor:pointer;">复制数据</button>
+      <button id="dst-reset" style="padding:4px 12px;border-radius:6px;border:1px solid #8a93a6;background:#222834;color:#dbe8ff;cursor:pointer;">重置角度</button>
+    </div>
+    <div style="margin-top:6px;color:#9fb6d8;">拖动<b style="color:#4da6ff;">蓝环</b>=横滚 roll　<b style="color:#ff5a5a;">红环</b>=俯仰 pitch　<b style="color:#5cff8a;">绿环</b>=偏航 yaw　（机头始终沿飞行轨迹切线，角度只是附加调姿）</div>
+    <textarea id="dst-out" readonly style="margin-top:6px;width:100%;height:46px;box-sizing:border-box;background:#0b1220;color:#bfe3ff;border:1px solid #2b4468;border-radius:6px;font:12px/1.4 Menlo,monospace;resize:vertical;"></textarea>
+  `;
+  document.body.appendChild(div);
+  SHUTTLE_TUNE.overlay = div;
+  const $ = (id) => div.querySelector(id);
+  SHUTTLE_TUNE.slider = $('#dst-slider');
+  SHUTTLE_TUNE.timeEl = $('#dst-time');
+  SHUTTLE_TUNE.out = $('#dst-out');
+  SHUTTLE_TUNE.playBtn = $('#dst-play');
+
+  const cin = () => window.__cinematic;
+  const seekTo = (t) => { try { cin().seek(t); } catch { /* 忽略 */ } };
+  const refreshOut = () => {
+    const t = +(cin()?.t ?? 35.95).toFixed(3);
+    const obj = {
+      t,
+      trim: {
+        yaw: +SHUTTLE_TRIM.yaw.toFixed(5),
+        pitch: +SHUTTLE_TRIM.pitch.toFixed(5),
+        roll: +SHUTTLE_TRIM.roll.toFixed(5),
+      },
+      deg: {
+        yaw: +(SHUTTLE_TRIM.yaw * 180 / Math.PI).toFixed(1),
+        pitch: +(SHUTTLE_TRIM.pitch * 180 / Math.PI).toFixed(1),
+        roll: +(SHUTTLE_TRIM.roll * 180 / Math.PI).toFixed(1),
+      },
+    };
+    SHUTTLE_TUNE.out.value = JSON.stringify(obj);
+  };
+  SHUTTLE_TUNE.refreshOut = refreshOut;
+  SHUTTLE_TUNE.slider.addEventListener('input', () => {
+    const t = +SHUTTLE_TUNE.slider.value;
+    SHUTTLE_TUNE.timeEl.textContent = t.toFixed(2) + 's';
+    seekTo(t);
+    refreshOut();
+  });
+  SHUTTLE_TUNE.playBtn.addEventListener('click', () => {
+    const c = cin();
+    if (!c) return;
+    c.paused = !c.paused;
+    SHUTTLE_TUNE.playBtn.textContent = c.paused ? '播放' : '暂停';
+  });
+  $('#dst-copy').addEventListener('click', async () => {
+    refreshOut();
+    const txt = SHUTTLE_TUNE.out.value;
+    try { await navigator.clipboard.writeText(txt); } catch {
+      try { SHUTTLE_TUNE.out.select(); document.execCommand('copy'); } catch { /* 忽略 */ }
+    }
+    const btn = $('#dst-copy');
+    btn.textContent = '已复制 ✓';
+    setTimeout(() => { btn.textContent = '复制数据'; }, 1200);
+  });
+  $('#dst-reset').addEventListener('click', () => {
+    SHUTTLE_TRIM.yaw = 0; SHUTTLE_TRIM.pitch = 0; SHUTTLE_TRIM.roll = Math.PI * 0.88;
+    refreshOut();
+  });
+
+  // ---- 按键 T 开关 ----
+  SHUTTLE_TUNE.keyHandler = (e) => {
+    if (e.key !== 't' && e.key !== 'T') return;
+    if (e.target && (e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT')) { if (!SHUTTLE_TUNE.on) return; }
+    e.preventDefault(); e.stopPropagation();
+    setTunerOn(!SHUTTLE_TUNE.on, refreshOut, seekTo);
+  };
+  window.addEventListener('keydown', SHUTTLE_TUNE.keyHandler, true);
+
+  // ---- 3D 圆环拖动：射线求交圆环 → 与圆环平面求交 → 算绕轴角度增量 ----
+  const ray = new THREE.Raycaster();
+  const camObj = new THREE.PerspectiveCamera();
+  const ndc = new THREE.Vector2();
+  const plane = new THREE.Plane();
+  const v0 = new THREE.Vector3(), v1 = new THREE.Vector3();
+  const hitP = new THREE.Vector3();
+  const qTmp = new THREE.Quaternion();
+  const getCamera = () => {
+    const cam = SHUTTLE_TUNE.lastCam;
+    if (!cam) return null;
+    camObj.fov = cam.fov || 33;
+    camObj.aspect = window.innerWidth / Math.max(1, window.innerHeight);
+    camObj.updateProjectionMatrix();
+    camObj.position.set(0, 0, 0);
+    camObj.up.set(0, 1, 0);
+    camObj.lookAt(cam.look[0] - cam.pos[0], cam.look[1] - cam.pos[1], cam.look[2] - cam.pos[2]);
+    camObj.updateMatrixWorld(true);
+    return camObj;
+  };
+  const pointerNdc = (e) => {
+    const r = document.querySelector('canvas')?.getBoundingClientRect?.() || { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  };
+  const planeNormal = (axis) => {
+    const n = new THREE.Vector3(axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0);
+    n.applyQuaternion(SHUTTLE_TUNE.group.quaternion);
+    return n.normalize();
+  };
+  const rayPlanePoint = (n) => {
+    plane.setFromNormalAndCoplanarPoint(n, SHUTTLE_TUNE.group.position);
+    return ray.ray.intersectPlane(plane, hitP.clone());
+  };
+  SHUTTLE_TUNE.downHandler = (e) => {
+    if (!SHUTTLE_TUNE.on || e.target?.tagName === 'TEXTAREA' || e.target?.tagName === 'INPUT' || e.target?.tagName === 'BUTTON') return;
+    const c = getCamera();
+    if (!c || !SHUTTLE_TUNE.group?.visible) return;
+    pointerNdc(e);
+    ray.setFromCamera(ndc, c);
+    const hits = ray.intersectObjects(SHUTTLE_TUNE.rings, false);
+    if (!hits.length) return;
+    const mesh = hits[0].object;
+    const n = planeNormal(mesh.userData.tuneAxis.axis);
+    const p = rayPlanePoint(n);
+    if (!p) return;
+    e.preventDefault();
+    SHUTTLE_TUNE.dragging = { axis: mesh.userData.tuneAxis.axis, index: mesh.userData.tuneAxis.key, normal: n, prev: p.sub(SHUTTLE_TUNE.group.position) };
+    try { cin().paused = true; SHUTTLE_TUNE.playBtn.textContent = '播放'; } catch { /* 忽略 */ }
+  };
+  SHUTTLE_TUNE.moveHandler = (e) => {
+    const d = SHUTTLE_TUNE.dragging;
+    if (!d) return;
+    const c = getCamera();
+    if (!c) return;
+    pointerNdc(e);
+    ray.setFromCamera(ndc, c);
+    const p = rayPlanePoint(d.normal);
+    if (!p) return;
+    v0.copy(d.prev);
+    v1.copy(p).sub(SHUTTLE_TUNE.group.position);
+    v0.normalize(); v1.normalize();
+    let ang = Math.atan2(new THREE.Vector3().crossVectors(v0, v1).dot(d.normal), v0.dot(v1));
+    SHUTTLE_TRIM[d.index] += ang;
+    d.prev.copy(p).sub(SHUTTLE_TUNE.group.position);
+    SHUTTLE_TUNE.refreshOut?.();
+  };
+  SHUTTLE_TUNE.upHandler = () => { SHUTTLE_TUNE.dragging = null; };
+  window.addEventListener('pointerdown', SHUTTLE_TUNE.downHandler, true);
+  window.addEventListener('pointermove', SHUTTLE_TUNE.moveHandler, true);
+  window.addEventListener('pointerup', SHUTTLE_TUNE.upHandler, true);
+}
+
+function setTunerOn(on, refreshOut, seekTo) {
+  SHUTTLE_TUNE.on = !!on;
+  if (SHUTTLE_TUNE.overlay) SHUTTLE_TUNE.overlay.style.display = on ? 'block' : 'none';
+  if (SHUTTLE_TUNE.group) SHUTTLE_TUNE.group.visible = !!on;
+  const c = window.__cinematic;
+  if (on && c) {
+    c.paused = true;
+    if (SHUTTLE_TUNE.playBtn) SHUTTLE_TUNE.playBtn.textContent = '播放';
+    if (c.t < 33.2 || c.t > 37.0) { seekTo(35.95); if (SHUTTLE_TUNE.slider) SHUTTLE_TUNE.slider.value = '35.95'; }
+    refreshOut?.();
+  }
+}
+
+function syncShuttleTuner(st, t) {
+  const T = SHUTTLE_TUNE;
+  if (T.group) {
+    T.group.position.set(T.pos[0], T.pos[1], T.pos[2]);
+    if (T.baseQ) T.group.quaternion.copy(T.baseQ);
+  }
+  if (T.slider && document.activeElement !== T.slider) {
+    const v = Math.max(33, Math.min(37.2, t));
+    T.slider.value = String(v);
+    if (T.timeEl) T.timeEl.textContent = v.toFixed(2) + 's';
+  }
+}
+
+function destroyShuttleTuner() {
+  const T = SHUTTLE_TUNE;
+  if (T.keyHandler) window.removeEventListener('keydown', T.keyHandler, true);
+  if (T.downHandler) window.removeEventListener('pointerdown', T.downHandler, true);
+  if (T.moveHandler) window.removeEventListener('pointermove', T.moveHandler, true);
+  if (T.upHandler) window.removeEventListener('pointerup', T.upHandler, true);
+  try { T.overlay?.remove(); } catch { /* 忽略 */ }
+  try { if (T.group) { T.group.parent?.remove(T.group); } } catch { /* 忽略 */ }
+  T.on = false; T.built = false; T.group = null; T.rings = []; T.overlay = null; T.dragging = null;
 }
 
 // ============================================================================
@@ -1545,8 +1764,17 @@ const SHUTTLE_NX = [0.10, 0.28, 0.46, 0.62, 0.66, 0.56, 0.38, 0.12, -0.16, -0.48
 const SHUTTLE_NY = [-0.14, -0.18, -0.24, -0.32, -0.40, -0.36, -0.28, -0.16, 0.0, 0.18];
 const SHUTTLE_DZ = [5200, 3200, 1600, 760, 390, 200, 110, 70, 52, 42];
 // 船头朝向（屏幕系：yaw +右 / -左，pitch +上 / -下），掠过时从右侧贴近并平滑转左上，不钻到镜头正下方
-const SHUTTLE_YAW = [0.20, 0.30, 0.24, 0.08, -0.06, -0.26, -0.48, -0.66, -0.76, -0.82];
-const SHUTTLE_PIT = [-0.04, -0.10, -0.10, -0.04, 0.06, 0.16, 0.24, 0.30, 0.34, 0.36];
+const SHUTTLE_YAW = [0.20, 0.30, 0.24, 0.08, -0.08, -0.28, -0.50, -0.68, -0.78, -0.84];
+const SHUTTLE_PIT = [-0.04, -0.10, -0.10, -0.04, 0.08, 0.20, 0.30, 0.38, 0.42, 0.44];
+// 调姿工具：绕飞船自身三轴的微调（弧度）。飞行方向始终 = 轨迹切线（机头 +Z 永远沿速度方向，平滑转向）
+const SHUTTLE_TRIM = { yaw: 0, pitch: 0, roll: Math.PI * 0.88 };
+const SHUTTLE_TUNE = {
+  on: false, built: false, group: null, rings: [], overlay: null,
+  slider: null, timeEl: null, out: null, playBtn: null,
+  dragging: null, lastCam: null, baseQ: null, pos: null,
+  keyHandler: null, moveHandler: null, upHandler: null, downHandler: null,
+};
+
 
 function pchipSlopes(ts, vs) {
   const n = ts.length, d = [], m = new Array(n);
@@ -1609,22 +1837,35 @@ function updateShuttle(S0, t, cam) {
   const rel = shuttleAt(t);
   const p = relToLocal(rel);
   rig.position.set(p[0], p[1], p[2]);
-  // 姿态：船头(+Z)始终朝前（略偏向运动方向），机尾双引擎朝镜头；yaw/pitch 关键帧 C1 平滑，无扭脖
+  // 铁律：机头(+Z)必须沿真实飞行轨迹的切线方向飞（由位置对时间的中心差分得到，PCHIP 保证平滑转向），
+  // 不允许脱离运动方向“侧着飞”；SHUTTLE_TRIM 只在此基础上叠加绕自身三轴的调姿量
   const poseAt = (tt) => {
     const rr = shuttleAt(tt);
     const pp = relToLocal(rr);
-    const dir = vnorm(vadd(vscale(fwd, 1), vadd(vscale(right, Math.sin(rr.yaw)), vscale(up, Math.sin(rr.pitch)))));
+    const h = 0.035;
+    const pa = relToLocal(shuttleAt(Math.max(SHUTTLE_START, tt - h)));
+    const pb = relToLocal(shuttleAt(Math.min(SHUTTLE_END, tt + h)));
+    let dir = vsub(pb, pa);
+    if (Math.hypot(dir[0], dir[1], dir[2]) < 1e-4) dir = fwd;
+    dir = vnorm(dir);
     _flyTmpObj.position.set(pp[0], pp[1], pp[2]);
     _flyTmpObj.up.set(0, 1, 0);
-    // 该多瑙河模型实际机头朝 -Z：lookAt 取反方向，才能让机头朝前进方向、机尾(+Z)双引擎正对镜头
-    _flyTmpObj.lookAt(pp[0] - dir[0], pp[1] - dir[1], pp[2] - dir[2]);
+    _flyTmpObj.lookAt(pp[0] + dir[0], pp[1] + dir[1], pp[2] + dir[2]);
+    const qBase = _flyTmpObj.quaternion.clone();
+    _flyTmpObj.rotateX(SHUTTLE_TRIM.pitch);
+    _flyTmpObj.rotateY(SHUTTLE_TRIM.yaw);
+    _flyTmpObj.rotateZ(SHUTTLE_TRIM.roll);
     const q = _flyTmpObj.quaternion.clone();
-    return { p: pp, q, depth: rr.depth };
+    return { p: pp, q, qBase, depth: rr.depth };
   };
   const pose = poseAt(t);
   rig.quaternion.copy(pose.q);
-  rig.rotateZ(0.04);
   rig.scale.setScalar(3.0);
+  S0.shuttlePose = pose;
+  SHUTTLE_TUNE.lastCam = cam;
+  SHUTTLE_TUNE.pos = pose.p;
+  SHUTTLE_TUNE.baseQ = pose.qBase;
+  if (SHUTTLE_TUNE.on) syncShuttleTuner(S0, t);
 
   for (let i = 0; i < S0.shuttleGlows.length; i++) {
     const g = S0.shuttleGlows[i];
