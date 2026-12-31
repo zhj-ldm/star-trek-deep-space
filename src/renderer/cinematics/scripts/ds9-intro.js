@@ -554,7 +554,11 @@ function updateWormhole(S0, t, cam, dt) {
 // 彗星段（0~13s）：镜头在飞行坐标系里跟着彗核，从迎头接近 → 贴近掠过 → 目送它飞远。
 // off/look 分量含义：x 沿飞行方向（前 +）/ y 上 / z 垂直航向的侧面
 const COMET_END = 13.0;       // 彗星飞过镜头，镜头开始转身
-const PAN_END = 17.6;         // 转镜完成：DS9 已在远处画面里（与后面的推进无缝衔接，全程一镜到底）
+const PAN_END = 17.2;         // 转镜完成（卡音乐 17s 的上升峰值）：DS9 已在远处画面里
+const TRANSITION_FLASH_START = 36.30;  // 穿梭机擦过镜头后的青蓝闪屏（原片 36.45 已满屏青色）
+const TRANSITION_FLASH_PEAK = 36.55;
+const TRANSITION_FLASH_END = 37.10;
+const CUT_T = 36.72;          // 闪屏中硬切到 DS9 巨大近景
 const COMET_CAM_KEYS = [
   { t: 0.0,  off: [92, 26, 62],  look: [-15, 0, 0], fov: 34, roll: 0 },
   { t: 3.0,  off: [72, 24, 46],  look: [-5, 0, 0],  fov: 35, roll: -1.5 },
@@ -597,8 +601,9 @@ const sph = (dist, azDeg, elDeg, lookY = 0) => {
   return [Math.cos(el) * Math.sin(az) * dist, lookY + Math.sin(el) * dist, Math.cos(el) * Math.cos(az) * dist];
 };
 
-// 转镜之后 DS9 段的连续轨道机位（13~38s）：从很远的深空推进到站体近景，标题卡就压在这段上
-const REVEAL_D_KEYS = [[13, 2500], [22, 2150], [30, 1700], [38, 1250]];
+// 转镜之后 DS9 段的连续轨道机位（13~CUT_T）：转镜刚看到 DS9 时就占画面约 1/3（宽约 35%、高约 42%），
+// 然后在这一镜里一路缓慢放大到最大，最后青蓝闪屏硬切近景（对齐原片 36.5s）
+const REVEAL_D_KEYS = [[13, 4200], [22, 3650], [31, 2900], [CUT_T, 1950]];
 function revealDist(t) {
   const ks = REVEAL_D_KEYS;
   if (t <= ks[0][0]) return ks[0][1];
@@ -613,15 +618,15 @@ function revealDist(t) {
 }
 function revealCam(t) {
   const dist = revealDist(t);
-  const prog = smooth(clamp01((t - COMET_END) / (38 - COMET_END)));
-  const az = lerp(18, 42, prog);
-  const el = lerp(29, 38, prog);
+  const prog = smooth(clamp01((t - COMET_END) / (CUT_T - COMET_END - 5)));
+  const az = lerp(16, 30, prog);                 // 缓慢小幅环绕（原片这一段几乎静止，只轻微漂移）
+  const el = lerp(28, 36, prog);
   const pos = sph(dist, az, el, 0);
   const azr = (az * Math.PI) / 180;
   const right = [Math.cos(azr), 0, -Math.sin(azr)];
-  const sh = dist * 0.04;                        // 站体略偏向中下偏右，给上面的片名让位
-  const look = [-right[0] * sh, sh * 0.75, -right[2] * sh];
-  return { pos, look, fov: lerp(38, 42, prog), roll: 0, up: [0, 1, 0] };
+  const sh = dist * 0.075;                       // 站体压到中下方，给上面的片名让位
+  const look = [-right[0] * sh * 0.25, sh, -right[2] * sh * 0.25];
+  return { pos, look, fov: lerp(31, 35, prog), roll: 0, up: [0, 1, 0] };
 }
 
 // 13~17.6s：机位沿 revealCam 的轨道继续飘，视线从“目送彗星”平滑转到“看向远处 DS9”
@@ -642,16 +647,16 @@ function panCam(t) {
 }
 
 const STATION_SHOTS = [
-  // 38.0-48.5：高机位俯视站体上部（环面 + 弧形 pylons + 对接的星云级/挑战号）
-  { t0: 38.0, t1: 48.5, look: [0, 30, 0], fov: 38, d0: 1650, d1: 1320, az0: 28, az1: 52, el0: 46, el1: 35 },
-  // 48.5-61.5：中高机位绕到侧上方看核心与对接口一侧
-  { t0: 48.5, t1: 61.5, look: [60, -10, 40], fov: 41, d0: 1250, d1: 1020, az0: 108, az1: 138, el0: 12, el1: 22 },
-  // 61.5-74.0：绕外侧看对接环与停靠飞船
-  { t0: 61.5, t1: 74.0, look: [0, 50, 0], fov: 43, d0: 1040, d1: 840, az0: 198, az1: 230, el0: 8, el1: 17 },
-  // 74.0-86.0：pylon 与环的近景（略高于环面）
-  { t0: 74.0, t1: 86.0, look: [160, 20, 120], fov: 41, d0: 950, d1: 770, az0: 296, az1: 324, el0: 21, el1: 12 },
-  // 86.0-100.0：中心穹顶 + 环带（高机位缓慢下压，Quark / Kira 字卡）
-  { t0: 86.0, t1: 100.0, look: [0, 40, 0], fov: 40, d0: 1160, d1: 940, az0: 24, az1: 58, el0: 28, el1: 36 },
+  // CUT_T-47.5：高机位俯视站体上部（环面 + 弧形 pylons + 对接的星云级/挑战号），幅度收小、转速放慢
+  { t0: CUT_T, t1: 47.5, look: [0, 70, 0], fov: 38, d0: 1520, d1: 1330, az0: 22, az1: 36, el0: 12, el1: 18 },
+  // 47.5-60.0：中高机位绕到侧上方看核心与对接口一侧
+  { t0: 47.5, t1: 60.0, look: [60, -10, 40], fov: 41, d0: 1260, d1: 1100, az0: 118, az1: 128, el0: 15, el1: 19 },
+  // 60.0-72.5：绕外侧看对接环与停靠飞船
+  { t0: 60.0, t1: 72.5, look: [0, 50, 0], fov: 43, d0: 1060, d1: 960, az0: 210, az1: 218, el0: 11, el1: 15 },
+  // 72.5-85.5：pylon 与环的近景（略高于环面）
+  { t0: 72.5, t1: 85.5, look: [160, 20, 120], fov: 41, d0: 960, d1: 840, az0: 305, az1: 315, el0: 19, el1: 15 },
+  // 85.5-100.0：中心穹顶 + 环带（高机位缓慢下压，Quark / Kira 字卡）
+  { t0: 85.5, t1: 100.0, look: [0, 40, 0], fov: 40, d0: 1180, d1: 1040, az0: 36, az1: 46, el0: 30, el1: 34 },
 ];
 
 function stationCam(t) {
@@ -685,7 +690,7 @@ const COMET_BASE = vsub(
 function filmCam(t) {
   if (t < COMET_END) return cometCam(t);
   if (t < PAN_END) return panCam(t);
-  if (t < 38.0) return revealCam(t);
+  if (t < CUT_T) return revealCam(t);
   return stationCam(t);
 }
 
@@ -786,8 +791,8 @@ function updateOverlay(S0, api, t) {
   if (t >= 112.5) fade = 1;
   api.overlay.fade(fade, 0);
 
-  // 标题卡 STAR TREK / DEEP SPACE
-  const titleA = windowAlpha(t, 31.1, 36.9, 0.75, 0.65);
+  // 标题卡 STAR TREK / DEEP SPACE（原片 32s 出现，36.5s 闪屏时消失）
+  const titleA = windowAlpha(t, 31.8, 36.55, 0.7, 0.35);
   ov.titleEl.style.opacity = String(titleA);
 
   // 演职员字卡
@@ -797,14 +802,23 @@ function updateOverlay(S0, api, t) {
     ov.credits[key].style.opacity = String(a);
   }
 
-  // 镜头切换/虫洞收束的全屏白闪
+  // 镜头切换/虫洞收束的全屏白闪；穿梭机擦过后是青蓝闪屏（对齐音乐 36.7-36.9 强峰）
   let flash = 0;
+  let flashColor = '#e6f1ff';
   if (t > 9.55 && t < 10.1) flash = Math.max(flash, Math.sin(Math.PI * clamp01((t - 9.55) / 0.55)) * 0.28);
   if (t > 16.0 && t < 16.25) flash = Math.max(flash, Math.sin(Math.PI * clamp01((t - 16.0) / 0.25)) * 0.25);
+  if (t > TRANSITION_FLASH_START && t < TRANSITION_FLASH_END) {
+    const u = t <= TRANSITION_FLASH_PEAK
+      ? (t - TRANSITION_FLASH_START) / (TRANSITION_FLASH_PEAK - TRANSITION_FLASH_START)
+      : 1 - (t - TRANSITION_FLASH_PEAK) / (TRANSITION_FLASH_END - TRANSITION_FLASH_PEAK);
+    flashColor = '#7fe7ff';
+    flash = Math.max(flash, Math.pow(clamp01(u), 0.75) * 0.98);
+  }
   if (t > 106.95 && t < 107.55) {
     const u = clamp01((t - 106.95) / 0.6);
     flash = Math.max(flash, Math.sin(Math.PI * u) * 0.5);
   }
+  ov.flashEl.style.background = flashColor;
   ov.flashEl.style.opacity = String(flash);
 }
 
@@ -828,6 +842,25 @@ async function loadStageShip(classId, mutateDef = null) {
     for (const k of Object.keys(CONFIG.ship)) { if (!(k in saved)) delete CONFIG.ship[k]; }
     Object.assign(CONFIG.ship, saved);
   }
+}
+
+// DS9 模型里 2-Windows 材质自带蓝色底（baseColor [0.71,0.71,1.0]），导致舷窗一半蓝一半白；
+// 只把这一材质改成白色自发光（与其余白色窗灯一致），不动任何渲染管线/结构
+function whitenDs9Windows(root) {
+  root.traverse((o) => {
+    const mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+    for (const m of mats) {
+      if (!m || !/window/i.test(m.name || '')) continue;
+      m.color?.setRGB(0.94, 0.95, 0.97);
+      if (m.emissive) {
+        m.emissive.setRGB(0.95, 0.96, 1.0);
+        m.emissiveIntensity = 0.55;
+      }
+      if ('metalness' in m) m.metalness = 0;
+      if ('roughness' in m) m.roughness = 0.7;
+      m.needsUpdate = true;
+    }
+  });
 }
 
 function disposeObject(obj) {
@@ -877,7 +910,7 @@ function buildBoxEngineGlow(shipGroup, tex) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({
       map: tex.dot, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x8fc4ff, opacity: 0.95,
     }));
-    sp.position.set(ctr.x + sx * size.x * 0.26, ctr.y, box.min.z + size.z * 0.12);
+    sp.position.set(ctr.x + sx * size.x * 0.26, ctr.y, box.max.z - size.z * 0.12);
     const gs = L * 0.34;
     sp.scale.set(gs, gs, 1);
     sp.renderOrder = 15;
@@ -887,7 +920,7 @@ function buildBoxEngineGlow(shipGroup, tex) {
   const halo = new THREE.Sprite(new THREE.SpriteMaterial({
     map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x6fa8ff, opacity: 0.34,
   }));
-  halo.position.set(ctr.x, ctr.y, box.min.z);
+  halo.position.set(ctr.x, ctr.y, box.max.z);
   halo.scale.set(L * 1.15, L * 0.62, 1);
   halo.renderOrder = 14;
   shipGroup.add(halo);
@@ -1035,7 +1068,7 @@ export default {
 
     // 舞台补光（只影响舞台子物体；主场景方向光仍然在）
     {
-      const hemi = new THREE.HemisphereLight(0x9db6ff, 0x0a0a12, 0.55);
+      const hemi = new THREE.HemisphereLight(0xe2e8f2, 0x121216, 0.52);   // 中性补光，不给船体染蓝
       stage.add(hemi);
       const key = new THREE.DirectionalLight(0xfff0dc, 2.1);
       key.position.set(0.55, 0.95, 0.65);
@@ -1043,7 +1076,7 @@ export default {
       key.target.position.set(0, 0, 0);
       stage.add(key.target);
       stage.add(key);
-      const rim = new THREE.DirectionalLight(0x4d7eff, 1.0);
+      const rim = new THREE.DirectionalLight(0xdfe5ef, 0.55);             // 原蓝色轮廓光（0x4d7eff）会让船体一段发蓝，改中性白
       rim.position.set(-0.65, -0.25, -0.85);
       rim.target.position.set(0, 0, 0);
       stage.add(rim.target);
@@ -1165,6 +1198,7 @@ export default {
 
     if (ds9Res?.group) {
       ds9Res.group.name = 'ds9Model';
+      whitenDs9Windows(ds9Res.group);
       stationRoot.add(ds9Res.group);
       console.log('DS9_INTRO_MODEL_OK size=' + JSON.stringify(ds9Res.metrics?.scaledSize ?? null));
     }
@@ -1225,19 +1259,39 @@ export default {
       st.shuttle = g;
       st.shuttleGlows = buildBoxEngineGlow(g, texs);
 
-      const trailMax = 170;
+      // 穿梭机双引擎蓝色尾迹：每台引擎一条光带（3 列顶点：边缘黑=透明、中心亮），
+      // 沿「引擎位置随时间的历史轨迹」生成，天然拖在船尾后方（原片效果）
+      const TRAIL_N = 44;                 // 每条光带采样数（约 1.0s 历史）
+      const TRAIL_COLS = 5;               // 每段 5 列顶点（两侧透明→中心亮），光带更柔更蓝
+      const TRAIL_STRIPS = 2;
+      const vn = TRAIL_N * TRAIL_COLS * TRAIL_STRIPS;
       const tg = new THREE.BufferGeometry();
-      tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(trailMax * 3), 3));
-      tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(trailMax * 3), 3));
-      const tp = new THREE.Points(tg, new THREE.PointsMaterial({
-        size: 16, map: texs.coma, vertexColors: true, transparent: true, depthWrite: false,
-        blending: THREE.AdditiveBlending, opacity: 0.42, sizeAttenuation: true,
-      }));
-      tp.frustumCulled = false;
-      tp.visible = false;
-      tp.renderOrder = 13;
-      stage.add(tp);
-      st.shuttleTrail = { points: tp, max: trailMax, hist: [], lastT: -1 };
+      tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vn * 3), 3));
+      tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(vn * 3), 3));
+      const tIdx = [];
+      for (let sk = 0; sk < TRAIL_STRIPS; sk++) {
+        const base = sk * TRAIL_N * TRAIL_COLS;
+        for (let i = 0; i < TRAIL_N - 1; i++) {
+          for (let k = 0; k < TRAIL_COLS - 1; k++) {
+            const a = base + i * TRAIL_COLS + k;
+            const b = a + TRAIL_COLS;
+            tIdx.push(a, a + 1, b, a + 1, b + 1, b);
+          }
+        }
+      }
+      tg.setIndex(tIdx);
+      const tm = new THREE.MeshBasicMaterial({
+        vertexColors: true, transparent: true, opacity: 1, blending: THREE.AdditiveBlending,
+        depthWrite: false, depthTest: true, side: THREE.DoubleSide, toneMapped: false,
+      });
+      const tmesh = new THREE.Mesh(tg, tm);
+      tmesh.frustumCulled = false;
+      tmesh.visible = false;
+      tmesh.renderOrder = 13;
+      stage.add(tmesh);
+      st.shuttleTrail = { mesh: tmesh, n: TRAIL_N, cols: TRAIL_COLS, strips: TRAIL_STRIPS };
+      // 引擎在模型局部坐标里的位置（buildBoxEngineGlow 前两个光斑就是左右引擎）
+      st.shuttleEngineLocals = st.shuttleGlows.slice(0, 2).map((sp) => sp.position.clone());
       console.log('DS9_INTRO_SHUTTLE_OK danube');
     }
 
@@ -1332,11 +1386,7 @@ export default {
       S.trail.lastT = -1;
       S.trail.points.visible = false;
     }
-    if (S.shuttleTrail) {
-      S.shuttleTrail.hist.length = 0;
-      S.shuttleTrail.lastT = -1;
-      S.shuttleTrail.points.visible = false;
-    }
+    if (S.shuttleTrail && S.shuttleTrail.mesh) S.shuttleTrail.mesh.visible = false;
     if (S.worm) S.worm.reset();
     // 时间跳转后由 update 里的同步逻辑纠正
     S.lastT = -1;
@@ -1365,7 +1415,7 @@ function cleanupStage(st = S) {
     if (st.cometRoot) disposeObject(st.cometRoot);
     if (st.stationRoot) disposeObject(st.stationRoot);
     if (st.shuttleRig) disposeObject(st.shuttleRig);
-    if (st.shuttleTrail?.points) disposeObject(st.shuttleTrail.points);
+    if (st.shuttleTrail?.mesh) disposeObject(st.shuttleTrail.mesh);
     if (st.nebulaBg) disposeObject(st.nebulaBg);
     disposeObject(st.stars);
     disposeObject(st.streakSprite);
@@ -1484,24 +1534,61 @@ function updateFlightTrail(S0, t) {
 
 // ============================================================================
 // 转镜后飞入的多瑙河级穿梭机（danube runabout）
-// 路径直接定义在「相机屏幕空间」里（深度/横向/纵向比例），镜头向 DS9 推进时它始终在画面前景
-// 从右下画外切入，边飞边缩小拉出尾迹，朝远处 DS9 飞去。舞台局部坐标即相机相对坐标。
+// 完全按原片 33.3~36.6s 的节奏：先在远处 DS9 旁只有一个小点 → 沿弧线向右下前景加速放大
+// → 约 36.1s 贴近镜头、翻滚露出机腹与双引擎 → 36.4s 拉出青蓝闪屏卡音乐强峰 → 硬切近景 DS9。
+// 路径定义在「相机屏幕空间」(nx,ny 为半屏归一化坐标，depth 为沿视线深度)，舞台局部坐标即相机相对坐标。
 // ============================================================================
-const SHUTTLE_START = 18.3, SHUTTLE_END = 29.6;
-function shuttleRel(u) {
-  const depth = 230 * Math.pow(980 / 230, Math.pow(u, 1.12));
-  const nx = lerp(1.38, -0.06, easeOutCubic(u));       // 右画外 → 画面中左（DS9 方向）
-  const ny = lerp(-0.62, 0.03, easeOutCubic(u));       // 右下 → 略高于中心
-  return { depth, nx, ny };
+const SHUTTLE_START = 33.35, SHUTTLE_END = 36.62;
+// 关键帧单调三次插值（PCHIP）：位置/朝向都 C1 连续且不过冲，飞得丝滑、不会在弧顶“咔”一下扭头
+const SHUTTLE_T = [33.35, 34.20, 35.00, 35.55, 35.85, 36.02, 36.16, 36.28, 36.40, 36.52];
+const SHUTTLE_NX = [0.10, 0.28, 0.46, 0.62, 0.66, 0.56, 0.38, 0.12, -0.16, -0.48];
+const SHUTTLE_NY = [-0.14, -0.18, -0.24, -0.32, -0.40, -0.36, -0.28, -0.16, 0.0, 0.18];
+const SHUTTLE_DZ = [5200, 3200, 1600, 760, 390, 200, 110, 70, 52, 42];
+// 船头朝向（屏幕系：yaw +右 / -左，pitch +上 / -下），掠过时从右侧贴近并平滑转左上，不钻到镜头正下方
+const SHUTTLE_YAW = [0.20, 0.30, 0.24, 0.08, -0.06, -0.26, -0.48, -0.66, -0.76, -0.82];
+const SHUTTLE_PIT = [-0.04, -0.10, -0.10, -0.04, 0.06, 0.16, 0.24, 0.30, 0.34, 0.36];
+
+function pchipSlopes(ts, vs) {
+  const n = ts.length, d = [], m = new Array(n);
+  for (let i = 0; i < n - 1; i++) d[i] = (vs[i + 1] - vs[i]) / (ts[i + 1] - ts[i]);
+  m[0] = d[0]; m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] * d[i] <= 0) { m[i] = 0; continue; }
+    const h0 = ts[i] - ts[i - 1], h1 = ts[i + 1] - ts[i];
+    const w1 = 2 * h1 + h0, w2 = h1 + 2 * h0;
+    m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+  }
+  return m;
+}
+const SHUTTLE_M = [SHUTTLE_NX, SHUTTLE_NY, SHUTTLE_DZ, SHUTTLE_YAW, SHUTTLE_PIT].map((arr) => pchipSlopes(SHUTTLE_T, arr));
+function pchipEval(vs, ms, t) {
+  const ts = SHUTTLE_T, n = ts.length;
+  if (t <= ts[0]) return vs[0];
+  if (t >= ts[n - 1]) return vs[n - 1];
+  let i = 0;
+  while (i < n - 2 && t > ts[i + 1]) i++;
+  const h = ts[i + 1] - ts[i], u = (t - ts[i]) / h;
+  const u2 = u * u, u3 = u2 * u;
+  const h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+  return h00 * vs[i] + h10 * h * ms[i] + h01 * vs[i + 1] + h11 * h * ms[i + 1];
+}
+function shuttleAt(t) {
+  const tc = clamp(t, SHUTTLE_START, SHUTTLE_END);
+  const nx = pchipEval(SHUTTLE_NX, SHUTTLE_M[0], tc);
+  const ny = pchipEval(SHUTTLE_NY, SHUTTLE_M[1], tc);
+  const depth = Math.max(30, pchipEval(SHUTTLE_DZ, SHUTTLE_M[2], tc));
+  const yaw = pchipEval(SHUTTLE_YAW, SHUTTLE_M[3], tc);
+  const pitch = pchipEval(SHUTTLE_PIT, SHUTTLE_M[4], tc);
+  return { nx, ny, depth, yaw, pitch };
 }
 
 function updateShuttle(S0, t, cam) {
   const rig = S0.shuttleRig, tr = S0.shuttleTrail;
   if (!rig) return;
-  const active = t >= SHUTTLE_START && t <= SHUTTLE_END;
+  const active = t >= SHUTTLE_START && t < CUT_T;
   if (!active) {
     rig.visible = false;
-    if (tr) updateShuttleTrail(S0, null, t);
+    if (tr?.mesh) tr.mesh.visible = false;
     return;
   }
   rig.visible = true;
@@ -1519,61 +1606,82 @@ function updateShuttle(S0, t, cam) {
     return vadd(cam.pos, vadd(vadd(vscale(basis.fwd, rel.depth), vscale(basis.right, rel.nx * halfW)), vscale(basis.up, rel.ny * halfH)));
   };
 
-  const u = clamp01((t - SHUTTLE_START) / (SHUTTLE_END - SHUTTLE_START));
-  const rel = shuttleRel(u);
+  const rel = shuttleAt(t);
   const p = relToLocal(rel);
   rig.position.set(p[0], p[1], p[2]);
-  // 机头沿路径切线（+Z 为机头方向）
-  const p2 = relToLocal(shuttleRel(Math.min(1, u + 0.004)));
-  let dir = vsub(p2, p);
-  if (Math.hypot(dir[0], dir[1], dir[2]) < 1e-5) dir = fwd; else dir = vnorm(dir);
-  _flyTmpObj.position.set(p[0], p[1], p[2]);
-  _flyTmpObj.up.set(0, 1, 0);
-  _flyTmpObj.lookAt(p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]);
-  rig.quaternion.copy(_flyTmpObj.quaternion);
-  rig.rotateZ(-0.2 - 0.12 * Math.sin(Math.PI * u));
-  const sc = 2.2 * (u < 0.1 ? lerp(0.65, 1, u / 0.1) : 1) * (u > 0.93 ? lerp(1, 0.08, (u - 0.93) / 0.07) : 1);
-  rig.scale.setScalar(sc);
+  // 姿态：船头(+Z)始终朝前（略偏向运动方向），机尾双引擎朝镜头；yaw/pitch 关键帧 C1 平滑，无扭脖
+  const poseAt = (tt) => {
+    const rr = shuttleAt(tt);
+    const pp = relToLocal(rr);
+    const dir = vnorm(vadd(vscale(fwd, 1), vadd(vscale(right, Math.sin(rr.yaw)), vscale(up, Math.sin(rr.pitch)))));
+    _flyTmpObj.position.set(pp[0], pp[1], pp[2]);
+    _flyTmpObj.up.set(0, 1, 0);
+    // 该多瑙河模型实际机头朝 -Z：lookAt 取反方向，才能让机头朝前进方向、机尾(+Z)双引擎正对镜头
+    _flyTmpObj.lookAt(pp[0] - dir[0], pp[1] - dir[1], pp[2] - dir[2]);
+    const q = _flyTmpObj.quaternion.clone();
+    return { p: pp, q, depth: rr.depth };
+  };
+  const pose = poseAt(t);
+  rig.quaternion.copy(pose.q);
+  rig.rotateZ(0.04);
+  rig.scale.setScalar(3.0);
 
   for (let i = 0; i < S0.shuttleGlows.length; i++) {
     const g = S0.shuttleGlows[i];
-    g.material.opacity = (i === S0.shuttleGlows.length - 1 ? 0.28 : 0.86) * (0.8 + 0.2 * Math.sin(t * 30 + i));
+    g.material.opacity = (i === S0.shuttleGlows.length - 1 ? 0.30 : 0.92) * (0.8 + 0.2 * Math.sin(t * 30 + i));
   }
-
-  if (tr && t - tr.lastT > 0.022) {
-    tr.lastT = t;
-    tr.hist.unshift({ nx: rel.nx, ny: rel.ny, depth: rel.depth });
-    if (tr.hist.length > tr.max) tr.hist.pop();
-  }
-  updateShuttleTrail(S0, { relToLocal, fade: 1 }, t);
+  updateShuttleTrail(S0, { poseAt, right, up }, t);
 }
 
 function updateShuttleTrail(S0, ctx, t) {
   const tr = S0?.shuttleTrail;
-  if (!tr) return;
-  const trp = tr.points;
-  if (!ctx || t < SHUTTLE_START) {
-    trp.visible = false;
-    if (t < SHUTTLE_START) { tr.hist.length = 0; tr.lastT = -1; }
+  if (!tr?.mesh) return;
+  const mesh = tr.mesh;
+  const engines = S0.shuttleEngineLocals;
+  if (!ctx || !engines?.length || t < SHUTTLE_START || t >= CUT_T) {
+    mesh.visible = false;
     return;
   }
-  const fade = t <= SHUTTLE_END ? 1 : 1 - clamp01((t - SHUTTLE_END) / 0.75);
-  if (fade <= 0) { trp.visible = false; return; }
-  trp.visible = true;
-  const pos = trp.geometry.attributes.position;
-  const col = trp.geometry.attributes.color;
-  const n = tr.max;
-  for (let i = 0; i < n; i++) {
-    if (i < tr.hist.length) {
-      const h = tr.hist[i];
-      const q = ctx.relToLocal(h);
-      const x = i / (n - 1);
-      const b = Math.pow(1 - x, 1.15) * ctx.fade * fade;
-      pos.setXYZ(i, q[0], q[1], q[2]);
-      col.setXYZ(i, 0.46 * b + 0.2 * b * (1 - x), 0.74 * b, 1.0 * b);
-    } else {
-      pos.setXYZ(i, 0, 0, 0);
-      col.setXYZ(i, 0, 0, 0);
+  const amp = smooth(clamp01((t - 34.9) / 1.25));  // 尾迹随贴近镜头从无到满屏
+  if (amp <= 0.01) { mesh.visible = false; return; }
+  mesh.visible = true;
+  const pos = mesh.geometry.attributes.position;
+  const col = mesh.geometry.attributes.color;
+  const n = tr.n, cols = tr.cols;
+  const histDur = lerp(0.20, 0.95, smooth(clamp01((t - 34.8) / 1.35)));  // 远处尾迹短、近处拉长
+  const DT = histDur / (n - 1);
+  const SC = 3.0;                                   // rig 缩放
+  const cur = ctx.poseAt(t);
+  const tmp = new THREE.Vector3();
+  const colFrac = [0, 0.36, 1, 0.36, 0];            // 5 列亮度轮廓：两侧透明→中心亮
+  for (let sk = 0; sk < tr.strips; sk++) {
+    const local = engines[Math.min(sk, engines.length - 1)];
+    // 引擎偏移用当前姿态旋转后固定套在整条历史轨迹上，两条蓝色喷流始终拖在船尾后方
+    const off = tmp.set(local.x * SC, local.y * SC, local.z * SC).applyQuaternion(cur.q).clone();
+    const base = sk * n * cols;
+    for (let i = 0; i < n; i++) {
+      const age = i / (n - 1);                     // 0=引擎处 1=最老尾端
+      const tj = Math.max(SHUTTLE_START, t - i * DT);
+      const pose = ctx.poseAt(tj);
+      // 老尾迹斜向右下坠并散开，形成原片那种朝右下喷出的粗蓝光柱
+      const drop = Math.pow(age, 1.25) * 0.24 * amp * pose.depth * 0.315;
+      const cx = pose.p[0] + off.x - ctx.up[0] * drop;
+      const cy = pose.p[1] + off.y - ctx.up[1] * drop;
+      const cz = pose.p[2] + off.z - ctx.up[2] * drop;
+      const fresh = 1 - age;
+      const w = pose.depth * 0.028 * (0.30 + 0.70 * fresh);
+      const b = Math.pow(fresh, 1.05) * amp * 1.2;
+      // 饱和电光蓝：根部青蓝、尾部深钴蓝（压低红通道，避免发白发灰）
+      const cr = (0.03 + 0.10 * fresh) * b;
+      const cg = (0.32 + 0.26 * fresh) * b;
+      const cb = (0.95 + 0.08 * fresh) * b;
+      for (let k = 0; k < cols; k++) {
+        const s = (k / (cols - 1)) * 2 - 1;        // -1..1
+        const vi = base + i * cols + k;
+        pos.setXYZ(vi, cx + ctx.up[0] * w * s, cy + ctx.up[1] * w * s, cz + ctx.up[2] * w * s);
+        const f = colFrac[k];
+        col.setXYZ(vi, cr * f, cg * f, cb * f);
+      }
     }
   }
   pos.needsUpdate = true;
