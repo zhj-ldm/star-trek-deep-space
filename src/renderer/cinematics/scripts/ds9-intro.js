@@ -2274,7 +2274,7 @@ function updateShuttleTrail(S0, ctx, t) {
   const pos = mesh.geometry.attributes.position;
   const col = mesh.geometry.attributes.color;
   const n = tr.n, cols = tr.cols;
-  const histDur = lerp(0.20, 0.95, smooth(clamp01((t - 34.8) / 1.35)));  // 远处尾迹短、近处拉长
+  const histDur = lerp(0.11, 0.46, smooth(clamp01((t - 34.8) / 1.35)));  // 缩短尾迹，转弯时不会拖出一大截硬折线
   const DT = histDur / (n - 1);
   const SC = 3.0;                                   // rig 缩放
   const cur = ctx.poseAt(t);
@@ -2293,19 +2293,20 @@ function updateShuttleTrail(S0, ctx, t) {
       const tj = Math.max(SHUTTLE_START, t - i * DT);
       const pose = ctx.poseAt(tj);
       // 尾迹尾部缓慢下坠飘散，叠加极轻微的横向扰动（不是笔直硬光柱）
-      const drop = Math.pow(age, 1.15) * 0.18 * amp * pose.depth * 0.315 * (halo ? 1.25 : 1.0);
-      const sway = Math.sin(age * 9.0 - t * 4.0 + sk * 1.7) * pose.depth * 0.004 * age;
+      const drop = Math.pow(age, 1.4) * 0.09 * amp * pose.depth * 0.315 * (halo ? 1.15 : 1.0);
+      const sway = Math.sin(age * 7.0 - t * 4.0 + sk * 1.7) * pose.depth * 0.0022 * age;
       const cx = pose.p[0] + off.x - ctx.up[0] * drop + ctx.right[0] * sway;
       const cy = pose.p[1] + off.y - ctx.up[1] * drop + ctx.right[1] * sway;
       const cz = pose.p[2] + off.z - ctx.up[2] * drop + ctx.right[2] * sway;
-      // 宽度：亮芯细而稳，外晕随尾端逐渐散开；亮度尾部按幂次平滑衰减到 0（不再像被截断）
-      const nozzle = 0.22 + 0.78 * smooth(clamp01(age * 9));   // 喷口处收细，随后散开
+      // 宽度：喷口收细 → 中段略鼓 → 尾端逐渐收成尖（不再平头截断）
+      const nozzle = 0.18 + 0.82 * smooth(clamp01(age * 11));
+      const tailTaper = Math.pow(fresh, 0.8);
       const w = (halo
-        ? pose.depth * 0.025 * (0.50 + 1.15 * Math.pow(age, 0.8))
-        : pose.depth * 0.0105 * (0.42 + 0.85 * Math.pow(age, 0.7))) * nozzle;
-      const b = halo
-        ? Math.pow(fresh, 1.35) * amp * 0.42
-        : Math.pow(fresh, 2.2) * amp * (0.72 + 0.10 * Math.sin(t * 38 + engIdx * 2.1));
+        ? pose.depth * 0.021 * (0.55 + 0.65 * smooth(clamp01(age * 3.5)))
+        : pose.depth * 0.0095 * (0.50 + 0.60 * smooth(clamp01(age * 3.5)))) * nozzle * tailTaper;
+      // 尾部透明度平滑渐隐（半透明拖尾，末端完全融进背景）
+      const fade = halo ? Math.pow(fresh, 1.45) : Math.pow(fresh, 2.0);
+      const b = fade * amp * (halo ? 0.36 : (0.68 + 0.09 * Math.sin(t * 38 + engIdx * 2.1)));
       // 根部偏亮青白、尾部过渡到深钴蓝
       const cr = (halo ? 0.035 : lerp(0.04, 0.42, fresh)) * b;
       const cg = (halo ? 0.20 : lerp(0.14, 0.68, fresh)) * b;
