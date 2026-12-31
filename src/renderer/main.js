@@ -2270,6 +2270,20 @@ function switchPlayerTo(id) {
   }
   aiShips.push(oldEnt);
 
+  // 记录该舰原本的「轨道运动」参数：之后玩家开推进器产生的速度增量不属于轨道速度，
+  // 解除其上的子船对接时子船只继承这一份轨道速度（不跟着玩家发动机速度跑）。
+  if (target.R > 0 && target.omega && target.e1 && target.e2 && target.center) {
+    env.playerOrbitParams = {
+      bodyKey: target.bodyKey ?? env.relBase?.key ?? null,
+      center: target.center.slice(),
+      R: target.R,
+      e1: target.e1.slice(),
+      e2: target.e2.slice(),
+      omega: target.omega,
+    };
+  } else {
+    env.playerOrbitParams = null;   // 原本定点/静止的目标：轨道速度为 0
+  }
   playerDef = target.def;
   playerGroup = target.group;
   if (target.metrics) shipMetrics = target.metrics;
@@ -6562,6 +6576,20 @@ function boardAiShip(target) {
   shipRoot.add(target.group);
   aiShips.push(oldEnt);
 
+  // 记录该舰原本的「轨道运动」参数：之后玩家开推进器产生的速度增量不属于轨道速度，
+  // 解除其上的子船对接时子船只继承这一份轨道速度（不跟着玩家发动机速度跑）。
+  if (target.R > 0 && target.omega && target.e1 && target.e2 && target.center) {
+    env.playerOrbitParams = {
+      bodyKey: target.bodyKey ?? env.relBase?.key ?? null,
+      center: target.center.slice(),
+      R: target.R,
+      e1: target.e1.slice(),
+      e2: target.e2.slice(),
+      omega: target.omega,
+    };
+  } else {
+    env.playerOrbitParams = null;   // 原本定点/静止的目标：轨道速度为 0
+  }
   playerDef = target.def;
   playerGroup = target.group;
   if (target.metrics) shipMetrics = target.metrics;

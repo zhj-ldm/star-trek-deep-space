@@ -532,23 +532,64 @@ export class DockingSystem {
     const pose = dockingPose(parent, child.dockedTo.port ?? 0, child.def);
     child.dockedTo = null;
     if (pose) {
-      // 与子舰侧解除一致：原地解锁（位置与停靠时一致），速度与母舰完全同步。
-      // 位置锚到母舰的锚天体上：rel = 母舰 rel + 精确停靠偏移 off（远星系不量化）。
+      // 原地解锁（位置与停靠时一致）。释放后只保留「轨道速度」：
+      // 母舰被玩家操控时，推进器/脉冲产生的速度增量不算轨道速度，子船不能跟着
+      // 母舰的发动机一起加速，也不能挂 holdTo 一直随动（否则永远同速跟着玩家）。
       const pr = this.env.rel;
       const rel = [pr[0] + pose.off.x, pr[1] + pose.off.y, pr[2] + pose.off.z];
       setRel(child, this.env.relBase.center, rel);
       child.bodyKey = this.env.relBase.key ?? child.bodyKey;
-      child.vel = [parent.vel[0], parent.vel[1], parent.vel[2]];
       child.quat.copy(pose.quat);
-      child.static = true;
-      child.staticPos = child.pos.slice();
-      child.staticRel = rel.slice();
-      child.staticQuat = child.quat.clone();
-      // 随动保持：解除后相对母舰位置不变，不被母舰的高速飞行甩开（偏移用精确 off）
-      child.holdTo = {
-        targetId: me,
-        offset: [pose.off.x, pose.off.y, pose.off.z],
-      };
+      child.holdTo = null;
+      // 轨道速度来源：优先母舰原本的轨道参数（换舰时记录），其次玩家当前圆轨道保持
+      const op = this.env.playerOrbitParams;
+      const oh = (!op && this.env.orbitHold) ? this.env.orbitHold : null;
+      if (op || oh) {
+        const o = op ?? oh;
+        const c = o.center;
+        const ex = o.e1, ey = o.e2;
+        // 相对轨道中心的小量偏移 + 当前相位（rad）
+        const rx = rel[0] - (c[0] - this.env.relBase.center[0]);
+        const ry = rel[1] - (c[1] - this.env.relBase.center[1]);
+        const rz = rel[2] - (c[2] - this.env.relBase.center[2]);
+        const Rc = Math.max(1, Math.hypot(rx, ry, rz));
+        const phase = Math.atan2(
+          (rx * ey[0] + ry * ey[1] + rz * ey[2]) / Rc,
+          (rx * ex[0] + ry * ex[1] + rz * ex[2]) / Rc,
+        );
+        child.center = c.slice();
+        child.bodyKey = o.bodyKey ?? child.bodyKey;
+        child.R = Rc;
+        child.e1 = ex.slice();
+        child.e2 = ey.slice();
+        child.omega = o.omega;
+        child.phase = phase - o.omega * this.env.time;
+        child.relBody = [rx, ry, rz];
+        child.pos = [c[0] + rx, c[1] + ry, c[2] + rz];
+        child.static = false;
+        child.staticPos = null;
+        child.staticRel = null;
+        child.staticQuat = null;
+        // 保持释放瞬间的船体朝向，不被轨道切向强制改姿
+        child.fixedQuat = pose.quat.clone();
+        // 轨道切向速度（与母舰原轨道一致，不含玩家发动机增量）
+        const cT = Math.cos(phase), sT = Math.sin(phase);
+        child.vel = [
+          (-ey[0] * sT + ex[0] * cT) * Rc * o.omega,
+          (-ey[1] * sT + ex[1] * cT) * Rc * o.omega,
+          (-ey[2] * sT + ex[2] * cT) * Rc * o.omega,
+        ];
+        child.orbitLike = true;
+      } else {
+        // 母舰本身是定点（空间站/船坞）：轨道速度为 0，子船原地悬停，不跟随母舰发动机
+        child.vel = [0, 0, 0];
+        child.static = true;
+        child.staticPos = child.pos.slice();
+        child.staticRel = rel.slice();
+        child.staticQuat = child.quat.clone();
+        child.fixedQuat = null;
+        child.orbitLike = false;
+      }
     }
     this.onBanner?.(L(
       `已解除对接 · ${child.short ?? child.name ?? child.id}`,
