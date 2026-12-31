@@ -5,6 +5,8 @@ import { SOLAR_BY_KEY } from '../shared/solar/solarBodies.js';
 import { GALAXY_PROFILES } from '../shared/galaxy/galaxyProfiles.js';
 import { L, isEn, onLangChange, toggleLang } from '../shared/i18n.js';
 import { readTerrainEnabled, writeTerrainEnabled, setTerrainEnabled } from '../shared/planet/terrain.js';
+import { CONFIG } from '../shared/config.js';
+import { CINEMATIC_SCRIPTS } from './cinematics/scripts/index.js';
 
 // 阵营名做成中英两套，使用时再按当前语言取（切换语言后重渲染即生效）
 const FACTION_LABEL = {
@@ -389,12 +391,13 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       syncButtons();
     };
 
-    const enter = () => {
+    const enter = (arg) => {
       if (!selected) return;
+      const cinematic = typeof arg === 'string' && arg ? arg : '';
       root.style.display = 'none';
       window.removeEventListener('focus', onFocus);
       window.shipAPI?.focusWindow?.();
-      resolve({ def: selected, campaignId: activeCampaignId });
+      resolve({ def: selected, campaignId: activeCampaignId, cinematic: cinematic || undefined });
     };
     const onFocus = () => {
       /* 编辑器保存后返回：刷新列表、各世界单位数与飞船管理 */
@@ -718,6 +721,35 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       syncTerrainBtn();
       window.dispatchEvent(new CustomEvent('planet-terrain-toggle', { detail: terrainOn }));
     });
+
+    // 程序化影片 / 开场动画入口：受 CONFIG.cinematics.enabled 与 startScreenEntry 控制
+    // 选好脚本点「放映」→ 带着 cinematic id 直接进入游戏，boot 完成后由导演播放（Esc 退出回驾驶舱）。
+    {
+      const row = document.getElementById('ss-cinematic-row');
+      const sel = document.getElementById('ss-cinematic-select');
+      const playBtn = document.getElementById('ss-cinematic-play');
+      const enabled = CONFIG.cinematics?.enabled !== false && CONFIG.cinematics?.startScreenEntry !== false;
+      if (!enabled) {
+        row?.classList.add('hidden');
+      } else if (sel && playBtn) {
+        sel.innerHTML = '';
+        const none = document.createElement('option');
+        none.value = '';
+        none.textContent = L('不播放（正常进入）', 'None (normal entry)');
+        sel.appendChild(none);
+        for (const sc of CINEMATIC_SCRIPTS) {
+          const opt = document.createElement('option');
+          opt.value = sc.id;
+          opt.textContent = L(sc.title, sc.title);
+          if (sc.description) opt.title = sc.description;
+          sel.appendChild(opt);
+        }
+        playBtn.addEventListener('click', () => {
+          if (!sel.value) return;
+          enter(sel.value);
+        });
+      }
+    }
 
     // 帧率上限（120 / 60 / 30）：存 localStorage，并通知主循环即时生效（见 main.js 的 fpscap 监听）
     const fpsCapSelect = document.getElementById('ss-fps-cap');

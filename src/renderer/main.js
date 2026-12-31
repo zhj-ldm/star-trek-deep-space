@@ -26,6 +26,7 @@ import { createStarfieldTexture, createSpaceEnvTexture } from './space/starfield
 import { galaxyProfileKey } from '../shared/galaxy/galaxyProfiles.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../shared/solar/solarBodies.js';
 import { WarpFx } from './effects/warpFx.js';
+import { CinematicDirector } from './cinematics/director.js';
 import { BajoranWormholeSystem } from './space/bajoranWormholeSystem.js';
 import {
   NebulaSystem, NEBULA_KEY, NEBULA_LABEL, NEBULA_CENTER_OFFSET_M,
@@ -5253,9 +5254,16 @@ worldSavePop?.addEventListener('mousedown', (e) => {
   if (e.target === worldSavePop) closeWorldSaveAsDialog();
 });
 
+// 程序化影片 / 开场动画导演（boot 内创建；CONFIG.cinematics.enabled=false 时保持 null）
+let cinematic = null;
 const NO_INPUT = location.search.includes('noinput');
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Shift') shiftHeld = true;
+  // 影片模式：按键全部交给导演（Esc 退出 / R 重播 / 空格暂停 / ←→ 跳转），不落到游戏操作
+  // F12/F5 与带 ⌘/⌃/⌥ 的系统快捷键仍交给浏览器（方便开 DevTools）
+  const cineBrowserKey = e.key === 'F12' || e.key === 'F5' || e.metaKey || e.ctrlKey || e.altKey;
+  if (!cineBrowserKey && cinematic?.onKeyDown(e)) { e.preventDefault(); return; }
+  if (cinematic?.active) return;
   if (NO_INPUT || e.repeat) return;
   if (playerDead) return;                    // 本舰已被摧毁：等待接管/退出
   // 输入框内不拦截按键（星图搜索）
@@ -5518,6 +5526,7 @@ let pressAt = null;
 let sawPressed = false;
 let lastMouse = { x: 0, y: 0 };
 window.addEventListener('mousedown', (e) => {
+  if (cinematic?.active) return;
   if (NO_INPUT || playerDead || e.button !== 0 || isUiEvent(e)) return;
   if (interiorOn && interiorAvailable() && interiorMove.active) return;   // 室内第一人称环视中：点击不拖动/不开火
   shipAudio.resume();
@@ -5528,6 +5537,7 @@ window.addEventListener('mousedown', (e) => {
   lastMouse = { x: e.clientX, y: e.clientY };
 });
 window.addEventListener('mouseup', (e) => {
+  if (cinematic?.active) { dragging = false; pressAt = null; return; }
   if (e.button !== 0) return;
   // 只有"按下后没怎么移动"的干净点击才算锁定；拖动永远是拖动（步行模式下不触发舰载武器点击）
   if (!onFoot && dragging && pressAt && Math.hypot(e.clientX - pressAt.x, e.clientY - pressAt.y) < 5) {
@@ -5539,6 +5549,7 @@ window.addEventListener('mouseup', (e) => {
 window.addEventListener('mouseleave', () => { dragging = false; pressAt = null; });
 window.addEventListener('blur', () => { dragging = false; pressAt = null; });
 window.addEventListener('mousemove', (e) => {
+  if (cinematic?.active) return;
   if (NO_INPUT) return;
   combat?.onPointerMove(e.clientX, e.clientY);
   if (interiorOn && interiorAvailable() && interiorMove.active) {
@@ -5579,6 +5590,7 @@ window.addEventListener('mousemove', (e) => {
 window.addEventListener('wheel', (e) => {
   if (isUiEvent(e)) return;        // 星图/面板内滚动不缩放飞船镜头
   e.preventDefault();
+  if (cinematic?.active) return;
   if (NO_INPUT) return;
   // 缩放任何时候都允许（包括虫洞管道内）
   if (interiorOn && interiorAvailable()) {
@@ -6913,6 +6925,171 @@ window.addEventListener('fpscap', (e) => {
   if (v === 120 || v === 30 || v === 60) { fpsCap = v; lastDrawAt = 0; }
 });
 
+// ================= 程序化影片导演的相机/状态桥接 =================
+const _cineF = new Vector3();
+const _cineU = new Vector3();
+const _cineR = new Vector3();
+const _cineU2 = new Vector3();
+const _cineLookDir = new Vector3();
+const _cineUp = new Vector3();
+const _cineQ = new Quaternion();
+const _cineView = new Vector3();
+
+/** 把导演的相机规格换算成主循环使用的相机相对渲染（camRender）与相机姿态 */
+function applyCinematicCameraSpec(spec) {
+  if (!spec) return false;
+  if (env._relDirty) env.resyncRel();
+  // 锚点天体：相机/飞船坐标都相对它的中心（近距离场景不会丢浮点精度）
+  let B = null;
+  if (spec.anchor) B = typeof spec.anchor === 'string' ? (env.bodies.find((b) => b.key === spec.anchor) ?? null) : spec.anchor;
+  if (!B) B = env.relBase ?? env.primary;
+  const A = B.center;
+  const rb = env.relBase ?? env.primary;
+  const sRel = (rb === B && env.rel)
+    ? [env.rel[0], env.rel[1], env.rel[2]]
+    : [rb.center[0] - A[0] + env.rel[0], rb.center[1] - A[1] + env.rel[1], rb.center[2] - A[2] + env.rel[2]];
+  let camRel, lookRel;
+  if (spec.mode === 'anchor') {
+    const pos = spec.pos ?? [0, 0, 0];
+    const look = spec.lookAt ?? sRel;
+    camRel = [pos[0], pos[1], pos[2]];
+    lookRel = [look[0], look[1], look[2]];
+    if (Array.isArray(spec.up)) _cineUp.set(spec.up[0], spec.up[1], spec.up[2]).normalize();
+    else {
+      const r = Math.hypot(camRel[0], camRel[1], camRel[2]) || 1;
+      _cineUp.set(camRel[0] / r, camRel[1] / r, camRel[2] / r);
+    }
+  } else {
+    // 飞船局部基：F 前 / U 上 / R 右（up × forward）/ U2 真上（forward × right）
+    const F = _cineF.set(controller.forward.x, controller.forward.y, controller.forward.z).normalize();
+    const U = _cineU.set(controller.up.x, controller.up.y, controller.up.z).normalize();
+    const R = _cineR.crossVectors(U, F).normalize();
+    const U2 = _cineU2.crossVectors(F, R).normalize();
+    let base = sRel;
+    if (spec.target && spec.target !== 'player') {
+      const tgt = aiShips.find((sh) => sh.id === spec.target);
+      if (tgt?.pos) base = [tgt.pos[0] - A[0], tgt.pos[1] - A[1], tgt.pos[2] - A[2]];
+    }
+    const tx = base[0], ty = base[1], tz = base[2];
+    if (spec.mode === 'shipLocal') {
+      const p = spec.pos ?? [0, 0, 0];
+      const l = spec.lookAt ?? [0, 0, 10];
+      camRel = [
+        tx + R.x * p[0] + U2.x * p[1] + F.x * p[2],
+        ty + R.y * p[0] + U2.y * p[1] + F.y * p[2],
+        tz + R.z * p[0] + U2.z * p[1] + F.z * p[2],
+      ];
+      lookRel = [
+        tx + R.x * l[0] + U2.x * l[1] + F.x * l[2],
+        ty + R.y * l[0] + U2.y * l[1] + F.y * l[2],
+        tz + R.z * l[0] + U2.z * l[1] + F.z * l[2],
+      ];
+      _cineUp.copy(U2);
+    } else { // shipOrbit
+      const o = spec.targetOffset ?? [0, 0, 0];
+      const cX = tx + R.x * o[0] + U2.x * o[1] + F.x * o[2];
+      const cY = ty + R.y * o[0] + U2.y * o[1] + F.y * o[2];
+      const cZ = tz + R.z * o[0] + U2.z * o[1] + F.z * o[2];
+      const yaw = (spec.yawDeg ?? 0) * Math.PI / 180;
+      const pitch = (spec.pitchDeg ?? 0) * Math.PI / 180;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+      // yaw=0 正后方(-F)，正值绕到右侧(+R)；pitch 正值在船体上方(+U2)
+      const dx = (-F.x * cy + R.x * sy) * cp + U2.x * sp;
+      const dy = (-F.y * cy + R.y * sy) * cp + U2.y * sp;
+      const dz = (-F.z * cy + R.z * sy) * cp + U2.z * sp;
+      const d = spec.dist ?? 800;
+      camRel = [cX + dx * d, cY + dy * d, cZ + dz * d];
+      lookRel = [cX, cY, cZ];
+      _cineUp.copy(U2);
+      if (spec.worldUp) {
+        const r = Math.hypot(camRel[0], camRel[1], camRel[2]) || 1;
+        _cineUp.set(camRel[0] / r, camRel[1] / r, camRel[2] / r);
+      }
+    }
+  }
+  if (spec.rollDeg) {
+    _cineView.set(lookRel[0] - camRel[0], lookRel[1] - camRel[1], lookRel[2] - camRel[2]).normalize();
+    _cineQ.setFromAxisAngle(_cineView, spec.rollDeg * Math.PI / 180);
+    _cineUp.applyQuaternion(_cineQ);
+  }
+  camRender.ax = A[0]; camRender.ay = A[1]; camRender.az = A[2];
+  camRender.x = camRel[0]; camRender.y = camRel[1]; camRender.z = camRel[2];
+  camRender.sx = sRel[0]; camRender.sy = sRel[1]; camRender.sz = sRel[2];
+  camRender.px = sRel[0] - camRel[0];
+  camRender.py = sRel[1] - camRel[1];
+  camRender.pz = sRel[2] - camRel[2];
+  camWorld.set(A[0] + camRel[0], A[1] + camRel[1], A[2] + camRel[2]);
+  camera.position.set(0, 0, 0);
+  _lookFrom.set(0, 0, 0);
+  _lookTo.set(lookRel[0] - camRel[0], lookRel[1] - camRel[1], lookRel[2] - camRel[2]);
+  lookMat.lookAt(_lookFrom, _lookTo, _cineUp);
+  camera.quaternion.setFromRotationMatrix(lookMat);
+  camera.updateMatrixWorld();
+  camera.getWorldDirection(camForward);
+  camUpW.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+  camRight.crossVectors(camForward, camUpW).normalize();
+  camUp.crossVectors(camRight, camForward).normalize();
+  const fov = Number.isFinite(spec.fov) ? spec.fov : (CONFIG.cinematics?.defaultFov ?? 48);
+  if (Math.abs(camera.fov - fov) > 0.01) {
+    camera.fov = fov;
+    camFovDeg = fov;
+    camera.updateProjectionMatrix();
+  }
+  return true;
+}
+
+/** 影片开场前：退出室内/出舱等一切玩家控制态，冻结 AI，清空按键与自动驾驶 */
+function prepareCinematicStart() {
+  if (onFoot) {
+    onFoot = false;
+    foot.firstPerson = false;
+    foot.keys.w = foot.keys.a = foot.keys.s = foot.keys.d = false;
+    if (foot.root) foot.root.visible = false;
+    updateFootBar();
+  }
+  if (interiorOn) toggleInteriorView(false);
+  for (const k in keys) keys[k] = false;
+  shiftHeld = false;
+  dragging = false;
+  pressAt = null;
+  rcsLeverKeys.up = false;
+  rcsLeverKeys.down = false;
+  try { autopilot.cancel(); autopilot.stopOrbit(); } catch { /* 忽略 */ }
+  try { docking.cancelApproach?.(); } catch { /* 忽略 */ }
+  env.thrustInput = 0;
+  env.rcsInput = [0, 0, 0];
+  env.rcsGear = null;
+  env.rcsLever = null;
+  env.impulseActive = false;
+  env.impulseBraking = false;
+  env.orbitHold = false;
+  env.autoVel = null;
+  setAiFrozenState(true, { announce: false });
+}
+
+/** 影片结束：恢复相机 FOV / 船体显示 / AI，静止归位；后续主循环自然接管 */
+function finishCinematic() {
+  for (const k in keys) keys[k] = false;
+  shiftHeld = false;
+  dragging = false;
+  pressAt = null;
+  env.v = [0, 0, 0];
+  env.thrustAccel = 0;
+  env.dragAccel = 0;
+  env.autoVel = null;
+  env.orbitHold = false;
+  env.impulseActive = false;
+  env.impulseBraking = false;
+  env.setWarp?.(false);
+  shipRoot.visible = true;
+  shipRoot.scale.set(1, 1, 1);
+  camera.fov = CONFIG.camera.fovDeg;
+  camFovDeg = CONFIG.camera.fovDeg;
+  camera.updateProjectionMatrix();
+  setAiFrozenState(false, { announce: false });
+  acc = 0;
+}
+
 function frame(now) {
   if (fpsCap > 0) {
     if (now - lastDrawAt < 1000 / fpsCap - 2) return;
@@ -6951,13 +7128,20 @@ function frame(now) {
     return;
   }
 
-  const pitchDir = onFoot ? 0 : (keys.pitchDown ? +1 : 0) + (keys.pitchUp ? -1 : 0);
-  const rollDir = onFoot ? 0 : (keys.rollLeft ? +1 : 0) + (keys.rollRight ? -1 : 0);
-  const yawDir = onFoot ? 0 : (keys.yawLeft ? +1 : 0) + (keys.yawRight ? -1 : 0);
+  // 程序化影片模式：跳过玩家输入与物理推进，只按脚本时间线摆放飞船与相机
+  let cineActive = false;
+  if (cinematic?.active) {
+    cinematic.update(raw);
+    cineActive = !!cinematic?.active;
+  }
+
+  const pitchDir = (onFoot || cineActive) ? 0 : (keys.pitchDown ? +1 : 0) + (keys.pitchUp ? -1 : 0);
+  const rollDir = (onFoot || cineActive) ? 0 : (keys.rollLeft ? +1 : 0) + (keys.rollRight ? -1 : 0);
+  const yawDir = (onFoot || cineActive) ? 0 : (keys.yawLeft ? +1 : 0) + (keys.yawRight ? -1 : 0);
 
   // 虫洞穿越中：飞船由虫洞系统沿通道轴线推进，屏蔽一切转头/平移/档位/自动驾驶，
   // 让飞船自动穿过通道（视角拖动与缩放不受限，玩家随时可以看）。
-  const inWormhole = !!wormholeSystem?.inTransit;
+  const inWormhole = !cineActive && !!wormholeSystem?.inTransit;
   if (inWormhole) {
     env.thrustInput = 0;
     env.rcsInput = [0, 0, 0];
@@ -6967,11 +7151,20 @@ function frame(now) {
     env.impulseBraking = false;
     env.orbitHold = false;
     env.warpActive = false;
+  } else if (cineActive) {
+    // 影片模式：输入归零（曲速等状态由脚本通过 api.ship 控制，不能在这里清掉）
+    env.thrustInput = 0;
+    env.rcsInput = [0, 0, 0];
+    env.rcsGear = null;
+    env.rcsLever = null;
+    env.impulseActive = false;
+    env.impulseBraking = false;
+    env.orbitHold = false;
   }
-  const ts = inWormhole ? 1 : effectiveTimeScale();   // 通道内固定 1× 实时，飞满 10 秒
+  const ts = (inWormhole || cineActive) ? 1 : effectiveTimeScale();   // 通道内固定 1× 实时，飞满 10 秒
 
   // 导航/自动驾驶在物理步进之前设定本帧的曲速限速与转向（避免首帧全速冲过头）
-  if (!inWormhole) {
+  if (!inWormhole && !cineActive) {
     updateNav(raw);
     docking.updateApproach(raw);
     if (!onFoot) autopilot.update(raw);
@@ -6979,23 +7172,23 @@ function frame(now) {
 
   // 常规低速推进 = O/L 脉冲档位；RCS 平移 = ↑↓ / ←→ / [ ]
   env.thrustInput = 0;
-  env.rcsInput = inWormhole ? [0, 0, 0] : [
+  env.rcsInput = (inWormhole || cineActive) ? [0, 0, 0] : [
     keys.rcsRight ? 1 : (keys.rcsLeft ? -1 : 0),
     keys.rcsUp ? 1 : (keys.rcsDown ? -1 : 0),
     keys.rcsFwd ? 1 : (keys.rcsBack ? -1 : 0),
   ];
   // 曲速伴飞：允许用正常脉冲档位/RCS 微调相对速度（叠加在曲速基准速度上）
   const warpEscortFormation = autopilot.mode === 'warp-intercept' && autopilot.wi?.phase === 'formation';
-  const gearAllowed = !inWormhole && (
+  const gearAllowed = !inWormhole && !cineActive && (
     (env.impulseMode !== 'high' && !env.warpActive && !warpPending
       && !env.impulseActive && !env.impulseBraking && !env.orbitHold
       && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked)
     || (warpEscortFormation && env.warpActive)
   );
-  if (!inWormhole && !onFoot) updateRcsLever(raw);
+  if (!inWormhole && !onFoot && !cineActive) updateRcsLever(raw);
   env.rcsGear = null;
-  env.rcsLever = (gearAllowed && !onFoot) ? rcsLever : null;
-  if (!inWormhole) {
+  env.rcsLever = (gearAllowed && !onFoot && !cineActive) ? rcsLever : null;
+  if (!inWormhole && !cineActive) {
     updateVelHold();
     updateVelSync();
   }
@@ -7005,7 +7198,8 @@ function frame(now) {
   // 飞船姿态就一顿一顿地抖。给 1 ms 容差并夹住残余时间，让 60 Hz 稳定一帧一步。
   let steps = 0;
   updateTimeHud(ts);
-  while (acc >= DT - 0.001 && steps < 8) {
+  if (cineActive) acc = 0;            // 影片模式不跑玩家物理，累加器清零避免退出后补帧
+  while (!cineActive && acc >= DT - 0.001 && steps < 8) {
     // 一帧只推进一次：advance 内部按 600 个子步封顶，不要再在外面切段放大子步总数
     // 穿越中时间倍率已固定为 1，姿态输入也固定为 0（机头由虫洞系统锁定）
     env.advance(DT, ts, { pitchDir: inWormhole ? 0 : pitchDir, rollDir: inWormhole ? 0 : rollDir, yawDir: inWormhole ? 0 : yawDir, rcs: env.rcsInput });
@@ -7015,7 +7209,7 @@ function frame(now) {
   // 本帧实际推进的物理模拟时间：战役脚本按它推进，与玩家物理步进严格对齐。
   // 若脚本用 raw rAF 时间，267 km/s 的方块会因 raw 的毫秒级抖动相对固定步进的玩家/相机
   // 每帧前后跳几百米（就是近看方块一直来回抖的原因）。
-  const simDt = steps * DT * ts;
+  const simDt = cineActive ? raw : steps * DT * ts;
   perfAccum(pAcc, 'physics');
 
   // T6: 本帧要跑的 AI 固定步数（30Hz）；帧间残余计入 aiAcc，积压过多时丢弃避免追帧
@@ -7032,7 +7226,7 @@ function frame(now) {
   // 共享舰船网格（T3：AI 软分离查询用；碰撞阶段会按当前位姿再重建）
   rebuildShipGrid();
   // 编队 AI（必须在 updateAiPoses 之前：它接管编队舰的位姿并置 engaged）；运动/决策走固定步长
-  if (!aiFrozen) {
+  if (!aiFrozen && !cineActive) {
     for (let i = 0; i < aiSteps; i++) fleetAI?.update(AI_DT, camRender);
     // 开火调度/充能/光束表现跟渲染帧跑（不能跟 AI 步长，否则视觉会跳）
     fleetAI?.updateWeapons(raw, camRender, simDt);
@@ -7041,20 +7235,24 @@ function frame(now) {
   updateAiPoses(env.time);
   // 战役脚本必须在碰撞之前更新：否则脚本舰（博格方块）的 s.pos 比玩家慢一帧，
   // 267 km/s 下一帧就是 4.4 km（大于方块护盾尺寸），碰撞检测会永远对不上/直接穿过。
-  if (!aiFrozen) campaignRuntime?.update(simDt, camRender);
-  autopilot.postUpdate(simDt);
-  docking.syncDocked();
-  resolveDockedPoses();
-  // 舰船碰撞（同阵营对 + 敌我对，护盾椭球碰撞；在相机定位前处理，玩家位移本帧即生效）
-  resolveShipCollisions();
+  if (!aiFrozen && !cineActive) campaignRuntime?.update(simDt, camRender);
+  if (!cineActive) {
+    autopilot.postUpdate(simDt);
+    docking.syncDocked();
+    resolveDockedPoses();
+    // 舰船碰撞（同阵营对 + 敌我对，护盾椭球碰撞；在相机定位前处理，玩家位移本帧即生效）
+    resolveShipCollisions();
+  }
   // 近地视觉抬升先算出来：室内相机要跟着一起抬，否则舰体被抬起、相机不动，看着像视角被往前拉。
   // 只影响表现，不改物理。
-  const groundLift = computeGroundLift();
-  if (onFoot) updateFoot(raw);
+  const groundLift = cineActive ? null : computeGroundLift();
+  if (cineActive && cinematic.applyCamera()) {
+    // 影片导演已直接写入相机位姿（camRender / camera），不跑玩家相机
+  } else if (onFoot) updateFoot(raw);
   else placeCamera(raw, groundLift);
   // 曲速启动镜头导演：蓄力/拉长/飞走段把相机钉在原地（不追尾）。
   // 室内视角不接管：人坐在舰桥里，镜头必须跟着座舱，不能被拉出去看飞走的船。
-  if (!interiorOn && !onFoot && cameraMode !== 'free' && !env.groundContact && warpFx.holdCamera(camRender, camera)) {
+  if (!cineActive && !interiorOn && !onFoot && cameraMode !== 'free' && !env.groundContact && warpFx.holdCamera(camRender, camera)) {
     // 镜头导演接管：机位已在「天体中心 + 高精度小量」空间里冻结好，
     // 这里只按冻结值重算渲染偏移（绝对不能拿绝对坐标相减：远域星系 ULP 上百公里）
     camWorld.set(camRender.ax + camRender.x, camRender.ay + camRender.y, camRender.az + camRender.z);
@@ -7075,9 +7273,10 @@ function frame(now) {
     shipRoot.visible = true;
     shipRoot.scale.set(1, 1, 1);
   }
+  if (cineActive) shipRoot.visible = cinematic.shipVisible;   // 脚本可用 api.ship.setVisible(false) 隐藏本舰
   // 敌舰 AI：移动/开火（必须在 AI 组位置写入之前）；运动/决策走固定步长，武器表现逐帧
   rebuildShipGrid();
-  if (!aiFrozen) {
+  if (!aiFrozen && !cineActive) {
     for (let i = 0; i < aiSteps; i++) npcCombat?.update(AI_DT, camRender);
     npcCombat?.updateWeapons(raw, camRender, simDt);
   }
@@ -7085,13 +7284,13 @@ function frame(now) {
   campaignRuntime?.updateVisuals?.(raw, camRender);
   // 编队舰高精度渲染偏移：必须在 updateAiShips 之前算，否则慢一帧——曲速时一帧就是
   // 天文数字级的路程，整支编队会远远落在指挥舰后面。
-  if (!aiFrozen) fleetAI?.updateRenderRel?.();
+  if (!aiFrozen && !cineActive) fleetAI?.updateRenderRel?.();
   // AI 舰（相机相对渲染）
   updateAiShips(camRender);
   // 护盾-护盾碰撞的轻微护盾受击亮斑（碰撞阶段已记录世界坐标接触点，此时 camRender 已就绪）
   flushCollisionShieldFx(camRender);
   // 编队舰曲速特效：必须在 AI 组位姿写入之后（特效会改舰组的位置/缩放/可见性）
-  if (!aiFrozen) fleetAI?.updateWarpFx(raw);
+  if (!aiFrozen && !cineActive) fleetAI?.updateWarpFx(raw);
   shipInstancer.update(camera);
   perfAccum(pAcc, 'aiCam');
   // 武器/锁定/护盾（依赖本帧更新后的舰体与 AI 位置）
@@ -7139,7 +7338,7 @@ function frame(now) {
   fpsT += raw;
   if (fpsT >= 0.5) { fps = frames / fpsT; frames = 0; fpsT = 0; }
   window.__adaptQuality?.(raw);
-  updateHud(fps);
+  if (!cineActive) updateHud(fps);
   perfAccum(pAcc, 'fxHud');
   if (renderPipeline) renderPipeline.render(); else renderer.render(scene, camera);
   if (fxLayer && fxLayer.hasActiveContent()) fxLayer.render();
@@ -7335,6 +7534,7 @@ async function boot() {
   }
   const selected = picked?.def ?? picked;
   const startCampaignId = picked?.campaignId ?? '';
+  const pendingCinematic = params.get('cinematic') || picked?.cinematic || '';
   if (!selected) throw new Error(L('ships/ 中没有可用飞船，请用飞船编辑器新建', 'No usable ships in ships/ · create one with the ship editor'));
   worldCatalogDefs = defs.slice();
   // 当前世界信息与运行态快照元信息（开始界面可能已切换世界，必须在选完船之后读）
@@ -7661,6 +7861,23 @@ async function boot() {
   if (location.search.includes('starmap')) { smPanel.classList.remove('hidden'); smResize(); }
   window.shipAPI?.focusWindow?.();
 
+  // 程序化影片 / 开场动画导演：CONFIG.cinematics.enabled=false 时完全不启用
+  if (CONFIG.cinematics?.enabled !== false) {
+    cinematic = new CinematicDirector({
+      env, controller, aiShips,
+      applyCameraSpec: applyCinematicCameraSpec,
+      prepareStart: prepareCinematicStart,
+      finishStop: finishCinematic,
+      setAiFrozen: (v) => setAiFrozenState(v, { announce: false }),
+      setTimeScale: (x) => setTimeScale(x),
+    });
+    window.__cinematic = cinematic;
+    if (pendingCinematic) {
+      const started = cinematic.start(pendingCinematic);
+      console.log('CINEMATIC_START ' + JSON.stringify({ id: pendingCinematic, started }));
+    }
+  }
+
   // 贴地飞行巡检（--hugtest）：定高贴地巡航 + 持续拖动视角，采完帧时打 HUG_REPORT
   if (new URLSearchParams(location.search).has('hugtest')) {
     runHugFlight({ env, controller, rig, planets, planet, camera, renderer, shipRoot })
@@ -7705,6 +7922,7 @@ async function boot() {
     toggleVelSync,
     toggleCameraMode,
     getCameraMode: () => cameraMode,
+    cinematic,
   };
   window.__warpToggle = toggleWarp;      // 调试/巡检入口（--warpdemo）
   window.__warpState = () => ({ state: warpFx.state, fov: camera.fov, far: camera.far, scaleZ: +shipRoot.scale.z.toFixed(3) });

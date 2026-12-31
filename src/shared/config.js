@@ -219,6 +219,16 @@ export const CONFIG = {
     lateralTau_s: 0.6,        // 侧向速度朝船头收敛的时间常数
   },
 
+  // ---------------- 程序化影片 / 开场动画导演（cinematic director）
+  // enabled=false 时整个系统关闭：开始界面无入口、?cinematic 不生效、热键不响应。
+  // 脚本放在 src/renderer/cinematics/scripts/ 并在 scripts/index.js 注册。
+  cinematics: {
+    enabled: true,               // 总开关：是否启用程序化影片/开场动画
+    startScreenEntry: true,      // 开始界面显示「影片 / 开场动画」下拉入口
+    defaultFov: 48,              // 脚本未指定 fov 时的默认视场角（度）
+    devHotkeys: true,            // 播放中允许 R 重播 / 空格暂停 / ←→ 快退快进 / Esc 退出
+  },
+
   // ---------------- 地球轨道自动盘旋
   orbit: {
     defaultAlt_km: 400,

@@ -1082,6 +1082,34 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
 #start-screen #ss-world-select:focus, #start-screen #ss-fps-cap:focus, #start-screen #ss-campaign-select:focus{
   outline:1px solid rgba(247,212,128,.55);
 }
+/* ---------------- 程序化影片 / 开场动画（Cinematic Director） ---------------- */
+#start-screen #ss-cinematic-select{ border-left-color:#e05a4f; }
+.ss-cine-line{ display:flex; gap:5px; align-items:center; }
+.ss-cine-line #ss-cinematic-select{ flex:1; min-width:0; }
+#start-screen #ss-cinematic-play{ width:auto; min-width:56px; border-left-color:#e05a4f; }
+body.cinematic-mode #start-screen{ display:none !important; }
+/* UI 显隐由影片脚本/导演程序化控制（api.ui.hide()/show()/set(bool)，见 director.js 的 setUiVisible） */
+body.cinematic-mode.cinematic-ui-hidden #ops-menu,
+body.cinematic-mode.cinematic-ui-hidden #ops-col,
+body.cinematic-mode.cinematic-ui-hidden #foot-bar,
+body.cinematic-mode.cinematic-ui-hidden #sm-panel{ display:none !important; }
+body.cinematic-mode{ cursor:none; }
+#cinematic-overlay{ position:fixed; inset:0; display:none; pointer-events:none; z-index:60; }
+#cinematic-overlay .cine-bars{ position:absolute; inset:0; }
+#cinematic-overlay .cine-bar{ position:absolute; left:0; right:0; height:7.5vh; background:#000; }
+#cinematic-overlay .cine-bar.top{ top:0; }
+#cinematic-overlay .cine-bar.bottom{ bottom:0; }
+#cinematic-overlay .cine-fade{ position:absolute; inset:0; background:#000; opacity:0; }
+#cinematic-overlay .cine-title{
+  position:absolute; left:0; right:0; top:38%; text-align:center; opacity:0;
+  transition:opacity .45s ease; color:#f5e6bf; text-shadow:0 2px 18px rgba(0,0,0,.85);
+}
+#cinematic-overlay .cine-title .t{ font:italic 700 clamp(28px,5vw,64px)/1.1 Georgia,var(--font); letter-spacing:.16em; }
+#cinematic-overlay .cine-title .s{ margin-top:10px; font:400 clamp(12px,1.4vw,18px)/1.2 var(--font); letter-spacing:.22em; opacity:.85; }
+#cinematic-overlay .cine-caption{
+  position:absolute; left:16px; bottom:calc(7.5vh + 10px); opacity:0; transition:opacity .3s ease;
+  font:12px/1.4 var(--font); color:rgba(245,230,191,.82); text-shadow:0 1px 4px #000; white-space:nowrap;
+}
 .ss-side-btns{ display:grid; grid-template-columns:1fr 1fr; gap:5px; }
 #start-screen .ss-world button{
   height:25px; padding:0 9px; border:none; cursor:pointer; white-space:nowrap;
@@ -1469,6 +1497,15 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
                 <div class="ss-world">
                   <span class="ss-world-label" data-en="PLANET TERRAIN">星球表面地形</span>
                   <button id="ss-terrain-toggle" type="button" aria-pressed="false" title="关闭时只渲染低模光滑球面，不烘焙地形；开启后按星球贴图生成地形起伏">星球表面地形：关闭（默认）</button>
+                </div>
+                <div class="ss-world" id="ss-cinematic-row">
+                  <span class="ss-world-label" data-en="CINEMATIC">影片 / 开场动画</span>
+                  <div class="ss-cine-line">
+                    <select id="ss-cinematic-select" title="选择一段程序化影片（开场动画 / 短片），点「放映」在游戏内直接播放" data-en-title="Pick a procedural cinematic (intro / short film) and press Play to run it in-game">
+                      <option value="">不播放（正常进入）</option>
+                    </select>
+                    <button id="ss-cinematic-play" type="button" class="primary" data-en="Play" title="在游戏内直接放映所选影片（Esc 可随时退出）">放映</button>
+                  </div>
                 </div>
                 <div class="ss-world-create hidden" id="ss-world-create">
                   <input id="ss-world-name" type="text" maxlength="24" placeholder="世界名称，例如：世界二 · 联邦边境" data-en-placeholder="World name, e.g. World 2 · Federation Border" />
