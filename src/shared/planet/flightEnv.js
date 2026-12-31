@@ -85,8 +85,9 @@ export class PlanetFlight {
     this.impulseMode = 'normal';
     this.thrustInput = 0;       // 保留字段：历史 O/L 按住推力（现已由 rcsGear 接管）
     this.rcsInput = [0, 0, 0];  // [右, 上, 前] RCS 平移（-1..1，按住生效）
-    // 低速档位（RCS 家族）：null = 不接管；整数 -4..4 = 后退/前进档
+    // 低速档位（RCS 家族）：rcsGear = 旧离散档位（AI/兼容用）；rcsLever = 玩家连续推杆目标速度（m/s，-1000..+1000），非 null 时优先
     this.rcsGear = null;
+    this.rcsLever = null;
     // 速度同步参考系：低速 RCS 档位与高速脉冲都叠加在这个速度之上
     this.syncFrameVel = null;
     // 自动驾驶速度指令（世界系，m/s）：非 null 时接管推进（轨道转移 / 拦截接近）
@@ -150,6 +151,7 @@ export class PlanetFlight {
     this.autoVel = null;
     this.orbitHold = null;
     this.rcsGear = null;
+    this.rcsLever = null;
     this.impulseActive = false;
     this.impulseBraking = false;
     this.impulseLevel = 0;
@@ -394,7 +396,10 @@ export class PlanetFlight {
         const rg = this.cfg.rcsGear ?? {};
         const speeds = rg.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
         const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear ?? 0)));
-        const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
+        const lever = this.rcsLever;
+        const target = (lever !== null && lever !== undefined)
+          ? Math.max(-1000, Math.min(1000, lever))
+          : (g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1]);
         const relV = sub(this.v, follow);
         const cur = dot(relV, fwd);
         const speeding = target !== 0
@@ -535,14 +540,17 @@ export class PlanetFlight {
       this.vNose = dot(this.v, fwd);
       this.mode = 'auto';
       this.inKepler = false;
-    } else if (this.rcsGear !== null) {
+    } else if (this.rcsGear !== null || this.rcsLever !== null) {
       // 低速档位推进（RCS 家族）：目标速度 = 参考系速度 + 船头 × 档位速度。
       // 参考系为 0 时是普通飞行；速度同步时 = 目标舰速度，0 档就自动保持与目标同速。
       const rg = this.cfg.rcsGear ?? {};
       const speeds = rg.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
       const frame = this.syncFrameVel ?? ZERO3;
-      const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear)));
-      const target = g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1];
+      const g = Math.max(-speeds.length, Math.min(speeds.length, Math.round(this.rcsGear ?? 0)));
+      const lever = this.rcsLever;
+      const target = (lever !== null && lever !== undefined)
+        ? Math.max(-1000, Math.min(1000, lever))
+        : (g === 0 ? 0 : Math.sign(g) * speeds[Math.abs(g) - 1]);
       const relV = sub(this.v, frame);
       const cur = dot(relV, fwd);
       const speeding = target !== 0
@@ -831,6 +839,7 @@ export class PlanetFlight {
       this.autoVel = null;
       this.orbitHold = null;
       this.rcsGear = null;
+      this.rcsLever = null;
     }
     if (!active) {
       const f = [this.controller.forward.x, this.controller.forward.y, this.controller.forward.z];
@@ -855,6 +864,7 @@ export class PlanetFlight {
       this.autoVel = null;
       this.orbitHold = null;
       this.rcsGear = null;
+      this.rcsLever = null;
     }
   }
 
@@ -923,6 +933,7 @@ export class PlanetFlight {
     this.impulseActive = false;
     this.impulseBraking = false;
     this.rcsGear = null;
+    this.rcsLever = null;
     // 入轨时船头对齐切向、机腹朝地（只对齐一次；之后姿态交给玩家自由调整）
     const c = Math.cos(angle), s = Math.sin(angle);
     const rel = add(scale(e1, R * c), scale(e2, R * s));

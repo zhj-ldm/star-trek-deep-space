@@ -2,7 +2,7 @@
 import {
   Scene, PerspectiveCamera, Color, Vector3, Quaternion, Group, Matrix4,
   DirectionalLight, HemisphereLight, AmbientLight, PointLight, ACESFilmicToneMapping,
-  Mesh, SphereGeometry, BoxGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
+  Mesh, SphereGeometry, BoxGeometry, CylinderGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
 } from 'three';
 import { WebGPURenderer, RenderPipeline, PMREMGenerator } from 'three/webgpu';
 import { pass, renderOutput } from 'three/tsl';
@@ -1961,27 +1961,82 @@ function toggleVelSync() {
   return true;
 }
 
-// ---------------- 低速度档位（O/L 脉冲）：前进 8 档 + 后退 8 档，锁存
-let rcsGear = 0;
+// ---------------- 低速脉冲推杆（O/L）：连续目标速度 +1000 ~ -1000 m/s，默认 0
+// 按住 O 向 +1000 推、按住 L 向 -1000 推；0 → 1000 m/s 约 6 秒。
+// 过零锁停：朝 0 方向推不会直接穿过 0 进入反向，会在 0 停住并锁住该方向键，
+// 必须松开 O/L 再按一次，才能进入反向（反向回正向同理），保证玩家能停船。
+const RCS_LEVER_MAX = 1000;          // m/s，双向满档
+const RCS_LEVER_FULL_TIME_S = 6;     // 0 → 1000 m/s 推杆用时（秒）
+let rcsLever = 0;                    // 当前推杆目标速度（m/s，带符号，连续值）
+const rcsLeverKeys = { up: false, down: false };
+let rcsZeroLatch = null;             // 'up' / 'down'：过零后需松开该方向键再按
+let rcsLeverBannerAt = 0;
+function showRcsLeverBanner(force = false) {
+  const now = performance.now();
+  if (!force && now - rcsLeverBannerAt < 250) return;
+  rcsLeverBannerAt = now;
+  const r = Math.round(rcsLever);
+  flashBanner(Math.abs(r) < 1
+    ? (velSync
+      ? L(`脉冲 0 · 与 ${velSync.name} 同速`, `Impulse 0 · matching ${velSync.name}`)
+      : L('脉冲 0 · 平滑刹停', 'Impulse 0 · stopping'))
+    : L(`脉冲 ${r > 0 ? '前进' : '后退'} ${Math.abs(r)} m/s`, `Impulse ${r > 0 ? 'fwd' : 'aft'} ${Math.abs(r)} m/s`));
+}
+function setRcsLever(v, silent = false) {
+  const next = Math.max(-RCS_LEVER_MAX, Math.min(RCS_LEVER_MAX, Number(v) || 0));
+  if (Math.abs(next - rcsLever) < 1e-6) return;
+  releaseVelHold();
+  rcsLever = next;
+  if (!silent) showRcsLeverBanner(true);
+}
+/** 兼容旧接口：整数档位 → 对应档位速度（0 即停）；同时清空按住状态 */
 function setRcsGear(g, silent = false) {
   const speeds = CONFIG.rcsGear?.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
-  const next = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
-  if (next === rcsGear) return;
-  releaseVelHold();
-  rcsGear = next;
-  if (!silent) {
-    flashBanner(next === 0
-      ? (velSync
-        ? L(`脉冲 0 档 · 与 ${velSync.name} 同速`, `Impulse 0 · matching ${velSync.name}`)
-        : L('脉冲 0 档 · 平滑刹停', 'Impulse 0 · coasting'))
-      : L(`脉冲 ${next > 0 ? '前进' : '后退'} ${Math.abs(next)} 档 · ${speeds[Math.abs(next) - 1]} m/s`,
-        `Impulse ${next > 0 ? 'fwd' : 'aft'} ${Math.abs(next)} · ${speeds[Math.abs(next) - 1]} m/s`));
+  const n = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
+  rcsLeverKeys.up = false;
+  rcsLeverKeys.down = false;
+  rcsZeroLatch = null;
+  setRcsLever(n === 0 ? 0 : Math.sign(n) * speeds[Math.abs(n) - 1], silent);
+}
+/** 每帧：按住 O/L 连续推杆（过零锁停） */
+function updateRcsLever(dt) {
+  const up = rcsLeverKeys.up, down = rcsLeverKeys.down;
+  // 松开对应方向键即解除过零锁存
+  if (!up && rcsZeroLatch === 'up') rcsZeroLatch = null;
+  if (!down && rcsZeroLatch === 'down') rcsZeroLatch = null;
+  let dir = 0;
+  if (up && !down) dir = +1;
+  else if (down && !up) dir = -1;
+  if (!dir) return;
+  // 刚在 0 停住并锁住的方向键：必须松手再按
+  if (rcsZeroLatch === (dir > 0 ? 'up' : 'down')) return;
+  // 离开 0 的方向键解除另一侧锁存
+  if (dir > 0 && rcsZeroLatch === 'down') rcsZeroLatch = null;
+  if (dir < 0 && rcsZeroLatch === 'up') rcsZeroLatch = null;
+  const rate = (RCS_LEVER_MAX / Math.max(RCS_LEVER_FULL_TIME_S, 0.1)) * Math.max(0, dt);
+  const prev = rcsLever;
+  let next = prev + dir * rate;
+  if ((prev > 0 && next <= 0) || (prev < 0 && next >= 0)) {
+    // 过零：停在 0，并锁住当前方向键（松手再按才能进反向）
+    rcsZeroLatch = dir > 0 ? 'up' : 'down';
+    releaseVelHold();
+    rcsLever = 0;
+    flashBanner(dir > 0
+      ? L('脉冲 0 m/s · 已停船，松开 O 再按进入前进', 'Impulse 0 m/s · stopped, release O then press again for ahead')
+      : L('脉冲 0 m/s · 已停船，松开 L 再按进入倒车', 'Impulse 0 m/s · stopped, release L then press again for astern'));
+    return;
   }
+  const hitEnd = (next >= RCS_LEVER_MAX && prev < RCS_LEVER_MAX)
+    || (next <= -RCS_LEVER_MAX && prev > -RCS_LEVER_MAX);
+  next = Math.max(-RCS_LEVER_MAX, Math.min(RCS_LEVER_MAX, next));
+  if (Math.abs(next - prev) < 1e-9) return;
+  setRcsLever(next, true);
+  if (hitEnd) showRcsLeverBanner(true);   // 仅在推到 ±1000 满档时横幅提示，过程看 HUD 数值
 }
 /** 每帧：仍无手动输入就续锁目标速度；有任何推进/自动驾驶/停靠动作即解除 */
 function updateVelHold() {
   if (!velHold) return;
-  const manual = rcsGear !== 0
+  const manual = Math.abs(rcsLever) > 1e-3 || rcsLeverKeys.up || rcsLeverKeys.down
     || env.thrustInput !== 0
     || env.rcsInput[0] !== 0 || env.rcsInput[1] !== 0
     || env.impulseActive || env.impulseBraking
@@ -5025,7 +5080,7 @@ opsMenu = new OpsMenu({
       impulseLevel: env.impulseLevel,
       impulseActive: env.impulseActive,
       braking: env.impulseBraking,
-      rcsGear,
+      rcsGear: rcsLever,
       pulseState: combat?.pulseState ?? 'idle',
       pulseEnergy: combat ? Math.round(combat.pulseEnergy) : 0,
       pulseCd: combat ? Math.max(0, combat.pulseCd) : 0,
@@ -5376,14 +5431,12 @@ window.addEventListener('keydown', (e) => {
     combat?.clearLock(true);
   }
   else if (k === 'o') {
-    if (warpEscort) setRcsGear(rcsGear + 1);
-    else if (env.impulseMode === 'high') stepImpulse(+1);
-    else setRcsGear(rcsGear + 1);
+    if (env.impulseMode === 'high' && !warpEscort) stepImpulse(+1);
+    else rcsLeverKeys.up = true;       // 按住连续推高（过零锁停见 updateRcsLever）
   }
   else if (k === 'l') {
-    if (warpEscort) setRcsGear(rcsGear - 1);
-    else if (env.impulseMode === 'high') stepImpulse(-1);
-    else setRcsGear(rcsGear - 1);
+    if (env.impulseMode === 'high' && !warpEscort) stepImpulse(-1);
+    else rcsLeverKeys.down = true;     // 按住连续推低
   }
   else if (k === 'w') keys.pitchDown = true;
   else if (k === 's') keys.pitchUp = true;
@@ -5411,6 +5464,8 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Shift') shiftHeld = false;
   const k = e.key.toLowerCase();
+  if (k === 'o') { rcsLeverKeys.up = false; if (rcsZeroLatch === 'up') rcsZeroLatch = null; }
+  if (k === 'l') { rcsLeverKeys.down = false; if (rcsZeroLatch === 'down') rcsZeroLatch = null; }
   // 只有第一人称移动解锁时（或该键正被室内走动持有）才把 keyup 拦给室内；否则放行给飞船按键正常松开
   if (interiorOn && interiorAvailable() && (interiorMove.active || interiorMove.held.has(k))
     && (k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
@@ -5441,6 +5496,7 @@ window.addEventListener('blur', () => {
   keys.rcsUp = keys.rcsDown = keys.rcsLeft = keys.rcsRight = false;
   keys.rcsFwd = keys.rcsBack = false;
   foot.keys = { w: false, a: false, s: false, d: false };
+  rcsLeverKeys.up = false; rcsLeverKeys.down = false;
   interiorMove.held.clear();
   shiftHeld = false;
   stopInteriorPointerLook();
@@ -6105,10 +6161,14 @@ const foot = {
   keys: { w: false, a: false, s: false, d: false },
   body: null,
   dir: [0, 1, 0],          // 脚下地表方向（相对天体中心的单位向量）
+  up: [0, 1, 0],           // 平滑后的地表法线（小人贴合坡面倾斜；起点为径向）
   face: [0, 0, 1],         // 朝向（切向）
-  speed: 9,                // m/s
+  speed: 9,                // 步行速度 m/s（按住 Shift 冲刺 ×1.8）
+  sprintMul: 1.8,
   camYaw: 0, camPitch: 0.2, camDist: 9,
   root: null,              // 小人模型（相机相对渲染，直接挂在 scene 上）
+  rig: null,               // 关节骨架引用（肩/肘/髋/膝/躯干/头）
+  anim: { phase: 0, blend: 0, time: 0 },   // 走路动画：相位 / 移动混合 / 空闲呼吸时间
   barKey: '',
 };
 const footBarEl = document.getElementById('foot-bar');
@@ -6118,6 +6178,7 @@ const _footX = new Vector3();
 const _footY = new Vector3();
 const _footZ = new Vector3();
 const _footUp = new Vector3();
+const _footNormal = [0, 1, 0];
 
 /** 切平面基（e1, e2 与 dir 正交；用于相机偏航角与行走方向） */
 function footBasis() {
@@ -6130,21 +6191,168 @@ function footBasis() {
 
 function ensureFootAvatar() {
   if (foot.root) return;
-  const g = new Group();
-  // 简单小人：红制服躯干 + 手臂、深色裤子、肉色头；原点在脚底，面朝 +Z，身高约 1.8 m
-  const uniform = new MeshStandardMaterial({ color: 0xc0392b, roughness: 0.75, metalness: 0.08, emissive: 0x241417 });
-  const pants = new MeshStandardMaterial({ color: 0x20242e, roughness: 0.85, metalness: 0.08, emissive: 0x101217 });
-  const skin = new MeshStandardMaterial({ color: 0xd8a07a, roughness: 0.8, metalness: 0.0, emissive: 0x241a12 });
-  const add = (geo, mat, x, y, z) => { const m = new Mesh(geo, mat); m.position.set(x, y, z); g.add(m); return m; };
-  add(new BoxGeometry(0.16, 0.82, 0.2), pants, -0.11, 0.41, 0);
-  add(new BoxGeometry(0.16, 0.82, 0.2), pants, 0.11, 0.41, 0);
-  add(new BoxGeometry(0.42, 0.62, 0.24), uniform, 0, 1.05, 0);
-  add(new BoxGeometry(0.12, 0.56, 0.16), uniform, -0.28, 1.03, 0);
-  add(new BoxGeometry(0.12, 0.56, 0.16), uniform, 0.28, 1.03, 0);
-  add(new SphereGeometry(0.14, 12, 10), skin, 0, 1.52, 0);
-  g.visible = false;
-  scene.add(g);
-  foot.root = g;
+  const mat = (color, roughness = 0.78, metalness = 0.05, emissive = 0x000000) =>
+    new MeshStandardMaterial({ color, roughness, metalness, emissive });
+  const red = mat(0xb0231f, 0.72, 0.06, 0x1e0a0a);        // 指挥红制服
+  const black = mat(0x14161c, 0.82, 0.08, 0x08090c);      // 肩轭 / 领口 / 袖口
+  const pants = mat(0x1b1e26, 0.86, 0.06, 0x0a0b0e);      // 深色裤
+  const boot = mat(0x0c0d11, 0.55, 0.25, 0x050506);       // 靴子
+  const skin = mat(0xd9a27c, 0.8, 0.0, 0x2a1c14);         // 肤色
+  const hair = mat(0x2a1c14, 0.9, 0.02, 0x0d0806);        // 头发
+  const gold = mat(0xd8b34a, 0.35, 0.85, 0x2a2008);       // 胸章
+  const eye = mat(0x101014, 0.5, 0.1);
+  const mk = (geo, m, x = 0, y = 0, z = 0) => { const mesh = new Mesh(geo, m); mesh.position.set(x, y, z); return mesh; };
+  const grp = (x = 0, y = 0, z = 0) => { const g = new Group(); g.position.set(x, y, z); return g; };
+
+  // 原点在脚底，+Y 向上，+Z 面朝前，站高 ≈1.88 m；全部由带枢轴的关节 Group 组成
+  const root = new Group();
+  const body = grp();                      // 整体起伏 / 前倾 / 侧摆
+  root.add(body);
+  const hips = grp(0, 0.94, 0);            // 髋关节高度
+  body.add(hips);
+
+  // 骨盆 / 腰带
+  const pelvis = mk(new CylinderGeometry(0.17, 0.155, 0.2, 12), pants, 0, -0.02, 0);
+  pelvis.scale.set(1, 1, 0.74);
+  hips.add(pelvis);
+  const belt = mk(new CylinderGeometry(0.172, 0.168, 0.065, 12), black, 0, 0.08, 0);
+  belt.scale.set(1, 1, 0.75);
+  hips.add(belt);
+
+  // 躯干（红色制服 + 黑色肩轭 + 立领 + 金色胸章）
+  const torso = grp(0, 0.1, 0);
+  hips.add(torso);
+  const chest = mk(new CylinderGeometry(0.21, 0.165, 0.52, 14), red, 0, 0.26, 0);
+  chest.scale.set(1, 1, 0.72);
+  torso.add(chest);
+  const yoke = mk(new CylinderGeometry(0.22, 0.205, 0.16, 14), black, 0, 0.47, 0);
+  yoke.scale.set(1, 1, 0.74);
+  torso.add(yoke);
+  torso.add(mk(new CylinderGeometry(0.075, 0.082, 0.075, 12), black, 0, 0.58, 0));
+  torso.add(mk(new BoxGeometry(0.055, 0.04, 0.014), gold, -0.085, 0.42, 0.148));
+
+  // 脖子 / 头
+  const neck = grp(0, 0.6, 0);
+  torso.add(neck);
+  neck.add(mk(new CylinderGeometry(0.05, 0.058, 0.1, 10), skin, 0, 0.02, 0));
+  const head = grp(0, 0.105, 0.005);
+  neck.add(head);
+  const skull = mk(new SphereGeometry(0.118, 18, 14), skin, 0, 0.03, 0);
+  skull.scale.set(0.92, 1.08, 0.98);
+  head.add(skull);
+  const jaw = mk(new SphereGeometry(0.086, 14, 10), skin, 0, -0.022, 0.03);
+  jaw.scale.set(0.92, 0.82, 1.0);
+  head.add(jaw);
+  const hairCap = mk(new SphereGeometry(0.127, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.56), hair, 0, 0.045, -0.012);
+  hairCap.rotation.x = -0.16;
+  hairCap.scale.set(0.95, 1.05, 1.0);
+  head.add(hairCap);
+  head.add(mk(new SphereGeometry(0.02, 8, 6), skin, 0, 0.012, 0.12));
+  head.add(mk(new SphereGeometry(0.013, 8, 6), eye, -0.042, 0.045, 0.106));
+  head.add(mk(new SphereGeometry(0.013, 8, 6), eye, 0.042, 0.045, 0.106));
+  head.add(mk(new BoxGeometry(0.05, 0.012, 0.016), hair, -0.042, 0.078, 0.104));
+  head.add(mk(new BoxGeometry(0.05, 0.012, 0.016), hair, 0.042, 0.078, 0.104));
+  head.add(mk(new SphereGeometry(0.025, 8, 6), skin, -0.11, 0.03, 0));
+  head.add(mk(new SphereGeometry(0.025, 8, 6), skin, 0.11, 0.03, 0));
+
+  // 手臂：肩 → 上臂 → 肘 → 前臂 → 手（枢轴在肩窝/肘）
+  function buildArm(side) {
+    const shoulder = grp(side * 0.235, 0.46, 0);
+    torso.add(shoulder);
+    shoulder.add(mk(new CylinderGeometry(0.068, 0.056, 0.28, 10), red, 0, -0.14, 0));
+    shoulder.add(mk(new SphereGeometry(0.072, 10, 8), black, 0, 0.01, 0));
+    const elbow = grp(0, -0.28, 0);
+    shoulder.add(elbow);
+    elbow.add(mk(new CylinderGeometry(0.054, 0.046, 0.25, 10), red, 0, -0.125, 0));
+    elbow.add(mk(new CylinderGeometry(0.051, 0.051, 0.045, 10), black, 0, -0.245, 0));
+    const hand = mk(new SphereGeometry(0.05, 10, 8), skin, 0, -0.292, 0.006);
+    hand.scale.set(0.78, 1.15, 0.62);
+    elbow.add(hand);
+    return { shoulder, elbow };
+  }
+  const armL = buildArm(-1), armR = buildArm(1);
+
+  // 腿：髋 → 大腿 → 膝 → 小腿 + 靴子（枢轴在髋/膝）
+  function buildLeg(side) {
+    const hip = grp(side * 0.105, -0.02, 0);
+    hips.add(hip);
+    hip.add(mk(new CylinderGeometry(0.088, 0.07, 0.44, 12), pants, 0, -0.22, 0));
+    const knee = grp(0, -0.44, 0);
+    hip.add(knee);
+    knee.add(mk(new SphereGeometry(0.067, 10, 8), pants, 0, 0, 0));
+    knee.add(mk(new CylinderGeometry(0.064, 0.05, 0.38, 12), pants, 0, -0.19, 0));
+    knee.add(mk(new CylinderGeometry(0.058, 0.062, 0.14, 12), boot, 0, -0.33, 0));
+    knee.add(mk(new BoxGeometry(0.115, 0.1, 0.26), boot, 0, -0.43, 0.055));
+    const toe = mk(new SphereGeometry(0.062, 10, 8), boot, 0, -0.44, 0.165);
+    toe.scale.set(0.95, 0.72, 1.25);
+    knee.add(toe);
+    return { hip, knee };
+  }
+  const legL = buildLeg(-1), legR = buildLeg(1);
+
+  root.visible = false;
+  scene.add(root);
+  foot.root = root;
+  foot.rig = { body, hips, torso, neck, head, armL, armR, legL, legR };
+  foot.anim = { phase: 0, blend: 0, time: 0 };
+}
+
+/** 地表法线（对含高度的 surfaceRadiusOf 做有限差分，约 2.2 m 采样），用于小人贴合坡面 */
+function footTerrainNormal(body, dir, out) {
+  const R = Math.max(body.R || 1, 1);
+  const eps = Math.min(0.02, 2.2 / R);
+  const { e1, e2 } = footBasis();
+  const samp = (ax, ay, az) => env.surfaceRadiusOf(body, _fv.norm([
+    dir[0] + e1[0] * ax + e2[0] * ay, dir[1] + e1[1] * ax + e2[1] * ay, dir[2] + e1[2] * ax + e2[2] * ay,
+  ]));
+  const d = eps * R;
+  const g1 = (samp(eps, 0, 0) - samp(-eps, 0, 0)) / (2 * d);
+  const g2 = (samp(0, eps, 0) - samp(0, -eps, 0)) / (2 * d);
+  const slope = Math.hypot(g1, g2);
+  const k = slope > 1.15 ? 1.15 / slope : 1;    // 限幅 ~49°，悬崖处不翻倒
+  const n = _fv.norm([
+    dir[0] - (g1 * e1[0] + g2 * e2[0]) * k,
+    dir[1] - (g1 * e1[1] + g2 * e2[1]) * k,
+    dir[2] - (g1 * e1[2] + g2 * e2[2]) * k,
+  ]);
+  out[0] = n[0]; out[1] = n[1]; out[2] = n[2];
+  return out;
+}
+
+/** 小人关节动画：walk/sprint 步态（腿摆+膝弯、手臂反向摆+屈肘、躯干扭转前倾起伏）+ 站立呼吸 */
+function poseFootAvatar(dt, moving, sprint) {
+  const rig = foot.rig, anim = foot.anim;
+  if (!rig || !anim) return;
+  anim.time += dt;
+  const target = moving ? 1 : 0;
+  anim.blend += (target - anim.blend) * Math.min(1, dt * 9);
+  const b = anim.blend;
+  if (moving) anim.phase += dt * (sprint ? 12.4 : 8.4);
+  const p = anim.phase, t = anim.time;
+  const s = Math.sin(p);
+  const A = (sprint ? 0.8 : 0.56) * b;
+  const K = (sprint ? 1.0 : 0.72) * b;
+  const AA = (sprint ? 0.64 : 0.46) * b;
+  const idle = 1 - b;
+  const idleSway = idle * 0.018 * Math.sin(t * 1.25);
+  // 腿：大腿前后摆，后摆到前摆时膝盖弯曲抬小腿
+  rig.legL.hip.rotation.x = -s * A;
+  rig.legR.hip.rotation.x = s * A;
+  rig.legL.knee.rotation.x = K * Math.max(0, Math.sin(p + Math.PI * 0.62));
+  rig.legR.knee.rotation.x = K * Math.max(0, Math.sin(p + Math.PI * 1.62));
+  // 手臂与同侧腿反向摆，肘部自然弯曲（跑动时更收拢）
+  rig.armL.shoulder.rotation.x = s * AA;
+  rig.armR.shoulder.rotation.x = -s * AA;
+  rig.armL.shoulder.rotation.z = 0.1 + idleSway;
+  rig.armR.shoulder.rotation.z = -0.1 - idleSway;
+  rig.armL.elbow.rotation.x = -(0.22 + b * (sprint ? 0.75 : 0.4) + 0.28 * Math.max(0, s) * b + idle * 0.03 * Math.sin(t * 1.2));
+  rig.armR.elbow.rotation.x = -(0.22 + b * (sprint ? 0.75 : 0.4) + 0.28 * Math.max(0, -s) * b + idle * 0.03 * Math.sin(t * 1.2));
+  // 躯干：骨盆/胸腔反向扭转、前倾（冲刺更明显）、双脚着地时下沉的起伏
+  rig.hips.rotation.y = -s * 0.08 * b;
+  rig.torso.rotation.y = s * 0.12 * b;
+  rig.torso.rotation.x = b * (sprint ? 0.14 : 0.06);
+  rig.body.position.y = b * (0.028 * (0.5 - 0.5 * Math.cos(p * 2)) - 0.014) + idle * 0.006 * Math.sin(t * 1.7);
+  rig.body.rotation.z = s * 0.022 * b;
 }
 
 /** 当前附近可登舰列表（自己的船 + 范围内的 AI 舰），按距离升序 */
@@ -6213,6 +6421,8 @@ function disembark() {
   const dir = _fv.norm([rel[0] + side[0] * off, rel[1] + side[1] * off, rel[2] + side[2] * off]);
   foot.body = body;
   foot.dir = dir;
+  foot.up = dir.slice();
+  foot.anim = { phase: 0, blend: 0, time: 0 };
   // 面向飞船（即 -side 在切平面上的方向），相机初始正对飞船
   foot.face = _fv.norm([-side[0], -side[1], -side[2]]);
   const { e1, e2 } = footBasis();
@@ -6222,8 +6432,8 @@ function disembark() {
   foot.keys = { w: false, a: false, s: false, d: false };
   foot.barKey = '';
   onFoot = true;
-  flashBanner(L('已出舱 · WASD 步行 · 鼠标拖动转视角 · F 登舰 · 数字键选择附近飞船',
-    'Disembarked · WASD walk · drag to look · F to board · number keys pick a nearby ship'));
+  flashBanner(L('已出舱 · WASD 步行 · Shift 冲刺 · 鼠标拖动转视角 · F 登舰 · 数字键选择附近飞船',
+    'Disembarked · WASD walk · Shift sprint · drag to look · F to board · number keys pick a nearby ship'));
   updateFootBar();
   return true;
 }
@@ -6337,7 +6547,12 @@ function updateFootBar() {
   footBarEl.style.display = 'flex';
 }
 
-/** 步行模式每帧更新：WASD 移动 + 第三人称环绕相机（贴地不穿地、无突变）+ 小人摆位 */
+/** 步行冲刺可用：不在文本输入框内（Shift 被输入法/组合键使用时不算） */
+function sprintAllowed() {
+  const el = document.activeElement;
+  return !(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'));
+}
+/** 步行模式每帧更新：WASD 移动 + 地形高度碰撞 + 关节走路动画 + 第三人称环绕相机（贴地不穿地）+ 小人摆位 */
 function updateFoot(dt) {
   const body = foot.body;
   if (!body) return;
@@ -6348,44 +6563,66 @@ function updateFoot(dt) {
   ];
   const right = _fv.norm(_fv.cross(look, foot.dir));
 
-  // 1) 行走：WASD 沿相机朝向的切平面移动
+  // 1) 行走：WASD 沿相机朝向的切平面移动；Shift 冲刺加速；按地表高度碰撞（陡坡/悬崖挡停）
   const k = foot.keys;
   const mf = (k.w ? 1 : 0) - (k.s ? 1 : 0);
   const ms = (k.d ? 1 : 0) - (k.a ? 1 : 0);
+  const sprint = !!shiftHeld && sprintAllowed();
   let gr = env.surfaceRadiusOf(body, foot.dir);
+  let moving = false;
   if (mf || ms) {
     let dx = look[0] * mf + right[0] * ms;
     let dy = look[1] * mf + right[1] * ms;
     let dz = look[2] * mf + right[2] * ms;
     const dl = Math.hypot(dx, dy, dz) || 1;
-    const step = foot.speed * dt;
     dx /= dl; dy /= dl; dz /= dl;
+    const step = foot.speed * (sprint ? foot.sprintMul : 1) * dt;
     // 沿球面切向走一步再归一化回球面（保持在高精度相对坐标里）
     const px = foot.dir[0] * gr + dx * step;
     const py = foot.dir[1] * gr + dy * step;
     const pz = foot.dir[2] * gr + dz * step;
-    foot.dir = _fv.norm([px, py, pz]);
-    // 朝向平滑转到移动方向
-    const fdir = _fv.norm([dx, dy, dz]);
-    const blend = Math.min(1, dt * 10);
-    const nf = [
-      foot.face[0] + (fdir[0] - foot.face[0]) * blend,
-      foot.face[1] + (fdir[1] - foot.face[1]) * blend,
-      foot.face[2] + (fdir[2] - foot.face[2]) * blend,
-    ];
-    const d = _fv.dot(nf, foot.dir);
-    foot.face = _fv.norm([nf[0] - foot.dir[0] * d, nf[1] - foot.dir[1] * d, nf[2] - foot.dir[2] * d]);
-    gr = env.surfaceRadiusOf(body, foot.dir);
+    const nd = _fv.norm([px, py, pz]);
+    const rNew = env.surfaceRadiusOf(body, nd);
+    // 高度碰撞：地表高度抬升超过 ≈ 53° 陡坡（每走 step 抬高 > 1.35×step + 3cm）就当作崖壁挡住
+    if (rNew - gr <= step * 1.35 + 0.03) {
+      foot.dir = nd;
+      gr = rNew;
+      moving = true;
+      // 朝向平滑转到移动方向
+      const blend = Math.min(1, dt * 10);
+      const nf = [
+        foot.face[0] + (dx - foot.face[0]) * blend,
+        foot.face[1] + (dy - foot.face[1]) * blend,
+        foot.face[2] + (dz - foot.face[2]) * blend,
+      ];
+      const d = _fv.dot(nf, foot.dir);
+      foot.face = _fv.norm([nf[0] - foot.dir[0] * d, nf[1] - foot.dir[1] * d, nf[2] - foot.dir[2] * d]);
+    }
   }
+  gr = env.surfaceRadiusOf(body, foot.dir);
+
+  // 1b) 地表法线平滑（小人贴合坡面倾斜）
+  const rawN = footTerrainNormal(body, foot.dir, _footNormal);
+  const nb = Math.min(1, dt * 8);
+  foot.up[0] += (rawN[0] - foot.up[0]) * nb;
+  foot.up[1] += (rawN[1] - foot.up[1]) * nb;
+  foot.up[2] += (rawN[2] - foot.up[2]) * nb;
+  const ul = Math.hypot(foot.up[0], foot.up[1], foot.up[2]) || 1;
+  foot.up[0] /= ul; foot.up[1] /= ul; foot.up[2] /= ul;
+
+  // 1c) 关节动画（走/冲刺/站立）
+  poseFootAvatar(dt, moving, sprint && moving);
 
   // 2) 小人模型摆位（相机相对渲染：位置稍后由相机偏移算）
   const avRel = [foot.dir[0] * gr, foot.dir[1] * gr, foot.dir[2] * gr];
   if (foot.root) {
-    const f = foot.face;
-    const u = foot.dir;
+    const u = foot.up;
+    const f0 = foot.face;
+    const fd = _fv.dot(f0, u);
+    const fv = _fv.norm([f0[0] - u[0] * fd, f0[1] - u[1] * fd, f0[2] - u[2] * fd]);
     _footY.set(u[0], u[1], u[2]);
-    _footZ.set(f[0], f[1], f[2]);
-    const xv = _fv.norm(_fv.cross(u, f));
+    _footZ.set(fv[0], fv[1], fv[2]);
+    const xv = _fv.norm(_fv.cross(u, fv));
     _footX.set(xv[0], xv[1], xv[2]);
     _footMat.makeBasis(_footX, _footY, _footZ);
     _footQuat.setFromRotationMatrix(_footMat);
@@ -6452,6 +6689,11 @@ window.__foot = () => ({
   camYaw: foot.camYaw,
   camPitch: foot.camPitch,
   camDist: foot.camDist,
+  speed: foot.speed,
+  sprintMul: foot.sprintMul,
+  up: foot.up.slice(),
+  rig: !!foot.rig,
+  anim: foot.anim ? { phase: foot.anim.phase, blend: foot.anim.blend } : null,
   candidates: onFoot ? footNearbyShips().map((c) => ({ id: c.id, name: c.name, dist: Math.round(c.dist), self: !!c.self })) : [],
 });
 
@@ -6488,7 +6730,8 @@ function updateHud() {
           ? L(`高速 倒${-env.impulseLevel}`, `High R${-env.impulseLevel}`)
           : L(`高速 ${env.impulseLevel}`, `High ${env.impulseLevel}`))
         : L('高速 0', 'High 0'))
-      : (rcsGear > 0 ? L(`低速 +${rcsGear}`, `Low +${rcsGear}`) : (rcsGear < 0 ? L(`低速 ${rcsGear}`, `Low ${rcsGear}`) : L('低速 0', 'Low 0')))));
+      : (rcsLever > 0.5 ? L(`低速 +${Math.round(rcsLever)} m/s`, `Low +${Math.round(rcsLever)} m/s`)
+        : (rcsLever < -0.5 ? L(`低速 ${Math.round(rcsLever)} m/s`, `Low ${Math.round(rcsLever)} m/s`) : L('低速 0', 'Low 0')))));
   setText(el.speed, fmtSpeed(env.speed));
   setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
   setText(el.alt, fmtAlt(env.altitude));
@@ -6592,6 +6835,7 @@ function frame(now) {
     env.thrustInput = 0;
     env.rcsInput = [0, 0, 0];
     env.rcsGear = null;
+    env.rcsLever = null;
     env.impulseActive = false;
     env.impulseBraking = false;
     env.orbitHold = false;
@@ -6621,7 +6865,9 @@ function frame(now) {
       && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked)
     || (warpEscortFormation && env.warpActive)
   );
-  env.rcsGear = (gearAllowed && !onFoot) ? rcsGear : null;
+  if (!inWormhole && !onFoot) updateRcsLever(raw);
+  env.rcsGear = null;
+  env.rcsLever = (gearAllowed && !onFoot) ? rcsLever : null;
   if (!inWormhole) {
     updateVelHold();
     updateVelSync();
@@ -7324,8 +7570,9 @@ async function boot() {
   window.__flight = {
     controller, env, planet, rig, CONFIG, keys, camera, scene, renderer, aiShips,
     autopilot, combat, npcCombat, playerDef, shipRoot, docking, setTimeScale,
-    setRcsGear,
-    getRcsGear: () => rcsGear,
+    setRcsGear, setRcsLever,
+    getRcsGear: () => rcsLever,
+    getRcsLever: () => rcsLever,
     getVelHold: () => velHold,
     getVelSync: () => velSync,
     toggleVelSync,
