@@ -40,7 +40,7 @@ function burnGeoWrap(src, count) {
 }
 
 // —— 逐实例 LOD / 剔除阈值（都是「投影半径 ÷ 屏幕高度」的比例，和设备分辨率无关）——
-const LOD_MIN_TRIS = 2600;          // 单个网格三角形数 ≥ 该值就生成远距代理
+const LOD_MIN_TRIS = 6000;          // 单个网格三角形数 ≥ 该值才生成远距代理
 const LOD_TARGET_MAX = 4000;        // 代理三角形数上限
 const LOD_TARGET_MIN = 250;
 const LOD_REL_R = 0.055;            // 实例投影半径 ≥ 屏高 5.5%（直径约 11%，1080p ≈ 120px）用全模型
@@ -81,25 +81,22 @@ function localMatrixOf(root, obj) {
 
 /**
  * 远距 LOD 代理：顶点聚类（网格量化）减面。
- * 处理 position / normal / uv / color 的静态网格；tangent 等切线属性不复制
- * （没有切线时材质走屏幕导数切线帧），多套 UV/骨骼等其它属性直接放弃保持全模型绘制。
+ * 只处理属性集合为 position / normal / uv 且均为 Float32 的普通静态网格；
+ * 带切线/多套 UV/顶点色/骨骼等材质强相关属性的网格直接放弃（返回 null，保持全模型绘制）。
  */
 export function makeLodProxy(geo) {
   const posAttr = geo?.getAttribute?.('position');
   if (!posAttr || posAttr.itemSize !== 3) return null;
   for (const n of Object.keys(geo.attributes)) {
-    if (n === 'position' || n === 'normal' || n === 'uv' || n === 'color' || n === 'tangent') continue;
-    return null;
+    if (n !== 'position' && n !== 'normal' && n !== 'uv') return null;
   }
   if (geo.morphAttributes && Object.keys(geo.morphAttributes).length) return null;
   const normalAttr = geo.getAttribute('normal');
   const uvAttr = geo.getAttribute('uv');
-  const colorAttr = geo.getAttribute('color');
-  for (const a of [posAttr, normalAttr, uvAttr, colorAttr]) {
+  for (const a of [posAttr, normalAttr, uvAttr]) {
     if (a && !(a.array instanceof Float32Array)) return null;
   }
   if (uvAttr && uvAttr.itemSize < 2) return null;
-  if (colorAttr && (colorAttr.itemSize < 3 || colorAttr.itemSize > 4)) return null;
 
   const index = geo.getIndex();
   const triCount = (index ? index.count : posAttr.count) / 3;
@@ -156,25 +153,20 @@ export function makeLodProxy(geo) {
   const pos = new Float32Array(kn * 3);
   const nor = normalAttr ? new Float32Array(kn * 3) : null;
   const uv = uvAttr ? new Float32Array(kn * 2) : null;
-  const col = colorAttr ? new Float32Array(kn * colorAttr.itemSize) : null;
   const srcNor = normalAttr?.array;
   const srcUv = uvAttr?.array;
-  const srcCol = colorAttr?.array;
   const uvStride = uvAttr?.itemSize ?? 2;
-  const colStride = colorAttr?.itemSize ?? 0;
   const keep = best.keep;
   for (let k = 0; k < kn; k++) {
     const i = keep[k];
     pos[k * 3] = pa[i * 3]; pos[k * 3 + 1] = pa[i * 3 + 1]; pos[k * 3 + 2] = pa[i * 3 + 2];
     if (nor) { nor[k * 3] = srcNor[i * 3]; nor[k * 3 + 1] = srcNor[i * 3 + 1]; nor[k * 3 + 2] = srcNor[i * 3 + 2]; }
     if (uv) { uv[k * 2] = srcUv[i * uvStride]; uv[k * 2 + 1] = srcUv[i * uvStride + 1]; }
-    if (col) for (let c = 0; c < colStride; c++) col[k * colStride + c] = srcCol[i * colStride + c];
   }
   const g = new BufferGeometry();
   g.setAttribute('position', new BufferAttribute(pos, 3));
   if (nor) g.setAttribute('normal', new BufferAttribute(nor, 3));
   if (uv) g.setAttribute('uv', new BufferAttribute(uv, 2));
-  if (col) g.setAttribute('color', new BufferAttribute(col, colStride));
   g.setIndex(best.outIdx);   // 普通数组交给 three 自动选 Uint16/Uint32 索引缓冲
   return g;
 }
@@ -223,16 +215,6 @@ export class ShipInstancer {
     const template = ships[0].group;
     const entries = [];
     const paths = [];
-    // 整型模型总三角形 + 同型实例数 → 自适应 LOD 切换阈值：
-    // 同屏堆大量高面数同型模型（如星站群）时更早切减面代理，单个高面数模型也更早切。
-    let batchTris = 0;
-    template.traverse((o) => {
-      if (!o.isMesh || !o.geometry) return;
-      const idx = o.geometry.getIndex?.();
-      batchTris += ((idx ? idx.count : (o.geometry.getAttribute?.('position')?.count ?? 0)) / 3);
-    });
-    const lodRelR = LOD_REL_R * Math.max(1, Math.min(3,
-      Math.sqrt((batchTris * Math.min(ships.length, 8)) / 90000)));
     // 挂载模型（attachment_*）：高面数但缩得很小，远处（超过 ~1.5 倍舰长）按实例剔除，
     // 否则 13 艘米兰达的机库挂载就是 2000 万三角形（相机一拉远就白白烧掉）。
     const lodMaxDist = Math.max(150, Math.min(900, (ships[0].def?.length_m ?? 300) * 1.5));
@@ -300,7 +282,7 @@ export class ShipInstancer {
       radius = Math.max(radius, _v.length() + bs.radius * Math.max(sx, sy, sz));
     }
     if (!radius) radius = Math.max(150, (ships[0].def?.length_m ?? 300) * 0.75);
-    const batch = { key, ships: ships.slice(), entries, paths, radius: radius * 1.08, lodRelR };
+    const batch = { key, ships: ships.slice(), entries, paths, radius: radius * 1.08 };
     this.batches.push(batch);
     for (const s of ships) {
       const hidden = [];
@@ -377,7 +359,7 @@ export class ShipInstancer {
           // 小部件/挂载件：投影到屏幕上过小就不画（亚像素细节只烧顶点）
           if (partMin && partRel / Math.max(dist, 1e-3) < partMin) continue;
           _m.multiplyMatrices(s.group.matrix, e.local);
-          if (lod && _visRel[i] < b.lodRelR) {
+          if (lod && _visRel[i] < LOD_REL_R) {
             lod.setMatrixAt(kLo, _m);
             if (e.burnAttrLo) e.burnAttrLo.array[kLo] = _visRow[i];
             kLo++;
