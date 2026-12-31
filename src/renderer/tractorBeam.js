@@ -170,20 +170,6 @@ export class TractorBeamSystem {
       return { mesh, mat, cfg };
     });
 
-    const glowGeo = new THREE.SphereGeometry(1, 20, 14);
-    const glowMat = (opacity) => new THREE.MeshBasicMaterial({
-      color: DEFAULT_TRACTOR_COLOR, transparent: true, opacity,
-      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true, toneMapped: false,
-    });
-    this.impactGlow = new THREE.Mesh(glowGeo, glowMat(0.5));
-    this.emitterGlow = new THREE.Mesh(glowGeo, glowMat(0.75));
-    this.impactGlow.visible = false;
-    this.emitterGlow.visible = false;
-    this.impactGlow.renderOrder = 14;
-    this.emitterGlow.renderOrder = 14;
-    this.impactGlow.frustumCulled = false;
-    this.emitterGlow.frustumCulled = false;
-    this.scene.add(this.impactGlow, this.emitterGlow);
   }
 
   resolveTarget() {
@@ -378,8 +364,6 @@ export class TractorBeamSystem {
     const show = this.alpha > 0.002 && (this.active || this.target);
     if (!show) {
       this.coneGroup.visible = false;
-      this.impactGlow.visible = false;
-      this.emitterGlow.visible = false;
       if (!this.active) this.target = null;
       return;
     }
@@ -412,8 +396,6 @@ export class TractorBeamSystem {
     const dist = _start.distanceTo(_end);
     if (dist < 1e-3) {
       this.coneGroup.visible = false;
-      this.impactGlow.visible = false;
-      this.emitterGlow.visible = false;
       return;
     }
     const endR = this._lastEndR * (0.94 + 0.06 * Math.sin(this.time * 8.5));
@@ -427,16 +409,6 @@ export class TractorBeamSystem {
       u.uAlpha.value = this.alpha;
       u.uColor.value.copy(this.emitterColor);
     }
-    this.impactGlow.material.color.copy(this.emitterColor);
-    this.emitterGlow.material.color.copy(this.emitterColor);
-    this.impactGlow.material.opacity = 0.55 * this.alpha;
-    this.emitterGlow.material.opacity = 0.8 * this.alpha;
-    this.impactGlow.visible = true;
-    this.emitterGlow.visible = true;
-    this.impactGlow.position.copy(_end);
-    this.impactGlow.scale.setScalar(Math.max(0.5, endR * 0.55));
-    this.emitterGlow.position.copy(_start);
-    this.emitterGlow.scale.setScalar(Math.max(0.3, endR * 0.22));
   }
 }
 
