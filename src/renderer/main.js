@@ -5332,6 +5332,11 @@ window.addEventListener('keydown', (e) => {
       foot.keys[k] = true;
       return;
     }
+    if (k === 'i') {                       // 小人第一人称/第三人称切换（只在出舱步行状态生效）
+      e.preventDefault();
+      toggleFootFirstPerson();
+      return;
+    }
     if (k === 'f') {
       e.preventDefault();
       const cands = footNearbyShips();
@@ -6170,6 +6175,7 @@ const foot = {
   root: null,              // 小人模型（相机相对渲染，直接挂在 scene 上）
   rig: null,               // 关节骨架引用（肩/肘/髋/膝/躯干/头）
   anim: { phase: 0, blend: 0, time: 0 },   // 走路动画：相位 / 移动混合 / 空闲呼吸时间
+  firstPerson: false,      // 小人第一人称视角（仅出舱步行状态可用，I 切换）
   barKey: '',
 };
 const footBarEl = document.getElementById('foot-bar');
@@ -6409,6 +6415,23 @@ function poseFootAvatar(dt, moving, sprint) {
   rig.body.rotation.z = s * 0.022 * b;
 }
 
+/** 出舱小人第一人称/第三人称切换（I 键；仅 onFoot 时调用） */
+function toggleFootFirstPerson() {
+  if (!onFoot) return false;
+  foot.firstPerson = !foot.firstPerson;
+  if (foot.firstPerson) {
+    foot.camPitch = 0;                     // 进入第一人称时视线水平
+    if (foot.root) foot.root.visible = false;
+    flashBanner(L('第一人称视角 · 鼠标拖动环视 · WASD 行走 · Shift 冲刺 · I 退回第三人称',
+      'First-person view · drag to look · WASD walk · Shift sprint · I back to third-person'));
+  } else {
+    foot.camPitch = 0.2;
+    if (foot.root) foot.root.visible = true;
+    flashBanner(L('第三人称视角', 'Third-person view'));
+  }
+  return foot.firstPerson;
+}
+
 /** 当前附近可登舰列表（自己的船 + 范围内的 AI 舰），按距离升序 */
 function footNearbyShips() {
   if (!onFoot || !foot.body) return [];
@@ -6476,6 +6499,7 @@ function disembark() {
   foot.body = body;
   foot.dir = dir;
   foot.up = dir.slice();
+  foot.firstPerson = false;
   foot.anim = { phase: 0, blend: 0, time: 0 };
   // 面向飞船（即 -side 在切平面上的方向），相机初始正对飞船
   foot.face = _fv.norm([-side[0], -side[1], -side[2]]);
@@ -6544,6 +6568,7 @@ function boardAiShip(target) {
   onFoot = false;
   foot.keys = { w: false, a: false, s: false, d: false };
   foot.barKey = '';
+  foot.firstPerson = false;
   if (foot.root) foot.root.visible = false;
   updateFootBar();
   opsMenu.render();
@@ -6557,6 +6582,7 @@ function boardFootTarget(cand) {
     onFoot = false;
     foot.keys = { w: false, a: false, s: false, d: false };
     foot.barKey = '';
+    foot.firstPerson = false;
     if (foot.root) foot.root.visible = false;
     updateFootBar();
     flashBanner(L(`已登舰 · ${playerDef?.shortName ?? playerDef?.name ?? ''}`, `Boarded · ${playerDef?.shortName ?? playerDef?.name ?? ''}`));
@@ -6684,6 +6710,50 @@ function updateFoot(dt) {
     _footQuat.setFromRotationMatrix(_footMat);
   }
 
+  // 2b) 第一人称视角（I 切换）：相机放在小人眼睛位置，沿视线（camYaw 水平 + camPitch 俯仰取反）看出去；隐藏小人
+  if (foot.firstPerson) {
+    const pv = Math.max(-1.45, Math.min(1.45, -foot.camPitch));
+    const ch = Math.cos(pv), sv = Math.sin(pv);
+    const fdx = look[0] * ch + foot.dir[0] * sv;
+    const fdy = look[1] * ch + foot.dir[1] * sv;
+    const fdz = look[2] * ch + foot.dir[2] * sv;
+    const eyeH = 1.74;
+    const eyeRel = [
+      avRel[0] + foot.up[0] * eyeH + look[0] * 0.06,
+      avRel[1] + foot.up[1] * eyeH + look[1] * 0.06,
+      avRel[2] + foot.up[2] * eyeH + look[2] * 0.06,
+    ];
+    const A = body.center;
+    const sRel = env.relBase === body && env.rel
+      ? [env.rel[0], env.rel[1], env.rel[2]]
+      : [env.p[0] - A[0], env.p[1] - A[1], env.p[2] - A[2]];
+    camRender.ax = A[0]; camRender.ay = A[1]; camRender.az = A[2];
+    camRender.x = eyeRel[0]; camRender.y = eyeRel[1]; camRender.z = eyeRel[2];
+    camRender.sx = sRel[0]; camRender.sy = sRel[1]; camRender.sz = sRel[2];
+    camRender.px = sRel[0] - eyeRel[0];
+    camRender.py = sRel[1] - eyeRel[1];
+    camRender.pz = sRel[2] - eyeRel[2];
+    camWorld.set(A[0] + eyeRel[0], A[1] + eyeRel[1], A[2] + eyeRel[2]);
+    camera.position.set(0, 0, 0);
+    _lookFrom.set(0, 0, 0);
+    _lookTo.set(fdx, fdy, fdz);
+    _footUp.set(foot.up[0], foot.up[1], foot.up[2]);
+    lookMat.lookAt(_lookFrom, _lookTo, _footUp);
+    camera.quaternion.setFromRotationMatrix(lookMat);
+    camera.updateMatrixWorld();
+    camera.getWorldDirection(camForward);
+    camUpW.set(0, 1, 0).applyQuaternion(camera.quaternion).normalize();
+    camRight.crossVectors(camForward, camUpW).normalize();
+    camUp.crossVectors(camRight, camForward).normalize();
+    if (foot.root) foot.root.visible = false;
+    if (Math.abs(camera.fov - CONFIG.camera.fovDeg) > 0.01) {
+      camera.fov = CONFIG.camera.fovDeg;
+      camFovDeg = CONFIG.camera.fovDeg;
+      camera.updateProjectionMatrix();
+    }
+    return;
+  }
+
   // 3) 第三人称环绕相机：绕小人（目标点在胸口高度），pitch 限幅，不穿地（按自身径向抬起，连续）
   const cp = Math.cos(foot.camPitch), sp = Math.sin(foot.camPitch);
   const dist = foot.camDist;
@@ -6749,6 +6819,7 @@ window.__foot = () => ({
   sprintMul: foot.sprintMul,
   up: foot.up.slice(),
   rig: !!foot.rig,
+  firstPerson: foot.firstPerson,
   anim: foot.anim ? { phase: foot.anim.phase, blend: foot.anim.blend } : null,
   candidates: onFoot ? footNearbyShips().map((c) => ({ id: c.id, name: c.name, dist: Math.round(c.dist), self: !!c.self })) : [],
 });
