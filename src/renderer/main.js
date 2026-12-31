@@ -1993,82 +1993,45 @@ function toggleVelSync() {
   return true;
 }
 
-// ---------------- 低速脉冲推杆（O/L）：连续目标速度 +1000 ~ -1000 m/s，默认 0
-// 按住 O 向 +1000 推、按住 L 向 -1000 推；0 → 1000 m/s 约 10 秒。
-// 过零锁停：朝 0 方向推不会直接穿过 0 进入反向，会在 0 停住并锁住该方向键，
-// 必须松开 O/L 再按一次，才能进入反向（反向回正向同理），保证玩家能停船。
-const RCS_LEVER_MAX = 1000;          // m/s，双向满档
-const RCS_LEVER_FULL_TIME_S = 10;    // 0 → 1000 m/s 推杆用时（秒）
-let rcsLever = 0;                    // 当前推杆目标速度（m/s，带符号，连续值）
-const rcsLeverKeys = { up: false, down: false };
-let rcsZeroLatch = null;             // 'up' / 'down'：过零后需松开该方向键再按
-let rcsLeverBannerAt = 0;
-function showRcsLeverBanner(force = false) {
-  const now = performance.now();
-  if (!force && now - rcsLeverBannerAt < 250) return;
-  rcsLeverBannerAt = now;
-  const r = Math.round(rcsLever);
-  flashBanner(Math.abs(r) < 1
-    ? (velSync
-      ? L(`脉冲 0 · 与 ${velSync.name} 同速`, `Impulse 0 · matching ${velSync.name}`)
-      : L('脉冲 0 · 平滑刹停', 'Impulse 0 · stopping'))
-    : L(`脉冲 ${r > 0 ? '前进' : '后退'} ${Math.abs(r)} m/s`, `Impulse ${r > 0 ? 'fwd' : 'aft'} ${Math.abs(r)} m/s`));
-}
-function setRcsLever(v, silent = false) {
-  const next = Math.max(-RCS_LEVER_MAX, Math.min(RCS_LEVER_MAX, Number(v) || 0));
-  if (Math.abs(next - rcsLever) < 1e-6) return;
-  releaseVelHold();
-  rcsLever = next;
-  if (!silent) showRcsLeverBanner(true);
-}
-/** 兼容旧接口：整数档位 → 对应档位速度（0 即停）；同时清空按住状态 */
+// ---------------- 低速度档位（O/L 脉冲）：前进 8 档 + 后退 8 档，锁存
+let rcsGear = 0;
 function setRcsGear(g, silent = false) {
   const speeds = CONFIG.rcsGear?.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
-  const n = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
-  rcsLeverKeys.up = false;
-  rcsLeverKeys.down = false;
-  rcsZeroLatch = null;
-  setRcsLever(n === 0 ? 0 : Math.sign(n) * speeds[Math.abs(n) - 1], silent);
-}
-/** 每帧：按住 O/L 连续推杆（过零锁停） */
-function updateRcsLever(dt) {
-  const up = rcsLeverKeys.up, down = rcsLeverKeys.down;
-  // 松开对应方向键即解除过零锁存
-  if (!up && rcsZeroLatch === 'up') rcsZeroLatch = null;
-  if (!down && rcsZeroLatch === 'down') rcsZeroLatch = null;
-  let dir = 0;
-  if (up && !down) dir = +1;
-  else if (down && !up) dir = -1;
-  if (!dir) return;
-  // 刚在 0 停住并锁住的方向键：必须松手再按
-  if (rcsZeroLatch === (dir > 0 ? 'up' : 'down')) return;
-  // 离开 0 的方向键解除另一侧锁存
-  if (dir > 0 && rcsZeroLatch === 'down') rcsZeroLatch = null;
-  if (dir < 0 && rcsZeroLatch === 'up') rcsZeroLatch = null;
-  const rate = (RCS_LEVER_MAX / Math.max(RCS_LEVER_FULL_TIME_S, 0.1)) * Math.max(0, dt);
-  const prev = rcsLever;
-  let next = prev + dir * rate;
-  if ((prev > 0 && next <= 0) || (prev < 0 && next >= 0)) {
-    // 过零：停在 0，并锁住当前方向键（松手再按才能进反向）
-    rcsZeroLatch = dir > 0 ? 'up' : 'down';
-    releaseVelHold();
-    rcsLever = 0;
-    flashBanner(dir > 0
-      ? L('脉冲 0 m/s · 已停船，松开 O 再按进入前进', 'Impulse 0 m/s · stopped, release O then press again for ahead')
-      : L('脉冲 0 m/s · 已停船，松开 L 再按进入倒车', 'Impulse 0 m/s · stopped, release L then press again for astern'));
-    return;
+  const next = Math.max(-speeds.length, Math.min(speeds.length, Math.round(g)));
+  if (next === rcsGear) return;
+  releaseVelHold();
+  rcsGear = next;
+  if (!silent) {
+    flashBanner(next === 0
+      ? (velSync
+        ? L(`脉冲 0 档 · 与 ${velSync.name} 同速`, `Impulse 0 · matching ${velSync.name}`)
+        : L('脉冲 0 档 · 平滑刹停', 'Impulse 0 · coasting'))
+      : L(`脉冲 ${next > 0 ? '前进' : '后退'} ${Math.abs(next)} 档 · ${speeds[Math.abs(next) - 1]} m/s`,
+        `Impulse ${next > 0 ? 'fwd' : 'aft'} ${Math.abs(next)} · ${speeds[Math.abs(next) - 1]} m/s`));
   }
-  const hitEnd = (next >= RCS_LEVER_MAX && prev < RCS_LEVER_MAX)
-    || (next <= -RCS_LEVER_MAX && prev > -RCS_LEVER_MAX);
-  next = Math.max(-RCS_LEVER_MAX, Math.min(RCS_LEVER_MAX, next));
-  if (Math.abs(next - prev) < 1e-9) return;
-  setRcsLever(next, true);
-  if (hitEnd) showRcsLeverBanner(true);   // 仅在推到 ±1000 满档时横幅提示，过程看 HUD 数值
+}
+/** 兼容旧调试接口：把连续目标速度换算成最近的低速档位 */
+function setRcsLever(v, silent = false) {
+  const speeds = CONFIG.rcsGear?.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
+  const x = Math.max(-1000, Math.min(1000, Number(v) || 0));
+  let best = 0, bd = Math.abs(x);
+  for (let i = 0; i < speeds.length; i++) {
+    for (const g of [i + 1, -(i + 1)]) {
+      const d = Math.abs(Math.sign(g) * speeds[i] - x);
+      if (d < bd) { bd = d; best = g; }
+    }
+  }
+  setRcsGear(best, silent);
+}
+function rcsLeverSpeed() {
+  if (!rcsGear) return 0;
+  const speeds = CONFIG.rcsGear?.speeds_mps ?? [10, 80, 120, 180, 300, 460, 600, 800, 1000];
+  return Math.sign(rcsGear) * speeds[Math.min(speeds.length, Math.abs(rcsGear)) - 1];
 }
 /** 每帧：仍无手动输入就续锁目标速度；有任何推进/自动驾驶/停靠动作即解除 */
 function updateVelHold() {
   if (!velHold) return;
-  const manual = Math.abs(rcsLever) > 1e-3 || rcsLeverKeys.up || rcsLeverKeys.down
+  const manual = rcsGear !== 0
     || env.thrustInput !== 0
     || env.rcsInput[0] !== 0 || env.rcsInput[1] !== 0
     || env.impulseActive || env.impulseBraking
@@ -5118,7 +5081,7 @@ opsMenu = new OpsMenu({
       impulseLevel: env.impulseLevel,
       impulseActive: env.impulseActive,
       braking: env.impulseBraking,
-      rcsGear: rcsLever,
+      rcsGear,
       pulseState: combat?.pulseState ?? 'idle',
       pulseEnergy: combat ? Math.round(combat.pulseEnergy) : 0,
       pulseCd: combat ? Math.max(0, combat.pulseCd) : 0,
@@ -5499,12 +5462,14 @@ window.addEventListener('keydown', (e) => {
     combat?.clearLock(true);
   }
   else if (k === 'o') {
-    if (env.impulseMode === 'high' && !warpEscort) stepImpulse(+1);
-    else rcsLeverKeys.up = true;       // 按住连续推高（过零锁停见 updateRcsLever）
+    if (warpEscort) setRcsGear(rcsGear + 1);
+    else if (env.impulseMode === 'high') stepImpulse(+1);
+    else setRcsGear(rcsGear + 1);
   }
   else if (k === 'l') {
-    if (env.impulseMode === 'high' && !warpEscort) stepImpulse(-1);
-    else rcsLeverKeys.down = true;     // 按住连续推低
+    if (warpEscort) setRcsGear(rcsGear - 1);
+    else if (env.impulseMode === 'high') stepImpulse(-1);
+    else setRcsGear(rcsGear - 1);
   }
   else if (k === 'w') keys.pitchDown = true;
   else if (k === 's') keys.pitchUp = true;
@@ -5532,8 +5497,6 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.key === 'Shift') shiftHeld = false;
   const k = e.key.toLowerCase();
-  if (k === 'o') { rcsLeverKeys.up = false; if (rcsZeroLatch === 'up') rcsZeroLatch = null; }
-  if (k === 'l') { rcsLeverKeys.down = false; if (rcsZeroLatch === 'down') rcsZeroLatch = null; }
   // 只有第一人称移动解锁时（或该键正被室内走动持有）才把 keyup 拦给室内；否则放行给飞船按键正常松开
   if (interiorOn && interiorAvailable() && (interiorMove.active || interiorMove.held.has(k))
     && (k === 'arrowup' || k === 'arrowdown' || k === 'arrowleft' || k === 'arrowright'
@@ -5564,7 +5527,6 @@ window.addEventListener('blur', () => {
   keys.rcsUp = keys.rcsDown = keys.rcsLeft = keys.rcsRight = false;
   keys.rcsFwd = keys.rcsBack = false;
   foot.keys = { w: false, a: false, s: false, d: false };
-  rcsLeverKeys.up = false; rcsLeverKeys.down = false;
   interiorMove.held.clear();
   shiftHeld = false;
   stopInteriorPointerLook();
@@ -6938,8 +6900,8 @@ function updateHud() {
           ? L(`高速 倒${-env.impulseLevel}`, `High R${-env.impulseLevel}`)
           : L(`高速 ${env.impulseLevel}`, `High ${env.impulseLevel}`))
         : L('高速 0', 'High 0'))
-      : (rcsLever > 0.5 ? L(`低速 +${Math.round(rcsLever)} m/s`, `Low +${Math.round(rcsLever)} m/s`)
-        : (rcsLever < -0.5 ? L(`低速 ${Math.round(rcsLever)} m/s`, `Low ${Math.round(rcsLever)} m/s`) : L('低速 0', 'Low 0')))));
+      : (rcsGear > 0 ? L(`低速 +${rcsGear}`, `Low +${rcsGear}`)
+        : (rcsGear < 0 ? L(`低速 ${rcsGear}`, `Low ${rcsGear}`) : L('低速 0', 'Low 0')))));
   setText(el.speed, fmtSpeed(env.speed));
   setText(el.vspeed, `${env.lastVerticalSpeed >= 0 ? '+' : ''}${env.lastVerticalSpeed.toFixed(1)} m/s`);
   setText(el.alt, fmtAlt(env.altitude));
@@ -7123,8 +7085,6 @@ function prepareCinematicStart() {
   shiftHeld = false;
   dragging = false;
   pressAt = null;
-  rcsLeverKeys.up = false;
-  rcsLeverKeys.down = false;
   try { autopilot.cancel(); autopilot.stopOrbit(); } catch { /* 忽略 */ }
   try { docking.cancelApproach?.(); } catch { /* 忽略 */ }
   env.thrustInput = 0;
@@ -7278,9 +7238,9 @@ function frame(now) {
       && autopilot.mode === 'none' && !docking.isApproaching && !docking.isDocked)
     || (warpEscortFormation && env.warpActive)
   );
-  if (!inWormhole && !onFoot && !cineActive) updateRcsLever(raw);
   env.rcsGear = null;
-  env.rcsLever = (gearAllowed && !onFoot && !cineActive) ? rcsLever : null;
+  env.rcsLever = null;
+  env.rcsGear = (gearAllowed && !onFoot && !cineActive) ? rcsGear : null;
   if (!inWormhole && !cineActive) {
     updateVelHold();
     updateVelSync();
@@ -8048,8 +8008,8 @@ async function boot() {
     controller, env, planet, rig, CONFIG, keys, camera, scene, renderer, aiShips,
     autopilot, combat, npcCombat, playerDef, shipRoot, docking, setTimeScale,
     setRcsGear, setRcsLever,
-    getRcsGear: () => rcsLever,
-    getRcsLever: () => rcsLever,
+    getRcsGear: () => rcsGear,
+    getRcsLever: () => rcsLeverSpeed(),
     getVelHold: () => velHold,
     getVelSync: () => velSync,
     toggleVelSync,

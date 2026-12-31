@@ -166,8 +166,8 @@ export class OpsMenu {
       ? L('停档', 'All stop')
       : (gear < 0 ? L(`倒档第 ${-gear} 档`, `Reverse gear ${-gear}`) : L(`第 ${gear} 档`, `Gear ${gear}`));
     const rcsVal = Math.round(s.rcsGear || 0);
-    const rcsText = rcsVal > 0 ? L(`前进 ${rcsVal} m/s`, `Ahead ${rcsVal} m/s`)
-      : (rcsVal < 0 ? L(`后退 ${-rcsVal} m/s`, `Astern ${-rcsVal} m/s`) : L('0 · 保持', '0 · Hold'));
+    const rcsText = rcsVal > 0 ? L(`前进 ${rcsVal} 档`, `Ahead ${rcsVal}`)
+      : (rcsVal < 0 ? L(`后退 ${-rcsVal} 档`, `Astern ${-rcsVal}`) : L('0 档 · 保持', 'Gear 0 · Hold'));
     const engineNow = s.warpActive
       ? `WARP ${s.warpFactor}`
       : (s.warpPending ? L('曲速蓄力中', 'Warp charging')
