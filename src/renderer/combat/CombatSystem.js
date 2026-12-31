@@ -6,13 +6,12 @@ import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
-import { getPhaserHitFlashFx } from './phaserImpactFx.js';
-import { getBurnSmokeFx } from './burnSmokeFx.js';
+import { getPhaserImpactFx, getPhaserHitFlashFx } from './phaserImpactFx.js';
 import { shieldsOverlap } from './shieldOverlap.js';
 import { captureShieldAimLocal, resolveShieldAimLocal } from './shieldAimLock.js';
 import { nearestHullSurfacePoint } from '../ship/hullSurfacePoints.js';
 import {
-  addHullBurnPatch, clearHullBurns, updateHullBurns, setHullBurnDim, getHullBurnPatches, getHullBurnDim, prewarmHullBurn,
+  addHullBurn, addHullScorch, clearHullBurns, updateHullBurns, setHullBurnDim, getHullBurnPatches,
 } from './hullBurn.js';
 import {
   uniform, vec4, sin, positionLocal, positionWorld, modelWorldMatrixInverse,
@@ -65,34 +64,6 @@ const _pulsePos = new Vector3();
 const _pulseLocal = new Vector3();
 const _pulseShieldCache = [];
 const _pulseCamArr = [0, 0, 0];
-
-// _updateBurnFx 用的候选池（固定复用，避免每帧分配）：pos/quat/nrm 等每帧覆盖（_burnPos 已有，复用）
-// 烟柱池容量 170：视野里每艘着火的舰至少 1 根主烟柱（111 艘舰队也装得下），近处舰再补 2 根副烟柱
-const BURN_PLUME_MAX = 170;
-const _burnQuat = new Quaternion();
-const _burnCands = Array.from({ length: BURN_PLUME_MAX }, () => ({
-  pos: new Vector3(), quat: new Quaternion(), nrm: new Vector3(),
-  r: 1, seed: 0, power: 1, puffs: 20, bend: 0, dist: 0,
-}));
-const _burnNdc = new Vector3();
-// 每帧扫描燃烧斑的复用记录（最多约 111 舰 × 10 槽 = 1110 个可见斑）
-const _burnPatchPool = Array.from({ length: 1200 }, () => ({
-  pos: new Vector3(), quat: new Quaternion(), nrm: new Vector3(),
-  r: 1, seed: 0, power: 1, puffs: 16, bend: 0, dist: 0, pxR: 0,
-}));
-const _burnExtraIdx = [];
-const _burnShipIdx = [];
-function _burnCopyCand(c, src) {
-  c.pos.copy(src.pos);
-  c.quat.copy(src.quat);
-  c.nrm.copy(src.nrm);
-  c.r = src.r;
-  c.seed = src.seed;
-  c.power = src.power;
-  c.puffs = src.puffs;
-  c.bend = src.bend;
-  c.dist = src.dist;
-}
 
 export class CombatSystem {
   constructor(opts) {
@@ -207,10 +178,8 @@ export class CombatSystem {
     this.boomFx = new ExplosionPool({ parent: this.fx.scene, count: 10 });
     // 相位炮命中瞬间：爆闪 / 撞击光团（单层 Sprite，1 次 draw call）
     this.hitFlashFx = getPhaserHitFlashFx(this.fx);
-    // 舰体统一燃烧斑（外圈焦黑 + 中心火焰）往外冒的烟柱粒子（fx 场景全局共享池，最多 24 根，1 根 1 次 draw call）
-    this.burnSmoke = getBurnSmokeFx(this.fx);
-    // 开局就把玩家舰的“带燃烧节点的节点材质”建好并编译（同一套节点图，其他舰通用，首次着火不卡一下）
-    try { prewarmHullBurn(this.shipRoot, this.def.length_m ?? 300); } catch { /* 预热失败不影响主流程 */ }
+    // 舰体燃烧点持续喷发的燃烧爆炸（火球 + 浓烟 + 火花，3 层合并池）
+    this.burnFx = getPhaserImpactFx(this.fx);
     this._impactAcc = 0;
     this._hitKey = {};            // 持续命中光团的稳定 key（一门炮一个持续光团，不重复叠闪）
     this.torpedoes.onBurst = (at, dir, vel) => {
@@ -251,6 +220,7 @@ export class CombatSystem {
     this.activeIndex = 0;
     this.beamPulseT = 0;
     this._audioStopped = false;
+    this._beamHullScorch = false;   // 本轮光束是否已在裸舰体上留过焦痕
 
     // 脉冲炮：N 触发一轮点射；能量低于 10 不能起手，每发扣能量
     this.pulseState = 'idle';      // idle | burst | cooldown
@@ -401,7 +371,6 @@ export class CombatSystem {
     for (const e of this.explosions) e.dispose();
     this.explosions.length = 0;
     clearHullBurns(this.shipRoot);
-    this.burnSmoke?.hideAll();
     this._burning.clear();
     this._playerBurn = 0;
     // 隐形：恢复舰体材质原状（扭曲/透明节点归零，材质回到不透明）
@@ -1363,6 +1332,7 @@ export class CombatSystem {
     // 注意：不把 this.beam 指向 salvo beam——this.beam 是独立主光束实例，
     // 每帧由 update() 统一驱动；salvo beam 由 _salvoBeams 单独驱动，避免双更新。
     this.beamOrigin.copy(shot.origin);
+    this._beamHullScorch = false;
     this.beamPulseT = 0;
     this._refreshHud();
   }
@@ -1470,6 +1440,12 @@ export class CombatSystem {
     const shieldWasUp = !!hp && hp.shield > 0;
     this.impacts.push({ t: 0 });
     if (this.impacts.length > 8) this.impacts.shift();
+    // 护盾被这一轮光束打掉、或已经在打裸舰体：在舰体上留焦痕（每轮光束最多一枚）
+    const willBreak = shieldWasUp && hp.shield - this.def.phaser.shieldDamage <= 0;
+    if ((shieldWasUp && willBreak) || (!shieldWasUp && !this._beamHullScorch)) {
+      this._addHullScorch(ship);
+      if (!shieldWasUp) this._beamHullScorch = true;
+    }
     // 固定伤害：每次脉冲扣固定 HP，不随目标最大血量缩放
     this._damage(ship, this.def.phaser.shieldDamage, this.def.phaser.hullDamage, hitPoint);
   }
@@ -1685,8 +1661,23 @@ export class CombatSystem {
   }
 
   /**
-   * 统一燃烧斑（外圈焦黑 + 中心火焰 + 向外冒烟尘）：护盾破后舰体每掉 10% 在舰体表面随机长一处，最多 10 处。
-   * 焦黑/火焰画在舰壳材质上（hullBurn），烟柱由 _updateBurnFx 按 LOD 驱动（burnSmokeFx）。
+   * 在舰体表面加一枚烧焦痕：位置由 hullBurn 在舰体表面随机采样（不跟命中点走），
+   * 自动避开已有火斑/焦痕。焦痕与火斑共用同一套材质节点和寿命计时，每艘船最多保留 10 枚。
+   */
+  _addHullScorch(ship) {
+    if (!ship?.group) return;
+    // 焦痕画在舰壳材质上：实例化渲染的 AI 舰必须先摘出批次才看得到
+    this.onHullBurn(ship);
+    addHullScorch(ship.group, {
+      key: ship.def?.classId,
+      length_m: ship.def?.length_m ?? 300,
+      onExpire: () => this.onHullBurnExpire(ship),
+    });
+  }
+
+  /**
+   * 舰体燃烧斑：护盾破后舰体每掉 20% 长一处（最多 4 处，舰体归零即毁）。
+   * 火斑画在舰体材质上，并登记为持续燃烧点，由 _updateBurnFx 按 LOD 节奏喷发燃烧爆炸。
    */
   _maybeBurnShip(target, beforeShield) {
     const h = this.aiHealth.get(target);
@@ -1695,17 +1686,17 @@ export class CombatSystem {
     const opts = {
       key: target.def?.classId,
       length_m: target.def?.length_m ?? 300,
-      // 燃烧斑自然结束后 → 通知外部（把仍属于 AI 的舰放回实例批次）
+      // 火斑位置由 hullBurn 在舰体表面随机采样，不再跟着命中点走
+      // 火斑/焦痕都自然结束后 → 通知外部（把仍属于 AI 的舰放回实例批次）
       onExpire: () => this.onHullBurnExpire(target),
     };
     if (!(max.hull > 0)) return;
-    // 每掉 10% 一档（10% / 20% / … / 100%），最多 10 处；护盾还在时舰体不会掉血，steps 恒为 0
-    const steps = Math.min(10, Math.floor((1 - h.hull / max.hull) * 10 + 1e-6));
+    const steps = Math.min(4, Math.floor((1 - h.hull / max.hull) * 5 + 1e-6));
     if (target._hullBurn == null) target._hullBurn = 0;
     while (target._hullBurn < steps) {
       target._hullBurn += 1;
       this.onHullBurn(target);
-      if (addHullBurnPatch(target.group, opts)) {
+      if (addHullBurn(target.group, opts)) {
         this._burning.set(target.group, {
           frame: target.group,
           length_m: target.def?.length_m ?? 300,
@@ -1725,10 +1716,10 @@ export class CombatSystem {
       length_m: this.def.length_m ?? 300,
     };
     if (!(max.hull > 0)) return;
-    const steps = Math.min(10, Math.floor((1 - h.hull / max.hull) * 10 + 1e-6));
+    const steps = Math.min(4, Math.floor((1 - h.hull / max.hull) * 5 + 1e-6));
     while (this._playerBurn < steps) {
       this._playerBurn += 1;
-      if (addHullBurnPatch(this.shipRoot, opts)) {
+      if (addHullBurn(this.shipRoot, opts)) {
         this._burning.set(this.shipRoot, {
           frame: this.shipRoot,
           length_m: this.def.length_m ?? 300,
@@ -1739,28 +1730,19 @@ export class CombatSystem {
   }
 
   /**
-   * 舰体燃烧斑烟柱：每帧给「视野内每一艘着火的舰」都分配烟柱（fx 场景，一根 1 次 draw call）。
-   * - 位置/朝向：燃烧斑在舰体局部坐标的 pos/nrm → 世界矩阵变换（跟随舰体移动/旋转）；
-   * - 预算：每艘着火的舰必得 1 根主烟柱（取屏幕上最大的那处燃烧斑），不再只给最近的 24 根 →
-   *   以前远处/其它舰有火没烟，只有镜头凑近的几艘冒烟；同舰其余燃烧斑作为副烟柱，
-   *   等所有舰都有主烟柱后按距离由近到远补，每舰最多 2 根；
-   * - LOD：按「屏幕上燃烧斑的像素半径」分档决定烟团数（76 / 40 / 16 / 8），
-   *   距离超过 180 个舰长（或屏幕上不足 1 像素）才不出烟柱。
+   * 舰体燃烧点持续喷发「燃烧爆炸」：
+   * - 位置：每帧从燃烧斑局部坐标转到相机相对坐标，跟随舰体移动/旋转；
+   * - LOD：按「相机距离 / 舰长」分三档降频，超过 260 个舰长不再喷粒子（只保留舰壳火斑着色器）；
+   * - 预算：共享池上限 24 团，满了自动覆盖最旧一团，30v30 混战时不会无限增长。
    */
   _updateBurnFx() {
-    const smoke = this.burnSmoke;
-    if (!smoke) return;
-    if (!this._burning.size) { smoke.hideAll(); return; }
-    const cam = this.camera;
-    const fovTan = Math.tan(((cam?.fov ?? 50) * Math.PI) / 360);
-    const halfH = (window.innerHeight || 1080) * 0.5;
-    const cand = _burnCands;
-    const pool = _burnPatchPool;
-    const extras = _burnExtraIdx;
-    const vis = _burnShipIdx;
-    extras.length = 0;
-    let pn = 0, n = 0;
-    try { cam?.updateMatrixWorld?.(); } catch {}
+    if (!this._burning.size) return;
+    const cr = this.getCamRender?.();
+    let cam = null;
+    if (cr) {
+      _pulseCamArr[0] = cr.x; _pulseCamArr[1] = cr.y; _pulseCamArr[2] = cr.z;
+      cam = _pulseCamArr;
+    }
     for (const [frame, info] of this._burning) {
       const patches = getHullBurnPatches(frame);
       if (!patches || !patches.length) {
@@ -1768,59 +1750,27 @@ export class CombatSystem {
         continue;
       }
       const L = Math.max(1, info.length_m || 300);
-      const dim = getHullBurnDim(frame);
-      frame.updateWorldMatrix(true, false);
-      frame.getWorldQuaternion(_burnQuat);
-      vis.length = 0;
+      const k = Math.max(2.4, Math.max(L * 0.014, 2.5) * 1.05);
       for (let i = 0; i < patches.length; i++) {
         const p = patches[i];
-        const power = (p.fade ?? 1) * (p.grow ?? 1) * dim;
-        if (power <= 0.01) continue;
-        _burnPos.copy(p.pos).applyMatrix4(frame.matrixWorld);
-        const dist = _burnPos.length();            // 主场景坐标以相机为原点
-        if (dist > L * 180) continue;              // 超过 180 个舰长：只留舰壳火斑，不出烟柱
-        // 屏幕上燃烧斑的像素半径（用来做 LOD 与“太小看不见就不出”的裁剪）
-        const pxR = (p.r / Math.max(1, dist)) / fovTan * halfH;
-        if (pxR < 0.45) continue;
-        // 只给镜头视野范围内的燃烧斑分配烟柱（屏幕外的舰反正也不渲染）
-        if (cam?.isCamera) {
-          _burnNdc.copy(_burnPos).project(cam);
-          if (_burnNdc.z > 1 || Math.abs(_burnNdc.x) > 1.05 || Math.abs(_burnNdc.y) > 1.05) continue;
-        }
-        if (pn >= pool.length) break;
-        const r = pool[pn];
-        r.pos.copy(_burnPos);
-        r.quat.copy(_burnQuat);
-        r.nrm.copy(p.nrm);
-        r.r = p.r;
-        r.seed = p.seed;
-        // LOD：越近烟团越多；远一点稍微稀薄
-        r.power = power * (pxR > 9 ? 1 : 0.85);
-        r.puffs = pxR > 26 ? 76 : pxR > 9 ? 40 : pxR > 3 ? 16 : 8;
-        // 每处燃烧斑的烟柱往随机方位歪（黄金角错开，避免所有烟柱都朝同一侧倒）
-        r.bend = (p.seed * 2.399963 + 1.7) % 6.2831853;
-        r.dist = dist;
-        r.pxR = pxR;
-        vis.push(pn++);
-      }
-      if (!vis.length) continue;
-      // 主烟柱：取该舰屏幕上最大的一处燃烧斑 —— 视野里每艘着火的舰都保证有烟
-      let best = vis[0];
-      for (let k = 1; k < vis.length; k++) if (pool[vis[k]].pxR > pool[best].pxR) best = vis[k];
-      if (n < cand.length) _burnCopyCand(cand[n++], pool[best]);
-      // 副烟柱候选：同舰其余燃烧斑，最多 2 根（等所有舰主烟柱排完再按距离补）
-      for (let k = 0, ex = 0; k < vis.length && ex < 2; k++) {
-        if (vis[k] !== best) { extras.push(vis[k]); ex++; }
+        _burnPos.copy(p.pos);
+        frame.localToWorld(_burnPos);
+        const shipLengths = _burnPos.length() / L;
+        let interval;
+        if (shipLengths < 40) interval = 0.62;
+        else if (shipLengths < 120) interval = 0.95;
+        else if (shipLengths < 260) interval = 1.45;
+        else continue;
+        if (p._fxNext == null) p._fxNext = this.time + Math.random() * 0.18;
+        if (this.time < p._fxNext) continue;
+        p._fxNext = this.time + interval * (0.85 + Math.random() * 0.3);
+        const j = k * 0.32;
+        _burnPos.x += (Math.random() - 0.5) * j;
+        _burnPos.y += (Math.random() - 0.5) * j;
+        _burnPos.z += (Math.random() - 0.5) * j;
+        this.burnFx.burst(_burnPos, k, cam, info.velFn?.() ?? null);
       }
     }
-    if (extras.length && n < cand.length) {
-      extras.sort((a, b) => pool[a].dist - pool[b].dist);
-      for (let k = 0; k < extras.length && n < cand.length; k++) _burnCopyCand(cand[n++], pool[extras[k]]);
-    }
-    if (!n) { smoke.hideAll(); return; }
-    const list = cand.slice(0, n);
-    list.sort((a, b) => a.dist - b.dist);
-    smoke.sync(list);
   }
 
   /**
@@ -2060,6 +2010,10 @@ export class CombatSystem {
       }
       this.impacts.push({ t: 0 });
       if (this.impacts.length > 8) this.impacts.shift();
+      // 护盾已破、或这一发把护盾打掉：在舰体表面留下烧焦痕
+      const hp = this.aiHealth.get(targetShip);
+      const exposed = !hp || hp.shield <= 0 || hp.shield - cfg.shieldDamage <= 0;
+      if (exposed) this._addHullScorch(targetShip);
       // 固定伤害：每发鱼雷扣固定 HP，不随目标最大血量缩放
       this._damage(targetShip, cfg.shieldDamage, cfg.hullDamage, hitPoint);
     };

@@ -2156,9 +2156,8 @@ function rebuildCombat() {
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
     // 着火/留焦痕前把实例化 AI 舰摘出批次（火斑/焦痕画在它自己的舰体材质上才看得到）；两者都淡去后放回
-    onHullBurn: (t) => shipInstancer.burnOn(t),
+    onHullBurn: (t) => shipInstancer.detach(t),
     onHullBurnExpire: (t) => {
-      shipInstancer.burnOff(t);
       if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
     },
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
@@ -5040,14 +5039,6 @@ opsMenu = new OpsMenu({
           }
           near.sort((a, b) => a.dist - b.dist);
           lines.push(`burn: burningShips=${c._burning?.size ?? 0} patches=${patchesTotal} pass=[ok=${ok} offscreen=${offscreen} far=${failDist} tooSmall=${failPx}]`);
-          const sm = c.burnSmoke;
-          const sps = sm?.sprites ?? [];
-          const vis = sps.filter((sp) => sp.visible);
-          lines.push(`burnSmoke: pool=${sps.length} visible=${vis.length} assigned=${sm?._n ?? 0}`);
-          if (vis[0]) {
-            const st = vis[0].userData?.__burnPlume ?? {};
-            lines.push(`burnSmoke[0]: pos=${vis[0].position.toArray().map((v) => +v.toFixed(1))} scale=${+vis[0].scale.x.toFixed(1)} puffs=${st.puffs} power=${+(st.power ?? 0).toFixed(2)}`);
-          }
           lines.push(`nearestQualifiedPatches: ${JSON.stringify(near.slice(0, 12))}`);
           lines.push(`camera: pos=${camObj?.position?.toArray?.().map((v) => +v.toFixed(1))} fov=${camObj?.fov}`);
         }
@@ -7757,9 +7748,8 @@ async function boot() {
     isInteriorView: () => interiorOn,
     onBeforeExplode: (t) => shipInstancer.destroyed(t),
     // 着火/留焦痕前把实例化 AI 舰摘出批次（火斑/焦痕画在它自己的舰体材质上才看得到）；两者都淡去后放回
-    onHullBurn: (t) => shipInstancer.burnOn(t),
+    onHullBurn: (t) => shipInstancer.detach(t),
     onHullBurnExpire: (t) => {
-      shipInstancer.burnOff(t);
       if (aiShips.includes(t) && !t.dead && !shipRoot.children.includes(t.group)) shipInstancer.reattach(t);
     },
     onPlayerDestroyed: () => onPlayerShipDestroyed(),
