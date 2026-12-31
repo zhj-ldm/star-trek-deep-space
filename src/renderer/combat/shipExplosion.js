@@ -3,6 +3,7 @@
 // 碎片保留原始材质与几何（只克隆网格节点与材质）。位置用 anchor(f64 锚点)+rel(相对锚点小量)
 // 双数组保存，积分在 rel 空间做，渲染时两段精确减法换算成相机相对坐标（1e18 m 处不失真）。
 import { Group, Mesh, Vector3, Quaternion, Matrix4 } from 'three';
+import { getOrQueueLodProxy, LOD_PROXY_MIN_TRIS, triCountOf } from './debrisLod.js';
 
 const _tmp = new Vector3();
 const _spinQ = new Quaternion();
@@ -75,7 +76,11 @@ export class ShipExplosion {
     this.dead = false;
     this.roots = [];
     this.frags = [];
+    this.meshRecs = [];       // 每个碎片网格：原材质（保持期间用，不透明快路径）+ 淡出材质（最后 3 秒才切换）
+    this.fadeOn = false;
     this.fadeEntries = [];    // 本次爆炸用到的共享淡出材质条目（不 dispose，跨爆炸复用）
+    this.length_m = length_m;
+    this.lodDist = Math.max(350, length_m * 2.2);   // 超过该距离用碎片低模代理，近处保持全模型
     this.vel0 = new Vector3(worldVel[0] ?? 0, worldVel[1] ?? 0, worldVel[2] ?? 0);
 
     // 舰体所在场景坐标：玩家舰挂在 shipRoot 下，不能直接用 group.position（局部原点）
@@ -173,15 +178,32 @@ export class ShipExplosion {
       root.quaternion.copy(shipQuat);
       root.scale.copy(shipScale);
       _matTmp.makeTranslation(-center.x, -center.y, -center.z);
+      const recs = [];
       for (const m of cluster) {
         const clone = m.mesh.clone(false);
         clone.matrixAutoUpdate = false;
         clone.matrix.copy(_matTmp).multiply(m.local);
         clone.matrixWorldNeedsUpdate = true;
-        // 克隆材质（同源共享一份），最后让整块碎片整体淡出，而不是缩小消失
-        const src = Array.isArray(clone.material) ? clone.material : [clone.material];
-        const cloned = src.map(cloneFadeMat);
-        clone.material = Array.isArray(clone.material) ? cloned : cloned[0];
+        // 淡出材质先准备好但不挂上：前 120 秒残骸保持原材质（不透明快路径，不走透明排序/混合），
+        // 只有最后 3 秒淡出时才切换成共享的透明克隆材质，画面与一直用透明材质完全一致。
+        const srcGeo = clone.geometry;
+        let localR = 0;
+        let tri = 0;
+        if (srcGeo) {
+          if (!srcGeo.boundingSphere) srcGeo.computeBoundingSphere();
+          localR = srcGeo.boundingSphere?.radius ?? 0;
+          tri = triCountOf(srcGeo);
+        }
+        const isArr = Array.isArray(clone.material);
+        if (isArr) {
+          const fadeArr = clone.material.map(cloneFadeMat);
+          this.meshRecs.push({ mesh: clone, orig: clone.material, fade: fadeArr, fullGeo: srcGeo, localR, proxyGeo: undefined, proxyQueued: false, tryProxy: false });
+        } else {
+          const fade = cloneFadeMat(clone.material);
+          const rec = { mesh: clone, orig: clone.material, fade, fullGeo: srcGeo, localR, proxyGeo: undefined, proxyQueued: false, tryProxy: tri >= LOD_PROXY_MIN_TRIS };
+          this.meshRecs.push(rec);
+        }
+        recs.push(this.meshRecs[this.meshRecs.length - 1]);
         root.add(clone);
       }
       scene.add(root);
@@ -211,6 +233,7 @@ export class ShipExplosion {
       relCenter[2] += jitter.z;
       this.frags.push({
         root,
+        recs,
         rel: relCenter,
         worldQuat: shipQuat.clone(),
         vel,
@@ -220,8 +243,8 @@ export class ShipExplosion {
     }
   }
 
-  /** 返回 false 表示已结束（调用方负责从列表移除）；cam 为 camRender（锚点+相机小偏移） */
-  update(dt, cam) {
+  /** 返回 false 表示已结束（调用方负责从列表移除）；cam 为 camRender（锚点+相机小偏移）；proj5 为相机投影 [5] 的一半（像素尺寸换算） */
+  update(dt, cam, proj5 = 0) {
     if (this.dead) return false;
     this.time += dt;
     this.centerRel[0] += this.vel0.x * dt;
@@ -229,7 +252,9 @@ export class ShipExplosion {
     this.centerRel[2] += this.vel0.z * dt;
     if (!this.burst && this.time >= this.burstT) this.burst = true;
 
-    const fade = Math.max(0, Math.min(1, (this.life - this.time) / this.fadeT));
+    const t = this.time;
+    const fade = Math.max(0, Math.min(1, (this.life - t) / this.fadeT));
+    const allowLod = t >= 0.35;   // 刚炸开的一瞬间仍用全模型，随后再按距离切低模代理
     for (const f of this.frags) {
       if (this.burst) {
         f.rel[0] += f.vel.x * dt;
@@ -239,22 +264,48 @@ export class ShipExplosion {
         f.worldQuat.multiply(_spinQ);
       }
       // 两段精确减法：先减锚点得小量，再减相机小偏移
-      f.root.position.set(
-        (this.anchor[0] - cam.ax) + (f.rel[0] - cam.x),
-        (this.anchor[1] - cam.ay) + (f.rel[1] - cam.y),
-        (this.anchor[2] - cam.az) + (f.rel[2] - cam.z),
-      );
+      const px = (this.anchor[0] - cam.ax) + (f.rel[0] - cam.x);
+      const py = (this.anchor[1] - cam.ay) + (f.rel[1] - cam.y);
+      const pz = (this.anchor[2] - cam.az) + (f.rel[2] - cam.z);
+      f.root.position.set(px, py, pz);
       f.root.quaternion.copy(f.worldQuat);
+      // 远景碎片低模代理：距离超过阈值且代理已生成时切换，飞近/玩家靠近会切回全模型
+      const dist = Math.sqrt(px * px + py * py + pz * pz);
+      const useProxy = dist > this.lodDist;
+      for (const rec of f.recs) {
+        // 亚像素级小碎片不画（与舰队实例化同一像素阈值；屏幕上不足 1px 的螺栓/面板碎片纯属浪费顶点）
+        if (proj5 > 0 && rec.localR > 0) {
+          const pxRel = (rec.localR * proj5) / Math.max(dist, 1e-3);
+          if (pxRel < 0.0007) { if (rec.mesh.visible) rec.mesh.visible = false; continue; }
+          if (!rec.mesh.visible) rec.mesh.visible = true;
+        }
+        if (!rec.tryProxy) continue;
+        if (rec.proxyGeo === undefined) {
+          if (!allowLod && !rec.proxyQueued) continue;
+          rec.proxyQueued = true;
+          const proxy = getOrQueueLodProxy(rec.fullGeo);
+          if (proxy === undefined) continue;   // 还在队列里，下帧再看
+          rec.proxyGeo = proxy;
+        }
+        if (rec.proxyGeo) {
+          const want = useProxy ? rec.proxyGeo : rec.fullGeo;
+          if (rec.mesh.geometry !== want) rec.mesh.geometry = want;
+        }
+      }
     }
-    // 共享材质按材质写一次透明度；同材质有多场爆炸同时淡出时取最小 fade
-    for (const e of this.fadeEntries) {
-      e.users.set(this, fade);
-      let mn = 1;
-      for (const v of e.users.values()) if (v < mn) mn = v;
-      e.mat.opacity = e.base * mn;
+    // 保持期（前 120 秒）不改材质；只在最后 3 秒淡出时才切透明材质并写共享透明度
+    if (!this.fadeOn && t >= this.life - this.fadeT) {
+      this.fadeOn = true;
+      for (const rec of this.meshRecs) rec.mesh.material = rec.fade;
     }
-
-    const t = this.time;
+    if (this.fadeOn) {
+      for (const e of this.fadeEntries) {
+        e.users.set(this, fade);
+        let mn = 1;
+        for (const v of e.users.values()) if (v < mn) mn = v;
+        e.mat.opacity = e.base * mn;
+      }
+    }
 
     if (t >= this.life) {
       this.dispose();
@@ -266,7 +317,16 @@ export class ShipExplosion {
   dispose() {
     if (this.dead) return;
     this.dead = true;
-    for (const r of this.roots) this.scene.remove(r);
+    // 已渲染过的碎片 Mesh 必须先 dispose()，让 WebGPU 渲染器释放 RenderObject/管线绑定；
+    // 几何体是原模型/全局代理共享的，不能在这里 dispose。
+    for (const rec of this.meshRecs) {
+      try { rec.mesh.dispose?.(); } catch { /* 忽略单个网格释放失败 */ }
+    }
+    this.meshRecs.length = 0;
+    for (const r of this.roots) {
+      this.scene.remove(r);
+      try { r.dispose?.(); } catch { /* 同上 */ }
+    }
     this.roots.length = 0;
     for (const e of this.fadeEntries) {
       e.users.delete(this);

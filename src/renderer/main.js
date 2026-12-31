@@ -274,6 +274,7 @@ async function createRenderer() {
   const MIN_DPR_HARD = Math.min(BASE_DPR, 1.25);
   let dprCur = BASE_DPR;
   let dprT = 0, dprN = 0;
+  let dprGood = 0, dprDownAt = -1e9;
   const applyDpr = () => {
     renderer.setPixelRatio(dprCur);
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -287,14 +288,27 @@ async function createRenderer() {
     // 有帧率上限（如 30）时按上限折算阈值：否则每帧 33 ms 会被误判为“高负载”而一直降分辨率
     const capMs = fpsCap > 0 ? 1000 / fpsCap : 0;
     const slowT = capMs > 17 ? (capMs * 1.4) / 1000 : 0.0235;
-    const fastT = capMs > 17 ? (capMs * 1.08) / 1000 : 0.0125;
+    // 60Hz 垂直同步下正常帧间隔就是 16.7ms，旧阈值 12.5ms 永远达不到 → 一旦因加载/编译掉档就再也升不回。
+    // 改为「几乎全程 60fps」（平均帧间隔 <17.7ms）才累计恢复；降档后 10s 冷却期 + 连续 6s 达标才升一档，
+    // 升档后若撑不住会立刻降回并重新冷却，避免来回抖动。
+    const fastT = capMs > 17 ? (capMs * 1.08) / 1000 : 0.0177;
     const floor = avg > slowT * 1.5 ? MIN_DPR_HARD : MIN_DPR_SOFT;
     if (avg > slowT && dprCur > floor + 1e-3) {
       dprCur = Math.max(floor, +(dprCur - 0.25).toFixed(2));
       applyDpr();
+      dprGood = 0;
+      dprDownAt = performance.now();
     } else if (avg < fastT && dprCur < BASE_DPR - 1e-3) {
-      dprCur = Math.min(BASE_DPR, +(dprCur + 0.25).toFixed(2));
-      applyDpr();
+      if (performance.now() - dprDownAt > 10000) {
+        dprGood += 2;
+        if (dprGood >= 6) {
+          dprCur = Math.min(BASE_DPR, +(dprCur + 0.25).toFixed(2));
+          applyDpr();
+          dprGood = 0;
+        }
+      }
+    } else {
+      dprGood = 0;
     }
   };
   renderer.toneMapping = ACESFilmicToneMapping;
@@ -554,6 +568,9 @@ function syncPlanetSun(dir) {
 // ---------------- 飞船 / 行星物理
 const shipRoot = new Group();
 scene.add(shipRoot);
+// 不在当前可见范围内的星系舰船停放在这里（不挂到 scene）：否则 scene.updateMatrixWorld
+// 每帧仍会遍历十几万个隐藏子网格并重算矩阵，即使它们一个像素都看不到。
+const aiParkedRoot = new Group();
 // 镜头补光：方向永远是"从相机照向飞船"。以前 0.55 等效头灯，会把背光面整面照亮（企业号底面一片奶白）；
 // 现在只留一点（LOOK.cameraFill）避免死黑，暗部提亮交给 IBL 反射和轮廓光。
 const cameraFill = new DirectionalLight(0xffffff, LOOK.cameraFill ?? 0.12);
@@ -1822,7 +1839,16 @@ function updateAiShips(cam) {
     s.group.quaternion.copy(s.renderQuat || s.quat);
     // 可见范围收到 5 万公里：再远的舰在 2x DPR 下也不足 0.01 像素，画了只会白占
     // 实例/顶点带宽；其他行星与星系的舰等玩家飞近（或它们飞近）再出现。
-    s.group.visible = Math.hypot(dx, dy, dz) <= 5e7;
+    const vis = Math.hypot(dx, dy, dz) <= 5e7;
+    s.group.visible = vis;
+    if (!s.dead) {
+      if (vis) {
+        if (s.group.parent !== scene) scene.add(s.group);
+      } else if (s.group.parent === scene) {
+        scene.remove(s.group);
+        aiParkedRoot.add(s.group);
+      }
+    }
     // 编队舰的曲速拉伸/飞走是"视觉位移"，不改物理；每帧重置后由 updateWarpFx 重新计算
     s.group.scale.set(1, 1, 1);
   }

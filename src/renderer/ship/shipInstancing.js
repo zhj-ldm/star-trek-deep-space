@@ -7,6 +7,7 @@
 //  - 远距 LOD：高面数网格（≥ LOD_MIN_TRIS）在加载/建批时用顶点聚类生成一份减面代理，
 //    实例在屏幕上较小（直径 < 约 11% 屏高）时改用代理绘制，近处仍用全模型。
 import { Group, InstancedMesh, Matrix4, Vector3, Frustum, Sphere, DynamicDrawUsage, BufferGeometry, BufferAttribute } from 'three';
+import { getOrQueueLodProxy, LOD_PROXY_MIN_TRIS, triCountOf } from '../combat/debrisLod.js';
 
 const _m = new Matrix4();
 const _projScreen = new Matrix4();
@@ -249,11 +250,23 @@ export class ShipInstancer {
     this.batches.push(batch);
     for (const s of ships) {
       const hidden = [];
-      for (const p of paths) {
-        const m = resolvePath(s.group, p);
-        if (m) { m.visible = false; hidden.push(m); }
+      const items = [];
+      for (let pi = 0; pi < paths.length; pi++) {
+        const m = resolvePath(s.group, paths[pi]);
+        if (!m) continue;
+        m.visible = false;
+        hidden.push(m);
+        const entry = entries[pi];
+        const fullGeo = m.geometry;
+        const batchProxy = entry?.lodInst?.geometry ?? null;
+        items.push({
+          mesh: m, entry, fullGeo, batchProxy,
+          proxyGeo: batchProxy || undefined,   // undefined=待构建，null=无代理
+          tryProxy: !batchProxy && triCountOf(fullGeo) >= LOD_PROXY_MIN_TRIS,
+          hiddenByLod: false,
+        });
       }
-      this.byShip.set(s, { batch, hidden });
+      this.byShip.set(s, { batch, hidden, items });
     }
   }
 
@@ -318,6 +331,49 @@ export class ShipInstancer {
         }
       }
     }
+    // 被摘出的舰（旧版燃烧特效会让着火舰退出实例批次走逐舰受损材质）：
+    // 同样按「投影尺寸剔除小部件 + 远景低模代理」渲染，否则一艘百万三角形的舰单独烧起来就整船全量绘制。
+    if (camera && proj5 > 0 && this.detached.size) {
+      for (const [s, info] of this.detached) {
+        if (!s || s.dead || !s.group || s.group.parent !== this.scene) continue;
+        const p = s.group.position;
+        const dist = Math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+        const rel = (info.batch.radius * proj5) / Math.max(dist, 1e-3);
+        for (const it of info.items || []) {
+          const mesh = it.mesh;
+          if (!mesh) continue;
+          if (rel < MIN_INSTANCE_REL_R) { if (mesh.visible) mesh.visible = false; it.hiddenByLod = true; continue; }
+          const localR = it.entry?.localR ?? 0;
+          const partRel = (localR * proj5) / Math.max(dist, 1e-3);
+          const partMin = it.entry?.isAttach ? MIN_ATTACH_REL_R : (localR < info.batch.radius * 0.25 ? MIN_PART_REL_R : 0);
+          if (partMin && partRel < partMin) { if (mesh.visible) mesh.visible = false; it.hiddenByLod = true; continue; }
+          if (!mesh.visible) mesh.visible = true;
+          it.hiddenByLod = false;
+          // 整舰很小、或单个部件在屏幕上已经很小（直径不足屏高约 11%）时都切低模代理：
+          // 近距离大舰的主船体部件仍保留全模型，只有小部件在像素不足时降面，观感与实例化舰队一致。
+          const wantProxy = rel < LOD_REL_R || partRel < LOD_REL_R;
+          let want = it.fullGeo;
+          if (wantProxy) {
+            if (!it.proxyGeo && it.tryProxy) {
+              const pr = getOrQueueLodProxy(it.fullGeo);
+              if (pr !== undefined) it.proxyGeo = pr;   // null 表示该几何体不做代理
+            }
+            if (it.proxyGeo) want = it.proxyGeo;
+          }
+          if (mesh.geometry !== want) mesh.geometry = want;
+        }
+      }
+    }
+  }
+
+  _restoreItems(info) {
+    if (!info?.items) return;
+    for (const it of info.items) {
+      if (!it.mesh) continue;
+      if (it.mesh.geometry !== it.fullGeo) it.mesh.geometry = it.fullGeo;
+      it.hiddenByLod = false;
+      it.mesh.visible = true;
+    }
   }
 
   /** 把一艘舰从实例批次里摘出（着火 / 切成玩家舰 / 被摧毁），并恢复它的原始网格 */
@@ -325,17 +381,24 @@ export class ShipInstancer {
     const info = this.byShip.get(ship);
     // 已经摘出过（如燃烧中的舰再次受击、被接管）就保持现状：放回记录留着，重复调用安全
     if (!info) return;
-    const { batch, hidden } = info;
+    const { batch, hidden, items } = info;
     const i = batch.ships.indexOf(ship);
     if (i >= 0) batch.ships.splice(i, 1);
     // 记下批次，火斑熄灭后可以放回（reattach）
-    this.detached.set(ship, { batch, hidden });
+    this.detached.set(ship, { batch, hidden, items });
+    for (const it of items || []) {
+      if (it.mesh.geometry !== it.fullGeo) it.mesh.geometry = it.fullGeo;
+      it.hiddenByLod = false;
+    }
     for (const m of hidden) m.visible = true;
     this.byShip.delete(ship);
   }
 
   detach(ship) { this._detach(ship); }
   destroyed(ship) {
+    // 先恢复可能的 LOD 隐藏/代理几何，保证爆炸碎片能拆到完整原始模型
+    const prev = this.detached.get(ship);
+    if (prev) this._restoreItems(prev);
     this._detach(ship);
     // 被摧毁的舰不能再放回批次
     this.detached.delete(ship);
@@ -349,11 +412,12 @@ export class ShipInstancer {
     if (this.byShip.has(ship)) return true;
     const info = this.detached.get(ship);
     if (!info) return false;
-    const { batch, hidden } = info;
+    const { batch, hidden, items } = info;
     if (batch.entries[0] && batch.ships.length >= batch.entries[0].inst.instanceMatrix.count) return false;
+    this._restoreItems(info);
     batch.ships.push(ship);
     for (const m of hidden) m.visible = false;
-    this.byShip.set(ship, { batch, hidden });
+    this.byShip.set(ship, { batch, hidden, items });
     this.detached.delete(ship);
     this.update();
     return true;
@@ -367,9 +431,11 @@ export class ShipInstancer {
       }
     }
     for (const [, info] of this.byShip) {
+      this._restoreItems(info);
       for (const m of info.hidden) m.visible = true;
     }
     for (const [, info] of this.detached) {
+      this._restoreItems(info);
       for (const m of info.hidden) m.visible = true;
     }
     this.byShip.clear();

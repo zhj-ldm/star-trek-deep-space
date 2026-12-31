@@ -5,6 +5,7 @@ import { TorpedoPool, torpedoDistanceAt, closestPointOnEllipsoid } from './photo
 import { ShieldEffect, PhaserBalls, WarpFlash } from './effects.js';
 import { PulseBolts } from './pulseBolts.js';
 import { ShipExplosion } from './shipExplosion.js';
+import { pumpLodProxyQueue } from './debrisLod.js';
 import { ExplosionPool, explosionScaleForLength } from './explosionFx.js';
 import { getPhaserImpactFx, getPhaserHitFlashFx } from './phaserImpactFx.js';
 import { shieldsOverlap } from './shieldOverlap.js';
@@ -2224,9 +2225,12 @@ export class CombatSystem {
     // 燃烧斑烟柱：按距离/屏幕占比 LOD 分配给共享烟柱池
     this._updateBurnFx();
     this._updatePulse(dt);
+    const crashCam = this.explosions.length ? this.getCamRender() : null;
+    const crashProj5 = Math.abs(this.camera?.projectionMatrix?.elements?.[5] ?? 0) * 0.5;
     for (let i = this.explosions.length - 1; i >= 0; i--) {
-      if (!this.explosions[i].update(dt, this.getCamRender())) this.explosions.splice(i, 1);
+      if (!this.explosions[i].update(dt, crashCam, crashProj5)) this.explosions.splice(i, 1);
     }
+    pumpLodProxyQueue(4);   // 每帧限额构建碎片/脱队燃烧舰低模代理，不卡击毁瞬间
     this.warpFlash.update(dt, this.shipRoot);
     this._updateCloak(dt);
     if (this.playerShield) this.playerShield.update(dt);
