@@ -419,8 +419,10 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     // 贴地/近地由上面的完整积分负责，这里仅在高空（>0.8%~2% R）补临边细边
     const rimWidth = max(float(A.hR_m * 3.0), float(R * 0.006));
     const rimMask = float(1).sub(smoothstep(float(0), rimWidth, dIn));
-    const rimAltK = smoothstep(float(R * 0.008), float(R * 0.02), altAboveG);
-    const rimFill = outerLimbGlow({ ro, rd, uSun, R, A }).mul(rimMask).mul(rimAltK).mul(0.9);
+    // 全高度生效：天穹有深度测试，地形实际覆盖的像素会被挡住，只有地形边缘/地平线
+    // 空隙才会露出这层临边辉光；贴地时加亮一些，压住地平线处残留的暗带
+    const rimK = nearGround.select(float(1.8), float(0.9));
+    const rimFill = outerLimbGlow({ ro, rd, uSun, R, A }).mul(rimMask).mul(rimK);
     out.addAssign(rimFill.mul(hitGround.select(float(1), float(0))));
     return out;
   })();
