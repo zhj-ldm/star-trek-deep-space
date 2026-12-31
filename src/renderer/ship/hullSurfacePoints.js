@@ -4,6 +4,8 @@
 import { Vector3, Quaternion, Matrix4, Box3 } from 'three';
 
 export const HULL_HIT_POINT_COUNT = 12;
+// 牵引光束末端贴合舰体表面用的更密预采样（同型舰只算一次，每帧只做距离比较）
+export const TRACTOR_HULL_POINT_COUNT = 128;
 const SKIP_ANCESTORS = new Set(['colliderDebug', 'noseAxisDebug', 'shipAttachments', 'shipInterior']);
 const _v0 = new Vector3();
 const _v1 = new Vector3();
@@ -209,6 +211,26 @@ export function attachHullSurfacePoints(root, count = HULL_HIT_POINT_COUNT) {
   return pts;
 }
 
+/** 牵引光束专用：在模型加载时按真实三角网格预先采一批较密的表面点（挂在 userData.tractorHitPoints） */
+export function attachTractorSurfacePoints(root, count = TRACTOR_HULL_POINT_COUNT) {
+  if (!root) return [];
+  const pts = sampleHullSurfacePoints(root, count);
+  if (!root.userData) root.userData = {};
+  root.userData.tractorHitPoints = pts;
+  return pts;
+}
+
+export function getTractorSurfacePoints(root, count = TRACTOR_HULL_POINT_COUNT) {
+  const pts = root?.userData?.tractorHitPoints;
+  if (Array.isArray(pts) && pts.length) return pts;
+  // 旧模板/未在加载时采样的模型：兜底用已有的 12 点舰体命中点（不在运行时对高模做全船采样）
+  if (root) {
+    const basic = root.userData?.hullHitPoints;
+    if (Array.isArray(basic) && basic.length) return basic;
+  }
+  return [];
+}
+
 /** 读取舰体预采样点；缺失时按当前模型补算（兜底旧模板/非 loadShip 路径） */
 export function getHullSurfacePoints(root, count = HULL_HIT_POINT_COUNT) {
   const pts = root?.userData?.hullHitPoints;
@@ -227,12 +249,7 @@ const _localFrom = new Vector3();
  * @param {Quaternion} quat 舰体姿态
  * @param {Vector3} out 输出世界/场景点
  */
-export function nearestHullSurfacePoint(root, from, pos, quat, out = new Vector3()) {
-  if (!root || !pos || !quat) {
-    if (out && pos) out.copy(pos);
-    return out;
-  }
-  const pts = getHullSurfacePoints(root);
+function nearestPointFromList(pts, from, pos, quat, out) {
   if (!pts?.length) {
     out.set(pos.x, pos.y, pos.z);
     return out;
@@ -253,4 +270,21 @@ export function nearestHullSurfacePoint(root, from, pos, quat, out = new Vector3
   const p = pts[bi];
   out.set(p[0], p[1], p[2]).applyQuaternion(quat).add(pos);
   return out;
+}
+
+export function nearestHullSurfacePoint(root, from, pos, quat, out = new Vector3()) {
+  if (!root || !pos || !quat) {
+    if (out && pos) out.copy(pos);
+    return out;
+  }
+  return nearestPointFromList(getHullSurfacePoints(root), from, pos, quat, out);
+}
+
+/** 牵引光束末端的舰体表面点：在预采样的 128 点里找离发射点最近的一点（纯距离比较，每帧微秒级） */
+export function nearestTractorSurfacePoint(root, from, pos, quat, out = new Vector3()) {
+  if (!root || !pos || !quat) {
+    if (out && pos) out.copy(pos);
+    return out;
+  }
+  return nearestPointFromList(getTractorSurfacePoints(root), from, pos, quat, out);
 }

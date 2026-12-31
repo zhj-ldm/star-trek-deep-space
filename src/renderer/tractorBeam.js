@@ -9,6 +9,7 @@ import {
 } from 'three/tsl';
 import { DEFAULT_TRACTOR_COLOR } from '../shared/ship/shipConfig.js';
 import { L } from '../shared/i18n.js';
+import { nearestTractorSurfacePoint } from './ship/hullSurfacePoints.js';
 
 const _axisZ = new THREE.Vector3(0, 0, 1);
 const _dir = new THREE.Vector3();
@@ -115,6 +116,10 @@ export class TractorBeamSystem {
     this._lastStart = [0, 0, 0];
     this._lastEnd = [0, 0, 0];
     this._lastEndR = 4;
+    // 高速脉冲（最高 400 km/s，加速度可达数百万 m/s²）下仍要跟住：
+    // 用玩家速度变化做前馈 + 一阶速度伺服（约 0.17 s 时间常数，1 秒内基本追平）
+    this._prevPv = null;
+    this._playerAcc = [0, 0, 0];
 
     this._initUi();
     this._initFx();
@@ -233,6 +238,8 @@ export class TractorBeamSystem {
     this.active = true;
     this.u = 0;
     this.visualActive = true;
+    this._prevPv = null;
+    this._playerAcc[0] = 0; this._playerAcc[1] = 0; this._playerAcc[2] = 0;
     const def = this.getPlayerDef();
     const col = def?.tractor?.color || DEFAULT_TRACTOR_COLOR;
     this.emitterColor.set(col);
@@ -306,6 +313,27 @@ export class TractorBeamSystem {
 
     // 速度同步基底 = 玩家速度；u>0 叠加朝玩家方向（-dir）；u<0 叠加远离玩家（+dir）
     const pv = env.v || [0, 0, 0];
+    // 玩家加速度前馈：高速脉冲会以极高加速度改变速度，仅靠速度误差反馈会一直落后几万米/秒；
+    // 前馈让目标按自己的平滑加速过程跟上玩家，误差项再把速度拉齐（不是瞬间锁速）。
+    if (!this._prevPv) this._prevPv = [pv[0], pv[1], pv[2]];
+    let ffx = 0, ffy = 0, ffz = 0;
+    if (dt > 1e-5) {
+      let rawAx = (pv[0] - this._prevPv[0]) / dt;
+      let rawAy = (pv[1] - this._prevPv[1]) / dt;
+      let rawAz = (pv[2] - this._prevPv[2]) / dt;
+      const rawALen = Math.hypot(rawAx, rawAy, rawAz);
+      const maxFF = 2.5e7;                       // 防异常跳变（曲速/传送）把目标甩飞
+      if (rawALen > maxFF) {
+        const s = maxFF / rawALen;
+        rawAx *= s; rawAy *= s; rawAz *= s;
+      }
+      const alpha = 1 - Math.exp(-dt / 0.02);
+      this._playerAcc[0] += (rawAx - this._playerAcc[0]) * alpha;
+      this._playerAcc[1] += (rawAy - this._playerAcc[1]) * alpha;
+      this._playerAcc[2] += (rawAz - this._playerAcc[2]) * alpha;
+      this._prevPv[0] = pv[0]; this._prevPv[1] = pv[1]; this._prevPv[2] = pv[2];
+      ffx = this._playerAcc[0]; ffy = this._playerAcc[1]; ffz = this._playerAcc[2];
+    }
     let relX = 0, relY = 0, relZ = 0;
     if (Math.abs(u) > 1e-4) {
       let sp = u * vmax;
@@ -325,22 +353,26 @@ export class TractorBeamSystem {
     const cvx = Number.isFinite(cur[0]) ? cur[0] : 0;
     const cvy = Number.isFinite(cur[1]) ? cur[1] : 0;
     const cvz = Number.isFinite(cur[2]) ? cur[2] : 0;
-    // 一阶速度伺服：速度差按固定时间常数指数收敛（不是瞬间锁速），滑块改变也平滑跟手。
-    // 加速度上限只约束滑块推/拉时的相对加速；初速差可能达数 km/s（玩家开着推进器/轨道速度不同），
-    // 不能按固定小加速度慢慢追几十秒，否则同步要等一分钟。
-    const K = 0.9;                                    // 1/s（约 1.1 s 时间常数）
-    let ax = (desVx - cvx) * K;
-    let ay = (desVy - cvy) * K;
-    let az = (desVz - cvz) * K;
+    // 一阶速度伺服（前馈玩家加速度 + 速度误差反馈）：
+    // 时间常数约 1/K≈0.15 s，99% 追平约 0.7 s，有可见的加速过渡但不是瞬间锁速。
+    // 高速脉冲下不限制目标速度，只做平滑加速度；加速度上限只防数值异常，不卡正常追平。
+    const K = 6.5;                                    // 1/s
+    const errX = desVx - cvx, errY = desVy - cvy, errZ = desVz - cvz;
+    let ax = ffx + errX * K;
+    let ay = ffy + errY * K;
+    let az = ffz + errZ * K;
     const aLen = Math.hypot(ax, ay, az);
-    const aCap = Math.max(80, vmax * 3.0, aLen);
+    const aCap = Math.max(8e6, vmax * 4.0, Math.hypot(ffx, ffy, ffz) * 2.0, aLen * 1.5);
     if (aLen > aCap) {
       const s = aCap / aLen;
       ax *= s; ay *= s; az *= s;
     }
     const nvx = cvx + ax * dt, nvy = cvy + ay * dt, nvz = cvz + az * dt;
     cur[0] = nvx; cur[1] = nvy; cur[2] = nvz;
-    rb[0] += nvx * dt; rb[1] += nvy * dt; rb[2] += nvz * dt;
+    // 梯形积分：高加速过程（高速脉冲）下位置不因一帧只取末速度而系统性落后
+    rb[0] += (cvx + nvx) * 0.5 * dt;
+    rb[1] += (cvy + nvy) * 0.5 * dt;
+    rb[2] += (cvz + nvz) * 0.5 * dt;
     if (!t.pos) t.pos = [0, 0, 0];
     t.pos[0] = c[0] + rb[0];
     t.pos[1] = c[1] + rb[1];
@@ -374,15 +406,15 @@ export class TractorBeamSystem {
     _start.set(local[0], local[1], local[2]).applyQuaternion(q).add(shipRoot.position);
     const t = this.target;
     if (t?.group) {
-      _end.copy(t.group.position);
+      const g = t.group;
       const targetR = Math.max(2, (Number(t.def?.length_m) || 120) * 0.25);
+      // 终点落在目标舰体真实模型表面：用加载时预采样的 128 个舰体表面点，取离发射点最近的一点
+      // （纯距离比较，不做每帧整船射线求交）
+      nearestTractorSurfacePoint(g, _start, g.position, g.quaternion, _end);
       _dir.subVectors(_end, _start);
       const dist = _dir.length();
-      if (dist > 1e-3) {
-        _dir.multiplyScalar(1 / dist);
-        const hitBack = Math.min(targetR, dist * 0.42);
-        _end.addScaledVector(_dir, -hitBack);
-      } else _dir.copy(_axisZ);
+      if (dist > 1e-3) _dir.multiplyScalar(1 / dist);
+      else _dir.copy(_axisZ);
       this._lastStart = [_start.x, _start.y, _start.z];
       this._lastEnd = [_end.x, _end.y, _end.z];
       const endR = Math.min(dist * 0.06, Math.max(targetR * 0.85, dist * 0.022));

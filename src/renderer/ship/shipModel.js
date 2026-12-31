@@ -11,7 +11,7 @@ import { detectNoseAxis, noseAxisToYaw } from '../../shared/noseDetect.js';
 import { colliderLocalAABB } from '../../shared/colliders.js';
 import { resolveShipInteriorUrl, resolveShipAttachmentUrl } from '../../shared/ship/shipConfig.js';
 import { interiorMatrix, interiorBox, carvePrism, carveHull } from '../../shared/ship/interiorView.js';
-import { attachHullSurfacePoints, HULL_HIT_POINT_COUNT } from './hullSurfacePoints.js';
+import { attachHullSurfacePoints, HULL_HIT_POINT_COUNT, attachTractorSurfacePoints, TRACTOR_HULL_POINT_COUNT } from './hullSurfacePoints.js';
 
 const SAMPLE_STRIDE = 5;
 
@@ -302,6 +302,9 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   // 舰体表面预采样命中点（舰体局部坐标，约 12 个，按表面积均匀铺开；同型舰克隆共享 userData）
   // 护盾掉了 / 双方护盾椭球相交时，相位炮与鱼雷取这些点中离发射点最近的一个作为命中点。
   const hullHitPoints = attachHullSurfacePoints(ship, HULL_HIT_POINT_COUNT);
+  // 牵引光束末端的舰体表面点：加载时一次采好（较密 128 点），运行时每帧只在点集里找最近点。
+  // 空间站不能被牵引，跳过省加载时间。
+  const tractorHitPoints = def?.kind === 'station' ? [] : attachTractorSurfacePoints(ship, TRACTOR_HULL_POINT_COUNT);
 
   // 自发光：m.emissiveIntensity 保留模型原始基准（只读不改），所有倍率缩放交给 m.emissiveNode 里的共享 uniform。
   // 空间站内部灯光兜底在装节点前把基准固定为 0.55，之后倍率统一乘 EMIS_SCALE_U，不会出现基准被覆盖后回不去。
@@ -390,6 +393,7 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
     localHalfZ,
     hullWidth_m: +hullWidth.toFixed(1),
     hullHitPoints: hullHitPoints.length,
+    tractorHitPoints: tractorHitPoints.length,
   };
 
   console.log('SHIP_BBOX raw=' + JSON.stringify(metrics.rawSize)
