@@ -8,12 +8,14 @@ import * as THREE from 'three/webgpu';
 import { CONFIG } from '../../../shared/config.js';
 import { normalizeShipDef, resolveShipModelUrl } from '../../../shared/ship/shipConfig.js';
 import { loadShip } from '../../ship/shipModel.js';
+import { dockingPose } from '../../docking.js';
+import { BajoranWormhole } from '../../effects/bajoranWormhole.js';
 
 const TAU = Math.PI * 2;
 const DURATION = 114;
 // 锚点相对偏移：远到主世界所有行星/恒星都只剩亚像素点，不会出现在开场背景里
 const STAGE_OFFSET = [1.5e12, 0.6e12, 1.2e12];
-const WORM_POS = [4766, 1111, -227]; // 从 100s 起低位环前景机位看出去，虫洞在站体右上方开阔星空里展开
+const WORM_POS = [2900, 950, -2400]; // 从 100s 起低位环前景机位看出去，虫洞在站体右上方开阔星空里展开
 
 const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
 const clamp01 = (x) => clamp(x, 0, 1);
@@ -35,6 +37,13 @@ const windowAlpha = (t, a, b, fin = 0.55, fout = 0.55) => {
   if (t <= a || t >= b) return 0;
   return Math.min(clamp01((t - a) / fin), clamp01((b - t) / fout));
 };
+
+// 彗星飞行坐标系：+X = 飞行方向（彗核在前、彗尾拖在 -X）
+const COMET_EX = vnorm([1, 0.06, 0.22]);
+const COMET_EZ = vnorm(vcross(COMET_EX, [0, 1, 0]));
+const COMET_EY = vnorm(vcross(COMET_EZ, COMET_EX));
+const COMET_SPEED = 3.4;              // 彗星沿飞行方向的位移速度（影片单位/秒）
+const flightToWorld = (off) => vadd(vadd(vscale(COMET_EX, off[0]), vscale(COMET_EY, off[1])), vscale(COMET_EZ, off[2]));
 
 // 模块级舞台状态（每次 setup 重建，teardown 清空）
 let S = null;
@@ -191,154 +200,112 @@ function makeRadialStreakTexture(size = 512) {
   return canvasTex(c);
 }
 
-/** 虫洞漩涡贴图：蓝色螺旋云臂 + 暖白核心 + 竖向光柱素材 */
-function makeWormholeTexture(size = 768) {
-  const { c, ctx } = makeCanvas(size, size);
-  const cx = size / 2, cy = size / 2;
-  ctx.clearRect(0, 0, size, size);
-  ctx.globalCompositeOperation = 'lighter';
-
-  // 外层蓝色雾底
-  const haze = ctx.createRadialGradient(cx, cy, size * 0.06, cx, cy, size * 0.47);
-  haze.addColorStop(0, 'rgba(80,140,255,0.0)');
-  haze.addColorStop(0.3, 'rgba(30,80,205,0.32)');
-  haze.addColorStop(0.7, 'rgba(18,52,150,0.28)');
-  haze.addColorStop(1, 'rgba(10,30,90,0)');
-  ctx.fillStyle = haze;
-  ctx.fillRect(0, 0, size, size);
-
-  const palette = [
-    [24, 74, 200], [42, 108, 235], [84, 158, 255], [160, 208, 255], [12, 38, 130],
-  ];
-  const drawBlob = (x, y, rad, rgb, alpha) => {
-    const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
-    g.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha})`);
-    g.addColorStop(0.55, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha * 0.45})`);
-    g.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(x, y, rad, 0, TAU); ctx.fill();
+/** 彗尾柔雾贴图：横向延伸，+U(右端) 最亮接彗核，向左渐淡，宽度向尾部展开（沿尾方向拉长的条纹噪声） */
+function makeTailTexture(seed, stops, w = 512, h = 256) {
+  const { c, ctx } = makeCanvas(w, h);
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  const col = (t) => {
+    t = clamp01(t);
+    const seg = t * (stops.length - 1);
+    const i = Math.min(stops.length - 2, Math.floor(seg));
+    const f = seg - i;
+    const A = stops[i], B = stops[i + 1];
+    return [lerp(A[0], B[0], f), lerp(A[1], B[1], f), lerp(A[2], B[2], f)];
   };
-
-  // 数条主旋臂 + 细碎条纹：r 从内到外，角度随 log(r) 拧成漩涡
-  const arms = 4;
-  for (let arm = 0; arm < arms; arm++) {
-    for (let i = 0; i < 190; i++) {
-      const u = i / 189;
-      const r = size * (0.055 + u * 0.40);
-      const twist = Math.log(1 + u * 8.5) * 4.7;
-      const ang = (arm / arms) * TAU + twist + (hash2(i, arm, 2.7) - 0.5) * 0.2;
-      const rr = r * (1 + (hash2(i, arm, 6.1) - 0.5) * 0.08);
-      const x = cx + Math.cos(ang) * rr;
-      const y = cy + Math.sin(ang) * rr * 0.94;
-      const rgb = palette[Math.floor(hash2(i, arm, 9.4) * palette.length) % palette.length];
-      const alpha = (0.05 + hash2(i, arm, 3.3) * 0.16) * (0.4 + u * 0.9) * (arm === 0 ? 1.0 : 0.78);
-      const rad = size * (0.012 + hash2(i, arm, 4.8) * 0.026) * (0.7 + u * 1.4);
-      drawBlob(x, y, rad, rgb, alpha);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = x / (w - 1);                 // 0 = 尾端，1 = 彗核侧
+      const v = (y / (h - 1)) * 2 - 1;
+      const along = Math.pow(u, 1.5);
+      // 头部收窄、尾部展开成扇形
+      const spread = 0.16 + 0.64 * (1 - u);
+      const streak = 0.42 + 0.78 * fbm2(u * 1.7 + seed, v * 5.0 + seed * 0.7, seed + 3, 4);
+      const wisps = fbm2(u * 6.5 - seed, v * 11.0, seed + 17, 3);
+      const radial = Math.exp(-Math.pow(Math.abs(v) / spread, 2.0) * 2.4);
+      const headCut = smooth(clamp01((1 - u) / 0.07));
+      let a = along * radial * (0.30 + 0.85 * wisps) * streak * headCut;
+      a = clamp01(a * 1.25);
+      const cc = col(clamp01(u * 0.88 + wisps * 0.22));
+      const k = (y * w + x) * 4;
+      d[k] = cc[0]; d[k + 1] = cc[1]; d[k + 2] = cc[2];
+      d[k + 3] = Math.round(a * 255);
     }
   }
-  // 细丝亮弧
-  for (let k = 0; k < 56; k++) {
-    const arm = k % arms;
-    const r = size * (0.08 + hash2(k, 1, 8.8) * 0.34);
-    const twist = Math.log(1 + ((r / size) - 0.05) * 8.5 / 0.4) * 4.7;
-    const a0 = (arm / arms) * TAU + twist + hash2(k, 2, 4.4) * 0.9;
-    ctx.strokeStyle = `rgba(${140 + Math.floor(hash2(k, 3, 2.2) * 100)},${190 + Math.floor(hash2(k, 4, 3.2) * 55)},255,${0.12 + hash2(k, 5, 6.6) * 0.25})`;
-    ctx.lineWidth = 1 + hash2(k, 6, 7.7) * 2.4;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, r, r * 0.94, 0, a0, a0 + 0.45 + hash2(k, 7, 1.5) * 0.7);
-    ctx.stroke();
-  }
-
-  // 中心暖色亮核（米白/淡金），外面一圈暗色尘环
-  const coreR = size * 0.115;
-  const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR * 1.25);
-  core.addColorStop(0, 'rgba(255,246,225,0.98)');
-  core.addColorStop(0.32, 'rgba(246,220,178,0.88)');
-  core.addColorStop(0.58, 'rgba(170,140,110,0.48)');
-  core.addColorStop(0.8, 'rgba(80,86,140,0.3)');
-  core.addColorStop(1, 'rgba(30,50,140,0)');
-  ctx.fillStyle = core;
-  ctx.beginPath(); ctx.arc(cx, cy, coreR * 1.25, 0, TAU); ctx.fill();
-  // 核心里的同心涡纹
-  for (let i = 0; i < 7; i++) {
-    const rr = coreR * (0.2 + i * 0.11);
-    ctx.strokeStyle = `rgba(120,86,62,${0.12 + (i % 2) * 0.08})`;
-    ctx.lineWidth = 3 + i;
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, rr, rr * 0.82, 0.5 + i * 0.35, 0.2, Math.PI * 1.45);
-    ctx.stroke();
-  }
-  // 虫洞顶部蓝色/白色竖向气柱（叠在贴图上方）
-  for (let i = 0; i < 26; i++) {
-    const x = cx + (hash2(i, 11, 4.2) - 0.5) * size * 0.17;
-    const y = cy - size * (0.10 + hash2(i, 12, 6.4) * 0.20);
-    drawBlob(x, y, size * (0.02 + hash2(i, 13, 7.1) * 0.045), [140 + i * 3, 185, 255], 0.2);
-  }
+  ctx.putImageData(img, 0, 0);
   return canvasTex(c);
 }
 
-/** 竖向光柱/烟雾贴图（虫洞上方） */
-function makePillarTexture(size = 256) {
-  const { c, ctx } = makeCanvas(size, size * 2);
-  const g = ctx.createLinearGradient(0, 0, 0, size * 2);
-  g.addColorStop(0, 'rgba(140,190,255,0)');
-  g.addColorStop(0.25, 'rgba(165,205,255,0.28)');
-  g.addColorStop(0.6, 'rgba(195,225,255,0.5)');
-  g.addColorStop(1, 'rgba(80,130,220,0)');
-  ctx.fillStyle = g;
-  for (let i = 0; i < 60; i++) {
-    const x = size * (0.2 + hash2(i, 1, 3.1) * 0.6);
-    const w = size * (0.05 + hash2(i, 2, 5.4) * 0.12);
-    ctx.globalAlpha = 0.1 + hash2(i, 3, 7.8) * 0.22;
-    ctx.fillRect(x - w / 2, size * (0.1 + hash2(i, 4, 9.1) * 0.25), w, size * (0.5 + hash2(i, 5, 1.7) * 0.8));
+/** 远景类地行星贴图（给 DS9 段做背景：蓝色海洋 + 陆地 + 云带 + 极冠） */
+function makePlanetTexture(w = 1024, h = 512) {
+  const { c, ctx } = makeCanvas(w, h);
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  const ocean = [10, 36, 86], ocean2 = [28, 82, 146], land = [74, 102, 66], land2 = [132, 118, 78];
+  const ice = [236, 242, 250], cloud = [238, 244, 252];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = x / (w - 1), v = y / (h - 1);
+      const ang = u * TAU;
+      const lat = (v - 0.5) * 2;
+      const cx = Math.cos(ang) * 1.55, cz = Math.sin(ang) * 1.55;
+      const n = fbm2(cx * 1.25 + lat * 0.9 + 3.1, cz * 1.25 - lat * 0.7 + 1.7, 7.3, 5);
+      const det = fbm2(cx * 3.1 - lat * 1.6, cz * 3.1 + lat * 1.2, 19.4, 4);
+      const cl = fbm2(cx * 2.2 + lat * 2.2, cz * 2.2 - lat * 1.3, 31.7, 5);
+      let rgb;
+      if (n > 0.53) {
+        const t = clamp01((n - 0.53) / 0.22);
+        const t2 = clamp01((det - 0.35) / 0.4);
+        rgb = [0, 1, 2].map((k) => lerp(lerp(land[k], land2[k], t), ice[k], t2 * 0.18));
+      } else {
+        const t = clamp01((n - 0.24) / 0.3);
+        rgb = [0, 1, 2].map((k) => lerp(ocean[k], ocean2[k], t));
+      }
+      const cloudA = smooth(clamp01((cl - 0.50) / 0.26)) * 0.72;
+      for (let k = 0; k < 3; k++) rgb[k] = lerp(rgb[k], cloud[k], cloudA);
+      const pole = smooth(clamp01((Math.abs(lat) - 0.78) / 0.16));
+      for (let k = 0; k < 3; k++) rgb[k] = lerp(rgb[k], ice[k], pole * 0.85);
+      const k = (y * w + x) * 4;
+      d[k] = Math.round(rgb[0]); d[k + 1] = Math.round(rgb[1]); d[k + 2] = Math.round(rgb[2]); d[k + 3] = 255;
+    }
   }
-  ctx.globalAlpha = 1;
-  ctx.globalCompositeOperation = 'destination-in';
-  const mask = ctx.createRadialGradient(size / 2, size, size * 0.08, size / 2, size, size * 1.15);
-  mask.addColorStop(0, 'rgba(255,255,255,0.95)');
-  mask.addColorStop(0.6, 'rgba(255,255,255,0.55)');
-  mask.addColorStop(1, 'rgba(255,255,255,0)');
-  ctx.fillStyle = mask;
-  ctx.fillRect(0, 0, size, size * 2);
-  return canvasTex(c);
-}
-
-/** 星芒闪光贴图（结尾虫洞收束成亮点 / 开场切镜闪光） */
-function makeStarFlashTexture(size = 512) {
-  const { c, ctx } = makeCanvas(size, size);
-  const cx = size / 2, cy = size / 2;
-  ctx.clearRect(0, 0, size, size);
-  ctx.globalCompositeOperation = 'lighter';
-  const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.42);
-  halo.addColorStop(0, 'rgba(255,255,255,1)');
-  halo.addColorStop(0.08, 'rgba(225,240,255,0.95)');
-  halo.addColorStop(0.28, 'rgba(130,185,255,0.4)');
-  halo.addColorStop(0.62, 'rgba(50,100,220,0.12)');
-  halo.addColorStop(1, 'rgba(20,50,140,0)');
-  ctx.fillStyle = halo;
-  ctx.fillRect(0, 0, size, size);
-  const rays = 14;
-  for (let i = 0; i < rays; i++) {
-    const ang = (i / rays) * TAU + (i % 2 ? 0.12 : 0);
-    const len = size * (i % 2 ? 0.24 : (i % 4 === 0 ? 0.49 : 0.34));
-    const w = i % 4 === 0 ? 3.6 : 1.6;
-    const g = ctx.createLinearGradient(cx, cy, cx + Math.cos(ang) * len, cy + Math.sin(ang) * len);
-    g.addColorStop(0, 'rgba(255,255,255,0.95)');
-    g.addColorStop(0.35, 'rgba(200,225,255,0.5)');
-    g.addColorStop(1, 'rgba(130,180,255,0)');
-    ctx.strokeStyle = g;
-    ctx.lineWidth = w;
-    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(ang) * len, cy + Math.sin(ang) * len); ctx.stroke();
-  }
-  return canvasTex(c);
+  ctx.putImageData(img, 0, 0);
+  const tx = canvasTex(c, { clampEdge: false });
+  tx.wrapS = THREE.RepeatWrapping;
+  return tx;
 }
 
 // ============================================================================
-// 程序化彗星 + 星云模型
+// 程序化彗星（完整彗核 + 彗发 + 平滑彗尾）
 // ============================================================================
+function makeTailMeshGroup(texTail, len, wid, opacity, color) {
+  const g = new THREE.Group();
+  const geo = new THREE.PlaneGeometry(len, wid, 1, 1);
+  geo.translate(-len / 2, 0, 0);       // 右端(彗核侧)钉在 x=0，尾部沿 -X 展开
+  const mat = new THREE.MeshBasicMaterial({
+    map: texTail, transparent: true, opacity, color: new THREE.Color(color),
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+  });
+  const p1 = new THREE.Mesh(geo, mat);
+  p1.renderOrder = 3;
+  g.add(p1);
+  const p2 = new THREE.Mesh(geo, mat.clone());
+  p2.rotation.x = Math.PI / 2;         // 与第一片十字交叉：任何视角都能看到完整尾部
+  p2.renderOrder = 3;
+  g.add(p2);
+  g.userData.mats = [mat, p2.material];
+  g.userData.baseOpacity = opacity;
+  return g;
+}
+
 function buildComet(tex) {
   const root = new THREE.Group();
   root.name = 'ds9CometStage';
+  // 本地 +X = 飞行方向（彗核在前，彗尾沿 -X 拖出）
+  root.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), new THREE.Vector3(...COMET_EX));
+
+  const spinGroup = new THREE.Group();
+  root.add(spinGroup);
 
   // ---- 彗核：不规则冰岩（位移后的 Icosahedron，代码建模） ----
   const geo = new THREE.IcosahedronGeometry(1.15, 4);
@@ -353,7 +320,6 @@ function buildComet(tex) {
       + Math.cos(z * 4.7 + x * 2.0) * 0.55 + Math.sin(x * 9.1 + y * 8.3 + z * 7.7) * 0.28
       + Math.sin(y * 14.3 - z * 11.7) * 0.14;
     const r = 1.15 + lump * 0.2 + 0.05 * Math.sin(x * 13 + y * 9.1 + z * 3.9);
-    // 拉成轻微长条（彗核不是正球）
     const px = x * r * 1.12, py = y * r * 0.94, pz = z * r * 1.06;
     pos.setXYZ(i, px, py, pz);
     const t = clamp01(lump * 0.42 + 0.5);
@@ -366,294 +332,273 @@ function buildComet(tex) {
   geo.computeVertexNormals();
   const rockMat = new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.86, metalness: 0.08,
-    emissive: new THREE.Color(0x12284c), emissiveIntensity: 0.32, flatShading: false,
+    emissive: new THREE.Color(0x16305a), emissiveIntensity: 0.38, flatShading: false,
   });
   const nucleus = new THREE.Mesh(geo, rockMat);
   nucleus.name = 'cometNucleus';
-  root.add(nucleus);
+  nucleus.scale.setScalar(3.7);         // 世界半径约 4.3（约 8.6 m 直径的岩核）
+  spinGroup.add(nucleus);
 
-  // ---- 彗发：多层蓝色柔光 Sprite（始终朝向镜头） ----
-  const comaInner = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.comaHalo, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.95,
+  // 绕核碎冰（少量，点缀彗核）
+  const chunks = [];
+  for (let i = 0; i < 9; i++) {
+    const r = 0.35 + Math.random() * 0.45;
+    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), new THREE.MeshStandardMaterial({
+      color: 0xb8d6f5, roughness: 0.55, metalness: 0.1, emissive: 0x1d427c, emissiveIntensity: 0.6, flatShading: true,
+    }));
+    m.userData = {
+      rad: 6.6 + Math.random() * 4.2, ang: Math.random() * TAU, speed: 0.18 + Math.random() * 0.25,
+      y: (Math.random() - 0.5) * 4.0, tilt: Math.random() * 0.8 - 0.4,
+    };
+    spinGroup.add(m);
+    chunks.push(m);
+  }
+
+  // ---- 彗发：贴着彗核的紧凑柔光（不再用大云团盖住岩核） ----
+  const comaCore = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.55, color: 0xcfe2ff,
   }));
-  comaInner.scale.set(15, 15, 1);
+  comaCore.scale.set(24, 24, 1);
+  comaCore.renderOrder = 1;
+  root.add(comaCore);
+  const comaInner = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex.comaHalo, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.88,
+  }));
+  comaInner.scale.set(34, 34, 1);
+  comaInner.renderOrder = 1;
   root.add(comaInner);
   const comaOuter = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.42, color: 0x6f9dff,
+    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.32, color: 0x6c9dff,
   }));
-  comaOuter.scale.set(30, 30, 1);
+  comaOuter.scale.set(62, 62, 1);
+  comaOuter.renderOrder = 1;
   root.add(comaOuter);
 
-  // ---- 蓝色星云云团（穿越时从身边掠过的发光云气） ----
-  const cloudDefs = [
-    { p: [0, 0, -3], s: [26, 26], t: 'blue0', op: 0.88, rot: 0.3, spin: 0.05 },
-    { p: [-9, 3, 1], s: [34, 34], t: 'blue1', op: 0.66, rot: 1.2, spin: -0.04 },
-    { p: [12, -4, 3], s: [30, 30], t: 'blue2', op: 0.6, rot: 2.4, spin: 0.06 },
-    { p: [-18, -2, -9], s: [48, 48], t: 'blue0', op: 0.44, rot: 4.1, spin: -0.03 },
-    { p: [12, 8, -12], s: [52, 52], t: 'blue1', op: 0.38, rot: 5.2, spin: 0.04 },
-    { p: [0, 0, -38], s: [86, 86], t: 'blue2', op: 0.34, rot: 0.8, spin: -0.025 },
-    { p: [-44, 12, -36], s: [104, 104], t: 'blue0', op: 0.26, rot: 3.3, spin: 0.03 },
-    { p: [48, -8, -32], s: [92, 92], t: 'blue1', op: 0.24, rot: 1.8, spin: -0.035 },
-  ];
-  const clouds = [];
-  for (const def of cloudDefs) {
-    const sp = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex[def.t], transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-      opacity: def.op, rotation: def.rot,
-    }));
-    sp.position.set(def.p[0], def.p[1], def.p[2]);
-    sp.scale.set(def.s[0], def.s[1], 1);
-    sp.renderOrder = 2;
-    sp.userData.def = def;
-    root.add(sp);
-    clouds.push(sp);
+  // 彗发雾粒（围绕彗核的细碎冰尘）
+  const MIST_N = 190;
+  const mistPos = new Float32Array(MIST_N * 3);
+  const mistCol = new Float32Array(MIST_N * 3);
+  for (let i = 0; i < MIST_N; i++) {
+    const u = Math.random() * 2 - 1, th = Math.random() * TAU, s = Math.sqrt(1 - u * u);
+    const rr = 4.5 + Math.pow(Math.random(), 0.7) * 13;
+    mistPos[i * 3] = Math.cos(th) * s * rr;
+    mistPos[i * 3 + 1] = u * rr * 0.7;
+    mistPos[i * 3 + 2] = Math.sin(th) * s * rr;
+    const b = 0.35 + Math.random() * 0.5;
+    mistCol[i * 3] = 0.55 * b; mistCol[i * 3 + 1] = 0.78 * b; mistCol[i * 3 + 2] = 1.0 * b;
   }
-  // 远处紫红/暗紫星云（开场远景氛围）
-  const purple = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.purple, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.42, rotation: 0.4,
+  const mistGeo = new THREE.BufferGeometry();
+  mistGeo.setAttribute('position', new THREE.BufferAttribute(mistPos, 3));
+  mistGeo.setAttribute('color', new THREE.BufferAttribute(mistCol, 3));
+  const mist = new THREE.Points(mistGeo, new THREE.PointsMaterial({
+    size: 1.3, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
+    blending: THREE.AdditiveBlending, opacity: 0.55, sizeAttenuation: true,
   }));
-  purple.position.set(55, 6, -130);
-  purple.scale.set(230, 170, 1);
-  purple.renderOrder = 1;
-  root.add(purple);
+  mist.frustumCulled = false;
+  mist.renderOrder = 2;
+  root.add(mist);
 
-  // ---- 彗尾：朝背向太阳方向（-Z 略偏）流动的粒子流 ----
-  const tailDir = vnorm([-0.22, 0.16, -1]);
-  const tailSide = vnorm(vcross(tailDir, [0, 1, 0]));
-  const tailUp = vnorm(vcross(tailDir, tailSide));
-  const TAIL_N = 260;
+  // ---- 彗尾：两片十字交叉的柔雾（蓝色离子尾 + 白蓝尘埃尾） ----
+  const ionTail = makeTailMeshGroup(tex.tailBlue, 200, 46, 0.95, 0xa9ccff);
+  root.add(ionTail);
+  const dustTail = makeTailMeshGroup(tex.tailDust, 132, 76, 0.52, 0xd3e2ff);
+  root.add(dustTail);
+
+  // 彗尾流动粒子（沿 -X 不断向后流）
+  const TAIL_N = 540;
   const tailGeo = new THREE.BufferGeometry();
   const tailPos = new Float32Array(TAIL_N * 3);
   const tailCol = new Float32Array(TAIL_N * 3);
   const tailSeed = [];
   for (let i = 0; i < TAIL_N; i++) {
-    tailSeed.push({ u: Math.random(), ang: Math.random() * TAU, rad: 0.25 + Math.random() * Math.random() * 1.0, sp: 0.35 + Math.random() * 0.45, bright: 0.5 + Math.random() * 0.5 });
+    tailSeed.push({
+      u: Math.random(), ang: Math.random() * TAU, rad: (0.25 + Math.random() * 0.75) * (0.4 + Math.random() * 0.6),
+      sp: 0.6 + Math.random() * 0.8, bright: 0.5 + Math.random() * 0.5, lift: Math.random() - 0.5,
+    });
   }
   tailGeo.setAttribute('position', new THREE.BufferAttribute(tailPos, 3));
   tailGeo.setAttribute('color', new THREE.BufferAttribute(tailCol, 3));
   const tailMat = new THREE.PointsMaterial({
-    size: 1.15, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
+    size: 1.35, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
     blending: THREE.AdditiveBlending, opacity: 0.95, sizeAttenuation: true,
   });
-  const tail = new THREE.Points(tailGeo, tailMat);
-  tail.frustumCulled = false;
-  tail.renderOrder = 4;
-  root.add(tail);
+  const tailPoints = new THREE.Points(tailGeo, tailMat);
+  tailPoints.frustumCulled = false;
+  tailPoints.renderOrder = 4;
+  root.add(tailPoints);
   const updateTail = (t) => {
-    const all = Math.floor(t * 6);
     for (let i = 0; i < TAIL_N; i++) {
       const sd = tailSeed[i];
-      const u = ((sd.u + t * 0.1 * sd.sp + all * 0.001) % 1 + 1) % 1;
-      const dist = 1.3 + u * 33;
-      const spread = (0.3 + u * 5.8) * sd.rad;
-      const cx = Math.cos(sd.ang + t * 0.12 * (0.5 + sd.sp)) * spread;
-      const cy = Math.sin(sd.ang + t * 0.12 * (0.5 + sd.sp)) * spread;
-      tailPos[i * 3] = tailDir[0] * dist + tailSide[0] * cx + tailUp[0] * cy;
-      tailPos[i * 3 + 1] = tailDir[1] * dist + tailSide[1] * cx + tailUp[1] * cy;
-      tailPos[i * 3 + 2] = tailDir[2] * dist + tailSide[2] * cx + tailUp[2] * cy;
-      const fade = (1 - u) * (1 - u) * sd.bright;
-      tailCol[i * 3] = 0.45 * fade; tailCol[i * 3 + 1] = 0.7 * fade; tailCol[i * 3 + 2] = 1.0 * fade;
+      const u = ((sd.u + t * 0.105 * sd.sp) % 1 + 1) % 1;
+      const dist = 6 + u * 190;
+      const spread = (0.7 + u * 21) * sd.rad;
+      const ang = sd.ang + t * 0.22 * (0.4 + sd.sp);
+      tailPos[i * 3] = -dist;
+      tailPos[i * 3 + 1] = Math.cos(ang) * spread * 0.62 + sd.lift * u * 5;
+      tailPos[i * 3 + 2] = Math.sin(ang) * spread * 0.62;
+      const fade = Math.pow(1 - u, 1.55) * sd.bright;
+      const white = 0.22 * Math.pow(u, 2.2);
+      tailCol[i * 3] = (0.48 * fade + white * fade);
+      tailCol[i * 3 + 1] = (0.74 * fade + white * fade);
+      tailCol[i * 3 + 2] = 1.0 * fade;
     }
     tailGeo.attributes.position.needsUpdate = true;
     tailGeo.attributes.color.needsUpdate = true;
   };
 
-  // ---- 伴随彗核的碎冰块 ----
-  const chunks = [];
-  for (let i = 0; i < 14; i++) {
-    const r = 0.1 + Math.random() * 0.16;
-    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), new THREE.MeshStandardMaterial({
-      color: 0xb8d6f5, roughness: 0.55, metalness: 0.1, emissive: 0x1d427c, emissiveIntensity: 0.6, flatShading: true,
-    }));
-    m.userData = {
-      rad: 2.1 + Math.random() * 2.6, ang: Math.random() * TAU, speed: 0.25 + Math.random() * 0.5,
-      y: (Math.random() - 0.5) * 2.2, tilt: Math.random() * 0.8 - 0.4,
-    };
-    root.add(m);
-    chunks.push(m);
-  }
-
-  return { root, nucleus, comaInner, comaOuter, clouds, purple, tail, updateTail, chunks };
+  return { root, spinGroup, nucleus, comaCore, comaInner, comaOuter, mist, ionTail, dustTail, tailPoints, updateTail, chunks };
 }
 
 function updateComet(S0, t, cam) {
   const c = S0.comet;
+  if (!c) return;
+  c.root.visible = t < 22.0;
+  if (!c.root.visible) return;
+  // 彗星沿飞行方向连续飞跃（位置随时间推进，镜头相对彗星跟随）
+  const cpos = vscale(COMET_EX, t * COMET_SPEED);
+  c.root.position.set(cpos[0], cpos[1], cpos[2]);
   // 彗核缓慢翻滚
-  c.nucleus.rotation.set(t * 0.11, t * 0.23, t * 0.07);
-  c.nucleus.position.set(Math.sin(t * 0.4) * 0.15, Math.cos(t * 0.33) * 0.12, 0);
-  const cloudFade = 1 - clamp01((t - 18.4) / 2.1);
-  const boost = 1 + 0.28 * windowAlpha(t, 9.8, 16.2, 0.5, 0.7);
-  // 云团：缓慢自转 + 轻微漂移 + 整体淡出
-  for (const sp of c.clouds) {
-    const def = sp.userData.def;
-    sp.material.rotation = def.rot + t * def.spin;
-    sp.position.x = def.p[0] + Math.sin(t * 0.17 + def.rot) * 1.5;
-    sp.position.y = def.p[1] + Math.cos(t * 0.13 + def.rot * 2) * 1.2;
-    sp.material.opacity = def.op * cloudFade * boost;
-  }
-  c.purple.material.opacity = 0.42 * cloudFade * (1 - clamp01((t - 15.5) / 3.0));
-  c.comaInner.material.opacity = 0.95 * cloudFade * boost;
-  c.comaOuter.material.opacity = 0.26 * cloudFade * boost;
-  c.tail.material.opacity = 0.92 * cloudFade;
-  c.root.visible = t < 21.6 && cloudFade > 0.001 || (t < 1.0);
-  // 碎冰绕核公转
+  c.spinGroup.rotation.x = t * 0.17;
+  c.spinGroup.rotation.y = t * 0.11;
+  c.spinGroup.rotation.z = t * 0.06;
+  c.nucleus.rotation.set(t * 0.05, t * 0.09, 0);
+
+  const pulse = 1 + 0.05 * Math.sin(t * 2.7);
+  c.comaCore.material.opacity = 0.46 + 0.10 * Math.sin(t * 3.1);
+  c.comaInner.material.opacity = 0.86 * pulse;
+  c.comaOuter.material.opacity = 0.28 * (1 + 0.08 * Math.sin(t * 2.1 + 1.0));
+  c.mist.material.opacity = 0.50 + 0.08 * Math.sin(t * 1.9);
+  const tailPulse = 0.92 + 0.08 * Math.sin(t * 3.4);
+  for (const m of c.ionTail.userData.mats) m.opacity = c.ionTail.userData.baseOpacity * tailPulse;
+  for (const m of c.dustTail.userData.mats) m.opacity = c.dustTail.userData.baseOpacity * (0.9 + 0.12 * Math.sin(t * 2.3 + 0.6));
+  c.tailPoints.material.opacity = 0.85 + 0.1 * Math.sin(t * 3.8);
+
   for (const m of c.chunks) {
     const u = m.userData;
     const a = u.ang + t * u.speed;
-    m.position.set(Math.cos(a) * u.rad, u.y + Math.sin(a * 1.3) * 0.35, Math.sin(a) * u.rad * 0.75);
-    m.rotation.set(t * 0.8 + u.ang, t * 0.6, t * 0.5);
-    m.visible = cloudFade > 0.05;
+    m.position.set(Math.cos(a) * u.rad, u.y + Math.sin(a * 1.3) * 0.7, Math.sin(a) * u.rad * 0.8);
+    m.rotation.set(t * 0.7 + u.ang, t * 0.5, t * 0.4);
   }
   c.updateTail(t);
 
-  // 高速穿越拉丝层（挂在摄影机朝向的 skyRig 上，始终位于画面中心）
+  // 只保留很轻的飞行拉丝感（不遮住彗星本体）
   const streak = S0.streakSprite;
-  const u = windowAlpha(t, 9.7, 16.1, 0.45, 0.6);
-  streak.material.opacity = u * 0.9;
-  streak.visible = u > 0.001;
-  if (streak.visible) {
-    const fwd = vnorm(vsub(cam.look, cam.pos));
-    streak.position.set(fwd[0] * 48, fwd[1] * 48, fwd[2] * 48);
-    const sc = 2 * 48 * Math.tan((cam.fov * Math.PI / 180) / 2) * 1.25;
-    streak.scale.set(sc, sc, 1);
-    streak.material.rotation = t * 0.42;
-  }
-}
-
-// ============================================================================
-// 虫洞 + 穿梭机
-// ============================================================================
-function buildWormhole(tex) {
-  const root = new THREE.Group();
-  root.name = 'ds9Wormhole';
-  root.position.set(WORM_POS[0], WORM_POS[1], WORM_POS[2]);
-
-  const swirl = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.worm, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0, color: 0xffffff,
-  }));
-  swirl.center.set(0.5, 0.5);
-  swirl.renderOrder = 12;
-  root.add(swirl);
-
-  const glow = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0, color: 0x6fa2ff,
-  }));
-  glow.renderOrder = 11;
-  root.add(glow);
-
-  const pillar = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.pillar, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0, color: 0xcfe4ff,
-  }));
-  pillar.position.set(0, 1250, 0);
-  pillar.renderOrder = 10;
-  root.add(pillar);
-
-  const flash = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.starFlash, transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending, opacity: 0,
-  }));
-  flash.renderOrder = 30;
-  root.add(flash);
-
-  root.visible = false;
-  return { root, swirl, glow, pillar, flash };
-}
-
-function updateWormhole(S0, t) {
-  const w = S0.worm;
-  const collapseStart = 106.65;
-  const visible = t >= 102.55 && t < collapseStart + 1.06;
-  w.root.visible = visible;
-  if (!visible) {
-    // 星光闪点单独留在世界坐标（虫洞本体收缩后由闪光接管）
-    w.flash.material.opacity = 0;
-    return;
-  }
-  const open = easeOutCubic(clamp01((t - 102.6) / 1.25));
-  let scale = 0.02 + 0.98 * open;
-  scale *= 1 + 0.035 * clamp01((t - 104.0) / 2.6);
-  let opacity = clamp01((t - 102.55) / 0.4);
-  if (t > collapseStart) {
-    const u = clamp01((t - collapseStart) / 0.62);
-    const col = 1 - easeInCubic(u);
-    scale *= Math.max(0.04, col);
-    opacity *= col;
-  }
-  // 漩涡：横向偏宽（原片中虫洞是略扁的椭圆漩涡），自转缓慢加速
-  const spin = (t - 102.6) * (0.12 + 0.16 * clamp01((t - 102.6) / 1.6));
-  w.swirl.material.rotation = -0.35 + spin;
-  w.swirl.scale.set(3700 * scale, 2750 * scale, 1);
-  w.swirl.material.opacity = opacity;
-  w.glow.scale.set(4300 * scale, 3600 * scale, 1);
-  w.glow.material.opacity = opacity * 0.42;
-  w.pillar.scale.set(1050 * scale, 3200 * scale, 1);
-  w.pillar.material.opacity = opacity * (0.34 + 0.12 * Math.sin(t * 2.1));
-  w.pillar.material.rotation = Math.sin(t * 0.6) * 0.06;
-
-  // 收束后的星芒闪点
-  const fu = clamp01((t - (collapseStart + 0.32)) / 0.68);
-  const fA = t >= collapseStart + 0.32 && t <= collapseStart + 1.0
-    ? Math.sin(Math.PI * fu) : 0;
-  w.flash.scale.set(2600 * Math.sin(Math.PI * clamp01(fu * 0.9 + 0.05)), 2600 * Math.sin(Math.PI * clamp01(fu * 0.9 + 0.05)), 1);
-  w.flash.material.opacity = fA;
-}
-
-// ============================================================================
-// DS9 模型材质调校
-// ============================================================================
-function tuneStationMaterials(group) {
-  group.traverse((o) => {
-    if (!o.isMesh) return;
-    const mats = Array.isArray(o.material) ? o.material : [o.material];
-    for (const m of mats) {
-      if (!m) continue;
-      const nm = `${m.name || ''} ${o.name || ''}`;
-      const isLight = /window|lamp|self_illum|light|glow|yellow|ops/i.test(nm);
-      const isRing = /ring/i.test(nm);
-      if (m.isMeshStandardMaterial) {
-        // 站点兜底已把每张贴图都设成自发光贴图；这里把「窗灯」调亮、把「壳体」压暗，形成原片的暗金属+亮窗效果
-        m.emissive = new THREE.Color(0xffffff);
-        if (m.map) m.emissiveMap = m.map;
-        // 环带贴图本身画着一圈窗灯，保留一点自发光让环带窗点可见
-        m.emissiveIntensity = isLight ? 1.75 : (isRing ? 0.26 : 0.06);
-        if (isLight) m.emissive = new THREE.Color(0xfff1dc);
-        m.envMapIntensity = m.envMapIntensity != null ? Math.max(0.55, Math.min(1.15, m.envMapIntensity)) : 0.85;
-        m.roughness = Math.max(0.32, Math.min(0.86, m.roughness ?? 0.55));
-        m.needsUpdate = true;
-      }
+  if (streak) {
+    const u = windowAlpha(t, 10.2, 14.8, 0.9, 1.2) * 0.20;
+    streak.material.opacity = u;
+    streak.visible = u > 0.001;
+    if (streak.visible) {
+      const fwd = vnorm(vsub(cam.look, cam.pos));
+      streak.position.set(fwd[0] * 48, fwd[1] * 48, fwd[2] * 48);
+      const sc = 2 * 48 * Math.tan((cam.fov * Math.PI / 180) / 2) * 1.25;
+      streak.scale.set(sc, sc, 1);
+      streak.material.rotation = t * 0.28;
     }
-  });
+  }
+  // 远景星云背景轻微流动
+  if (S0.nebulaBg) {
+    S0.nebulaBg.children.forEach((sp, i) => {
+      const base = sp.userData.baseRot ?? 0;
+      sp.material.rotation = base + t * (0.008 + i * 0.004);
+    });
+  }
+}
+
+// ============================================================================
+// 虫洞（直接复用游戏内 BajoranWormhole 特效）
+// ============================================================================
+const _wormMat = new THREE.Matrix4();
+const _wormEye = new THREE.Vector3();
+const _wormLook = new THREE.Vector3();
+const _wormPos = new THREE.Vector3();
+const _wormUp = new THREE.Vector3(0, 1, 0);
+const _wormCamQ = new THREE.Quaternion();
+
+function updateWormhole(S0, t, cam, dt) {
+  const hole = S0.worm;
+  if (!hole) return;
+  // 洞面法线(+Z)始终朝向镜头：复用游戏同款虫洞盘面
+  _wormEye.set(cam.pos[0], cam.pos[1], cam.pos[2]);
+  _wormLook.set(cam.look[0], cam.look[1], cam.look[2]);
+  _wormPos.set(WORM_POS[0], WORM_POS[1], WORM_POS[2]);
+  _wormMat.lookAt(_wormEye, _wormPos, _wormUp);
+  hole.group.quaternion.setFromRotationMatrix(_wormMat);
+  // 亮核/星芒 billboard 需要的镜头四元数
+  _wormMat.lookAt(_wormEye, _wormLook, _wormUp);
+  _wormCamQ.setFromRotationMatrix(_wormMat);
+  const fakeCam = { quaternion: _wormCamQ };
+
+  const T0 = 102.35, TOPEN = 2.2, TC = 106.35, TCOL = 0.85;
+  let open = 0, scale = 0.02, core = 0, flare = 0, spin = 1;
+  if (t >= T0) {
+    const u = clamp01((t - T0) / TOPEN);
+    const eu = easeOutCubic(u);
+    open = eu;
+    scale = 0.02 + 0.98 * eu * (1 + 0.045 * smooth(clamp01((t - T0 - TOPEN) / 2.0)));
+    core = clamp01((t - T0) / 0.85);
+    spin = 1 + 2.4 * Math.exp(-(t - T0) * 1.25);
+    if (t >= TC) {
+      const v = clamp01((t - TC) / TCOL);
+      const col = 1 - easeInCubic(v);
+      open *= col;
+      scale *= Math.max(0.03, col);
+      core *= col;
+      spin = 1 + 2.8 * Math.exp(-(t - TC) * 1.8);
+      const fu = clamp01((t - (TC + 0.10)) / 1.05);
+      if (t >= TC + 0.10) flare = Math.sin(Math.PI * fu) * 1.65;
+      if (t >= TC + 1.15) { open = 0; scale = 0.02; core = 0; flare = 0; spin = 1; }
+    }
+  }
+  // 直接写通道值：逐帧由时间 t 唯一决定，支持暂停 / 快进跳转
+  hole.p.open = open; hole.p.scale = scale; hole.p.spin = spin; hole.p.core = core;
+  hole.p.flare = flare; hole.p.tunnel = 0; hole.p.exit = 0; hole.p.dive = 0;
+  hole.tgt.open = open; hole.tgt.scale = scale; hole.tgt.spin = spin; hole.tgt.core = core;
+  hole.tgt.flare = flare; hole.tgt.tunnel = 0; hole.tgt.exit = 0; hole.tgt.dive = 0;
+  hole.group.visible = true;           // 一直参与渲染（open=0 时输出为 0），提前编译管线避免 102s 卡顿
+  if (t >= T0 - 0.5) hole.group.updateWorldMatrix(true, true);
+  hole.update(dt > 0 ? dt : 0, fakeCam);
 }
 
 // ============================================================================
 // 镜头脚本
 // ============================================================================
-const COMET_CAMS = [
-  // 0-5.2s：黑场淡入，远景看到蓝色云团里的彗核，缓慢推近（彗星在画面中央偏左）
-  { t0: 0.0, t1: 5.2, p0: [6, 0.5, 92], p1: [3, 1, 40], l0: [8, 0, 0], l1: [-1, 0, 0], f0: 36, f1: 38, r0: 0, r1: -4, e: (u) => u },
-  // 5.2-9.6s：贴近云团、侧向掠过，云气拉成条状
-  { t0: 5.2, t1: 9.6, p0: [3, 1, 40], p1: [17, 4, 17], l0: [-1, 0, 0], l1: [-14, -1, 0], f0: 38, f1: 50, r0: -4, r1: -14, e: easeInOut },
-  // 9.6-10.0s：切到正对彗核的爆发视角
-  { t0: 9.6, t1: 10.0, p0: [10, 4, 28], p1: [10, 4, 27], l0: [0, 0, 0], l1: [0, 0, 0], f0: 48, f1: 50, r0: 3, r1: 4, e: (u) => u },
-  // 10-16s：高速穿越云气（广角 + 拉丝 + 滚转）
-  { t0: 10.0, t1: 16.0, p0: [10, 4, 27], p1: [2, 2, 25], l0: [0, 0, 0], l1: [0, 0, 0], f0: 50, f1: 70, r0: 4, r1: -18, e: easeInOut },
-  // 16-20s：切远景，彗星云团缩小、向画面左侧飘出
-  { t0: 16.0, t1: 20.0, p0: [0, 2, 62], p1: [-4, 2, 58], l0: [0, 0, 0], l1: [40, 4, 0], f0: 40, f1: 40, r0: 0, r1: 0, e: easeInOut },
-  // 20-22s：只剩星空
-  { t0: 20.0, t1: 22.0, p0: [-4, 2, 58], p1: [-6, 2, 56], l0: [40, 4, 0], l1: [58, 5, 0], f0: 40, f1: 40, r0: 0, r1: 0, e: (u) => u },
+// 彗星段：一条连贯的跟拍轨迹（相对彗星的飞行坐标系偏移 + 注视点偏移，Catmull-Rom 平滑插值）
+// off/look 分量含义：x 沿飞行方向（前 +）/ y 上 / z 垂直航向的侧面
+const COMET_CAM_KEYS = [
+  { t: 0.0,  off: [-26, 12, 238],  look: [-24, 0, 0], fov: 34, roll: 0 },
+  { t: 4.0,  off: [-20, 11, 186],  look: [-30, 0, 0], fov: 35, roll: -2 },
+  { t: 8.5,  off: [8, 11, 114],    look: [-26, 0, 0], fov: 41, roll: -5 },
+  { t: 12.0, off: [28, 9, 72],     look: [-18, 0, 0], fov: 48, roll: -9 },
+  { t: 15.5, off: [8, 14, 94],     look: [-2, 0, 0],  fov: 44, roll: -3 },
+  { t: 18.5, off: [-26, 15, 194],  look: [56, 2, 0],  fov: 38, roll: 0 },
+  { t: 20.5, off: [-30, 15, 210],  look: [150, 3, 0], fov: 38, roll: 0 },
+  { t: 22.0, off: [-32, 15, 222],  look: [235, 3, 0], fov: 38, roll: 0 },
 ];
 
-function cometCam(t) {
-  let seg = COMET_CAMS[COMET_CAMS.length - 1];
-  for (const sg of COMET_CAMS) {
-    if (t >= sg.t0 && t < sg.t1) { seg = sg; break; }
+function catmullSample(keys, t, field) {
+  let i = 0;
+  while (i < keys.length - 2 && t > keys[i + 1].t) i++;
+  const k0 = keys[Math.max(0, i - 1)], k1 = keys[i], k2 = keys[i + 1], k3 = keys[Math.min(keys.length - 1, i + 2)];
+  const span = Math.max(1e-4, k2.t - k1.t);
+  const u = clamp01((t - k1.t) / span);
+  const u2 = u * u, u3 = u2 * u;
+  const comp = (a, b, c, d) => 0.5 * ((2 * b) + (-a + c) * u + (2 * a - 5 * b + 4 * c - d) * u2 + (-a + 3 * b - 3 * c + d) * u3);
+  if (Array.isArray(k1[field])) {
+    return k1[field].map((_, k) => comp(k0[field][k], k1[field][k], k2[field][k], k3[field][k]));
   }
-  const u = seg.e(clamp01((t - seg.t0) / Math.max(1e-4, seg.t1 - seg.t0)));
+  return comp(k0[field], k1[field], k2[field], k3[field]);
+}
+
+function cometCam(t) {
+  const off = catmullSample(COMET_CAM_KEYS, t, 'off');
+  const look = catmullSample(COMET_CAM_KEYS, t, 'look');
+  const fov = catmullSample(COMET_CAM_KEYS, t, 'fov');
+  const roll = catmullSample(COMET_CAM_KEYS, t, 'roll');
+  const C = vscale(COMET_EX, t * COMET_SPEED);
   return {
-    pos: vlerp(seg.p0, seg.p1, u),
-    look: vlerp(seg.l0, seg.l1, u),
-    fov: lerp(seg.f0, seg.f1, u),
-    roll: lerp(seg.r0, seg.r1, u),
-    up: [0, 1, 0],
+    pos: vadd(C, flightToWorld(off)),
+    look: vadd(C, flightToWorld(look)),
+    fov, roll, up: [0, 1, 0],
   };
 }
 
@@ -663,35 +608,40 @@ const sph = (dist, azDeg, elDeg, lookY = 0) => {
 };
 
 const STATION_SHOTS = [
-  // 38.0-48.5：俯视斜看站体上部（环形结构 + 上方弧形 pylons）
-  { t0: 38.0, t1: 48.5, look: [0, 90, 0], fov: 38, d0: 1500, d1: 1230, az0: 34, az1: 57, el0: 31, el1: 24 },
-  // 48.5-61.5：压低看下部核心/穹顶，底部红灯与环带
-  { t0: 48.5, t1: 61.5, look: [0, -150, 0], fov: 41, d0: 1180, d1: 990, az0: 203, az1: 238, el0: -17, el1: -7 },
-  // 61.5-74.0：贴近对接环外缘
-  { t0: 61.5, t1: 74.0, look: [210, -70, 170], fov: 43, d0: 930, d1: 790, az0: 298, az1: 330, el0: -5, el1: 3 },
-  // 74.0-86.0：pylon 与环的近景
-  { t0: 74.0, t1: 86.0, look: [260, 20, 190], fov: 41, d0: 840, d1: 690, az0: 126, az1: 148, el0: 15, el1: 7 },
-  // 86.0-100.0：中心穹顶 + 环带（Quark / Kira 字卡）
-  { t0: 86.0, t1: 100.0, look: [0, -40, 0], fov: 40, d0: 1070, d1: 890, az0: 10, az1: 52, el0: 22, el1: 27 },
+  // 38.0-48.5：高机位俯视站体上部（环面 + 弧形 pylons + 对接的星云级/挑战号）
+  { t0: 38.0, t1: 48.5, look: [0, 30, 0], fov: 38, d0: 1650, d1: 1320, az0: 28, az1: 52, el0: 46, el1: 35 },
+  // 48.5-61.5：中高机位绕到侧上方看核心与对接口一侧
+  { t0: 48.5, t1: 61.5, look: [60, -10, 40], fov: 41, d0: 1250, d1: 1020, az0: 108, az1: 138, el0: 12, el1: 22 },
+  // 61.5-74.0：绕外侧看对接环与停靠飞船
+  { t0: 61.5, t1: 74.0, look: [0, 50, 0], fov: 43, d0: 1040, d1: 840, az0: 198, az1: 230, el0: 8, el1: 17 },
+  // 74.0-86.0：pylon 与环的近景（略高于环面）
+  { t0: 74.0, t1: 86.0, look: [160, 20, 120], fov: 41, d0: 950, d1: 770, az0: 296, az1: 324, el0: 21, el1: 12 },
+  // 86.0-100.0：中心穹顶 + 环带（高机位缓慢下压，Quark / Kira 字卡）
+  { t0: 86.0, t1: 100.0, look: [0, 40, 0], fov: 40, d0: 1160, d1: 940, az0: 24, az1: 58, el0: 28, el1: 36 },
 ];
 
 function stationCam(t) {
-  // 1) 22-38：远景推进，DS9 从很小的一点慢慢放大；32-36 标题卡时空间站偏右下
+  // 1) 22-38：高机位远景推进，DS9 从很小的一点放大并落在标题卡下方偏右下
   if (t < 38.0) {
-    const s = t < 30 ? easeInOut(clamp01((t - 22) / 8)) : easeInOut(clamp01((t - 30) / 8));
     const dist = t < 30
       ? 82000 * Math.pow(24000 / 82000, easeInOut(clamp01((t - 22) / 8)))
-      : 24000 * Math.pow(3600 / 24000, easeInOut(clamp01((t - 30) / 8)));
-    const k = smooth(clamp01((t - 28.5) / 7.5));
-    const look = vlerp([0, 0, 0], [-620, 560, 0], k);
-    const pos = [lerp(120, 260, k), lerp(120, 300, k), dist];
-    return { pos, look, fov: t < 30 ? 32 : lerp(32, 36, k), roll: 0, up: [0, 1, 0] };
+      : 24000 * Math.pow(5600 / 24000, easeInOut(clamp01((t - 30) / 8)));
+    const prog = smooth(clamp01((t - 22) / 16));
+    const az = lerp(20, 42, prog);
+    const el = lerp(30, 38, prog);                 // 始终从空间站上方俯视
+    const pos = sph(dist, az, el, 0);
+    const azr = (az * Math.PI) / 180;
+    const right = [Math.cos(azr), 0, -Math.sin(azr)];
+    const sh = dist * 0.105;
+    const look = [-right[0] * sh, sh * 0.95, -right[2] * sh];
+    return { pos, look, fov: t < 30 ? 32 : lerp(32, 36, prog), roll: 0, up: [0, 1, 0] };
   }
-  // 2) 100-107.6：低位贴近对接环，看向环外远处（虫洞在画面中部打开，站体压在下/左前景）
+  // 2) 100-107.6：低位贴近对接环前景，虫洞在开放星空里展开
   if (t >= 100.0) {
-    const drift = clamp01((t - 100) / 13.5);
-    const pos = vlerp([-1180, 200, 1280], [-860, 265, 1490], drift);
-    const look = vlerp([-200, 150, -100], WORM_POS, smooth(clamp01((t - 99.8) / 1.7)));
+    const drift = smooth(clamp01((t - 100) / 7.2));
+    const pos = vlerp([-820, 260, 1280], [-680, 300, 1420], drift);
+    const lookStart = [-260, 210, -80];
+    const look = vlerp(lookStart, WORM_POS, smooth(clamp01((t - 99.9) / 1.7)));
     return { pos, look, fov: 46, roll: 0, up: [0, 1, 0] };
   }
   // 3) 38-100：分段机位，每段绕站体缓慢环绕+推近
@@ -840,6 +790,7 @@ async function loadStageShip(classId, mutateDef = null) {
   const saved = { ...CONFIG.ship };
   try {
     const res = await loadShip(url, null, def, { debug: false, attachments: false });
+    res.def = def;
     return res;
   } finally {
     for (const k of Object.keys(CONFIG.ship)) { if (!(k in saved)) delete CONFIG.ship[k]; }
@@ -859,29 +810,32 @@ function disposeObject(obj) {
   });
 }
 
-function buildRunaboutGlow(rbGroup, tex) {
+function buildDefiantGlow(shipGroup, tex) {
   const glows = [];
+  // 挑战号引擎尾灯：尾部两侧短舱 + 整体蓝色光晕
   for (const sx of [-1, 1]) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex.dot, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x4f9bff, opacity: 0.95,
+      map: tex.dot, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x75b6ff, opacity: 0.95,
     }));
-    // 船头 +Z；引擎在尾部 -Z，两侧短舱
-    sp.position.set(sx * 3.7, 1.5, -7.3);
-    sp.scale.set(5.2, 5.2, 1);
+    sp.position.set(sx * 27, 4, -76);
+    sp.scale.set(22, 22, 1);
     sp.renderOrder = 15;
-    rbGroup.add(sp);
+    shipGroup.add(sp);
     glows.push(sp);
   }
   const halo = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x4f8fff, opacity: 0.35,
+    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x5b98ff, opacity: 0.36,
   }));
-  halo.position.set(0, 1.2, -8.4);
-  halo.scale.set(13, 9, 1);
+  halo.position.set(0, 4, -84);
+  halo.scale.set(84, 48, 1);
   halo.renderOrder = 14;
-  rbGroup.add(halo);
+  shipGroup.add(halo);
   glows.push(halo);
   return glows;
 }
+
+const _flyTmpObj = new THREE.Object3D();
+const _flyAft = new THREE.Vector3();
 
 // ============================================================================
 // 影片脚本
@@ -889,7 +843,7 @@ function buildRunaboutGlow(rbGroup, tex) {
 export default {
   id: 'ds9-intro',
   title: '游戏开场 · 深空九号',
-  description: '完整复刻《星际迷航：深空九号》片头：蓝色彗星/星云穿越 → DS9 推进与 STAR TREK / DEEP SPACE 标题卡 → 空间站环绕与演职员字卡 → 虫洞展开、穿梭机飞入 → Created By。',
+  description: '完整复刻《星际迷航：深空九号》片头：完整蓝色彗星带拖尾连续飞跃 → 高机位远景 DS9 与 STAR TREK / DEEP SPACE 标题卡 → 空间站环绕（停靠星云级/挑战号）与演职员字卡 → 环前景虫洞展开、挑战号拉出拖尾飞入 → Created By。',
   duration: DURATION,
   fadeIn: true,
   letterbox: false,
@@ -911,12 +865,16 @@ export default {
       audioPaused: false,
       stage: null,
       skyRig: null,
+      nebulaBg: null,
+      bajor: null,
       cometRoot: null,
       stationRoot: null,
       comet: null,
       worm: null,
       runabout: null,
+      flyer: null,
       runaboutGlows: [],
+      trail: null,
       streakSprite: null,
       ov: null,
       stars: null,
@@ -935,9 +893,9 @@ export default {
     texs.comaHalo = makeComaHaloTexture(256);
     texs.dot = makeSoftDotTexture(64);
     texs.streak = makeRadialStreakTexture(512);
-    texs.worm = makeWormholeTexture(768);
-    texs.pillar = makePillarTexture(256);
-    texs.starFlash = makeStarFlashTexture(512);
+    texs.tailBlue = makeTailTexture(2.3, [[4, 14, 52], [18, 54, 140], [76, 146, 242], [208, 234, 255]]);
+    texs.tailDust = makeTailTexture(6.4, [[14, 24, 52], [52, 82, 150], [142, 180, 232], [236, 246, 255]]);
+    texs.planet = makePlanetTexture(768, 384);
 
     // ---------------- 舞台根节点 ----------------
     const stage = new THREE.Group();
@@ -952,7 +910,7 @@ export default {
     stage.add(skyRig);
     st.skyRig = skyRig;
 
-    // 自制密集星空（挂在 skyRig 上=永远以镜头为中心，depthTest 关闭作为最底层背景）
+    // 自制密集星空（挂在 skyRig 上=永远以镜头为中心，作为最底层背景）
     {
       const N = 2600;
       const positions = new Float32Array(N * 3);
@@ -987,17 +945,64 @@ export default {
       st.stars = stars;
     }
 
+    // 远景星云（彗星段用；挂在 skyRig 上=像无穷远处的星云，只随镜头转动）
+    {
+      const bg = new THREE.Group();
+      bg.name = 'ds9NebulaBackdrop';
+      const defs = [
+        { t: 'purple', p: [-4300, -1300, -9800], s: [9800, 7200], op: 0.36, rot: 1.2 },
+        { t: 'blue0',  p: [5600, 2400, -9200],  s: [8600, 6400], op: 0.24, rot: 0.5 },
+        { t: 'blue2',  p: [7000, -2300, -7600], s: [7200, 5600], op: 0.18, rot: 2.1 },
+      ];
+      for (const d of defs) {
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: texs[d.t], transparent: true, depthWrite: false, depthTest: true,
+          blending: THREE.AdditiveBlending, opacity: d.op, rotation: d.rot,
+        }));
+        sp.position.set(d.p[0], d.p[1], d.p[2]);
+        sp.scale.set(d.s[0], d.s[1], 1);
+        sp.renderOrder = -150;
+        sp.userData.baseRot = d.rot;
+        bg.add(sp);
+      }
+      skyRig.add(bg);
+      st.nebulaBg = bg;
+    }
+
+    // 远景行星（DS9 段背景，类地行星 + 大气辉光；挂在 skyRig 上像远在星系深处）
+    {
+      const bg = new THREE.Group();
+      bg.name = 'ds9BajorBackdrop';
+      const planetMat = new THREE.MeshStandardMaterial({
+        map: texs.planet, roughness: 0.92, metalness: 0.0,
+        emissive: new THREE.Color(0x081426), emissiveIntensity: 0.6,
+      });
+      const planet = new THREE.Mesh(new THREE.SphereGeometry(1500, 48, 32), planetMat);
+      planet.position.set(-6500, -2300, -14500);
+      bg.add(planet);
+      const atmo = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: texs.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x5a95ff, opacity: 0.24,
+      }));
+      atmo.position.copy(planet.position);
+      atmo.scale.set(5200, 5200, 1);
+      atmo.renderOrder = -120;
+      bg.add(atmo);
+      bg.visible = false;
+      skyRig.add(bg);
+      st.bajor = bg;
+    }
+
     // 舞台补光（只影响舞台子物体；主场景方向光仍然在）
     {
       const hemi = new THREE.HemisphereLight(0x9db6ff, 0x0a0a12, 0.55);
       stage.add(hemi);
-      const key = new THREE.DirectionalLight(0xfff0dc, 2.25);
+      const key = new THREE.DirectionalLight(0xfff0dc, 2.1);
       key.position.set(0.55, 0.95, 0.65);
       // 平行光的 target 也要挂进舞台：否则舞台整体随相机平移时，光会一直指向世界原点、方向乱变
       key.target.position.set(0, 0, 0);
       stage.add(key.target);
       stage.add(key);
-      const rim = new THREE.DirectionalLight(0x4d7eff, 1.15);
+      const rim = new THREE.DirectionalLight(0x4d7eff, 1.0);
       rim.position.set(-0.65, -0.25, -0.85);
       rim.target.position.set(0, 0, 0);
       stage.add(rim.target);
@@ -1010,7 +1015,7 @@ export default {
     st.cometRoot = comet.root;
     stage.add(comet.root);
 
-    // 高速穿越拉丝层（skyRig 子节点，每帧按相机朝向摆到视线正中）
+    // 高速飞行拉丝层（skyRig 子节点，每帧按相机朝向摆到视线正中；透明度很低，不遮彗星）
     const streakSprite = new THREE.Sprite(new THREE.SpriteMaterial({
       map: texs.streak, transparent: true, depthWrite: false, depthTest: false,
       blending: THREE.AdditiveBlending, opacity: 0, color: 0xbfdcff,
@@ -1027,55 +1032,122 @@ export default {
     stage.add(stationRoot);
     st.stationRoot = stationRoot;
 
-    const worm = buildWormhole(texs);
-    st.worm = worm;
-    stationRoot.add(worm.root);
+    // 游戏同款巴久兰虫洞特效（BajoranWormhole）：直接挂舞台，提前参与渲染以预编译管线
+    const hole = new BajoranWormhole({
+      radius: 620,
+      tunnelRadius: 620 * 1.35,
+      tunnelLength: 40e3,
+      layers: 5,
+      scrollSpeed: 26,
+      smoothing: 0,
+      tiltX: -0.88,
+      tiltY: 0.14,
+    });
+    hole.group.name = 'ds9BajoranWormhole';
+    hole.group.position.set(WORM_POS[0], WORM_POS[1], WORM_POS[2]);
+    hole.jump({ open: 0, scale: 0.02, spin: 1, core: 0, flare: 0, tunnel: 0, exit: 0, dive: 0 });
+    stage.add(hole.group);
+    st.worm = hole;
 
+    // 飞入虫洞的挑战号（位置/姿态每帧驱动）+ 引擎拖尾
     const runabout = new THREE.Group();
-    runabout.name = 'ds9Runabout';
+    runabout.name = 'ds9DefiantFlyer';
     runabout.visible = false;
     stationRoot.add(runabout);
     st.runabout = runabout;
+
+    {
+      const trailMax = 84;
+      const tg = new THREE.BufferGeometry();
+      tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(trailMax * 3), 3));
+      tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(trailMax * 3), 3));
+      const tp = new THREE.Points(tg, new THREE.PointsMaterial({
+        size: 10, map: texs.dot, vertexColors: true, transparent: true, depthWrite: false,
+        blending: THREE.AdditiveBlending, opacity: 0.92, sizeAttenuation: true,
+      }));
+      tp.frustumCulled = false;
+      tp.visible = false;
+      tp.renderOrder = 13;
+      stationRoot.add(tp);
+      st.trail = { points: tp, max: trailMax, hist: [], lastT: -1 };
+    }
 
     // ---------------- 叠层 DOM ----------------
     st.ov = buildOverlay(api);
     api.overlay.caption(false);
 
     // ---------------- 异步加载模型 ----------------
-    let ds9Res = null, danubeRes = null;
+    let ds9Res = null, nebRes = null, defRes = null;
     try {
-      ds9Res = await loadStageShip('ds9', (def) => {
-        // 让station材质先按 0.55 基准生成自发光贴图，随后 tuneStationMaterials 再细分窗灯/壳体
-        def.lighting = { emissiveScale: 1.0, envIntensity: 1.0 };
-      });
+      // 直接用 ship.json 自带的 lighting（与游戏内 DS9 完全一致，不再按材质名拆分自发光倍率）
+      ds9Res = await loadStageShip('ds9');
     } catch (e) {
       console.error('[ds9-intro] load DS9 failed:', e);
     }
     if (st.cancel) { if (ds9Res?.group) disposeObject(ds9Res.group); cleanupStage(st); return; }
     try {
-      danubeRes = await loadStageShip('danube');
+      nebRes = await loadStageShip('nebula');
     } catch (e) {
-      console.warn('[ds9-intro] load Danube failed:', e);
+      console.warn('[ds9-intro] load Nebula failed:', e);
     }
     if (st.cancel) {
       if (ds9Res?.group) disposeObject(ds9Res.group);
-      if (danubeRes?.group) disposeObject(danubeRes.group);
+      if (nebRes?.group) disposeObject(nebRes.group);
+      cleanupStage(st);
+      return;
+    }
+    try {
+      defRes = await loadStageShip('Defiant');
+    } catch (e) {
+      console.warn('[ds9-intro] load Defiant failed:', e);
+    }
+    if (st.cancel) {
+      if (ds9Res?.group) disposeObject(ds9Res.group);
+      if (nebRes?.group) disposeObject(nebRes.group);
+      if (defRes?.group) disposeObject(defRes.group);
       cleanupStage(st);
       return;
     }
 
     if (ds9Res?.group) {
-      tuneStationMaterials(ds9Res.group);
       ds9Res.group.name = 'ds9Model';
       stationRoot.add(ds9Res.group);
       console.log('DS9_INTRO_MODEL_OK size=' + JSON.stringify(ds9Res.metrics?.scaledSize ?? null));
     }
-    if (danubeRes?.group) {
-      danubeRes.group.name = 'danubeModel';
-      // 模型是 16 m 长的 shuttle，影片里为了近景可见等比放大
-      danubeRes.group.scale.setScalar(4.2);
-      runabout.add(danubeRes.group);
-      st.runaboutGlows = buildRunaboutGlow(danubeRes.group, texs);
+
+    // DS9 停靠：星云级 1 号口 → DS9 的 1 号口（索引 0）；挑战号 1 号口 → DS9 的 7 号口（索引 6）
+    if (ds9Res?.def) {
+      const dockTarget = { pos: [0, 0, 0], quat: new THREE.Quaternion(), def: ds9Res.def };
+      if (nebRes?.group && nebRes.def) {
+        const pose = dockingPose(dockTarget, 0, nebRes.def, 0);
+        if (pose) {
+          nebRes.group.position.copy(pose.pos);
+          nebRes.group.quaternion.copy(pose.quat);
+        }
+        nebRes.group.name = 'nebulaDocked';
+        stationRoot.add(nebRes.group);
+        console.log('DS9_INTRO_DOCK nebula ds9Port=1 pos=' + (pose ? pose.pos.toArray().map((v) => Math.round(v)).join(',') : 'null'));
+      }
+      if (defRes?.group && defRes.def) {
+        const pose = dockingPose(dockTarget, 6, defRes.def, 0);
+        if (pose) {
+          defRes.group.position.copy(pose.pos);
+          defRes.group.quaternion.copy(pose.quat);
+        }
+        defRes.group.name = 'defiantDocked';
+        stationRoot.add(defRes.group);
+        console.log('DS9_INTRO_DOCK defiant ds9Port=7 pos=' + (pose ? pose.pos.toArray().map((v) => Math.round(v)).join(',') : 'null'));
+        // 同一模型克隆一份给「飞入虫洞」用
+        const fly = defRes.group.clone(true);
+        fly.name = 'defiantFlyerModel';
+        fly.position.set(0, 0, 0);
+        fly.quaternion.identity();
+        fly.scale.set(1, 1, 1);
+        fly.visible = true;
+        runabout.add(fly);
+        st.flyer = fly;
+        st.runaboutGlows = buildDefiantGlow(fly, texs);
+      }
     }
 
     // ---------------- 开场音轨（用户提供的片头修复视频原声） ----------------
@@ -1137,8 +1209,11 @@ export default {
     const cometOn = t < 22.0;
     S.cometRoot.visible = cometOn;
     S.stationRoot.visible = !cometOn;
+    if (S.nebulaBg) S.nebulaBg.visible = cometOn;
+    if (S.bajor) S.bajor.visible = !cometOn;
     if (cometOn) updateComet(S, t, cam);
-    else updateStationStage(S, t, cam);
+    else updateStationStage(S, t, cam, dt);
+    updateWormhole(S, t, cam, dt);
 
     // ---- 叠层 ----
     updateOverlay(S, api, t);
@@ -1151,6 +1226,12 @@ export default {
       S.audioPaused = false;
       S.audioDone = false;
     }
+    if (S.trail) {
+      S.trail.hist.length = 0;
+      S.trail.lastT = -1;
+      S.trail.points.visible = false;
+    }
+    if (S.worm) S.worm.reset();
     // 时间跳转后由 update 里的同步逻辑纠正
     S.lastT = -1;
   },
@@ -1170,10 +1251,15 @@ export default {
 function cleanupStage(st = S) {
   if (!st) return;
   const stage = st.stage;
+  const hole = st.worm;
+  st.worm = null;
+  if (hole?.dispose) { try { hole.dispose(); } catch { /* 忽略 */ } }
   if (stage) {
     try { stage.parent?.remove(stage); } catch { /* 忽略 */ }
     if (st.cometRoot) disposeObject(st.cometRoot);
     if (st.stationRoot) disposeObject(st.stationRoot);
+    if (st.bajor) disposeObject(st.bajor);
+    if (st.nebulaBg) disposeObject(st.nebulaBg);
     disposeObject(st.stars);
     disposeObject(st.streakSprite);
   }
@@ -1185,45 +1271,97 @@ function cleanupStage(st = S) {
   }
   st.stage = null;
   st.ov = null;
+  st.trail = null;
+  st.flyer = null;
+  st.comet = null;
+  st.runabout = null;
 }
 
 // ============================================================================
-// 空间站段逐帧：虫洞 + 穿梭机 + 总闪
+// 空间站段逐帧：挑战号带拖尾飞入虫洞
 // ============================================================================
-function updateStationStage(S0, t, cam) {
-  // 虫洞只有在 102.55 秒后才显形（此前 root.visible=false）
-  updateWormhole(S0, t);
-
-  // 穿梭机：103.0-105.45 从右下前景飞向虫洞中心（蓝色引擎光）
+function updateStationStage(S0, t, cam, dt) {
   const rb = S0.runabout;
-  const startT = 102.95, endT = 105.45;
-  if (rb && rb.children.length && t >= startT && t <= endT) {
+  const fly = S0.flyer;
+  const startT = 102.9, endT = 105.85;
+  const active = !!(rb && fly && t >= startT && t <= endT);
+  if (active) {
+    rb.visible = true;
     const u = clamp01((t - startT) / (endT - startT));
-    const su = easeInOut(u);
+    const su = u * (0.62 + 0.38 * u);   // 起步略缓、越靠近虫洞越快地冲进去
     const fwd = vnorm(vsub(cam.look, cam.pos));
-    const right = vnorm(vcross(fwd, [0, 1, 0]));
+    let right = vcross(fwd, [0, 1, 0]);
+    if (Math.hypot(right[0], right[1], right[2]) < 0.1) right = [1, 0, 0];
+    right = vnorm(right);
     const up = vnorm(vcross(right, fwd));
-    // 起点：镜头右下方近景；终点：虫洞中心
-    const start = vadd(vadd(vadd(cam.pos, vscale(fwd, 270)), vscale(right, 245)), vscale(up, -105));
-    const end = vadd(WORM_POS, [40, -30, 0]);
-    let p = vlerp(start, end, su);
-    p = vadd(p, vscale(up, Math.sin(Math.PI * u) * 26));
-    rb.visible = u < 0.985;
-    rb.position.set(p[0], p[1], p[2]);
-    const travel = vsub(end, start);
-    const dir = vnorm(travel);
-    // 船头 +Z 对准飞行方向（带一点压坡度）
-    const tmp = new THREE.Object3D();
-    tmp.position.set(p[0], p[1], p[2]);
-    tmp.lookAt(p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]);
-    rb.quaternion.copy(tmp.quaternion);
-    rb.rotateZ(-0.28 - 0.25 * Math.sin(Math.PI * u));
-    const sc = 1 - 0.55 * clamp01((u - 0.78) / 0.22);
-    rb.scale.setScalar(sc);
-    for (const g of S0.runaboutGlows) {
-      g.material.opacity = (g === S0.runaboutGlows[S0.runaboutGlows.length - 1] ? 0.32 : 0.95) * (0.75 + 0.25 * Math.sin(t * 30));
+    // 起点：镜头右下方近景（从画外切入）；终点：虫洞中心（洞口正面）
+    const start = vadd(vadd(vadd(cam.pos, vscale(fwd, 330)), vscale(right, 250)), vscale(up, -135));
+    const end = vadd(WORM_POS, [25, -18, 10]);
+    const ctrl = vadd(vadd(cam.pos, vscale(fwd, 560)), vadd(vscale(right, 150), vscale(up, -55)));
+    const p = vlerp(vlerp(start, ctrl, su), vlerp(ctrl, end, su), su);
+    const scale = 1 - 0.42 * clamp01((u - 0.86) / 0.14);
+    fly.visible = u < 0.992;
+    fly.position.set(p[0], p[1], p[2]);
+    fly.scale.setScalar(scale);
+    // 切线方向决定机头朝向（+Z 朝前），带一点压坡度
+    const un = Math.min(1, su + 0.02);
+    const pNext = vlerp(vlerp(start, ctrl, un), vlerp(ctrl, end, un), un);
+    let dir = vsub(pNext, p);
+    if (Math.hypot(dir[0], dir[1], dir[2]) < 1e-3) dir = vsub(end, start);
+    dir = vnorm(dir);
+    _flyTmpObj.position.set(p[0], p[1], p[2]);
+    _flyTmpObj.up.set(0, 1, 0);
+    _flyTmpObj.lookAt(p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]);
+    fly.quaternion.copy(_flyTmpObj.quaternion);
+    fly.rotateZ(-0.24 - 0.22 * Math.sin(Math.PI * u));
+    for (let i = 0; i < S0.runaboutGlows.length; i++) {
+      const g = S0.runaboutGlows[i];
+      g.material.opacity = (i === S0.runaboutGlows.length - 1 ? 0.30 : 0.88) * (0.78 + 0.22 * Math.sin(t * 34 + i));
+    }
+    // 记录拖尾采样点（船尾世界坐标，挂在 stationRoot 局部坐标系）
+    const tr = S0.trail;
+    if (tr && t - tr.lastT > 0.018) {
+      tr.lastT = t;
+      _flyAft.set(0, 4, -78).multiplyScalar(scale).applyQuaternion(fly.quaternion).add(fly.position);
+      tr.hist.unshift([_flyAft.x, _flyAft.y, _flyAft.z]);
+      if (tr.hist.length > tr.max) tr.hist.pop();
     }
   } else if (rb) {
     rb.visible = false;
   }
+  updateFlightTrail(S0, t);
+}
+
+function updateFlightTrail(S0, t) {
+  const tr = S0.trail;
+  if (!tr) return;
+  const trp = tr.points;
+  const startT = 102.9, endT = 105.85;
+  if (t < startT) {
+    tr.hist.length = 0;
+    tr.lastT = -1;
+    trp.visible = false;
+    return;
+  }
+  const fade = t <= endT ? 1 : 1 - clamp01((t - endT) / 0.55);
+  if (fade <= 0) { trp.visible = false; return; }
+  trp.visible = true;
+  const pos = trp.geometry.attributes.position;
+  const col = trp.geometry.attributes.color;
+  const n = tr.max;
+  for (let i = 0; i < n; i++) {
+    if (i < tr.hist.length) {
+      const p = tr.hist[i];
+      const x = i / (n - 1);
+      const b = Math.pow(1 - x, 1.35) * fade;
+      pos.setXYZ(i, p[0], p[1], p[2]);
+      // 新拖尾偏白蓝，末端偏深蓝
+      col.setXYZ(i, 0.42 * b + 0.22 * b * (1 - x), 0.72 * b, 1.0 * b);
+    } else {
+      pos.setXYZ(i, 0, 0, 0);
+      col.setXYZ(i, 0, 0, 0);
+    }
+  }
+  pos.needsUpdate = true;
+  col.needsUpdate = true;
 }
