@@ -21,6 +21,7 @@ import { PlanetFlight } from '../shared/planet/flightEnv.js';
 import { R_PLANET, SUN_DIR, AIRLESS, PROFILE, PLANET_KEY } from '../shared/planet/constants.js';
 import { PROFILES } from '../shared/planet/profiles.js';
 import { terrainHeight, readTerrainEnabled, isTerrainEnabled } from '../shared/planet/terrain.js';
+import { FACES } from '../shared/planet/cubesphere.js';
 import { createStarfieldTexture, createSpaceEnvTexture } from './space/starfield.js';
 import { galaxyProfileKey } from '../shared/galaxy/galaxyProfiles.js';
 import { AU_m, EARTH_HELIO_POS_m } from '../shared/solar/solarBodies.js';
@@ -1962,11 +1963,11 @@ function toggleVelSync() {
 }
 
 // ---------------- 低速脉冲推杆（O/L）：连续目标速度 +1000 ~ -1000 m/s，默认 0
-// 按住 O 向 +1000 推、按住 L 向 -1000 推；0 → 1000 m/s 约 6 秒。
+// 按住 O 向 +1000 推、按住 L 向 -1000 推；0 → 1000 m/s 约 10 秒。
 // 过零锁停：朝 0 方向推不会直接穿过 0 进入反向，会在 0 停住并锁住该方向键，
 // 必须松开 O/L 再按一次，才能进入反向（反向回正向同理），保证玩家能停船。
 const RCS_LEVER_MAX = 1000;          // m/s，双向满档
-const RCS_LEVER_FULL_TIME_S = 6;     // 0 → 1000 m/s 推杆用时（秒）
+const RCS_LEVER_FULL_TIME_S = 10;    // 0 → 1000 m/s 推杆用时（秒）
 let rcsLever = 0;                    // 当前推杆目标速度（m/s，带符号，连续值）
 const rcsLeverKeys = { up: false, down: false };
 let rcsZeroLatch = null;             // 'up' / 'down'：过零后需松开该方向键再按
@@ -5565,7 +5566,7 @@ window.addEventListener('mousemove', (e) => {
     // 步行模式：环绕小人的视角（俯仰限幅，避免钻到地下）
     const sens = CONFIG.camera.dragYawSensitivity_degPerPx * Math.PI / 180;
     foot.camYaw -= dx * sens;
-    foot.camPitch = Math.max(-0.25, Math.min(1.15, foot.camPitch + dy * sens));
+    foot.camPitch = Math.max(-1.45, Math.min(1.48, foot.camPitch + dy * sens));
     return;
   }
   rig.drag(dx, dy);
@@ -5581,7 +5582,7 @@ window.addEventListener('wheel', (e) => {
     return;
   }
   if (onFoot) {
-    foot.camDist = Math.max(3, Math.min(60, foot.camDist * Math.exp(e.deltaY * 0.0008)));
+    foot.camDist = Math.max(0.05, Math.min(1e6, foot.camDist * Math.exp(e.deltaY * 0.0008)));
     return;
   }
   rig.zoom(e.deltaY);
@@ -6163,8 +6164,8 @@ const foot = {
   dir: [0, 1, 0],          // 脚下地表方向（相对天体中心的单位向量）
   up: [0, 1, 0],           // 平滑后的地表法线（小人贴合坡面倾斜；起点为径向）
   face: [0, 0, 1],         // 朝向（切向）
-  speed: 9,                // 步行速度 m/s（按住 Shift 冲刺 ×1.8）
-  sprintMul: 1.8,
+  speed: 9,                // 步行速度 m/s（按住 Shift 冲刺 ×3）
+  sprintMul: 3,
   camYaw: 0, camPitch: 0.2, camDist: 9,
   root: null,              // 小人模型（相机相对渲染，直接挂在 scene 上）
   rig: null,               // 关节骨架引用（肩/肘/髋/膝/躯干/头）
@@ -6178,7 +6179,9 @@ const _footX = new Vector3();
 const _footY = new Vector3();
 const _footZ = new Vector3();
 const _footUp = new Vector3();
-const _footNormal = [0, 1, 0];
+const _vtCur = { r: 0, nx: 0, ny: 1, nz: 0 };
+const _vtNew = { r: 0, nx: 0, ny: 1, nz: 0 };
+const _vtCam = { r: 0, nx: 0, ny: 1, nz: 0 };
 
 /** 切平面基（e1, e2 与 dir 正交；用于相机偏航角与行走方向） */
 function footBasis() {
@@ -6297,25 +6300,76 @@ function ensureFootAvatar() {
   foot.anim = { phase: 0, blend: 0, time: 0 };
 }
 
-/** 地表法线（对含高度的 surfaceRadiusOf 做有限差分，约 2.2 m 采样），用于小人贴合坡面 */
-function footTerrainNormal(body, dir, out) {
-  const R = Math.max(body.R || 1, 1);
-  const eps = Math.min(0.02, 2.2 / R);
-  const { e1, e2 } = footBasis();
-  const samp = (ax, ay, az) => env.surfaceRadiusOf(body, _fv.norm([
-    dir[0] + e1[0] * ax + e2[0] * ay, dir[1] + e1[1] * ax + e2[1] * ay, dir[2] + e1[2] * ax + e2[2] * ay,
-  ]));
-  const d = eps * R;
-  const g1 = (samp(eps, 0, 0) - samp(-eps, 0, 0)) / (2 * d);
-  const g2 = (samp(0, eps, 0) - samp(0, -eps, 0)) / (2 * d);
-  const slope = Math.hypot(g1, g2);
-  const k = slope > 1.15 ? 1.15 / slope : 1;    // 限幅 ~49°，悬崖处不翻倒
-  const n = _fv.norm([
-    dir[0] - (g1 * e1[0] + g2 * e2[0]) * k,
-    dir[1] - (g1 * e1[1] + g2 * e2[1]) * k,
-    dir[2] - (g1 * e1[2] + g2 * e2[2]) * k,
-  ]);
-  out[0] = n[0]; out[1] = n[1]; out[2] = n[2];
+/**
+ * 取「画面里实际显示的地形网格」在 dir 处的球心半径 + 三角面外法线。
+ * 与地形 worker 生成的区块几何（含三角剖分）完全一致：不碰网格本身，
+ * 只用来让小人/步行相机贴合当前显示的三角面（解析高度与粗网格插值在陡峭处可差几十米，会让小人埋进地里）。
+ * 找不到可见区块时退回解析 surfaceRadiusOf。
+ */
+function visibleTerrainAt(body, dir, out) {
+  out.r = env.surfaceRadiusOf(body, dir);
+  out.nx = dir[0]; out.ny = dir[1]; out.nz = dir[2];
+  const ps = body?.key ? planets.get(body.key) : null;
+  if (!ps?.cache) return out;
+  let face = 0, best = -1;
+  for (let fi = 0; fi < 6; fi++) {
+    const f = FACES[fi];
+    const d0 = dir[0] * f.n[0] + dir[1] * f.n[1] + dir[2] * f.n[2];
+    if (d0 > best) { best = d0; face = fi; }
+  }
+  const f = FACES[face];
+  const dn = best || 1;
+  const s = (dir[0] * f.r[0] + dir[1] * f.r[1] + dir[2] * f.r[2]) / dn;
+  const t = (dir[0] * f.u[0] + dir[1] * f.u[1] + dir[2] * f.u[2]) / dn;
+  const maxL = ps.lodCfg?.maxLevel ?? 8;
+  let mesh = null;
+  let ux = 0, uy = 0;
+  for (let lv = maxL; lv >= 0; lv--) {
+    const n = 2 ** lv;
+    const ix = Math.max(0, Math.min(n - 1, Math.floor((s + 1) * 0.5 * n)));
+    const iy = Math.max(0, Math.min(n - 1, Math.floor((t + 1) * 0.5 * n)));
+    const m = ps.cache.get(`${face}_${lv}_${ix}_${iy}`);
+    if (m && m.visible) { mesh = m; ux = ix; uy = iy; break; }
+  }
+  if (!mesh) return out;
+  const ud = mesh.userData || {};
+  const pos = mesh.geometry?.attributes?.position;
+  const origin = ud.origin;
+  if (!pos || !origin || ud.level === undefined) return out;
+  const N = Math.round(Math.sqrt(pos.count));
+  const grid = N - 3;
+  if (!(grid >= 1)) return out;
+  const n = 2 ** ud.level;
+  const s0 = -1 + (2 * ux) / n, s1 = -1 + (2 * (ux + 1)) / n;
+  const t0 = -1 + (2 * uy) / n, t1 = -1 + (2 * (uy + 1)) / n;
+  let u = ((s - s0) / (s1 - s0)) * grid;
+  let v = ((t - t0) / (t1 - t0)) * grid;
+  const eps = 1e-6;
+  u = Math.max(0, Math.min(grid - eps, u));
+  v = Math.max(0, Math.min(grid - eps, v));
+  const i0 = Math.floor(u), j0 = Math.floor(v);
+  const pu = u - i0, pv = v - j0;
+  const va = (j0 + 1) * N + (i0 + 1);
+  let ia, ib, ic;
+  if (pu + pv <= 1) { ia = va; ib = va + 1; ic = va + N; }
+  else { ia = va + 1; ib = va + N + 1; ic = va + N; }
+  const ax = origin[0] + pos.getX(ia), ay = origin[1] + pos.getY(ia), az = origin[2] + pos.getZ(ia);
+  const bx = origin[0] + pos.getX(ib), by = origin[1] + pos.getY(ib), bz = origin[2] + pos.getZ(ib);
+  const cx = origin[0] + pos.getX(ic), cy = origin[1] + pos.getY(ic), cz = origin[2] + pos.getZ(ic);
+  const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+  const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+  let nx = e1y * e2z - e1z * e2y;
+  let ny = e1z * e2x - e1x * e2z;
+  let nz = e1x * e2y - e1y * e2x;
+  const nl = Math.hypot(nx, ny, nz) || 1;
+  nx /= nl; ny /= nl; nz /= nl;
+  const nd = nx * dir[0] + ny * dir[1] + nz * dir[2];
+  if (Math.abs(nd) < 1e-6) return out;
+  const r = (nx * ax + ny * ay + nz * az) / nd;
+  if (!(r > 0) || !Number.isFinite(r)) return out;
+  out.r = r;
+  if (nd < 0) { nx = -nx; ny = -ny; nz = -nz; }
+  out.nx = nx; out.ny = ny; out.nz = nz;
   return out;
 }
 
@@ -6358,7 +6412,7 @@ function poseFootAvatar(dt, moving, sprint) {
 /** 当前附近可登舰列表（自己的船 + 范围内的 AI 舰），按距离升序 */
 function footNearbyShips() {
   if (!onFoot || !foot.body) return [];
-  const gr = env.surfaceRadiusOf(foot.body, foot.dir);
+  const gr = visibleTerrainAt(foot.body, foot.dir, _vtCur).r;
   const av = [
     foot.body.center[0] + foot.dir[0] * gr,
     foot.body.center[1] + foot.dir[1] * gr,
@@ -6568,7 +6622,8 @@ function updateFoot(dt) {
   const mf = (k.w ? 1 : 0) - (k.s ? 1 : 0);
   const ms = (k.d ? 1 : 0) - (k.a ? 1 : 0);
   const sprint = !!shiftHeld && sprintAllowed();
-  let gr = env.surfaceRadiusOf(body, foot.dir);
+  visibleTerrainAt(body, foot.dir, _vtCur);
+  let gr = _vtCur.r;
   let moving = false;
   if (mf || ms) {
     let dx = look[0] * mf + right[0] * ms;
@@ -6582,8 +6637,9 @@ function updateFoot(dt) {
     const py = foot.dir[1] * gr + dy * step;
     const pz = foot.dir[2] * gr + dz * step;
     const nd = _fv.norm([px, py, pz]);
-    const rNew = env.surfaceRadiusOf(body, nd);
-    // 高度碰撞：地表高度抬升超过 ≈ 53° 陡坡（每走 step 抬高 > 1.35×step + 3cm）就当作崖壁挡住
+    visibleTerrainAt(body, nd, _vtNew);
+    const rNew = _vtNew.r;
+    // 高度碰撞：显示地形高度抬升超过 ≈ 53° 陡坡（每走 step 抬高 > 1.35×step + 3cm）就当作崖壁挡住
     if (rNew - gr <= step * 1.35 + 0.03) {
       foot.dir = nd;
       gr = rNew;
@@ -6599,14 +6655,14 @@ function updateFoot(dt) {
       foot.face = _fv.norm([nf[0] - foot.dir[0] * d, nf[1] - foot.dir[1] * d, nf[2] - foot.dir[2] * d]);
     }
   }
-  gr = env.surfaceRadiusOf(body, foot.dir);
+  visibleTerrainAt(body, foot.dir, _vtCur);
+  gr = _vtCur.r;
 
-  // 1b) 地表法线平滑（小人贴合坡面倾斜）
-  const rawN = footTerrainNormal(body, foot.dir, _footNormal);
+  // 1b) 用当前显示地形三角面的法线平滑（小人贴合坡面倾斜）
   const nb = Math.min(1, dt * 8);
-  foot.up[0] += (rawN[0] - foot.up[0]) * nb;
-  foot.up[1] += (rawN[1] - foot.up[1]) * nb;
-  foot.up[2] += (rawN[2] - foot.up[2]) * nb;
+  foot.up[0] += (_vtCur.nx - foot.up[0]) * nb;
+  foot.up[1] += (_vtCur.ny - foot.up[1]) * nb;
+  foot.up[2] += (_vtCur.nz - foot.up[2]) * nb;
   const ul = Math.hypot(foot.up[0], foot.up[1], foot.up[2]) || 1;
   foot.up[0] /= ul; foot.up[1] /= ul; foot.up[2] /= ul;
 
@@ -6639,7 +6695,7 @@ function updateFoot(dt) {
   ];
   const camR = Math.hypot(camRel[0], camRel[1], camRel[2]) || 1;
   const camDir = _fv.norm(camRel);
-  const minR = env.surfaceRadiusOf(body, camDir) + 2.2;
+  const minR = visibleTerrainAt(body, camDir, _vtCam).r + 2.2;
   if (camR < minR) {
     camRel = [camDir[0] * minR, camDir[1] * minR, camDir[2] * minR];
   }

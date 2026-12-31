@@ -17,10 +17,10 @@
   "cloak": {
     "capable": true
   },
-  "model": "galaxy_class_fixed.glb",
+  "model": "Galaxy.glb",
   "length_m": 641,
   "orientation": {
-    "nose": "+Z",
+    "nose": "-Z",
     "up": "+Y"
   },
   "model_rotation_deg": [
@@ -203,8 +203,8 @@
     "model": "DBridge.glb",
     "position": [
       -0.16,
-      64.933,
-      119.363
+      62.124,
+      148.493
     ],
     "rotation_deg": [
       0,
