@@ -718,6 +718,28 @@ ipcMain.handle('log:export', async (_e, text = '') => {
     return { ok: false, error: String(err?.message || err) };
   }
 });
+// 导出当前开场帧为 PNG 到桌面（按 O 触发）
+ipcMain.handle('frame:export', async (e, meta = {}) => {
+  try {
+    let dir = '';
+    try { dir = app.getPath('desktop'); } catch {}
+    if (!dir || !fs.existsSync(dir)) { try { dir = app.getPath('downloads'); } catch {} }
+    if (!dir || !fs.existsSync(dir)) dir = app.getPath('home');
+    const img = await e.sender.capturePage();
+    const png = img.toPNG();
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}_${String(d.getMilliseconds()).padStart(3, '0')}`;
+    const tt = Number(meta?.t);
+    const tTag = Number.isFinite(tt) && tt >= 0 ? `_${tt.toFixed(3)}s` : '';
+    const name = `Star Trek Deep Space 开场帧_${stamp}${tTag}.png`;
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, png);
+    return { ok: true, path: file, name };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
 ipcMain.handle('ships:open-folder', () => { ensureShipsDir(); shell.openPath(SHIPS_DIR); return { ok: true }; });
 ipcMain.handle('ships:dir', () => ({ ok: true, dir: SHIPS_DIR }));
 

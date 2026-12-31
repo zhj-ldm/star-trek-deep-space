@@ -1264,9 +1264,9 @@ export default {
 
       // 穿梭机双引擎蓝色尾迹：每台引擎一条光带（3 列顶点：边缘黑=透明、中心亮），
       // 沿「引擎位置随时间的历史轨迹」生成，天然拖在船尾后方（原片效果）
-      const TRAIL_N = 44;                 // 每条光带采样数（约 1.0s 历史）
-      const TRAIL_COLS = 5;               // 每段 5 列顶点（两侧透明→中心亮），光带更柔更蓝
-      const TRAIL_STRIPS = 2;
+      const TRAIL_N = 56;                 // 每条光带采样数（约 1.0s 历史）
+      const TRAIL_COLS = 9;               // 9 列高斯软边（两侧透明→中心亮，边缘不再硬切）
+      const TRAIL_STRIPS = 4;             // 2 台引擎 × 2 层（内层亮芯 + 外层柔和光晕）
       const vn = TRAIL_N * TRAIL_COLS * TRAIL_STRIPS;
       const tg = new THREE.BufferGeometry();
       tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vn * 3), 3));
@@ -1285,7 +1285,7 @@ export default {
       tg.setIndex(tIdx);
       const tm = new THREE.MeshBasicMaterial({
         vertexColors: true, transparent: true, opacity: 1, blending: THREE.AdditiveBlending,
-        depthWrite: false, depthTest: true, side: THREE.DoubleSide, toneMapped: false,
+        depthWrite: false, depthTest: false, side: THREE.DoubleSide, toneMapped: false,
       });
       const tmesh = new THREE.Mesh(tg, tm);
       tmesh.frustumCulled = false;
@@ -1299,6 +1299,8 @@ export default {
     }
     // 调姿工具：开局后按 T 呼出（进度条 + 三轴可拖动圆环 + 复制数据）
     buildShuttleTuner(st, stage);
+    // 逐帧进度条：按 I 开启（鼠标靠近底部才显示），逐帧拖动/步进；按 O 导出当前帧到桌面
+    buildScrubber(st);
 
     // 影片期间屏蔽主场景原有物体（主世界星云/星系团等会串进纯黑星空背景），退出时原样恢复
     st.hiddenMain = [];
@@ -1377,14 +1379,22 @@ export default {
 
     // ---- 叠层 ----
     updateOverlay(S, api, t);
+    syncScrubber(t);
   },
 
   reset(api) {
     if (!S) return;
+    const scrubbing = !!api?.paused;
     if (S.audio) {
-      try { S.audio.currentTime = 0; S.audio.play().catch(() => {}); } catch { /* 忽略 */ }
-      S.audioPaused = false;
-      S.audioDone = false;
+      if (scrubbing) {
+        // 逐帧拖动时不要重置音频到 0 并重新播放
+        try { S.audio.pause(); } catch { /* 忽略 */ }
+        S.audioPaused = true;
+      } else {
+        try { S.audio.currentTime = 0; S.audio.play().catch(() => {}); } catch { /* 忽略 */ }
+        S.audioPaused = false;
+        S.audioDone = false;
+      }
     }
     if (S.trail) {
       S.trail.hist.length = 0;
@@ -1412,6 +1422,7 @@ export default {
 function cleanupStage(st = S) {
   if (!st) return;
   destroyShuttleTuner();
+  destroyScrubber();
   const stage = st.stage;
   const hole = st.worm;
   st.worm = null;
@@ -1802,6 +1813,233 @@ function destroyShuttleTuner() {
 }
 
 // ============================================================================
+// 逐帧进度条：I 开关；鼠标靠近底部才显示；拖动/按钮/滚轮逐帧；O 导出当前帧 PNG 到桌面
+// ============================================================================
+function scrubFrameCount() { return Math.max(1, Math.floor(DURATION * SCRUB_FPS)); }
+function scrubClampFrame(f) { return Math.max(0, Math.min(scrubFrameCount() - 1, Math.round(Number(f) || 0))); }
+function scrubSeekFrame(frame, keepPause = true) {
+  const c = window.__cinematic;
+  if (!c) return;
+  const f = scrubClampFrame(frame);
+  const t = f / SCRUB_FPS;
+  c.paused = true;
+  try { c.seek(t); } catch { /* 忽略 */ }
+  if (SCRUB.slider) SCRUB.slider.value = String(f);
+  if (SCRUB.info) SCRUB.info.textContent = `帧 ${f + 1} / ${scrubFrameCount()} · ${t.toFixed(3)}s`;
+  if (SCRUB.playBtn) SCRUB.playBtn.textContent = '播放';
+}
+function syncScrubber(t) {
+  const S2 = SCRUB;
+  if (!S2.on || !S2.el || S2.dragging) return;
+  const c = window.__cinematic;
+  const f = scrubClampFrame((c?.t ?? t) * SCRUB_FPS);
+  if (S2.slider && document.activeElement !== S2.slider) S2.slider.value = String(f);
+  if (S2.info) S2.info.textContent = `帧 ${f + 1} / ${scrubFrameCount()} · ${((c?.t ?? t)).toFixed(3)}s`;
+  if (S2.playBtn) S2.playBtn.textContent = c?.paused ? '播放' : '暂停';
+}
+function setScrubVisible(show) {
+  const el = SCRUB.el;
+  if (!el) return;
+  el.style.opacity = show ? '1' : '0';
+  el.style.transform = show ? 'translate(-50%, 0)' : 'translate(-50%, 12px)';
+  el.style.pointerEvents = show ? 'auto' : 'none';
+}
+function applyScrubHover() {
+  const show = SCRUB.on && (SCRUB.near || SCRUB.hover || SCRUB.dragging);
+  setScrubVisible(!!show);
+}
+function showScrubToast(text) {
+  const t = SCRUB.toast;
+  if (!t) return;
+  t.textContent = text;
+  t.style.opacity = '1';
+  clearTimeout(SCRUB._toastTimer);
+  SCRUB._toastTimer = setTimeout(() => { t.style.opacity = '0'; }, 2600);
+}
+async function exportCurrentFramePNG() {
+  const c = window.__cinematic;
+  if (!c?.active || SCRUB.busy) return;
+  SCRUB.busy = true;
+  // 隐藏进度条/调姿叠层，导出干净画面
+  const hideEls = [SCRUB.el, SCRUB.toast, SHUTTLE_TUNE.overlay].filter(Boolean);
+  const prevVis = hideEls.map((el) => el.style.visibility);
+  for (const el of hideEls) el.style.visibility = 'hidden';
+  try {
+    // 等两帧让画面在隐藏叠层后重新呈现
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    let res = null;
+    try { res = await window.shipAPI?.exportFrame?.({ t: +(c.t ?? 0).toFixed(3) }); } catch { /* 忽略 */ }
+    if (res?.ok) showScrubToast(`已导出到桌面：${res.name || res.path || 'PNG'}`);
+    else showScrubToast('导出失败：' + (res?.error || '当前环境不支持'));
+  } finally {
+    hideEls.forEach((el, i) => { el.style.visibility = prevVis[i] || ''; });
+    SCRUB.busy = false;
+    applyScrubHover();
+  }
+}
+function toggleScrubber(force) {
+  const S2 = SCRUB;
+  const on = force === undefined ? !S2.on : !!force;
+  if (S2.on === on) return;
+  S2.on = on;
+  const c = window.__cinematic;
+  if (!S2.el) return;
+  if (on) {
+    S2.el.style.display = 'block';
+    document.body.classList.add('ds9-scrub-cursor');
+    try { document.exitPointerLock?.(); } catch { /* 忽略 */ }
+    if (c) {
+      c.paused = true;
+      scrubSeekFrame(Math.round((c.t ?? 0) * SCRUB_FPS));
+    }
+    applyScrubHover();
+  } else {
+    S2.near = false; S2.hover = false; S2.dragging = false;
+    setScrubVisible(false);
+    S2.el.style.display = 'none';
+    document.body.classList.remove('ds9-scrub-cursor');
+    if (c) c.paused = false;   // 关闭逐帧模式后继续播放
+  }
+}
+function buildScrubber(st) {
+  const S2 = SCRUB;
+  if (S2.built) return;
+  S2.built = true;
+
+  let styleEl = document.getElementById('ds9-scrub-style');
+  if (!styleEl) {
+    styleEl = document.createElement('style');
+    styleEl.id = 'ds9-scrub-style';
+    styleEl.textContent = `
+      body.ds9-scrub-cursor, body.ds9-scrub-cursor * { cursor: default !important; }
+      body.ds9-scrub-cursor #ds9-frame-scrubber button { cursor: pointer !important; }
+      body.ds9-scrub-cursor #ds9-frame-scrubber input[type=range] { cursor: ew-resize !important; }
+    `;
+    document.head.appendChild(styleEl);
+  }
+
+  const div = document.createElement('div');
+  div.id = 'ds9-frame-scrubber';
+  div.style.cssText = 'position:fixed;left:50%;bottom:18px;transform:translate(-50%,12px);width:min(1120px,88vw);z-index:100001;display:none;opacity:0;pointer-events:none;padding:9px 14px 10px;border-radius:12px;background:rgba(6,10,18,.86);border:1px solid rgba(120,180,255,.38);box-shadow:0 6px 28px rgba(0,0,0,.5);backdrop-filter:blur(8px);font:13px/1.4 -apple-system,"PingFang SC",sans-serif;color:#dbe8ff;user-select:none;transition:opacity .16s ease,transform .16s ease;';
+  const btnCss = 'padding:4px 10px;border-radius:6px;border:1px solid #3d6da0;background:#10243c;color:#dbe8ff;white-space:nowrap;';
+  div.innerHTML = `
+    <div style="display:flex;align-items:center;gap:8px;">
+      <button id="dsc-prev" title="上一帧（←）" style="${btnCss}">◀ 上一帧</button>
+      <button id="dsc-play" title="播放/暂停（空格）" style="${btnCss};min-width:56px;">播放</button>
+      <button id="dsc-next" title="下一帧（→）" style="${btnCss}">下一帧 ▶</button>
+      <input id="dsc-slider" type="range" min="0" max="${scrubFrameCount() - 1}" step="1" value="0" style="flex:1;min-width:220px;accent-color:#4da6ff;">
+      <span id="dsc-info" style="min-width:172px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap;">帧 1 / ${scrubFrameCount()} · 0.000s</span>
+      <button id="dsc-export" title="导出当前帧 PNG 到桌面（O）" style="${btnCss};border-color:#5cff8a;background:#123d2a;color:#d8ffe6;">导出 PNG (O)</button>
+    </div>
+    <div style="margin-top:4px;color:#8fa7c8;font-size:12px;">I 关闭逐帧 · 拖动/滚轮/←→ 逐帧 · 空格播放暂停 · O 导出当前帧到桌面</div>
+  `;
+  document.body.appendChild(div);
+  S2.el = div;
+  S2.slider = div.querySelector('#dsc-slider');
+  S2.info = div.querySelector('#dsc-info');
+  S2.playBtn = div.querySelector('#dsc-play');
+
+  const toast = document.createElement('div');
+  toast.id = 'ds9-scrub-toast';
+  toast.style.cssText = 'position:fixed;top:26px;left:50%;transform:translateX(-50%);z-index:100002;padding:8px 18px;border-radius:10px;background:rgba(8,18,30,.9);border:1px solid rgba(120,200,255,.5);color:#dff3ff;font:13px/1.4 -apple-system,"PingFang SC",sans-serif;pointer-events:none;opacity:0;transition:opacity .2s;';
+  document.body.appendChild(toast);
+  S2.toast = toast;
+
+  const stepFrame = (d) => {
+    const c = window.__cinematic;
+    if (!c) return;
+    const cur = Math.round((c.t ?? 0) * SCRUB_FPS);
+    scrubSeekFrame(cur + d);
+  };
+  div.querySelector('#dsc-prev').addEventListener('click', () => stepFrame(-1));
+  div.querySelector('#dsc-next').addEventListener('click', () => stepFrame(1));
+  div.querySelector('#dsc-play').addEventListener('click', () => {
+    const c = window.__cinematic;
+    if (!c) return;
+    c.paused = !c.paused;
+    if (S2.playBtn) S2.playBtn.textContent = c.paused ? '播放' : '暂停';
+    syncScrubber(c.t);
+  });
+  div.querySelector('#dsc-export').addEventListener('click', () => { exportCurrentFramePNG(); });
+  S2.slider.addEventListener('input', () => {
+    S2.dragging = true;
+    scrubSeekFrame(+S2.slider.value);
+    applyScrubHover();
+  });
+  S2.slider.addEventListener('pointerdown', () => {
+    S2.dragging = true;
+    applyScrubHover();
+  });
+  S2.slider.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    stepFrame(e.deltaY > 0 ? 1 : -1);
+  }, { passive: false });
+  div.addEventListener('pointerenter', () => { S2.hover = true; applyScrubHover(); });
+  div.addEventListener('pointerleave', () => { S2.hover = false; applyScrubHover(); });
+  div.addEventListener('pointerdown', () => { S2.dragging = true; applyScrubHover(); });
+
+  S2.moveHandler = (e) => {
+    if (!S2.on) return;
+    const near = e.clientY >= window.innerHeight - 120;
+    if (near !== S2.near) { S2.near = near; applyScrubHover(); }
+  };
+  S2.upHandler = () => {
+    if (!S2.dragging) return;
+    // 等本次 slider input 结束后再解除拖动标记
+    setTimeout(() => { S2.dragging = false; applyScrubHover(); }, 0);
+  };
+  window.addEventListener('pointermove', S2.moveHandler, true);
+  window.addEventListener('pointerup', S2.upHandler, true);
+
+  S2.keyHandler = (e) => {
+    const c = window.__cinematic;
+    if (!c?.active) return;
+    const k = e.key;
+    const tag = e.target?.tagName;
+    const typing = tag === 'TEXTAREA';
+    if (k === 'i' || k === 'I') {
+      if (typing) return;
+      e.preventDefault(); e.stopPropagation();
+      toggleScrubber();
+      return;
+    }
+    if (k === 'o' || k === 'O') {
+      if (typing) return;
+      e.preventDefault(); e.stopPropagation();
+      exportCurrentFramePNG();
+      return;
+    }
+    if (!S2.on) return;
+    if (k === 'ArrowLeft' || k === 'ArrowRight') {
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      e.preventDefault(); e.stopPropagation();
+      stepFrame(k === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
+    if (e.code === 'Space') {
+      // 交给导演处理暂停/播放，下一帧 syncScrubber 会刷新按钮文案
+      return;
+    }
+  };
+  window.addEventListener('keydown', S2.keyHandler, true);
+}
+
+function destroyScrubber() {
+  const T = SCRUB;
+  if (T.keyHandler) window.removeEventListener('keydown', T.keyHandler, true);
+  if (T.moveHandler) window.removeEventListener('pointermove', T.moveHandler, true);
+  if (T.upHandler) window.removeEventListener('pointerup', T.upHandler, true);
+  clearTimeout(T._toastTimer);
+  try { T.el?.remove(); } catch { /* 忽略 */ }
+  try { T.toast?.remove(); } catch { /* 忽略 */ }
+  try { document.body.classList.remove('ds9-scrub-cursor'); } catch { /* 忽略 */ }
+  T.on = false; T.built = false; T.el = null; T.slider = null; T.info = null; T.playBtn = null; T.toast = null;
+  T.near = false; T.hover = false; T.dragging = false; T.busy = false;
+  T.keyHandler = null; T.moveHandler = null; T.upHandler = null;
+}
+
+// ============================================================================
 // 空间站段逐帧：挑战号带拖尾飞入虫洞
 // ============================================================================
 function updateStationStage(S0, t, cam, dt) {
@@ -1913,6 +2151,13 @@ const SHUTTLE_TUNE = {
   slider: null, timeEl: null, out: null, playBtn: null,
   dragging: null, lastCam: null, baseQ: null, pos: null,
   keyHandler: null, moveHandler: null, upHandler: null, downHandler: null,
+};
+// 逐帧检查进度条（I 开关；鼠标靠近屏幕底部才显示；O 导出当前帧到桌面）
+const SCRUB_FPS = 24;
+const SCRUB = {
+  on: false, built: false, el: null, slider: null, info: null, playBtn: null, toast: null,
+  near: false, hover: false, dragging: false, busy: false,
+  keyHandler: null, moveHandler: null, upHandler: null,
 };
 
 
@@ -2034,33 +2279,43 @@ function updateShuttleTrail(S0, ctx, t) {
   const SC = 3.0;                                   // rig 缩放
   const cur = ctx.poseAt(t);
   const tmp = new THREE.Vector3();
-  const colFrac = [0, 0.36, 1, 0.36, 0];            // 5 列亮度轮廓：两侧透明→中心亮
   for (let sk = 0; sk < tr.strips; sk++) {
-    const local = engines[Math.min(sk, engines.length - 1)];
+    const engIdx = sk % engines.length;
+    const layer = Math.floor(sk / engines.length);
+    const halo = layer > 0;
+    const local = engines[Math.min(engIdx, engines.length - 1)];
     // 引擎偏移用当前姿态旋转后固定套在整条历史轨迹上，两条蓝色喷流始终拖在船尾后方
     const off = tmp.set(local.x * SC, local.y * SC, local.z * SC).applyQuaternion(cur.q).clone();
     const base = sk * n * cols;
     for (let i = 0; i < n; i++) {
       const age = i / (n - 1);                     // 0=引擎处 1=最老尾端
+      const fresh = 1 - age;
       const tj = Math.max(SHUTTLE_START, t - i * DT);
       const pose = ctx.poseAt(tj);
-      // 老尾迹斜向右下坠并散开，形成原片那种朝右下喷出的粗蓝光柱
-      const drop = Math.pow(age, 1.25) * 0.24 * amp * pose.depth * 0.315;
-      const cx = pose.p[0] + off.x - ctx.up[0] * drop;
-      const cy = pose.p[1] + off.y - ctx.up[1] * drop;
-      const cz = pose.p[2] + off.z - ctx.up[2] * drop;
-      const fresh = 1 - age;
-      const w = pose.depth * 0.028 * (0.30 + 0.70 * fresh);
-      const b = Math.pow(fresh, 1.05) * amp * 1.2;
-      // 饱和电光蓝：根部青蓝、尾部深钴蓝（压低红通道，避免发白发灰）
-      const cr = (0.03 + 0.10 * fresh) * b;
-      const cg = (0.32 + 0.26 * fresh) * b;
-      const cb = (0.95 + 0.08 * fresh) * b;
+      // 尾迹尾部缓慢下坠飘散，叠加极轻微的横向扰动（不是笔直硬光柱）
+      const drop = Math.pow(age, 1.15) * 0.18 * amp * pose.depth * 0.315 * (halo ? 1.25 : 1.0);
+      const sway = Math.sin(age * 9.0 - t * 4.0 + sk * 1.7) * pose.depth * 0.004 * age;
+      const cx = pose.p[0] + off.x - ctx.up[0] * drop + ctx.right[0] * sway;
+      const cy = pose.p[1] + off.y - ctx.up[1] * drop + ctx.right[1] * sway;
+      const cz = pose.p[2] + off.z - ctx.up[2] * drop + ctx.right[2] * sway;
+      // 宽度：亮芯细而稳，外晕随尾端逐渐散开；亮度尾部按幂次平滑衰减到 0（不再像被截断）
+      const nozzle = 0.22 + 0.78 * smooth(clamp01(age * 9));   // 喷口处收细，随后散开
+      const w = (halo
+        ? pose.depth * 0.025 * (0.50 + 1.15 * Math.pow(age, 0.8))
+        : pose.depth * 0.0105 * (0.42 + 0.85 * Math.pow(age, 0.7))) * nozzle;
+      const b = halo
+        ? Math.pow(fresh, 1.35) * amp * 0.42
+        : Math.pow(fresh, 2.2) * amp * (0.72 + 0.10 * Math.sin(t * 38 + engIdx * 2.1));
+      // 根部偏亮青白、尾部过渡到深钴蓝
+      const cr = (halo ? 0.035 : lerp(0.04, 0.42, fresh)) * b;
+      const cg = (halo ? 0.20 : lerp(0.14, 0.68, fresh)) * b;
+      const cb = (halo ? 0.90 : lerp(0.82, 1.0, fresh)) * b;
       for (let k = 0; k < cols; k++) {
         const s = (k / (cols - 1)) * 2 - 1;        // -1..1
         const vi = base + i * cols + k;
         pos.setXYZ(vi, cx + ctx.up[0] * w * s, cy + ctx.up[1] * w * s, cz + ctx.up[2] * w * s);
-        const f = colFrac[k];
+        // 高斯软边（端点严格为 0），消除硬边/矩形截断
+        const f = Math.exp(-s * s * (halo ? 2.4 : 4.2)) * (1 - Math.pow(Math.abs(s), 8));
         col.setXYZ(vi, cr * f, cg * f, cb * f);
       }
     }
