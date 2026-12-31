@@ -217,15 +217,16 @@ function makeTailTexture(seed, stops, w = 512, h = 256) {
     for (let x = 0; x < w; x++) {
       const u = x / (w - 1);                 // 0 = 尾端，1 = 彗核侧
       const v = (y / (h - 1)) * 2 - 1;
-      const along = Math.pow(u, 1.5);
-      // 头部收窄、尾部展开成扇形
-      const spread = 0.16 + 0.64 * (1 - u);
-      const streak = 0.42 + 0.78 * fbm2(u * 1.7 + seed, v * 5.0 + seed * 0.7, seed + 3, 4);
-      const wisps = fbm2(u * 6.5 - seed, v * 11.0, seed + 17, 3);
-      const radial = Math.exp(-Math.pow(Math.abs(v) / spread, 2.0) * 2.4);
-      const headCut = smooth(clamp01((1 - u) / 0.07));
-      let a = along * radial * (0.30 + 0.85 * wisps) * streak * headCut;
-      a = clamp01(a * 1.25);
+      const along = Math.pow(u, 1.32);
+      // 头部略微收窄、向尾部展开成不规则扇形；加湍流让中心不再是笔直的一条亮线
+      const spread = 0.21 + 0.72 * (1 - u);
+      const streak = 0.38 + 0.85 * fbm2(u * 1.9 + seed, v * 4.8 + seed * 0.7, seed + 3, 4);
+      const wisps = fbm2(u * 5.2 - seed, v * 9.5 + seed * 0.3, seed + 17, 4);
+      const turb = fbm2(u * 2.6 + seed * 1.9, v * 4.2 - seed, seed + 41, 3);
+      const radial = Math.exp(-Math.pow(Math.abs(v + (turb - 0.5) * 0.42) / spread, 2.0) * 1.55);
+      const headCut = smooth(clamp01((1 - u) / 0.055));
+      let a = along * radial * (0.16 + 0.95 * wisps) * streak * headCut * (0.55 + 0.8 * turb);
+      a = clamp01(a * 1.15);
       const cc = col(clamp01(u * 0.88 + wisps * 0.22));
       const k = (y * w + x) * 4;
       d[k] = cc[0]; d[k + 1] = cc[1]; d[k + 2] = cc[2];
@@ -308,10 +309,10 @@ function buildComet(tex) {
   root.add(spinGroup);
 
   // ---- 彗核：不规则冰岩（位移后的 Icosahedron，代码建模） ----
-  const geo = new THREE.IcosahedronGeometry(1.15, 4);
+  const geo = new THREE.IcosahedronGeometry(1.15, 7);
   const pos = geo.attributes.position;
   const colors = new Float32Array(pos.count * 3);
-  const cDark = [0.13, 0.18, 0.29], cMid = [0.32, 0.42, 0.57], cIce = [0.70, 0.82, 0.95];
+  const cDark = [0.018, 0.028, 0.052], cMid = [0.065, 0.10, 0.165], cIce = [0.32, 0.43, 0.58];
   const v = new THREE.Vector3();
   for (let i = 0; i < pos.count; i++) {
     v.fromBufferAttribute(pos, i).normalize();
@@ -319,8 +320,8 @@ function buildComet(tex) {
     const lump = Math.sin(x * 3.1 + 0.7) * 0.9 + Math.sin(y * 5.3 - 1.2) * 0.6
       + Math.cos(z * 4.7 + x * 2.0) * 0.55 + Math.sin(x * 9.1 + y * 8.3 + z * 7.7) * 0.28
       + Math.sin(y * 14.3 - z * 11.7) * 0.14;
-    const r = 1.15 + lump * 0.2 + 0.05 * Math.sin(x * 13 + y * 9.1 + z * 3.9);
-    const px = x * r * 1.12, py = y * r * 0.94, pz = z * r * 1.06;
+    const r = 1.15 + lump * 0.26 + 0.06 * Math.sin(x * 13 + y * 9.1 + z * 3.9);
+    const px = x * r * 1.18, py = y * r * 0.88, pz = z * r * 1.04;
     pos.setXYZ(i, px, py, pz);
     const t = clamp01(lump * 0.42 + 0.5);
     const ice = clamp01((lump - 0.35) * 0.9);
@@ -331,20 +332,20 @@ function buildComet(tex) {
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.computeVertexNormals();
   const rockMat = new THREE.MeshStandardMaterial({
-    vertexColors: true, roughness: 0.86, metalness: 0.08,
-    emissive: new THREE.Color(0x16305a), emissiveIntensity: 0.38, flatShading: false,
+    vertexColors: true, roughness: 0.93, metalness: 0.02,
+    emissive: new THREE.Color(0x08162c), emissiveIntensity: 0.12, flatShading: false,
   });
   const nucleus = new THREE.Mesh(geo, rockMat);
   nucleus.name = 'cometNucleus';
-  nucleus.scale.setScalar(3.7);         // 世界半径约 4.3（约 8.6 m 直径的岩核）
+  nucleus.scale.setScalar(3.35);        // 世界半径约 3.9（约 7.8 m 直径的冰岩核）
   spinGroup.add(nucleus);
 
   // 绕核碎冰（少量，点缀彗核）
   const chunks = [];
-  for (let i = 0; i < 9; i++) {
-    const r = 0.35 + Math.random() * 0.45;
-    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), new THREE.MeshStandardMaterial({
-      color: 0xb8d6f5, roughness: 0.55, metalness: 0.1, emissive: 0x1d427c, emissiveIntensity: 0.6, flatShading: true,
+  for (let i = 0; i < 8; i++) {
+    const r = 0.22 + Math.random() * 0.34;
+    const m = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), new THREE.MeshStandardMaterial({
+      color: 0x4a678a, roughness: 0.86, metalness: 0.03, emissive: 0x0b1d38, emissiveIntensity: 0.2, flatShading: true,
     }));
     m.userData = {
       rad: 6.6 + Math.random() * 4.2, ang: Math.random() * TAU, speed: 0.18 + Math.random() * 0.25,
@@ -356,31 +357,45 @@ function buildComet(tex) {
 
   // ---- 彗发：贴着彗核的紧凑柔光（不再用大云团盖住岩核） ----
   const comaCore = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.55, color: 0xcfe2ff,
+    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.5, color: 0xcfe2ff,
   }));
-  comaCore.scale.set(24, 24, 1);
+  comaCore.scale.set(19, 19, 1);
   comaCore.renderOrder = 1;
   root.add(comaCore);
   const comaInner = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.comaHalo, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.88,
+    map: tex.comaHalo, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.72,
   }));
-  comaInner.scale.set(34, 34, 1);
+  comaInner.scale.set(27, 27, 1);
   comaInner.renderOrder = 1;
   root.add(comaInner);
-  const comaOuter = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, opacity: 0.32, color: 0x6c9dff,
-  }));
-  comaOuter.scale.set(62, 62, 1);
-  comaOuter.renderOrder = 1;
-  root.add(comaOuter);
+  // 不规则彗发云气：多层半透明云团（偏向来路一侧），取代一个死板的圆形蓝色光晕
+  const wisps = [];
+  const wispDefs = [
+    { t: 'blue0', p: [-2.5, 0.4, 0.2],  s: 27, op: 0.40, rot: 0.3 },
+    { t: 'blue1', p: [-7.5, 2.4, 2.0],  s: 39, op: 0.30, rot: 1.4 },
+    { t: 'blue2', p: [-12, -3.0, -2.4], s: 50, op: 0.22, rot: 2.2 },
+    { t: 'blue0', p: [-5.0, -4.2, 3.2], s: 32, op: 0.26, rot: 3.0 },
+    { t: 'blue1', p: [-15, 3.2, -2.6],  s: 56, op: 0.16, rot: 4.1 },
+  ];
+  for (const wd of wispDefs) {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: tex[wd.t], transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      opacity: wd.op, color: 0x9fc4ff,
+    }));
+    sp.position.set(wd.p[0], wd.p[1], wd.p[2]);
+    sp.scale.set(wd.s, wd.s, 1);
+    sp.renderOrder = 1;
+    root.add(sp);
+    wisps.push({ sp, op: wd.op, rot: wd.rot });
+  }
 
   // 彗发雾粒（围绕彗核的细碎冰尘）
-  const MIST_N = 190;
+  const MIST_N = 280;
   const mistPos = new Float32Array(MIST_N * 3);
   const mistCol = new Float32Array(MIST_N * 3);
   for (let i = 0; i < MIST_N; i++) {
     const u = Math.random() * 2 - 1, th = Math.random() * TAU, s = Math.sqrt(1 - u * u);
-    const rr = 4.5 + Math.pow(Math.random(), 0.7) * 13;
+    const rr = 4.2 + Math.pow(Math.random(), 0.7) * 16;
     mistPos[i * 3] = Math.cos(th) * s * rr;
     mistPos[i * 3 + 1] = u * rr * 0.7;
     mistPos[i * 3 + 2] = Math.sin(th) * s * rr;
@@ -391,21 +406,26 @@ function buildComet(tex) {
   mistGeo.setAttribute('position', new THREE.BufferAttribute(mistPos, 3));
   mistGeo.setAttribute('color', new THREE.BufferAttribute(mistCol, 3));
   const mist = new THREE.Points(mistGeo, new THREE.PointsMaterial({
-    size: 1.3, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
+    size: 1.45, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
     blending: THREE.AdditiveBlending, opacity: 0.55, sizeAttenuation: true,
   }));
   mist.frustumCulled = false;
   mist.renderOrder = 2;
   root.add(mist);
 
-  // ---- 彗尾：两片十字交叉的柔雾（蓝色离子尾 + 白蓝尘埃尾） ----
-  const ionTail = makeTailMeshGroup(tex.tailBlue, 200, 46, 0.95, 0xa9ccff);
+  // ---- 彗尾：多层交叉柔雾（细蓝离子尾 + 宽白蓝尘埃尾 + 外层稀薄尘幕），不再是一条笔直光束 ----
+  const ionTail = makeTailMeshGroup(tex.tailBlue, 225, 54, 0.52, 0x9cc4ff);
+  ionTail.rotation.z = -0.065;
   root.add(ionTail);
-  const dustTail = makeTailMeshGroup(tex.tailDust, 132, 76, 0.52, 0xd3e2ff);
+  const dustTail = makeTailMeshGroup(tex.tailDust, 165, 98, 0.34, 0xc6dcff);
+  dustTail.rotation.z = 0.11;
   root.add(dustTail);
+  const veilTail = makeTailMeshGroup(tex.tailDust, 140, 156, 0.14, 0x7fa8e0);
+  veilTail.rotation.set(Math.PI / 4, 0, 0.05);
+  root.add(veilTail);
 
   // 彗尾流动粒子（沿 -X 不断向后流）
-  const TAIL_N = 540;
+  const TAIL_N = 720;
   const tailGeo = new THREE.BufferGeometry();
   const tailPos = new Float32Array(TAIL_N * 3);
   const tailCol = new Float32Array(TAIL_N * 3);
@@ -419,8 +439,8 @@ function buildComet(tex) {
   tailGeo.setAttribute('position', new THREE.BufferAttribute(tailPos, 3));
   tailGeo.setAttribute('color', new THREE.BufferAttribute(tailCol, 3));
   const tailMat = new THREE.PointsMaterial({
-    size: 1.35, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
-    blending: THREE.AdditiveBlending, opacity: 0.95, sizeAttenuation: true,
+    size: 1.15, map: tex.dot, vertexColors: true, transparent: true, depthWrite: false,
+    blending: THREE.AdditiveBlending, opacity: 0.9, sizeAttenuation: true,
   });
   const tailPoints = new THREE.Points(tailGeo, tailMat);
   tailPoints.frustumCulled = false;
@@ -430,13 +450,13 @@ function buildComet(tex) {
     for (let i = 0; i < TAIL_N; i++) {
       const sd = tailSeed[i];
       const u = ((sd.u + t * 0.105 * sd.sp) % 1 + 1) % 1;
-      const dist = 6 + u * 190;
-      const spread = (0.7 + u * 21) * sd.rad;
+      const dist = 5 + u * 218;
+      const spread = (0.6 + u * 25) * sd.rad;
       const ang = sd.ang + t * 0.22 * (0.4 + sd.sp);
       tailPos[i * 3] = -dist;
-      tailPos[i * 3 + 1] = Math.cos(ang) * spread * 0.62 + sd.lift * u * 5;
+      tailPos[i * 3 + 1] = Math.cos(ang) * spread * 0.62 + sd.lift * u * 7;
       tailPos[i * 3 + 2] = Math.sin(ang) * spread * 0.62;
-      const fade = Math.pow(1 - u, 1.55) * sd.bright;
+      const fade = Math.pow(1 - u, 1.45) * sd.bright;
       const white = 0.22 * Math.pow(u, 2.2);
       tailCol[i * 3] = (0.48 * fade + white * fade);
       tailCol[i * 3 + 1] = (0.74 * fade + white * fade);
@@ -446,7 +466,7 @@ function buildComet(tex) {
     tailGeo.attributes.color.needsUpdate = true;
   };
 
-  return { root, spinGroup, nucleus, comaCore, comaInner, comaOuter, mist, ionTail, dustTail, tailPoints, updateTail, chunks };
+  return { root, spinGroup, nucleus, comaCore, comaInner, wisps, mist, ionTail, dustTail, veilTail, tailPoints, updateTail, chunks };
 }
 
 function updateComet(S0, t, cam) {
@@ -464,14 +484,19 @@ function updateComet(S0, t, cam) {
   c.nucleus.rotation.set(t * 0.05, t * 0.09, 0);
 
   const pulse = 1 + 0.05 * Math.sin(t * 2.7);
-  c.comaCore.material.opacity = 0.46 + 0.10 * Math.sin(t * 3.1);
-  c.comaInner.material.opacity = 0.86 * pulse;
-  c.comaOuter.material.opacity = 0.28 * (1 + 0.08 * Math.sin(t * 2.1 + 1.0));
-  c.mist.material.opacity = 0.50 + 0.08 * Math.sin(t * 1.9);
+  c.comaCore.material.opacity = 0.44 + 0.08 * Math.sin(t * 3.1);
+  c.comaInner.material.opacity = 0.70 * pulse;
+  for (let i = 0; i < c.wisps.length; i++) {
+    const w = c.wisps[i];
+    w.sp.material.opacity = w.op * (0.86 + 0.18 * Math.sin(t * (0.85 + i * 0.21) + i * 1.7));
+    w.sp.material.rotation = w.rot + t * (0.028 + 0.012 * i);
+  }
+  c.mist.material.opacity = 0.46 + 0.07 * Math.sin(t * 1.9);
   const tailPulse = 0.92 + 0.08 * Math.sin(t * 3.4);
   for (const m of c.ionTail.userData.mats) m.opacity = c.ionTail.userData.baseOpacity * tailPulse;
   for (const m of c.dustTail.userData.mats) m.opacity = c.dustTail.userData.baseOpacity * (0.9 + 0.12 * Math.sin(t * 2.3 + 0.6));
-  c.tailPoints.material.opacity = 0.85 + 0.1 * Math.sin(t * 3.8);
+  for (const m of c.veilTail.userData.mats) m.opacity = c.veilTail.userData.baseOpacity * (0.88 + 0.16 * Math.sin(t * 1.7 + 0.4));
+  c.tailPoints.material.opacity = 0.82 + 0.1 * Math.sin(t * 3.8);
 
   for (const m of c.chunks) {
     const u = m.userData;
@@ -935,7 +960,7 @@ export default {
       sg.setAttribute('position', new THREE.BufferAttribute(positions, 3));
       sg.setAttribute('color', new THREE.BufferAttribute(colors, 3));
       const sm = new THREE.PointsMaterial({
-        size: 1.35, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.95,
+        size: 2.1, map: texs.dot, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.85,
         depthTest: true, depthWrite: false, blending: THREE.AdditiveBlending,
       });
       const stars = new THREE.Points(sg, sm);
@@ -950,9 +975,9 @@ export default {
       const bg = new THREE.Group();
       bg.name = 'ds9NebulaBackdrop';
       const defs = [
-        { t: 'purple', p: [-4300, -1300, -9800], s: [9800, 7200], op: 0.36, rot: 1.2 },
-        { t: 'blue0',  p: [5600, 2400, -9200],  s: [8600, 6400], op: 0.24, rot: 0.5 },
-        { t: 'blue2',  p: [7000, -2300, -7600], s: [7200, 5600], op: 0.18, rot: 2.1 },
+        { t: 'purple', p: [-4300, -1300, -9800], s: [11200, 8200], op: 0.5, rot: 1.2 },
+        { t: 'blue0',  p: [5600, 2400, -9200],  s: [9800, 7400], op: 0.32, rot: 0.5 },
+        { t: 'blue2',  p: [7000, -2300, -7600], s: [8200, 6400], op: 0.25, rot: 2.1 },
       ];
       for (const d of defs) {
         const sp = new THREE.Sprite(new THREE.SpriteMaterial({
@@ -1140,6 +1165,11 @@ export default {
         // 同一模型克隆一份给「飞入虫洞」用
         const fly = defRes.group.clone(true);
         fly.name = 'defiantFlyerModel';
+        // 克隆体必须剔掉 colliderDebug / noseAxisDebug：Box3Helper 不能 clone（box 引用会丢，
+        // 每帧 updateMatrixWorld 里 box.isEmpty() 直接抛异常，整个渲染循环黑屏）
+        const dropDbg = [];
+        fly.traverse((o) => { if (o.name === 'colliderDebug' || o.name === 'noseAxisDebug') dropDbg.push(o); });
+        for (const o of dropDbg) o.parent?.remove(o);
         fly.position.set(0, 0, 0);
         fly.quaternion.identity();
         fly.scale.set(1, 1, 1);

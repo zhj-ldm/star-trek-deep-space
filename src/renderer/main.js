@@ -7080,6 +7080,7 @@ function prepareCinematicStart() {
 
 /** 影片结束：恢复相机 FOV / 船体显示 / AI，静止归位；后续主循环自然接管 */
 function finishCinematic() {
+  document.getElementById('intro-boot-cover')?.remove();
   for (const k in keys) keys[k] = false;
   shiftHeld = false;
   dragging = false;
@@ -7893,6 +7894,7 @@ async function boot() {
     if (pendingCinematic) {
       // 从「游戏开场」入口进入时已请求窗口全屏；其它方式带参数启动则不强求
       const started = cinematic.start(pendingCinematic);
+      document.getElementById('intro-boot-cover')?.remove();
       console.log('CINEMATIC_START ' + JSON.stringify({ id: pendingCinematic, started }));
     }
   }
