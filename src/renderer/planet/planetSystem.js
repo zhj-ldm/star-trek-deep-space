@@ -410,8 +410,11 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     const tC = max(bC.negate(), float(0));
     const pC = ro.add(rd.mul(tC));
     const dIn = max(float(R).sub(length(pC)), float(0));
-    const rimMask = float(1).sub(smoothstep(float(0), A.hR_m * 3.0, dIn));
-    const rimAltK = smoothstep(A.top_m * 1.2, A.top_m * 2.6, a.sub(R));
+    // 宽度与开启高度都按星球半径缩放（不能挂在大气厚度 top_m 上：金星等厚大气星球
+    // 在低轨道时 altitude < 1.2×top 会被直接关掉，临边又露出黑缝）
+    const rimWidth = max(float(A.hR_m * 3.0), float(R * 0.006));
+    const rimMask = float(1).sub(smoothstep(float(0), rimWidth, dIn));
+    const rimAltK = smoothstep(float(R * 0.002), float(R * 0.006), a.sub(float(R)));
     const rimFill = outerLimbGlow({ ro, rd, uSun, R, A }).mul(rimMask).mul(rimAltK).mul(0.9);
     out.addAssign(rimFill.mul(hitGround.select(float(1), float(0))));
     return out;
