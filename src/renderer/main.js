@@ -7914,9 +7914,19 @@ async function boot() {
   el.banner.style.display = 'block';
   el.banner.textContent = L('构建行星地形…', 'Building planet terrain…');
 
-  // 开局：出生星球（以及所在星系的主星）先建好，其余天体在靠近时按需启动
-  const bootKeys = new Set([PLANET_KEY]);
-  const bootSysId = PROFILES[PLANET_KEY]?.galaxy?.systemId;
+  // 开局：出生星球（以及所在星系的主星）先建好，其余天体在靠近时按需启动。
+  // 注意出生点不一定在 PLANET_KEY（地球）附近：世界 4 的星系战场等定点出生会在青托卡三星等
+  // 远域行星旁；此时不能初始化/等待地球——地球在 68 光年外被距离剔除，地形永远不就绪，
+  // 加载会卡在「生成体积星云」直到 90 秒超时。这里按实际出生位置找所在行星。
+  const entryNb = env.nearestBody(env.p);
+  const entryBodyKey = entryNb?.body?.key ?? PLANET_KEY;
+  const entryProf = PROFILES[entryBodyKey];
+  const entryNear = !!entryProf && entryProf.type !== 'star' && !!entryProf.orbitPos_m
+    && entryNb.dist <= (entryProf.radius_m ?? 1) * 2 * TERRAIN_FULL_PIN_ENTER_DIAM;
+  const entryPlanetKey = entryNear ? entryBodyKey : null;
+  const bootPlanetKey = entryPlanetKey ?? PLANET_KEY;
+  const bootKeys = new Set([bootPlanetKey]);
+  const bootSysId = PROFILES[bootPlanetKey]?.galaxy?.systemId;
   if (bootSysId) bootKeys.add(`gx:${bootSysId}:star`);
   await Promise.all([...bootKeys].map((k) => planetSystemOf(k).init()));
 
@@ -7941,7 +7951,8 @@ async function boot() {
   // 等出生天体地形完整建齐再进世界（加载阶段的帧循环会持续建块）：
   // 不把"地形还没建完"带进可操作阶段，否则每次进入全靠加载耗时碰运气 →
   // 有时完整、有时缺一块、有时几乎看不到地形。
-  await waitEntryTerrainReady(PLANET_KEY);
+  // 只等实际出生点附近的行星；深空出生附近没有行星时不等，避免等一颗看不见的星。
+  if (entryPlanetKey) await waitEntryTerrainReady(entryPlanetKey);
 
   // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
   renderer.setAnimationLoop(null);
