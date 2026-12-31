@@ -1,5 +1,5 @@
 // 游戏开场 · 《星际迷航：深空九号》片头复刻（约 114 秒）
-// 纯程序化影片：蓝色彗星/星云穿越（彗星代码建模）→ 星空远景 DS9 推进 → 标题卡
+// 纯程序化影片：蓝色彗星从左侧飞来掠过镜头（彗星代码建模）→ 镜头原地扭向近景大 DS9（一镜到底）→ 多瑙河级穿梭机拉尾迹飞过 → 标题卡
 // STAR TREK / DEEP SPACE（去掉原片 NINE）→ DS9 空间站多机位近景 + 演职员字卡
 // → 环前景剪影 + 虫洞展开 + 穿梭机飞入 → Created By 字卡 → 淡出黑场。
 // 影片舞台放在远离主天体（约 2e12 m）的独立坐标原点，使用导演的锚点相机把主场景隔开；
@@ -39,7 +39,8 @@ const windowAlpha = (t, a, b, fin = 0.55, fout = 0.55) => {
 };
 
 // 彗星飞行坐标系：+X = 飞行方向（彗核在前、彗尾拖在 -X）
-const COMET_EX = vnorm([1, 0.06, 0.22]);
+// 航向选成掠过镜头后、DS9 正好在镜头右侧约 90°，转镜时是向右扭过去看到 DS9
+const COMET_EX = vnorm([-0.95, 0.06, 0.25]);
 const COMET_EZ = vnorm(vcross(COMET_EX, [0, 1, 0]));
 const COMET_EY = vnorm(vcross(COMET_EZ, COMET_EX));
 const COMET_SPEED = 3.4;              // 彗星沿飞行方向的位移速度（影片单位/秒）
@@ -237,45 +238,6 @@ function makeTailTexture(seed, stops, w = 512, h = 256) {
   return canvasTex(c);
 }
 
-/** 远景类地行星贴图（给 DS9 段做背景：蓝色海洋 + 陆地 + 云带 + 极冠） */
-function makePlanetTexture(w = 1024, h = 512) {
-  const { c, ctx } = makeCanvas(w, h);
-  const img = ctx.createImageData(w, h);
-  const d = img.data;
-  const ocean = [10, 36, 86], ocean2 = [28, 82, 146], land = [74, 102, 66], land2 = [132, 118, 78];
-  const ice = [236, 242, 250], cloud = [238, 244, 252];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const u = x / (w - 1), v = y / (h - 1);
-      const ang = u * TAU;
-      const lat = (v - 0.5) * 2;
-      const cx = Math.cos(ang) * 1.55, cz = Math.sin(ang) * 1.55;
-      const n = fbm2(cx * 1.25 + lat * 0.9 + 3.1, cz * 1.25 - lat * 0.7 + 1.7, 7.3, 5);
-      const det = fbm2(cx * 3.1 - lat * 1.6, cz * 3.1 + lat * 1.2, 19.4, 4);
-      const cl = fbm2(cx * 2.2 + lat * 2.2, cz * 2.2 - lat * 1.3, 31.7, 5);
-      let rgb;
-      if (n > 0.53) {
-        const t = clamp01((n - 0.53) / 0.22);
-        const t2 = clamp01((det - 0.35) / 0.4);
-        rgb = [0, 1, 2].map((k) => lerp(lerp(land[k], land2[k], t), ice[k], t2 * 0.18));
-      } else {
-        const t = clamp01((n - 0.24) / 0.3);
-        rgb = [0, 1, 2].map((k) => lerp(ocean[k], ocean2[k], t));
-      }
-      const cloudA = smooth(clamp01((cl - 0.50) / 0.26)) * 0.72;
-      for (let k = 0; k < 3; k++) rgb[k] = lerp(rgb[k], cloud[k], cloudA);
-      const pole = smooth(clamp01((Math.abs(lat) - 0.78) / 0.16));
-      for (let k = 0; k < 3; k++) rgb[k] = lerp(rgb[k], ice[k], pole * 0.85);
-      const k = (y * w + x) * 4;
-      d[k] = Math.round(rgb[0]); d[k + 1] = Math.round(rgb[1]); d[k + 2] = Math.round(rgb[2]); d[k + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-  const tx = canvasTex(c, { clampEdge: false });
-  tx.wrapS = THREE.RepeatWrapping;
-  return tx;
-}
-
 // ============================================================================
 // 程序化彗星（完整彗核 + 彗发 + 平滑彗尾）
 // ============================================================================
@@ -312,7 +274,7 @@ function buildComet(tex) {
   const geo = new THREE.IcosahedronGeometry(1.15, 7);
   const pos = geo.attributes.position;
   const colors = new Float32Array(pos.count * 3);
-  const cDark = [0.018, 0.028, 0.052], cMid = [0.065, 0.10, 0.165], cIce = [0.32, 0.43, 0.58];
+  const cDark = [0.008, 0.012, 0.022], cMid = [0.032, 0.05, 0.085], cIce = [0.14, 0.19, 0.27];
   const v = new THREE.Vector3();
   for (let i = 0; i < pos.count; i++) {
     v.fromBufferAttribute(pos, i).normalize();
@@ -333,7 +295,7 @@ function buildComet(tex) {
   geo.computeVertexNormals();
   const rockMat = new THREE.MeshStandardMaterial({
     vertexColors: true, roughness: 0.93, metalness: 0.02,
-    emissive: new THREE.Color(0x08162c), emissiveIntensity: 0.12, flatShading: false,
+    emissive: new THREE.Color(0x050d1c), emissiveIntensity: 0.08, flatShading: false,
   });
   const nucleus = new THREE.Mesh(geo, rockMat);
   nucleus.name = 'cometNucleus';
@@ -345,7 +307,7 @@ function buildComet(tex) {
   for (let i = 0; i < 8; i++) {
     const r = 0.22 + Math.random() * 0.34;
     const m = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), new THREE.MeshStandardMaterial({
-      color: 0x4a678a, roughness: 0.86, metalness: 0.03, emissive: 0x0b1d38, emissiveIntensity: 0.2, flatShading: true,
+      color: 0x2a3f5c, roughness: 0.9, metalness: 0.02, emissive: 0x08162c, emissiveIntensity: 0.12, flatShading: true,
     }));
     m.userData = {
       rad: 6.6 + Math.random() * 4.2, ang: Math.random() * TAU, speed: 0.18 + Math.random() * 0.25,
@@ -472,10 +434,8 @@ function buildComet(tex) {
 function updateComet(S0, t, cam) {
   const c = S0.comet;
   if (!c) return;
-  c.root.visible = t < 22.0;
-  if (!c.root.visible) return;
   // 彗星沿飞行方向连续飞跃（位置随时间推进，镜头相对彗星跟随）
-  const cpos = vscale(COMET_EX, t * COMET_SPEED);
+  const cpos = vadd(COMET_BASE, vscale(COMET_EX, t * COMET_SPEED));
   c.root.position.set(cpos[0], cpos[1], cpos[2]);
   // 彗核缓慢翻滚
   c.spinGroup.rotation.x = t * 0.17;
@@ -509,7 +469,7 @@ function updateComet(S0, t, cam) {
   // 只保留很轻的飞行拉丝感（不遮住彗星本体）
   const streak = S0.streakSprite;
   if (streak) {
-    const u = windowAlpha(t, 10.2, 14.8, 0.9, 1.2) * 0.20;
+    const u = windowAlpha(t, 7.6, 12.6, 0.9, 1.4) * 0.26;
     streak.material.opacity = u;
     streak.visible = u > 0.001;
     if (streak.visible) {
@@ -522,9 +482,13 @@ function updateComet(S0, t, cam) {
   }
   // 远景星云背景轻微流动
   if (S0.nebulaBg) {
+    // 星云只在彗星段存在；镜头转向 DS9 时淡出，深空段保持干净星空
+    const na = 1 - smooth(clamp01((t - COMET_END) / 3.0));
+    S0.nebulaBg.visible = na > 0.002;
     S0.nebulaBg.children.forEach((sp, i) => {
       const base = sp.userData.baseRot ?? 0;
       sp.material.rotation = base + t * (0.008 + i * 0.004);
+      sp.material.opacity = (sp.userData.baseOp ?? 0) * na;
     });
   }
 }
@@ -587,17 +551,18 @@ function updateWormhole(S0, t, cam, dt) {
 // ============================================================================
 // 镜头脚本
 // ============================================================================
-// 彗星段：一条连贯的跟拍轨迹（相对彗星的飞行坐标系偏移 + 注视点偏移，Catmull-Rom 平滑插值）
+// 彗星段（0~13s）：镜头在飞行坐标系里跟着彗核，从迎头接近 → 贴近掠过 → 目送它飞远。
 // off/look 分量含义：x 沿飞行方向（前 +）/ y 上 / z 垂直航向的侧面
+const COMET_END = 13.0;       // 彗星飞过镜头，镜头开始转身
+const PAN_END = 17.6;         // 转镜完成：DS9 已在远处画面里（与后面的推进无缝衔接，全程一镜到底）
 const COMET_CAM_KEYS = [
-  { t: 0.0,  off: [-26, 12, 238],  look: [-24, 0, 0], fov: 34, roll: 0 },
-  { t: 4.0,  off: [-20, 11, 186],  look: [-30, 0, 0], fov: 35, roll: -2 },
-  { t: 8.5,  off: [8, 11, 114],    look: [-26, 0, 0], fov: 41, roll: -5 },
-  { t: 12.0, off: [28, 9, 72],     look: [-18, 0, 0], fov: 48, roll: -9 },
-  { t: 15.5, off: [8, 14, 94],     look: [-2, 0, 0],  fov: 44, roll: -3 },
-  { t: 18.5, off: [-26, 15, 194],  look: [56, 2, 0],  fov: 38, roll: 0 },
-  { t: 20.5, off: [-30, 15, 210],  look: [150, 3, 0], fov: 38, roll: 0 },
-  { t: 22.0, off: [-32, 15, 222],  look: [235, 3, 0], fov: 38, roll: 0 },
+  { t: 0.0,  off: [92, 26, 62],  look: [-15, 0, 0], fov: 34, roll: 0 },
+  { t: 3.0,  off: [72, 24, 46],  look: [-5, 0, 0],  fov: 35, roll: -1.5 },
+  { t: 6.0,  off: [46, 20, 30],  look: [0, 0, 0],   fov: 39, roll: -4 },
+  { t: 8.6,  off: [22, 15, 16],  look: [0, 0, 0],   fov: 49, roll: -8 },
+  { t: 10.0, off: [6, 14, 8],    look: [0, 0, 0],   fov: 60, roll: -6 },
+  { t: 11.3, off: [-12, 18, 10], look: [6, 0, 0],   fov: 52, roll: -3 },
+  { t: 13.0, off: [-38, 20, 16], look: [18, 0, 0],  fov: 44, roll: 0 },
 ];
 
 function catmullSample(keys, t, field) {
@@ -619,10 +584,10 @@ function cometCam(t) {
   const look = catmullSample(COMET_CAM_KEYS, t, 'look');
   const fov = catmullSample(COMET_CAM_KEYS, t, 'fov');
   const roll = catmullSample(COMET_CAM_KEYS, t, 'roll');
-  const C = vscale(COMET_EX, t * COMET_SPEED);
+  const base = vadd(COMET_BASE, vscale(COMET_EX, t * COMET_SPEED));
   return {
-    pos: vadd(C, flightToWorld(off)),
-    look: vadd(C, flightToWorld(look)),
+    pos: vadd(base, flightToWorld(off)),
+    look: vadd(base, flightToWorld(look)),
     fov, roll, up: [0, 1, 0],
   };
 }
@@ -631,6 +596,50 @@ const sph = (dist, azDeg, elDeg, lookY = 0) => {
   const az = (azDeg * Math.PI) / 180, el = (elDeg * Math.PI) / 180;
   return [Math.cos(el) * Math.sin(az) * dist, lookY + Math.sin(el) * dist, Math.cos(el) * Math.cos(az) * dist];
 };
+
+// 转镜之后 DS9 段的连续轨道机位（13~38s）：从很远的深空推进到站体近景，标题卡就压在这段上
+const REVEAL_D_KEYS = [[13, 2500], [22, 2150], [30, 1700], [38, 1250]];
+function revealDist(t) {
+  const ks = REVEAL_D_KEYS;
+  if (t <= ks[0][0]) return ks[0][1];
+  for (let i = 0; i < ks.length - 1; i++) {
+    const [t0, d0] = ks[i], [t1, d1] = ks[i + 1];
+    if (t <= t1) {
+      const u = clamp01((t - t0) / (t1 - t0));
+      return d0 * Math.pow(d1 / d0, u);
+    }
+  }
+  return ks[ks.length - 1][1];
+}
+function revealCam(t) {
+  const dist = revealDist(t);
+  const prog = smooth(clamp01((t - COMET_END) / (38 - COMET_END)));
+  const az = lerp(18, 42, prog);
+  const el = lerp(29, 38, prog);
+  const pos = sph(dist, az, el, 0);
+  const azr = (az * Math.PI) / 180;
+  const right = [Math.cos(azr), 0, -Math.sin(azr)];
+  const sh = dist * 0.04;                        // 站体略偏向中下偏右，给上面的片名让位
+  const look = [-right[0] * sh, sh * 0.75, -right[2] * sh];
+  return { pos, look, fov: lerp(38, 42, prog), roll: 0, up: [0, 1, 0] };
+}
+
+// 13~17.6s：机位沿 revealCam 的轨道继续飘，视线从“目送彗星”平滑转到“看向远处 DS9”
+function panCam(t) {
+  const rv = revealCam(t);
+  const cEnd = cometCam(COMET_END);
+  const dirA = vnorm(vsub(cEnd.look, cEnd.pos));
+  const dirB = vnorm(vsub(rv.look, rv.pos));
+  const u = easeInOut(clamp01((t - COMET_END) / (PAN_END - COMET_END)));
+  let dir = vlerp(dirA, dirB, u);
+  if (vlen(dir) < 1e-4) dir = dirB; else dir = vnorm(dir);
+  return {
+    pos: rv.pos,
+    look: vadd(rv.pos, vscale(dir, 1000)),
+    fov: lerp(cEnd.fov, rv.fov, u),
+    roll: 0, up: [0, 1, 0],
+  };
+}
 
 const STATION_SHOTS = [
   // 38.0-48.5：高机位俯视站体上部（环面 + 弧形 pylons + 对接的星云级/挑战号）
@@ -646,22 +655,7 @@ const STATION_SHOTS = [
 ];
 
 function stationCam(t) {
-  // 1) 22-38：高机位远景推进，DS9 从很小的一点放大并落在标题卡下方偏右下
-  if (t < 38.0) {
-    const dist = t < 30
-      ? 82000 * Math.pow(24000 / 82000, easeInOut(clamp01((t - 22) / 8)))
-      : 24000 * Math.pow(5600 / 24000, easeInOut(clamp01((t - 30) / 8)));
-    const prog = smooth(clamp01((t - 22) / 16));
-    const az = lerp(20, 42, prog);
-    const el = lerp(30, 38, prog);                 // 始终从空间站上方俯视
-    const pos = sph(dist, az, el, 0);
-    const azr = (az * Math.PI) / 180;
-    const right = [Math.cos(azr), 0, -Math.sin(azr)];
-    const sh = dist * 0.105;
-    const look = [-right[0] * sh, sh * 0.95, -right[2] * sh];
-    return { pos, look, fov: t < 30 ? 32 : lerp(32, 36, prog), roll: 0, up: [0, 1, 0] };
-  }
-  // 2) 100-107.6：低位贴近对接环前景，虫洞在开放星空里展开
+  // 1) 100-107.6：低位贴近对接环前景，虫洞在开放星空里展开
   if (t >= 100.0) {
     const drift = smooth(clamp01((t - 100) / 7.2));
     const pos = vlerp([-820, 260, 1280], [-680, 300, 1420], drift);
@@ -669,10 +663,10 @@ function stationCam(t) {
     const look = vlerp(lookStart, WORM_POS, smooth(clamp01((t - 99.9) / 1.7)));
     return { pos, look, fov: 46, roll: 0, up: [0, 1, 0] };
   }
-  // 3) 38-100：分段机位，每段绕站体缓慢环绕+推近
+  // 2) 38-100：分段机位，每段绕站体缓慢环绕+推近
   let shot = STATION_SHOTS[STATION_SHOTS.length - 1];
-  for (const s of STATION_SHOTS) {
-    if (t >= s.t0 && t < s.t1) { shot = s; break; }
+  for (const sh of STATION_SHOTS) {
+    if (t >= sh.t0 && t < sh.t1) { shot = sh; break; }
   }
   const u = smooth(clamp01((t - shot.t0) / (shot.t1 - shot.t0)));
   const dist = lerp(shot.d0, shot.d1, u);
@@ -680,6 +674,19 @@ function stationCam(t) {
   const el = lerp(shot.el0, shot.el1, u);
   const pos = sph(dist, az, el, shot.look[1]);
   return { pos, look: shot.look, fov: shot.fov, roll: 0, up: [0, 1, 0] };
+}
+
+// 彗星段的舞台基点：让 13s 时彗星机位正好落在 DS9 远景观测轨道起点上，转镜时相机位置零跳变
+const COMET_BASE = vsub(
+  revealCam(COMET_END).pos,
+  vadd(vscale(COMET_EX, COMET_END * COMET_SPEED), flightToWorld(catmullSample(COMET_CAM_KEYS, COMET_END, 'off'))),
+);
+
+function filmCam(t) {
+  if (t < COMET_END) return cometCam(t);
+  if (t < PAN_END) return panCam(t);
+  if (t < 38.0) return revealCam(t);
+  return stationCam(t);
 }
 
 // ============================================================================
@@ -859,6 +866,35 @@ function buildDefiantGlow(shipGroup, tex) {
   return glows;
 }
 
+// 按模型实际包围盒生成引擎光晕：多瑙河级这类小穿梭机也按自身尺寸缩放，不写死坐标
+function buildBoxEngineGlow(shipGroup, tex) {
+  const glows = [];
+  const box = new THREE.Box3().setFromObject(shipGroup);
+  const size = box.getSize(new THREE.Vector3());
+  const ctr = box.getCenter(new THREE.Vector3());
+  const L = Math.max(size.x, size.y, size.z, 1e-3);
+  for (const sx of [-1, 1]) {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: tex.dot, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x8fc4ff, opacity: 0.95,
+    }));
+    sp.position.set(ctr.x + sx * size.x * 0.26, ctr.y, box.min.z + size.z * 0.12);
+    const gs = L * 0.34;
+    sp.scale.set(gs, gs, 1);
+    sp.renderOrder = 15;
+    shipGroup.add(sp);
+    glows.push(sp);
+  }
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x6fa8ff, opacity: 0.34,
+  }));
+  halo.position.set(ctr.x, ctr.y, box.min.z);
+  halo.scale.set(L * 1.15, L * 0.62, 1);
+  halo.renderOrder = 14;
+  shipGroup.add(halo);
+  glows.push(halo);
+  return glows;
+}
+
 const _flyTmpObj = new THREE.Object3D();
 const _flyAft = new THREE.Vector3();
 
@@ -868,7 +904,7 @@ const _flyAft = new THREE.Vector3();
 export default {
   id: 'ds9-intro',
   title: '游戏开场 · 深空九号',
-  description: '完整复刻《星际迷航：深空九号》片头：完整蓝色彗星带拖尾连续飞跃 → 高机位远景 DS9 与 STAR TREK / DEEP SPACE 标题卡 → 空间站环绕（停靠星云级/挑战号）与演职员字卡 → 环前景虫洞展开、挑战号拉出拖尾飞入 → Created By。',
+  description: '完整复刻《星际迷航：深空九号》片头：蓝色彗星掠过镜头 → 镜头原地扭向近景大 DS9（无星球背景，纯星空）、多瑙河级穿梭机拖尾飞入 → STAR TREK / DEEP SPACE 标题卡 → 空间站环绕（停靠星云级/挑战号）与演职员字卡 → 环前景虫洞展开、挑战号拉出拖尾飞入 → Created By。',
   duration: DURATION,
   fadeIn: true,
   letterbox: false,
@@ -891,7 +927,6 @@ export default {
       stage: null,
       skyRig: null,
       nebulaBg: null,
-      bajor: null,
       cometRoot: null,
       stationRoot: null,
       comet: null,
@@ -899,6 +934,10 @@ export default {
       runabout: null,
       flyer: null,
       runaboutGlows: [],
+      shuttle: null,
+      shuttleRig: null,
+      shuttleGlows: [],
+      shuttleTrail: null,
       trail: null,
       streakSprite: null,
       ov: null,
@@ -920,7 +959,6 @@ export default {
     texs.streak = makeRadialStreakTexture(512);
     texs.tailBlue = makeTailTexture(2.3, [[4, 14, 52], [18, 54, 140], [76, 146, 242], [208, 234, 255]]);
     texs.tailDust = makeTailTexture(6.4, [[14, 24, 52], [52, 82, 150], [142, 180, 232], [236, 246, 255]]);
-    texs.planet = makePlanetTexture(768, 384);
 
     // ---------------- 舞台根节点 ----------------
     const stage = new THREE.Group();
@@ -988,33 +1026,11 @@ export default {
         sp.scale.set(d.s[0], d.s[1], 1);
         sp.renderOrder = -150;
         sp.userData.baseRot = d.rot;
+        sp.userData.baseOp = d.op;
         bg.add(sp);
       }
       skyRig.add(bg);
       st.nebulaBg = bg;
-    }
-
-    // 远景行星（DS9 段背景，类地行星 + 大气辉光；挂在 skyRig 上像远在星系深处）
-    {
-      const bg = new THREE.Group();
-      bg.name = 'ds9BajorBackdrop';
-      const planetMat = new THREE.MeshStandardMaterial({
-        map: texs.planet, roughness: 0.92, metalness: 0.0,
-        emissive: new THREE.Color(0x081426), emissiveIntensity: 0.6,
-      });
-      const planet = new THREE.Mesh(new THREE.SphereGeometry(1500, 48, 32), planetMat);
-      planet.position.set(-6500, -2300, -14500);
-      bg.add(planet);
-      const atmo = new THREE.Sprite(new THREE.SpriteMaterial({
-        map: texs.coma, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0x5a95ff, opacity: 0.24,
-      }));
-      atmo.position.copy(planet.position);
-      atmo.scale.set(5200, 5200, 1);
-      atmo.renderOrder = -120;
-      bg.add(atmo);
-      bg.visible = false;
-      skyRig.add(bg);
-      st.bajor = bg;
     }
 
     // 舞台补光（只影响舞台子物体；主场景方向光仍然在）
@@ -1102,7 +1118,7 @@ export default {
     api.overlay.caption(false);
 
     // ---------------- 异步加载模型 ----------------
-    let ds9Res = null, nebRes = null, defRes = null;
+    let ds9Res = null, nebRes = null, defRes = null, danRes = null;
     try {
       // 直接用 ship.json 自带的 lighting（与游戏内 DS9 完全一致，不再按材质名拆分自发光倍率）
       ds9Res = await loadStageShip('ds9');
@@ -1130,6 +1146,19 @@ export default {
       if (ds9Res?.group) disposeObject(ds9Res.group);
       if (nebRes?.group) disposeObject(nebRes.group);
       if (defRes?.group) disposeObject(defRes.group);
+      cleanupStage(st);
+      return;
+    }
+    try {
+      danRes = await loadStageShip('danube');
+    } catch (e) {
+      console.warn('[ds9-intro] load Danube failed:', e);
+    }
+    if (st.cancel) {
+      if (ds9Res?.group) disposeObject(ds9Res.group);
+      if (nebRes?.group) disposeObject(nebRes.group);
+      if (defRes?.group) disposeObject(defRes.group);
+      if (danRes?.group) disposeObject(danRes.group);
       cleanupStage(st);
       return;
     }
@@ -1180,6 +1209,48 @@ export default {
       }
     }
 
+    // 多瑙河级穿梭机（danube runabout）：转镜看到 DS9 后从镜头右下方飞入、拉出发光尾迹奔向站体
+    if (danRes?.group) {
+      const g = danRes.group;
+      const dropDbg = [];
+      g.traverse((o) => { if (o.name === 'colliderDebug' || o.name === 'noseAxisDebug') dropDbg.push(o); });
+      for (const o of dropDbg) o.parent?.remove(o);
+      g.name = 'danubeShuttleModel';
+      const rig = new THREE.Group();
+      rig.name = 'ds9DanubeShuttleRig';
+      rig.visible = false;
+      rig.add(g);
+      stage.add(rig);
+      st.shuttleRig = rig;
+      st.shuttle = g;
+      st.shuttleGlows = buildBoxEngineGlow(g, texs);
+
+      const trailMax = 170;
+      const tg = new THREE.BufferGeometry();
+      tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(trailMax * 3), 3));
+      tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(trailMax * 3), 3));
+      const tp = new THREE.Points(tg, new THREE.PointsMaterial({
+        size: 16, map: texs.coma, vertexColors: true, transparent: true, depthWrite: false,
+        blending: THREE.AdditiveBlending, opacity: 0.42, sizeAttenuation: true,
+      }));
+      tp.frustumCulled = false;
+      tp.visible = false;
+      tp.renderOrder = 13;
+      stage.add(tp);
+      st.shuttleTrail = { points: tp, max: trailMax, hist: [], lastT: -1 };
+      console.log('DS9_INTRO_SHUTTLE_OK danube');
+    }
+
+    // 影片期间屏蔽主场景原有物体（主世界星云/星系团等会串进纯黑星空背景），退出时原样恢复
+    st.hiddenMain = [];
+    try {
+      for (const ch of scene.children) {
+        if (ch === stage) continue;
+        st.hiddenMain.push([ch, ch.visible]);
+        ch.visible = false;
+      }
+    } catch { /* 忽略 */ }
+
     // ---------------- 开场音轨（用户提供的片头修复视频原声） ----------------
     try {
       const a = new Audio('app://bundle/assets/audio/ds9-intro.m4a');
@@ -1218,8 +1289,8 @@ export default {
       }
     }
 
-    // ---- 镜头 ----
-    const cam = t < 22 ? cometCam(t) : stationCam(t);
+    // ---- 镜头：彗星掠过 → 连续转镜 → 推进 DS9 一镜到底 ----
+    const cam = filmCam(t);
     const posAbs = vadd(STAGE_OFFSET, cam.pos);
     const lookAbs = vadd(STAGE_OFFSET, cam.look);
     api.camera.anchor({
@@ -1236,13 +1307,13 @@ export default {
     S.skyRig.position.set(cam.pos[0], cam.pos[1], cam.pos[2]);
 
     // ---- 场景显隐/动画 ----
-    const cometOn = t < 22.0;
+    const cometOn = t < 18.0;
     S.cometRoot.visible = cometOn;
-    S.stationRoot.visible = !cometOn;
-    if (S.nebulaBg) S.nebulaBg.visible = cometOn;
-    if (S.bajor) S.bajor.visible = !cometOn;
+    S.stationRoot.visible = t >= 13.0;       // 彗星目送结束、镜头刚扭过来时 DS9 直接占满画面
     if (cometOn) updateComet(S, t, cam);
-    else updateStationStage(S, t, cam, dt);
+    else if (S.nebulaBg) S.nebulaBg.visible = false;
+    updateStationStage(S, t, cam, dt);
+    updateShuttle(S, t, cam, dt);
     updateWormhole(S, t, cam, dt);
 
     // ---- 叠层 ----
@@ -1260,6 +1331,11 @@ export default {
       S.trail.hist.length = 0;
       S.trail.lastT = -1;
       S.trail.points.visible = false;
+    }
+    if (S.shuttleTrail) {
+      S.shuttleTrail.hist.length = 0;
+      S.shuttleTrail.lastT = -1;
+      S.shuttleTrail.points.visible = false;
     }
     if (S.worm) S.worm.reset();
     // 时间跳转后由 update 里的同步逻辑纠正
@@ -1288,10 +1364,15 @@ function cleanupStage(st = S) {
     try { stage.parent?.remove(stage); } catch { /* 忽略 */ }
     if (st.cometRoot) disposeObject(st.cometRoot);
     if (st.stationRoot) disposeObject(st.stationRoot);
-    if (st.bajor) disposeObject(st.bajor);
+    if (st.shuttleRig) disposeObject(st.shuttleRig);
+    if (st.shuttleTrail?.points) disposeObject(st.shuttleTrail.points);
     if (st.nebulaBg) disposeObject(st.nebulaBg);
     disposeObject(st.stars);
     disposeObject(st.streakSprite);
+  }
+  if (st.hiddenMain) {
+    for (const [ch, v] of st.hiddenMain) { try { ch.visible = v; } catch { /* 忽略 */ } }
+    st.hiddenMain = null;
   }
   if (st.texs) {
     for (const k of Object.keys(st.texs)) {
@@ -1305,6 +1386,10 @@ function cleanupStage(st = S) {
   st.flyer = null;
   st.comet = null;
   st.runabout = null;
+  st.shuttle = null;
+  st.shuttleRig = null;
+  st.shuttleTrail = null;
+  st.shuttleGlows = [];
 }
 
 // ============================================================================
@@ -1387,6 +1472,105 @@ function updateFlightTrail(S0, t) {
       pos.setXYZ(i, p[0], p[1], p[2]);
       // 新拖尾偏白蓝，末端偏深蓝
       col.setXYZ(i, 0.42 * b + 0.22 * b * (1 - x), 0.72 * b, 1.0 * b);
+    } else {
+      pos.setXYZ(i, 0, 0, 0);
+      col.setXYZ(i, 0, 0, 0);
+    }
+  }
+  pos.needsUpdate = true;
+  col.needsUpdate = true;
+}
+
+
+// ============================================================================
+// 转镜后飞入的多瑙河级穿梭机（danube runabout）
+// 路径直接定义在「相机屏幕空间」里（深度/横向/纵向比例），镜头向 DS9 推进时它始终在画面前景
+// 从右下画外切入，边飞边缩小拉出尾迹，朝远处 DS9 飞去。舞台局部坐标即相机相对坐标。
+// ============================================================================
+const SHUTTLE_START = 18.3, SHUTTLE_END = 29.6;
+function shuttleRel(u) {
+  const depth = 230 * Math.pow(980 / 230, Math.pow(u, 1.12));
+  const nx = lerp(1.38, -0.06, easeOutCubic(u));       // 右画外 → 画面中左（DS9 方向）
+  const ny = lerp(-0.62, 0.03, easeOutCubic(u));       // 右下 → 略高于中心
+  return { depth, nx, ny };
+}
+
+function updateShuttle(S0, t, cam) {
+  const rig = S0.shuttleRig, tr = S0.shuttleTrail;
+  if (!rig) return;
+  const active = t >= SHUTTLE_START && t <= SHUTTLE_END;
+  if (!active) {
+    rig.visible = false;
+    if (tr) updateShuttleTrail(S0, null, t);
+    return;
+  }
+  rig.visible = true;
+  const fwd = vnorm(vsub(cam.look, cam.pos));
+  let right = vcross(fwd, [0, 1, 0]);
+  if (Math.hypot(right[0], right[1], right[2]) < 0.1) right = [1, 0, 0];
+  right = vnorm(right);
+  const up = vnorm(vcross(right, fwd));
+  const aspect = 16 / 9;
+  const basis = { fwd, right, up, fov: cam.fov, aspect };
+  const relToLocal = (rel) => {
+    const halfH = Math.tan((basis.fov * Math.PI / 180) / 2) * rel.depth;
+    const halfW = halfH * basis.aspect;
+    // 舞台局部坐标=影片世界坐标（相机位于 cam.pos，只是舞台根整体平移了 -cam.pos），所以要加回 cam.pos
+    return vadd(cam.pos, vadd(vadd(vscale(basis.fwd, rel.depth), vscale(basis.right, rel.nx * halfW)), vscale(basis.up, rel.ny * halfH)));
+  };
+
+  const u = clamp01((t - SHUTTLE_START) / (SHUTTLE_END - SHUTTLE_START));
+  const rel = shuttleRel(u);
+  const p = relToLocal(rel);
+  rig.position.set(p[0], p[1], p[2]);
+  // 机头沿路径切线（+Z 为机头方向）
+  const p2 = relToLocal(shuttleRel(Math.min(1, u + 0.004)));
+  let dir = vsub(p2, p);
+  if (Math.hypot(dir[0], dir[1], dir[2]) < 1e-5) dir = fwd; else dir = vnorm(dir);
+  _flyTmpObj.position.set(p[0], p[1], p[2]);
+  _flyTmpObj.up.set(0, 1, 0);
+  _flyTmpObj.lookAt(p[0] + dir[0], p[1] + dir[1], p[2] + dir[2]);
+  rig.quaternion.copy(_flyTmpObj.quaternion);
+  rig.rotateZ(-0.2 - 0.12 * Math.sin(Math.PI * u));
+  const sc = 2.2 * (u < 0.1 ? lerp(0.65, 1, u / 0.1) : 1) * (u > 0.93 ? lerp(1, 0.08, (u - 0.93) / 0.07) : 1);
+  rig.scale.setScalar(sc);
+
+  for (let i = 0; i < S0.shuttleGlows.length; i++) {
+    const g = S0.shuttleGlows[i];
+    g.material.opacity = (i === S0.shuttleGlows.length - 1 ? 0.28 : 0.86) * (0.8 + 0.2 * Math.sin(t * 30 + i));
+  }
+
+  if (tr && t - tr.lastT > 0.022) {
+    tr.lastT = t;
+    tr.hist.unshift({ nx: rel.nx, ny: rel.ny, depth: rel.depth });
+    if (tr.hist.length > tr.max) tr.hist.pop();
+  }
+  updateShuttleTrail(S0, { relToLocal, fade: 1 }, t);
+}
+
+function updateShuttleTrail(S0, ctx, t) {
+  const tr = S0?.shuttleTrail;
+  if (!tr) return;
+  const trp = tr.points;
+  if (!ctx || t < SHUTTLE_START) {
+    trp.visible = false;
+    if (t < SHUTTLE_START) { tr.hist.length = 0; tr.lastT = -1; }
+    return;
+  }
+  const fade = t <= SHUTTLE_END ? 1 : 1 - clamp01((t - SHUTTLE_END) / 0.75);
+  if (fade <= 0) { trp.visible = false; return; }
+  trp.visible = true;
+  const pos = trp.geometry.attributes.position;
+  const col = trp.geometry.attributes.color;
+  const n = tr.max;
+  for (let i = 0; i < n; i++) {
+    if (i < tr.hist.length) {
+      const h = tr.hist[i];
+      const q = ctx.relToLocal(h);
+      const x = i / (n - 1);
+      const b = Math.pow(1 - x, 1.15) * ctx.fade * fade;
+      pos.setXYZ(i, q[0], q[1], q[2]);
+      col.setXYZ(i, 0.46 * b + 0.2 * b * (1 - x), 0.74 * b, 1.0 * b);
     } else {
       pos.setXYZ(i, 0, 0, 0);
       col.setXYZ(i, 0, 0, 0);
