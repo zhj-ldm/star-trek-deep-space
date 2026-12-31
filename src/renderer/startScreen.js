@@ -397,20 +397,19 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       // 游戏开场：直接切成窗口全屏播放完整片头（结束/Esc 时由 main.js 的 finishCinematic 恢复窗口）
       if (cinematic === 'ds9-intro') {
         try { window.shipAPI?.setFullscreen?.(true); } catch { /* 忽略 */ }
-        // 开场入口先盖一张黑底片名卡，挡住正常进游戏时的加载画面（避免先闪一下企业号），
-        // 等导演真正 start() 接管（自带的黑场淡入）后再由 main.js 移除这张卡
+        // 开场入口先盖一张纯黑遮罩，挡住加载游戏场景的画面（不显示任何片名卡/过场动画），
+        // 等导演真正 ready 后再由 main.js 移除，直接进入片头本身
         if (!document.getElementById('intro-boot-cover')) {
           const cover = document.createElement('div');
           cover.id = 'intro-boot-cover';
-          cover.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:#cfe0ff;font-family:"Times New Roman",serif;letter-spacing:0.32em;user-select:none;';
-          cover.innerHTML = '<div style="font-size:clamp(22px,3.2vw,44px);font-weight:600;letter-spacing:0.42em;text-shadow:0 0 22px rgba(120,170,255,.55)">STAR TREK</div><div style="width:min(340px,44vw);height:1px;background:linear-gradient(90deg,transparent,#7fa8e6,transparent)"></div><div style="font-size:clamp(14px,1.6vw,24px);letter-spacing:0.55em;color:#9fbbe6">DEEP SPACE</div><div style="margin-top:10px;font-size:12px;letter-spacing:0.3em;color:#5c7396">OPENING SEQUENCE</div>';
+          cover.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#000;user-select:none;';
           document.body.appendChild(cover);
         }
       }
       root.style.display = 'none';
       window.removeEventListener('focus', onFocus);
       window.shipAPI?.focusWindow?.();
-      resolve({ def: selected, campaignId: activeCampaignId, cinematic: cinematic || undefined });
+      resolve({ def: selected, campaignId: activeCampaignId, cinematic: cinematic || undefined, returnToStart: !!cinematic });
     };
     const onFocus = () => {
       /* 编辑器保存后返回：刷新列表、各世界单位数与飞船管理 */

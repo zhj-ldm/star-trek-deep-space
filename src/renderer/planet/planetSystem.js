@@ -404,6 +404,16 @@ function buildAtmosphere({ R, A, sunDir }) {  const RT = R + A.top_m;
     const limb = outerLimbGlow({ ro, rd, uSun, R, A }).mul(limbAltK);
     out.assign(skyTotal.add(limb).mul(uSkyK));
     });
+    // 太空视角下地表命中方向：在星球轮廓最外缘（切线附近）补一层与外侧临边同色的大气薄边，
+    // 填掉地形边缘与大气亮带之间偶尔露出的细黑弧（不改变地形网格本身）
+    const bC = dot(ro, rd);
+    const tC = max(bC.negate(), float(0));
+    const pC = ro.add(rd.mul(tC));
+    const dIn = max(float(R).sub(length(pC)), float(0));
+    const rimMask = float(1).sub(smoothstep(float(0), A.hR_m * 3.0, dIn));
+    const rimAltK = smoothstep(A.top_m * 1.2, A.top_m * 2.6, a.sub(R));
+    const rimFill = outerLimbGlow({ ro, rd, uSun, R, A }).mul(rimMask).mul(rimAltK).mul(0.9);
+    out.addAssign(rimFill.mul(hitGround.select(float(1), float(0))));
     return out;
   })();
 

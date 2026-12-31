@@ -5256,6 +5256,7 @@ worldSavePop?.addEventListener('mousedown', (e) => {
 
 // 程序化影片 / 开场动画导演（boot 内创建；CONFIG.cinematics.enabled=false 时保持 null）
 let cinematic = null;
+let returnToStartAfterCinematic = false;   // 从开始界面「游戏开场/放映」进入：片头播完回主页面而不是进游戏
 const NO_INPUT = location.search.includes('noinput');
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Shift') shiftHeld = true;
@@ -7107,6 +7108,11 @@ function finishCinematic() {
   // 从「游戏开场」进入时开的是窗口全屏；影片结束/按 Esc 退出时恢复窗口模式
   try { window.shipAPI?.setFullscreen?.(false); } catch { /* 忽略 */ }
   acc = 0;
+  // 从开始界面选择看片：播完（或 Esc 退出）直接回主页面，不进入游戏场景
+  if (returnToStartAfterCinematic) {
+    returnToStartAfterCinematic = false;
+    try { setTimeout(() => location.reload(), 60); } catch { /* 忽略 */ }
+  }
 }
 
 function frame(now) {
@@ -7554,6 +7560,7 @@ async function boot() {
   const selected = picked?.def ?? picked;
   const startCampaignId = picked?.campaignId ?? '';
   const pendingCinematic = params.get('cinematic') || picked?.cinematic || '';
+  returnToStartAfterCinematic = !params.get('cinematic') && !!picked?.returnToStart;
   if (!selected) throw new Error(L('ships/ 中没有可用飞船，请用飞船编辑器新建', 'No usable ships in ships/ · create one with the ship editor'));
   worldCatalogDefs = defs.slice();
   // 当前世界信息与运行态快照元信息（开始界面可能已切换世界，必须在选完船之后读）
@@ -7892,10 +7899,19 @@ async function boot() {
     });
     window.__cinematic = cinematic;
     if (pendingCinematic) {
-      // 从「游戏开场」入口进入时已请求窗口全屏；其它方式带参数启动则不强求
+      // 从「游戏开场」入口进入时已请求窗口全屏；其它方式带参数启动则不强求。
+      // 黑色遮罩保留到导演真正 ready（模型加载完）再移除，避免中途闪出游戏场景。
       const started = cinematic.start(pendingCinematic);
-      document.getElementById('intro-boot-cover')?.remove();
       console.log('CINEMATIC_START ' + JSON.stringify({ id: pendingCinematic, started }));
+      if (!started) document.getElementById('intro-boot-cover')?.remove();
+      else {
+        const waitReady = () => {
+          if (cinematic?._ready) { document.getElementById('intro-boot-cover')?.remove(); return; }
+          if (!cinematic?.active) { document.getElementById('intro-boot-cover')?.remove(); return; }
+          requestAnimationFrame(waitReady);
+        };
+        requestAnimationFrame(waitReady);
+      }
     }
   }
 
