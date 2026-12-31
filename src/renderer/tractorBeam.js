@@ -120,6 +120,9 @@ export class TractorBeamSystem {
     // 用玩家速度变化做前馈 + 一阶速度伺服（约 0.17 s 时间常数，1 秒内基本追平）
     this._prevPv = null;
     this._playerAcc = [0, 0, 0];
+    // 松开牵引后的短暂平滑制动：目标留在松开处，约 1 秒内把当前速度平滑收住，
+    // 期间继续由牵引系统接管，避免 AI/编队/固定位姿立刻把它拉回原位。
+    this.releases = [];
 
     this._initUi();
     this._initFx();
@@ -225,6 +228,10 @@ export class TractorBeamSystem {
     }
     if (!Array.isArray(target.vel)) target.vel = [0, 0, 0];
     // 接管：暂停它的 AI/编队/轨道更新，由本系统平滑驱动
+    this._cancelReleaseFor(target);
+    target._tractorParked = false;
+    target.static = false;
+    target._tractorReleasing = false;
     target._tractorHeld = true;
     target.snapshotFree = true;      // 松开后停在当前拖到的位置，不被旧轨道/部署点瞬间拉回
     target.renderRel = null;
@@ -256,15 +263,137 @@ export class TractorBeamSystem {
     if (!this.active) return;
     const t = this.target;
     if (t) {
-      t._tractorHeld = false;
       t.snapshotFree = true;
-      // 不清理速度：目标带着被牵引后的动量平滑继续飞
+      if (t.dead || !t.group) {
+        t._tractorHeld = false;
+        t._tractorReleasing = false;
+      } else {
+        this._beginRelease(t);
+      }
     }
     this.active = false;
     this.visualActive = false;
     this.audio?.stopTractorLoop?.(0.25);
     this._syncUi();
     if (!silent) this.onBanner(msg || L('牵引光束已关闭', 'Tractor beam off'));
+  }
+
+  _cancelReleaseFor(target) {
+    for (let i = this.releases.length - 1; i >= 0; i--) {
+      const r = this.releases[i];
+      if (r.target !== target) continue;
+      r.target._tractorReleasing = false;
+      r.target._tractorHeld = false;
+      this.releases.splice(i, 1);
+    }
+  }
+
+  _beginRelease(t) {
+    this._cancelReleaseFor(t);
+    const rb = t.relBody || [0, 0, 0];
+    const vel = Array.isArray(t.vel) ? t.vel : [0, 0, 0];
+    const lenT = Math.max(20, Number(t.def?.length_m) || 120);
+    t._tractorHeld = true;
+    t._tractorReleasing = true;
+    t._tractorParked = false;
+    t.snapshotFree = true;
+    this.releases.push({
+      target: t,
+      t: 0,
+      dur: 1.0,
+      v0: [
+        Number.isFinite(vel[0]) ? vel[0] : 0,
+        Number.isFinite(vel[1]) ? vel[1] : 0,
+        Number.isFinite(vel[2]) ? vel[2] : 0,
+      ],
+      anchor: [rb[0], rb[1], rb[2]],
+      maxDrift: Math.max(60, lenT * 0.75),
+    });
+  }
+
+  _finishRelease(r, index) {
+    const t = r.target;
+    if (this.releases[index] === r) this.releases.splice(index, 1);
+    if (!t) return;
+    t._tractorHeld = false;
+    t._tractorReleasing = false;
+    if (t.dead) return;
+    const rb = t.relBody || (t.relBody = [0, 0, 0]);
+    if (t.center) {
+      if (!t.pos) t.pos = [0, 0, 0];
+      t.pos[0] = t.center[0] + rb[0];
+      t.pos[1] = t.center[1] + rb[1];
+      t.pos[2] = t.center[2] + rb[2];
+    } else if (!t.pos) {
+      t.pos = [0, 0, 0];
+    }
+    const cur = t.vel || (t.vel = [0, 0, 0]);
+    cur[0] = 0; cur[1] = 0; cur[2] = 0;
+    t.aiVel = [0, 0, 0];
+    if (t.fleetVel) t.fleetVel = [0, 0, 0];
+    // 就地在松开位置“停靠”：转成固定位姿并标记 parked，AI/编队/轨道/巡逻都不再把它拉回原位。
+    t._tractorParked = true;
+    t.snapshotFree = true;
+    t.static = true;
+    t.staticRel = [rb[0], rb[1], rb[2]];
+    t.staticPos = t.pos.slice();
+    t.staticQuat = t.quat ? t.quat.clone() : t.staticQuat;
+    t.engaged = false;
+    t.fleetCtl = false;
+    t.renderRel = null;
+    t.renderCamRel = null;
+    t.renderRelBody = null;
+    t.renderQuat = null;
+  }
+
+  _updateReleases(dt) {
+    if (!this.releases.length || !(dt > 0)) return;
+    for (let i = this.releases.length - 1; i >= 0; i--) {
+      const r = this.releases[i];
+      const t = r.target;
+      if (!t || t.dead || !t.group) {
+        this._finishRelease(r, i);
+        continue;
+      }
+      const prevT = r.t;
+      r.t = Math.min(r.dur, r.t + dt);
+      const k0 = Math.min(1, Math.max(0, 1 - prevT / r.dur));
+      const k1 = Math.min(1, Math.max(0, 1 - r.t / r.dur));
+      // 速度按 (1-t/T)^2 平滑收零：松开瞬间不打滑、约 1 秒内停住；滑行距离 = v0*T/3
+      const avg = (k0 * k0 + k1 * k1) * 0.5;
+      const rb = t.relBody || (t.relBody = [0, 0, 0]);
+      let nx = rb[0] + r.v0[0] * avg * dt;
+      let ny = rb[1] + r.v0[1] * avg * dt;
+      let nz = rb[2] + r.v0[2] * avg * dt;
+      // 高速脉冲下松开不允许滑出几十万公里：相对松开点的位移封顶，立刻收住
+      const dx = nx - r.anchor[0], dy = ny - r.anchor[1], dz = nz - r.anchor[2];
+      const drift = Math.hypot(dx, dy, dz);
+      if (drift > r.maxDrift) {
+        const s = r.maxDrift / drift;
+        rb[0] = r.anchor[0] + dx * s;
+        rb[1] = r.anchor[1] + dy * s;
+        rb[2] = r.anchor[2] + dz * s;
+        this._finishRelease(r, i);
+        continue;
+      }
+      rb[0] = nx; rb[1] = ny; rb[2] = nz;
+      if (t.center) {
+        if (!t.pos) t.pos = [0, 0, 0];
+        t.pos[0] = t.center[0] + rb[0];
+        t.pos[1] = t.center[1] + rb[1];
+        t.pos[2] = t.center[2] + rb[2];
+      }
+      const cur = t.vel || (t.vel = [0, 0, 0]);
+      cur[0] = r.v0[0] * k1 * k1;
+      cur[1] = r.v0[1] * k1 * k1;
+      cur[2] = r.v0[2] * k1 * k1;
+      t.aiVel = [0, 0, 0];
+      t.renderRel = null;
+      t.renderCamRel = null;
+      t.renderRelBody = null;
+      t.renderQuat = null;
+      if (r.t >= r.dur) this._finishRelease(r, i);
+    }
   }
 
   setSlider(u) {
@@ -275,6 +404,7 @@ export class TractorBeamSystem {
 
   /** 物理：每帧在 AI 位置写入前调用（simDt 为真实推进的物理时间） */
   updatePhysics(dt) {
+    this._updateReleases(dt);
     if (!this.active) return;
     const t = this.target;
     const env = this.getEnv();
@@ -412,12 +542,17 @@ export class TractorBeamSystem {
       // （纯距离比较，不做每帧整船射线求交）
       nearestTractorSurfacePoint(g, _start, g.position, g.quaternion, _end);
       _dir.subVectors(_end, _start);
-      const dist = _dir.length();
-      if (dist > 1e-3) _dir.multiplyScalar(1 / dist);
+      const surfDist = _dir.length();
+      if (surfDist > 1e-3) _dir.multiplyScalar(1 / surfDist);
       else _dir.copy(_axisZ);
+      const endR = Math.min(surfDist * 0.06, Math.max(targetR * 0.85, surfDist * 0.022));
+      // 预采样表面点是离散的，光束圆口正好停在表面时，边缘会露出一个平切的圆柱截面；
+      // 沿光束方向再往舰体内部埋一小段，让末端被舰体深度遮挡住，看起来直接扎进模型表面。
+      const lenT = Math.max(20, Number(t.def?.length_m) || 120);
+      const bury = Math.max(endR * 0.85, lenT * 0.012, 0.5);
+      _end.addScaledVector(_dir, bury);
       this._lastStart = [_start.x, _start.y, _start.z];
       this._lastEnd = [_end.x, _end.y, _end.z];
-      const endR = Math.min(dist * 0.06, Math.max(targetR * 0.85, dist * 0.022));
       this._lastEndR = Math.max(0.6, endR);
     } else {
       _start.fromArray(this._lastStart);

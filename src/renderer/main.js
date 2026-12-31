@@ -1256,6 +1256,7 @@ function updateAiPoses(t) {
   for (const s of aiShips) {
     if (s.dockedTo) continue;
     if (s._tractorHeld) continue;     // 被牵引光束接管：位置/速度由牵引系统驱动
+    if (s._tractorParked) continue;   // 牵引松开后原地停靠：不被旧轨道/编队/巡逻位姿拉回
     if (s.engaged) continue;          // 敌舰交战移动由 npcCombat 接管
     if (aiFrozen && (s.frozenKeepPose || s.patrol)) continue;   // 冻结 AI：停在原地，轨道/固定位姿不受影响
     // 母舰侧解除对接后的子船：随动保持，相对母舰位置钉住（姿态不变）

@@ -722,6 +722,7 @@ export class FleetAI {
     for (const s of this.aiShips) {
       if (s.dead || s.def?.kind === 'station') continue;
       if (s._tractorHeld) continue;     // 牵引光束接管中：不参与编队槽位/跟随，松开后自然归队
+      if (s._tractorParked) continue;   // 牵引松开后原地停靠：不再编队飞回旧槽位
       const cfg = s.def?.fleet ?? null;
       const inPlayer = s.playerFleet === true || cfg?.id === 'player';
       if (!inPlayer && !cfg?.id) continue;

@@ -1122,8 +1122,8 @@ export class NpcCombat {
 
     for (const s of this.aiShips) {
       if (!s || s.dead) continue;
-      // 被牵引光束接管：暂停 AI 移动/开火，位置速度由牵引系统驱动
-      if (s._tractorHeld) {
+      // 被牵引光束接管/松开停靠：暂停 AI 移动/开火，位置速度由牵引系统驱动
+      if (s._tractorHeld || s._tractorParked) {
         const st0 = this.states.get(s);
         if (st0) {
           st0.charge?.soundStop?.();
@@ -1279,7 +1279,7 @@ export class NpcCombat {
     {
       const pl = this.getPlayer();
       for (const [s, st] of this.states) {
-        if (!st.fixedFace || s.dead || s._tractorHeld) continue;
+        if (!st.fixedFace || s.dead || s._tractorHeld || s._tractorParked) continue;
         // 战斗机/缠斗模式自行限速转向船头，不能再被定点朝向二次叠加（会突破转向角速度上限）
         if (st.mode === 'dogfight' || st.mode === 'fighter') continue;
         if (!sameAnchor(s.pos, camWorld)) continue;
@@ -1299,7 +1299,7 @@ export class NpcCombat {
       const rawA = this.renderAlpha ?? 1;
       const alpha = rawA < 0 ? 0 : (rawA > 1 ? 1 : rawA);
       for (const [s, st] of this.states) {
-        if (s.dead || s._tractorHeld || !st.moved || !st.prevOk) {
+        if (s.dead || s._tractorHeld || s._tractorParked || !st.moved || !st.prevOk) {
           if (s.renderRelBody || s.renderQuat) { s.renderRelBody = null; s.renderQuat = null; }
           continue;
         }
