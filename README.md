@@ -196,7 +196,7 @@ tools/            构建与模型检查工具
 
 **为避免版权风险，本仓库与安装包都不分发任何第三方飞船 3D 模型。** 仓库里只保留一艘示例船（银河级 `galaxy`）用于演示与测试；其余模型及历史提交中的模型均已移除。
 
-默认随仓库附带的企业号-D（银河级 `galaxy`）飞船 3D 模型来自 Sketchfab：[Star Trek TNG Galaxy Class Model](https://sketchfab.com/3d-models/star-trek-tng-galaxy-class-model-6029fefcfbd44908b2dfa9938cafecf5)。
+默认随仓库附带的企业号-D（银河级 `galaxy`）示例船模型来自 Bridge Commander MOD **Bridge Commander Remastered**（经本仓库的 `bc-nif31-extractor` 从 NIF 转换为 GLB）；模型版权归原模组作者及 Activision / Paramount 所有，仅用于非商业演示。仓库不分发其他第三方模型，完整署名清单见 [ships/CREDITS.md](ships/CREDITS.md)。
 
 需要更多飞船时，用内置编辑器自制即可，非常简单，不需要改代码：
 
