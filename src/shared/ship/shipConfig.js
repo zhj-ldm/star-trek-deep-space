@@ -117,8 +117,9 @@ function normalizeInterior(raw) {
   const source = it.source === 'hull' ? 'hull' : 'model';
   return {
     source,
-    // 标记：只有勾了“启用内饰”且确有可用内饰（独立模型有文件 / 自带内饰不需要文件），游戏里 I 键才能切室内
-    configured: it.configured === true && (source === 'hull' || !!model),
+    // 标记：独立内饰模型需要勾“启用内饰”且确有模型文件，游戏里 I 键才能切室内；
+    // 自带内饰（source='hull'）本身就是选用船模内饰，不需要勾标记，直接视为已启用
+    configured: source === 'hull' ? true : (it.configured === true && !!model),
     model,
     // 内饰模型相对舰体局部坐标（米）的位置 / 朝向 / 缩放
     position: vec3(it.position, [0, 0, 0]),

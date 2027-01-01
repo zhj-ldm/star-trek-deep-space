@@ -3522,7 +3522,8 @@ function bindInteriorUI() {
     const it = state.def?.interior;
     if (!it || it.source === 'hull') return;
     it.source = 'hull';
-    removeInterior();          // 收起独立内饰模型与挖空结果（不改 model / configured 字段）
+    it.configured = true;      // 选了自带内饰即视为已启用（游戏里 I 键可切室内）
+    removeInterior();          // 收起独立内饰模型与挖空结果
     markDirty();
     syncInteriorFields();
     setStatus(L('内饰来源：飞船模型自带内饰——把相机坐标调到船模内部即可（坐标=舰体局部坐标，米）', 'Interior source: ship model built-in interior — place the camera inside the hull model (hull-local meters)'));
