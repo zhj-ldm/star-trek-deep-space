@@ -196,6 +196,8 @@ tools/            构建与模型检查工具
 
 **为避免版权风险，本仓库与安装包都不分发任何第三方飞船 3D 模型。** 仓库里只保留一艘示例船（银河级 `galaxy`）用于演示与测试；其余模型及历史提交中的模型均已移除。
 
+默认随仓库附带的企业号-D（银河级 `galaxy`）飞船 3D 模型来自 Sketchfab：[Star Trek TNG Galaxy Class Model](https://sketchfab.com/3d-models/star-trek-tng-galaxy-class-model-6029fefcfbd44908b2dfa9938cafecf5)。
+
 需要更多飞船时，用内置编辑器自制即可，非常简单，不需要改代码：
 
 1. 开始界面点 **＋ 制作新飞船**；
