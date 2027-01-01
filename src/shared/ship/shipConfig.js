@@ -172,6 +172,8 @@ function normalizeAttachments(raw) {
       position: vec3(it.position, [0, 0, 0]),
       rotation_deg: vec3(it.rotation_deg, [0, 0, 0]),
       scale: sc.map((v) => Math.max(1e-4, Math.abs(v))),
+      // 显示时机：'always'（默认，室外/室内都显示）| 'interior'（仅按 I 进室内视角时显示，如可走动的室内模块）
+      visibility: it.visibility === 'interior' ? 'interior' : 'always',
     });
   }
   return out;

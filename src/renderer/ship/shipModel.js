@@ -536,6 +536,10 @@ export async function loadShipAttachments(def) {
         Math.max(1e-4, Math.abs(s[2] || 1e-4)),
       );
       holder.add(obj);
+      // 显示时机：仅室内显示的附加模型平时（室外视角）隐藏，等进室内视角由主循环打开
+      const vis = a.visibility === 'interior' ? 'interior' : 'always';
+      holder.userData.attachVisibility = vis;
+      holder.visible = vis !== 'interior';
       root.add(holder);
     } catch (e) {
       console.warn('SHIP_ATTACH_FAIL ' + (def?.classId ?? def?.id ?? '') + ' #' + i + ' ' + (a?.model ?? '') + ' :: ' + (e?.message || e));

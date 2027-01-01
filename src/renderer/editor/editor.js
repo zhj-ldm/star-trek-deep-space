@@ -1268,8 +1268,15 @@ function applyPageVisibility() {
   if (state.shieldProxy) state.shieldProxy.visible = show.shield;
   if (state.bowGroup) state.bowGroup.visible = page === 'ship';
   if (state.interiorGroup) state.interiorGroup.visible = page === 'interior';
-  // 附加模型是舰体外观的一部分：船体总览/附加模型/光照页显示，标点页收起来免得挡视线
-  if (state.attachGroup) state.attachGroup.visible = page === 'ship' || page === 'attach' || page === 'lighting';
+  // 附加模型：船体总览/附加模型/光照页显示（只显示“一直显示”的）；内饰页按室内视角显示（全部显示）
+  // 其余标点页收起来免得挡视线
+  if (state.attachGroup) {
+    state.attachGroup.visible = page === 'ship' || page === 'attach' || page === 'lighting' || page === 'interior';
+    for (const g of state.attachGroup.children) {
+      const isInteriorOnly = g.userData?.attachVisibility === 'interior';
+      g.visible = page === 'interior' ? true : !isInteriorOnly;
+    }
+  }
   refreshHullVisibility();
 }
 
@@ -1459,10 +1466,31 @@ function updateProperties() {
       a.scale = a.scale.map((v) => clamp(Math.abs(v), 1e-4, 1e6));
       syncAttachTransform(sel.index);
     }, 0.01);
+    if (a.visibility !== 'interior') a.visibility = 'always';
+    addBtnRow(body, [[
+      a.visibility === 'interior'
+        ? L('显示时机：仅室内视角（按 I）', 'Show: interior view only (I)')
+        : L('显示时机：一直显示', 'Show: always'),
+      () => {
+        a.visibility = a.visibility === 'interior' ? 'always' : 'interior';
+        for (const g of state.attachGroup?.children ?? []) {
+          const gi = g.userData?.attachIndex;
+          const aa = state.def?.attachments?.[gi];
+          if (aa) g.userData.attachVisibility = aa.visibility === 'interior' ? 'interior' : 'always';
+        }
+        applyPageVisibility();
+        markDirty();
+        updateProperties();
+        setStatus(a.visibility === 'interior'
+          ? L('该附加模型只在室内视角（按 I）时显示', 'This attachment only shows in interior view (press I)')
+          : L('该附加模型一直显示（室外/室内都显示）', 'This attachment is always shown (exterior and interior)'));
+      },
+      a.visibility === 'interior' ? 'primary' : '',
+    ]]);
     body.appendChild(document.createElement('div')).className = 'hint';
     body.lastChild.textContent = L(
-      `文件：${a.model} · 位置/旋转/缩放都相对舰体局部坐标（+Z 船头，米）。模型已按包围盒中心对齐原点；缩放手柄中间的方块是等比缩放，三根轴可以单独拉某一维。`,
-      `File: ${a.model} · position / rotation / scale are all in hull-local coordinates (+Z bow, meters). The model is centered on its bounding box; the center cube of the scale gizmo scales uniformly, the three axes scale one dimension each.`,
+      `文件：${a.model} · 位置/旋转/缩放都相对舰体局部坐标（+Z 船头，米）。模型已按包围盒中心对齐原点；缩放手柄中间的方块是等比缩放，三根轴可以单独拉某一维。显示时机：一直显示（默认，机库等室外部件）或仅室内视角（按 I 进室内才显示，如可走动的室内模块）。`,
+      `File: ${a.model} · position / rotation / scale are all in hull-local coordinates (+Z bow, meters). The model is centered on its bounding box; the center cube of the scale gizmo scales uniformly, the three axes scale one dimension each. Show timing: always (default; hangars and other exterior parts) or interior view only (press I; e.g. walkable interior modules).`,
     );
     addBtnRow(body, [[L('删除', 'Delete'), () => {
       const removed = state.def.attachments.splice(sel.index, 1)[0];
@@ -3075,6 +3103,7 @@ async function loadAttachments() {
     const g = new THREE.Group();
     g.name = `attach_${i}`;
     g.userData.attachIndex = i;
+    g.userData.attachVisibility = a.visibility === 'interior' ? 'interior' : 'always';
     g.add(obj);
     applyAttachTransform(g, a);
     root.add(g);
@@ -3144,6 +3173,7 @@ async function importAttachment(filePath) {
     position: [0, round(top + (size.y * scale) / 2, 1), 0],
     rotation_deg: [0, 0, 0],
     scale: [round(scale, 5), round(scale, 5), round(scale, 5)],
+    visibility: 'always',
   };
   state.def.attachments.push(att);
   state.attachPending.set(att, { sourcePath, binary, fileName, buffer, object: obj });

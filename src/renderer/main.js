@@ -5965,9 +5965,16 @@ function hullModelRoot(group) {
  */
 function applyInteriorScene(on) {
   const modelRot = hullModelRoot(playerGroup);
-  // 附加模型（机库等）挂在舰体根下：进室内视角时一并隐藏，避免挡住舷窗外视线
+  // 附加模型（机库/室内模块等）按各自的显示时机切换：
+  // visibility='always'（默认）一直显示；'interior' 仅室内视角显示（室外藏起来）
   const attachRoot = playerGroup?.children?.find((c) => c.name === 'shipAttachments');
-  if (attachRoot) attachRoot.visible = !on;
+  if (attachRoot) {
+    attachRoot.visible = true;
+    for (const c of attachRoot.children) {
+      const vis = c.userData?.attachVisibility === 'interior' ? 'interior' : 'always';
+      c.visible = vis === 'interior' ? on : true;
+    }
+  }
   if (interiorGroup) interiorGroup.visible = on;
   if (interiorCarved) interiorCarved.visible = on;
   // 自带内饰：舰体本身就是内饰，进室内不能收起来；独立内饰：还没算过挖空时也先显示原始舰体
