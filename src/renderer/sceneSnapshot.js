@@ -511,6 +511,7 @@ export function applyPlayerRuntimeSnapshot(ctx, rt) {
     combat.playerHealth.shield = Math.max(0, num(rt.health.shield));
     combat.playerHealth.hull = Math.max(0, num(rt.health.hull));
     if (combat.playerShield?.shell) combat.playerShield.shell.visible = combat.playerHealth.shield > 0;
+    combat.resetShieldPowerFromHealth?.();
     combat._refreshHud?.();
   }
   // 武器能量/鱼雷余量/隐形状态
@@ -552,6 +553,7 @@ export function applySnapshotHealth(combat, aiShips = []) {
     const sh = combat.aiShields?.get?.(s);
     if (sh?.shell) sh.shell.visible = (cur?.shield ?? 0) > 0;
   }
-  // 玩家自己的血量已由 applyPlayerRuntimeSnapshot 处理，这里只兜底刷新 HUD
+  // 玩家自己的血量已由 applyPlayerRuntimeSnapshot 处理；按恢复后的血量重置护盾开关状态
+  combat.resetShieldPowerFromHealth?.();
   combat._refreshHud?.();
 }

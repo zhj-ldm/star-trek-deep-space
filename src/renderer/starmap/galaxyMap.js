@@ -52,6 +52,7 @@ const COMPASS = [[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1
 export class GalaxyMap {
   constructor() {
     this.hover = null;
+    this.selectedKey = null;   // 当前曲速导航目标（恒星 profile key，高亮显示）
     this._hits = [];
     this._starsCache = null;
     this._disc = null;
@@ -485,13 +486,13 @@ export class GalaxyMap {
 
     // 太阳系 + 注册表里的全部星系（本星区放大坐标，远域按象限摆位）
     const nodes = [{
-      kind: 'system', id: 'sol', name: L('太阳系', 'Sol System'), sub: L('本舰所在', 'Your ship'),
+      kind: 'system', id: 'sol', starKey: 'sun', name: L('太阳系', 'Sol System'), sub: L('本舰所在', 'Your ship'),
       color: SOL_COLOR, q: 'α', isSol: true, x: P.solX, y: P.solY,
     }];
     for (const s of GALAXY_SYSTEMS) {
       const [x, y] = P.nodePos(s);
       nodes.push({
-        kind: 'system', id: s.id, name: s.name,
+        kind: 'system', id: s.id, starKey: `gx:${s.id}:star`, name: s.name,
         sub: `${fmtInt(s.distance_ly)} ly`,
         color: s.star.color, q: s.quadrant, sys: s, x, y,
       });
@@ -538,10 +539,18 @@ export class GalaxyMap {
     for (const n of nodes) {
       const qc = Q_COLOR[n.q] ?? ALPHA_COLOR;
       const hovered = this.hover?.kind === 'system' && this.hover.id === n.id;
-      c.strokeStyle = rgba(qc, hovered ? 0.9 : 0.45);
-      c.lineWidth = hovered ? 1.8 : 1;
-      c.beginPath(); c.arc(n.x, n.y, hovered ? 10 : 7.5, 0, TAU); c.stroke();
-      const sz = hovered ? 44 : 34;
+      const selected = this.selectedKey === n.starKey;
+      c.strokeStyle = selected ? '#f7d480' : rgba(qc, hovered ? 0.9 : 0.45);
+      c.lineWidth = selected ? 2.2 : (hovered ? 1.8 : 1);
+      c.beginPath(); c.arc(n.x, n.y, selected ? 11.5 : (hovered ? 10 : 7.5), 0, TAU); c.stroke();
+      if (selected) {
+        c.setLineDash([2, 4]);
+        c.strokeStyle = 'rgba(247,212,128,0.55)';
+        c.lineWidth = 1;
+        c.beginPath(); c.arc(n.x, n.y, 15.5, 0, TAU); c.stroke();
+        c.setLineDash([]);
+      }
+      const sz = (hovered || selected) ? 44 : 34;
       c.globalAlpha = n.isSol ? 0.95 : 0.7;
       c.drawImage(this._glow(n.color), n.x - sz / 2, n.y - sz / 2, sz, sz);
       c.globalAlpha = 1;
@@ -585,6 +594,8 @@ export class GalaxyMap {
             L('α 象限 · 太阳星区', 'α Quadrant · Solar Sector'),
             L('1 颗恒星 · 8 大行星', '1 star · 8 planets'),
             L('当前所在星系', 'Current system'),
+            L('点击：设为曲速导航目标（按 Z 曲速）', 'Click: set warp nav target (press Z to warp)'),
+            L('双击：进入星系视图', 'Double-click: enter system view'),
           ]);
         } else {
           const s = n.sys;
@@ -595,7 +606,8 @@ export class GalaxyMap {
               `${fmtInt(s.distance_ly)} ly from Sol · ${s.planets.length} planets`,
             ),
             L(`主星 ${s.star.name}（${s.star.label}）`, `Primary ${s.star.name} (${s.star.label})`),
-            L('点击进入星系视图', 'Click to enter system view'),
+            L('点击：设为曲速导航目标（按 Z 曲速）', 'Click: set warp nav target (press Z to warp)'),
+            L('双击：进入星系视图', 'Double-click: enter system view'),
           ]);
         }
       }

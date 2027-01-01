@@ -121,6 +121,10 @@ function normalizeInterior(raw) {
     position: vec3(it.position, [0, 0, 0]),
     rotation_deg: vec3(it.rotation_deg, [0, 0, 0]),
     scale: Math.max(0.001, num(it.scale, 1)),
+    // 自动归一化：默认开 —— 加载后按坐姿眼高（默认 1.25 m）自动换算缩放，scale 只作手动回退值；
+    // 编辑器里手动拖缩放手柄 / 手填 autoFit=false 时才用 scale
+    autoFit: it.autoFit !== false,
+    eyeHeight_m: Math.max(0.3, num(it.eyeHeight_m, 1.25)),
     // 第一人称相机：相对内饰模型原点的偏移与朝向（度）
     camera: {
       position: vec3(cam.position, [0, 1.6, -2.4]),

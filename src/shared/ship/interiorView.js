@@ -13,6 +13,60 @@ import { Brush, Evaluator, SUBTRACTION } from 'three-bvh-csg';
 
 const D2R = Math.PI / 180;
 
+// ---------------- 舰桥自动归一化（免逐舰手调大小） ----------------
+// 不逐艘船调 scale：模型加载后按「坐姿眼高」统一缩放 —— 把相机配置点(眼位) 到舱内地板的
+// 原始距离换算成真实坐姿眼高 INTERIOR_EYE_HEIGHT_M。不管模型来源/单位是 BC 单位、米还是
+// 英寸，进游戏后眼高与舱内比例都一致，不再需要每艘船在 ship.json 里手填 scale。
+// 结果按 def 对象缓存在 WeakMap（不写回 ship.json）；interior.autoFit === false 时退回手动 scale。
+export const INTERIOR_EYE_HEIGHT_M = 1.25;
+const INTERIOR_ROOM_H_MIN_M = 1.6;   // 净高下限：相机配得贴地板时不至于把房间缩成玩具屋
+const INTERIOR_ROOM_H_MAX_M = 6.0;   // 净高上限：相机配得贴顶时不至于把房间撑成体育馆
+const interiorFitCache = new WeakMap();
+
+/** 由「原始（未缩放）模型包围盒 + def.interior」计算自动缩放；盒子无效 / 关闭 autoFit 返回 null */
+export function computeInteriorFit(def, rawBox) {
+  const it = def?.interior;
+  if (!it || it.autoFit === false || !rawBox || rawBox.isEmpty()) return null;
+  const e = it.rotation_deg ?? [0, 0, 0];
+  const q = new Quaternion().setFromEuler(new Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));
+  // 旋转后的包围盒（只用于求地板/舱顶高度）
+  const rb = new Box3();
+  const v = new Vector3();
+  for (let i = 0; i < 8; i++) {
+    v.set(i & 1 ? rawBox.max.x : rawBox.min.x, i & 2 ? rawBox.max.y : rawBox.min.y, i & 4 ? rawBox.max.z : rawBox.min.z);
+    v.applyQuaternion(q);
+    rb.expandByPoint(v);
+  }
+  const roomH = rb.max.y - rb.min.y;
+  const camLocal = new Vector3().fromArray(it.camera?.position ?? [0, 1.6, -2.4]).applyQuaternion(q);
+  const eyeRaw = camLocal.y - rb.min.y;
+  if (!(roomH > 1e-6) || !(eyeRaw > 1e-6)) return null;
+  const eyeTarget = Number.isFinite(it.eyeHeight_m) ? it.eyeHeight_m : INTERIOR_EYE_HEIGHT_M;
+  let scale = eyeTarget / eyeRaw;
+  const roomHAt = roomH * scale;
+  if (roomHAt < INTERIOR_ROOM_H_MIN_M) scale *= INTERIOR_ROOM_H_MIN_M / roomHAt;
+  else if (roomHAt > INTERIOR_ROOM_H_MAX_M) scale *= INTERIOR_ROOM_H_MAX_M / roomHAt;
+  return { scale, eyeHeight_m: eyeRaw * scale, roomHeight_m: roomH * scale, rawRoomHeight: roomH, rawEyeHeight: eyeRaw };
+}
+
+/** 加载完内饰 GLB 后调用：按模型原始包围盒（scene 自身局部坐标，未乘内饰矩阵）登记自动适配 */
+export function registerInteriorFit(def, object) {
+  if (!def || !object) return null;
+  const fit = computeInteriorFit(def, interiorBox(object, object));
+  if (fit) interiorFitCache.set(def, fit); else interiorFitCache.delete(def);
+  return fit;
+}
+export function clearInteriorFit(def) { if (def) interiorFitCache.delete(def); }
+export function getInteriorFit(def) { return def ? interiorFitCache.get(def) ?? null : null; }
+
+/** 实际生效缩放：已登记自动适配就用它，没加载模型时退回 ship.json 里的手动 scale */
+export function interiorScale(def) {
+  const fit = getInteriorFit(def);
+  if (fit) return fit.scale;
+  const s = Number(def?.interior?.scale);
+  return Number.isFinite(s) ? s : 1;
+}
+
 /** 内饰模型相对舰体的变换矩阵（舰体局部坐标） */
 export function interiorMatrix(def) {
   const it = def?.interior;
@@ -21,7 +75,7 @@ export function interiorMatrix(def) {
   const p = new Vector3().fromArray(it.position ?? [0, 0, 0]);
   const e = it.rotation_deg ?? [0, 0, 0];
   const q = new Quaternion().setFromEuler(new Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));
-  const s = Number.isFinite(it.scale) ? it.scale : 1;
+  const s = interiorScale(def);
   m.compose(p, q, new Vector3(s, s, s));
   return m;
 }

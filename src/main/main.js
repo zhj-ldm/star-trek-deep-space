@@ -1082,6 +1082,7 @@ function scanCampaigns() {
         shipCount: ships.length,
         installedCount: installed,
         missingCount: Math.max(0, ships.length - installed),
+        entry: j.entry && typeof j.entry === 'object' ? j.entry : null,
       });
     }
     out.sort((a, b) => String(a.name).localeCompare(String(b.name)));

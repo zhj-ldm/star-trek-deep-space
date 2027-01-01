@@ -17,8 +17,10 @@ import {
   normalizeShipDef, resolveShipModelUrl, mergeShipInstance, ringRadii, shipFileUrl, DEFAULT_TORPEDO_COLOR, DEFAULT_PHASER_COLOR,
 } from '../../shared/ship/shipConfig.js';
 import {
-  interiorCameraPose, interiorBox, carvePrism, carveHull,
+  interiorMatrix, interiorCameraPose, interiorBox, carvePrism, carveHull,
+  registerInteriorFit, clearInteriorFit, interiorScale, getInteriorFit,
 } from '../../shared/ship/interiorView.js';
+import { CONFIG } from '../../shared/config.js';
 import { L, isEn, onLangChange, toggleLang } from '../../shared/i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -1133,7 +1135,16 @@ function applyGizmo() {
     const it = state.def.interior;
     it.position = [round(g.position.x, 3), round(g.position.y, 3), round(g.position.z, 3)];
     it.rotation_deg = [round(g.rotation.x * R2D, 3), round(g.rotation.y * R2D, 3), round(g.rotation.z * R2D, 3)];
-    it.scale = Math.max(0.001, round(Math.abs(g.scale.x), 4));
+    const eff = interiorScale(state.def);
+    const ns = Math.max(0.001, round(Math.abs(g.scale.x), 5));
+    // autoFit 开着时 g.scale 是自动归一化的值：只有用户真的拖了缩放手柄（明显偏离自动值）才切回手动 scale
+    if (it.autoFit !== false && Math.abs(ns - eff) > Math.max(1e-4, eff * 0.005)) {
+      it.autoFit = false;
+      clearInteriorFit(state.def);
+      it.scale = ns;
+    } else if (it.autoFit === false) {
+      it.scale = ns;
+    }
   } else if (sel.kind === 'attach') {
     const g = state.attachList[sel.index];
     const a = state.def.attachments?.[sel.index];
@@ -3193,9 +3204,14 @@ function applyInteriorTransform() {
   const g = state.interiorGroup;
   const it = state.def?.interior;
   if (!g || !it) return;
-  g.position.fromArray(it.position);
-  g.rotation.set(it.rotation_deg[0] * D2R, it.rotation_deg[1] * D2R, it.rotation_deg[2] * D2R);
-  g.scale.setScalar(it.scale ?? 1);
+  // 与游戏同一套 interiorMatrix：默认 autoFit 时用自动归一化缩放，否则用手动 scale
+  const p = new THREE.Vector3();
+  const q = new THREE.Quaternion();
+  const s = new THREE.Vector3();
+  interiorMatrix(state.def).decompose(p, q, s);
+  g.position.copy(p);
+  g.quaternion.copy(q);
+  g.scale.copy(s);
 }
 
 /** 把解析好的内饰场景装进编辑器（导入后立刻能预览，不必先保存） */
@@ -3207,6 +3223,8 @@ function setInteriorObject(scene3d) {
   const group = new THREE.Group();
   group.name = 'bridgeInterior';
   group.add(scene3d);
+  // 与游戏一致：模型加载后按坐姿眼高自动登记归一化缩放（按模型原始局部坐标测包围盒）
+  registerInteriorFit(state.def, scene3d);
   // 内饰模型完全按原样渲染：不改自发光、不改材质，所见即游戏里所见
   state.interiorGroup = group;
   state.shipRoot.add(group);
@@ -3227,6 +3245,7 @@ function removeInterior() {
   if (state.carvedHull) {
     disposeCarved();
   }
+  clearInteriorFit(state.def);
   refreshHullVisibility();
   syncInteriorFields();
 }
@@ -3239,7 +3258,11 @@ async function loadInteriorModel() {
     setStatus(L('加载内饰模型…', 'Loading interior model…'));
     const gltf = await new GLTFLoader().loadAsync(url);
     setInteriorObject(gltf.scene);
-    setStatus(L(`内饰模型：${state.def.interior.model}`, `Interior model: ${state.def.interior.model}`));
+    const fit = getInteriorFit(state.def);
+    setStatus(L(
+      `内饰模型：${state.def.interior.model}${fit ? `（自动归一化 缩放 ${fit.scale.toFixed(5)} · 眼高 ${fit.eyeHeight_m.toFixed(2)} m · 净高 ${fit.roomHeight_m.toFixed(2)} m）` : ''}`,
+      `Interior model: ${state.def.interior.model}${fit ? ` (auto-fit scale ${fit.scale.toFixed(5)} · eye ${fit.eyeHeight_m.toFixed(2)} m · ceiling ${fit.roomHeight_m.toFixed(2)} m)` : ''}`,
+    ));
   } catch (e) {
     setStatus(L('内饰模型加载失败：', 'Failed to load the interior model: ') + (e?.message || e), false);
   }
@@ -3371,8 +3394,8 @@ function renderPreview() {
 
   const pose = previewPose();
   previewCamera.aspect = r.width / r.height;
-  previewCamera.fov = 60;              // 与游戏内相机 fovDeg 一致
-  previewCamera.near = 0.05;
+  previewCamera.fov = CONFIG.camera.interiorFovDeg ?? 50;   // 与游戏内室内默认视野角一致
+  previewCamera.near = 0.03;
   previewCamera.far = 200000;
   previewCamera.updateProjectionMatrix();
   // 编辑器 shipRoot 是单位变换，所以舰体局部坐标 == 世界坐标

@@ -10,7 +10,7 @@ import { CONFIG } from '../../shared/config.js';
 import { detectNoseAxis, noseAxisToYaw } from '../../shared/noseDetect.js';
 import { colliderLocalAABB } from '../../shared/colliders.js';
 import { resolveShipInteriorUrl, resolveShipAttachmentUrl } from '../../shared/ship/shipConfig.js';
-import { interiorMatrix, interiorBox, carvePrism, carveHull } from '../../shared/ship/interiorView.js';
+import { interiorMatrix, interiorBox, carvePrism, carveHull, registerInteriorFit } from '../../shared/ship/interiorView.js';
 import { attachHullSurfacePoints, HULL_HIT_POINT_COUNT, attachTractorSurfacePoints, TRACTOR_HULL_POINT_COUNT } from './hullSurfacePoints.js';
 
 const SAMPLE_STRIDE = 5;
@@ -442,6 +442,12 @@ export async function loadShipInterior(def) {
   const gltf = await loader.loadAsync(url);
   gradeInteriorMaterials(gltf.scene);
   applyShipEnv(gltf.scene, { lighting: def?.lighting ?? null });
+  // 自动归一化：按原始模型包围盒 + 相机眼位算出缩放（不写回 ship.json；autoFit:false 时退回手动 scale）
+  const fit = registerInteriorFit(def, gltf.scene);
+  if (fit) {
+    console.log('INTERIOR_FIT ' + (def?.classId ?? def?.id ?? '') + ' scale=' + fit.scale.toFixed(5)
+      + ' eye=' + fit.eyeHeight_m.toFixed(2) + 'm roomH=' + fit.roomHeight_m.toFixed(2) + 'm');
+  }
   const group = new Group();
   group.name = 'bridgeInterior';
   group.applyMatrix4(interiorMatrix(def));

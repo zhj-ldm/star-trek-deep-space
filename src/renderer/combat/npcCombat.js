@@ -943,6 +943,138 @@ export class NpcCombat {
     this._fire(s, st, liveTp, camRender, this.getPlayer(), true);
   }
 
+  /**
+   * 战役脚本专用：只发射鱼雷（绝不触发相位炮）。
+   * 坐标全程走「锚点 + relBody」高精度相机相对量；camSnap 为脚本调用当帧上一帧的相机帧快照
+   * （[x,y,z, ax,ay,az]），鱼雷首帧更新时按新相机帧补偿平移。
+   */
+  fireCampaignTorpedo(s, target, opts = {}) {
+    if (!s || s.dead || !target) return false;
+    const playerNow = this.getPlayer();
+    if (!playerNow) return false;
+    const isPlayerT = target === playerNow || target?.type === 'player' || target?.kind === 'player';
+    if (!isPlayerT && target?.dead) return false;
+    // 按该舰 ship.json（编辑器）里的鱼雷配置发射：
+    // 弹匣容量 magazine、连发间隔 burstInterval_s、装填时间 reload_s、备弹总量 reserve
+    const tp = s.def?.torpedo ?? {};
+    const burstS = Math.max(0.05, Number(tp.burstInterval_s) || 1.0);
+    const reloadS = Math.max(0.1, Number(tp.reload_s) || 8.0);
+    const magSize = Math.max(1, Math.round(Number(tp.magazine) || 1));
+    const reserveInit = Math.max(0, Math.round(Number(tp.reserve) || 0));
+    if (!s.__campTorpState) {
+      // 每艘舰的第一次发射错开一个随机的相位延迟（0~burstInterval 内），避免几艘同帧齐射；
+      // 之后仍严格按 ship.json 的 burstInterval_s 连发、reload_s 装填
+      const pf = Number(s.__campFirePhase);
+      const frac = Number.isFinite(pf) ? (pf - Math.floor(pf)) : Math.random();
+      const initDelay = Math.max(0.03, Math.min(burstS * 0.95, frac * burstS));
+      s.__campTorpState = {
+        loaded: magSize, reserve: reserveInit,
+        reloading: false, reloadT: 0,
+        lastFire: this.time - burstS + initDelay, lastTick: this.time,
+      };
+    }
+    const ts = s.__campTorpState;
+    const now = this.time;
+    const elapsed = Math.max(0, now - ts.lastTick);
+    ts.lastTick = now;
+    // 装填计时（弹匣打空后经过 reload_s 才把备弹压入弹匣）
+    if (ts.reloading) {
+      ts.reloadT += elapsed;
+      if (ts.reloadT >= reloadS) {
+        const take = Math.min(magSize, ts.reserve);
+        ts.loaded = take;
+        ts.reserve -= take;
+        ts.reloading = false;
+        ts.reloadT = 0;
+      }
+    }
+    if (ts.reloading) return false;
+    if (ts.loaded <= 0) {
+      if (ts.reserve > 0) { ts.reloading = true; ts.reloadT = 0; }
+      return false;
+    }
+    if (now - ts.lastFire < burstS) return false;
+    const cam = opts.camSnap
+      ? { ax: opts.camSnap[3], ay: opts.camSnap[4], az: opts.camSnap[5], x: opts.camSnap[0], y: opts.camSnap[1], z: opts.camSnap[2] }
+      : this.getCamRender();
+    const fireTarget = isPlayerT ? { type: 'player' } : target;
+    const playerForAim = playerNow;
+    const cfg = this._aiParams(s);
+    const len = s.def?.length_m ?? 300;
+    const shipPos = this._shipCamRel(s, cam);
+    const fwd = new Vector3(0, 0, 1).applyQuaternion(s.quat).normalize();
+    const muzzle = len * 0.5 + Math.max(2, len * 0.01);
+    // 鱼雷射界：与玩家一致，只能朝船头或船尾 ±60°（前方/后方 120° 锥形）发射，
+    // 且只能用对应一侧的发射管（船头管 z>=0，船尾管 z<0）——不在射界内不扣弹也不发射
+    const conePose = this._targetPose(fireTarget, cam, playerForAim);
+    if (!conePose) return false;
+    const toC = conePose.origin.clone().sub(shipPos);
+    if (toC.lengthSq() < 1e-6) return false;
+    const fdot = toC.normalize().dot(fwd);
+    const side = fdot >= 0.5 ? 1 : (fdot <= -0.5 ? -1 : 0);
+    if (!side) return false;
+    const launchers = Array.isArray(s.def?.torpedo?.launchers) ? s.def.torpedo.launchers : [];
+    if (launchers.length && !launchers.some((L) => ((Number(L?.position?.[2]) || 0) >= 0 ? 1 : -1) === side)) return false;
+    const fromTorp = shipPos.clone().addScaledVector(fwd, side * muzzle);
+    const torpSpeed = s.def?.torpedo?.speed_mps ?? 6000;
+    const hullAtFire = this._shouldHullAim(s, shipPos, fireTarget, cam, playerForAim);
+    const base = this._targetAimPoint(hullAtFire, s, fromTorp, fireTarget, cam, playerForAim);
+    if (!base) return false;
+    const tVel = isPlayerT
+      ? (playerNow.vel ?? [0, 0, 0])
+      : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? [0, 0, 0]);
+    const toTorp = torpedoInterceptPoint(fromTorp, base, tVel, s.vel ?? [0, 0, 0], torpSpeed);
+    const track = (fromPos) => {
+      const camNow = this.getCamRender();
+      const pNow = this.getPlayer();
+      const hullNow = this._shouldHullAim(s, this._shipCamRel(s, camNow), fireTarget, camNow, pNow);
+      const aim = this._targetAimPoint(hullNow, s, fromPos, fireTarget, camNow, pNow);
+      if (aim) return aim;
+      const pose = this._targetPose(fireTarget, camNow, pNow);
+      return pose ? pose.origin.clone() : null;
+    };
+    const aset = this.audio?.combatSetFor?.(s.def) ?? null;
+    const camDist = playerNow.pos ? distP(s, playerNow) : 0;
+    // 伤害严格取该舰 ship.json（编辑器）里鱼雷的 shieldDamage / hullDamage，
+    // 不经过 _aiParams 的全局 shipDamageScale 换算（那是给旧 AI 鱼雷用的，会放大 6 倍）
+    const edS = Number(s.def?.torpedo?.shieldDamage);
+    const edH = Number(s.def?.torpedo?.hullDamage);
+    const dmgS = Number.isFinite(edS) ? edS
+      : (Number.isFinite(Number(opts.shieldDamage)) ? Number(opts.shieldDamage) : cfg.torpedoShieldDamage);
+    const dmgH = Number.isFinite(edH) ? edH
+      : (Number.isFinite(Number(opts.hullDamage)) ? Number(opts.hullDamage) : cfg.torpedoHullDamage);
+    this.torpedoes.fire(
+      fromTorp.clone(), toTorp, torpSpeed, track,
+      (hitPoint) => {
+        const camNow = this.getCamRender();
+        const pNow = this.getPlayer();
+        const hullHitNow = this._shouldHullAim(s, this._shipCamRel(s, camNow), fireTarget, camNow, pNow);
+        if (isPlayerT) {
+          this.damagePlayer(dmgS, dmgH, fromTorp, hullHitNow);
+        } else if (fireTarget.ship && !fireTarget.ship.dead) {
+          if (!hullHitNow) this.hitShield(fireTarget.ship, hitPoint, 1);
+          this.damageShip(fireTarget.ship, dmgS, dmgH, hitPoint, s);
+        }
+        playWeapon(this.audio, 'torpedoHit', { dist: camDist, volume: 0.2, set: aset });
+      },
+      opts.color ?? s.def?.torpedo?.color,
+      () => s.vel ?? null,
+      [cam.x, cam.y, cam.z],
+      () => (isPlayerT
+        ? (playerNow?.vel ?? null)
+        : (fireTarget.ship?.fleetVel ?? fireTarget.ship?.vel ?? null)),
+    );
+    // 扣弹匣；打空后按 reload_s 开始装填
+    ts.loaded -= 1;
+    ts.lastFire = now;
+    if (ts.loaded <= 0 && ts.reserve > 0) {
+      ts.reloading = true;
+      ts.reloadT = 0;
+    }
+    playWeapon(this.audio, 'torpedoLaunch', { dist: camDist, volume: 0.5, set: aset });
+    return true;
+  }
+
   /** 敌舰开火：相位炮（主武器）+ 单发鱼雷（独立长冷却）；camWorld 实为 camRender */
   _fire(s, st, targetPos, camWorld, player, skipSound = false) {
     if (!st.target) return;                 // 目标已丢失/被摧毁：不再结算伤害

@@ -6,8 +6,9 @@
 //  - 逐实例投影尺寸判定：屏幕上很小（< ~3px）的实例整艘跳过；亚像素级小部件不画；
 //  - 远距 LOD：高面数网格（≥ LOD_MIN_TRIS）在加载/建批时用顶点聚类生成一份减面代理，
 //    实例在屏幕上较小（直径 < 约 11% 屏高）时改用代理绘制，近处仍用全模型。
-import { Group, InstancedMesh, Matrix4, Vector3, Frustum, Sphere, DynamicDrawUsage, BufferGeometry, BufferAttribute } from 'three';
+import { Group, InstancedMesh, Matrix4, Vector3, Frustum, Sphere, DynamicDrawUsage, BufferGeometry, BufferAttribute, InstancedBufferAttribute } from 'three';
 import { getOrQueueLodProxy, LOD_PROXY_MIN_TRIS, triCountOf } from '../combat/debrisLod.js';
+import { damagedMaterialFor, getHullBurnRow, applyObjectDamagedMaterials } from '../combat/hullBurn.js';
 
 const _m = new Matrix4();
 const _projScreen = new Matrix4();
@@ -17,12 +18,13 @@ const _s = new Vector3();
 const _visShips = [];
 const _visRel = [];    // 每实例投影半径（占屏幕高度比例）
 const _visDist = [];   // 每实例相机距离（米）
+const _visRow = [];    // 每实例的燃烧数据纹理行号（0 = 无燃烧数据）
 
 // —— 逐实例 LOD / 剔除阈值（都是「投影半径 ÷ 屏幕高度」的比例，和设备分辨率无关）——
 const LOD_MIN_TRIS = 6000;          // 单个网格三角形数 ≥ 该值才生成远距代理
 const LOD_TARGET_MAX = 4000;        // 代理三角形数上限
 const LOD_TARGET_MIN = 250;
-const LOD_REL_R = 0.055;            // 实例投影半径 ≥ 屏高 5.5%（直径约 11%，1080p ≈ 120px）用全模型
+const LOD_REL_R = 0.028;            // 实例投影半径 < 屏高 2.8%（直径约 5.6%，1080p ≈ 60px）才换低模代理；比起 5.5% 切换距离约拉远 2 倍
 const MIN_INSTANCE_REL_R = 0.0015;  // 整艘实例投影半径低于此值（直径约 3px @1080p）不画
 const MIN_PART_REL_R = 0.0010;      // 单个小部件投影半径低于此值不画
 const MIN_ATTACH_REL_R = 0.010;     // 挂载件（attachment_*）投影半径低于此值不画（约 22px 直径 @1080p）
@@ -56,6 +58,26 @@ function localMatrixOf(root, obj) {
     m.multiply(chain[i].matrix);
   }
   return m;
+}
+
+/**
+ * 给实例几何挂「每实例燃烧行号」属性 burnRow：
+ * 原几何的顶点缓冲全部共享（只复制 attributes/index/groups/drawRange 的引用，不复制顶点数据），
+ * 只多一个每实例 1 个 float 的 InstancedBufferAttribute（WebGPU 侧 stepMode=Instance）。
+ * 这样同一批实例共用一份损伤材质着色器，每艘舰仍能按自己的行号读自己的燃烧斑/焦痕数据。
+ */
+function burnGeoWrap(src, count) {
+  const g = new BufferGeometry();
+  for (const k in src.attributes) g.setAttribute(k, src.attributes[k]);
+  if (src.index) g.setIndex(src.index);
+  if (src.groups && src.groups.length) g.groups = src.groups;
+  g.drawRange = { start: src.drawRange.start, count: src.drawRange.count };
+  if (src.boundingBox) g.boundingBox = src.boundingBox;
+  if (src.boundingSphere) g.boundingSphere = src.boundingSphere;
+  const attr = new InstancedBufferAttribute(new Float32Array(count), 1);
+  attr.setUsage(DynamicDrawUsage);
+  g.setAttribute('burnRow', attr);
+  return { geo: g, attr };
 }
 
 /**
@@ -161,6 +183,8 @@ export class ShipInstancer {
     this.byShip = new Map();
     // 被摘出的舰（着火/切玩家舰等）：记下原批次、槽位和隐藏的原始网格，熄灭后可 reattach 放回
     this.detached = new Map();
+    // 正在着火（需要显示舰体焦黑/燃烧材质）的舰：不摘出实例批次，整批换成实例版受损材质（按 burnRow 取各行数据）
+    this.burning = new Set();
     // 逐实例视锥剔除：相机在原点、AI 舰组用相机相对坐标，剔除掉背身/屏幕外的实例
     this._frustum = new Frustum();
     this._camera = null;
@@ -169,6 +193,8 @@ export class ShipInstancer {
   /** 按舰级分组；同类 ≥2 艘才实例化 */
   build(ships) {
     this.clear();
+    // build 前就在着火的舰（燃烧数据行还在 hullBurn 里）要重新登记，否则批次不会切到受损材质
+    for (const s of ships) if (s?.group && getHullBurnRow(s.group)) this.burning.add(s);
     const byClass = new Map();
     for (const s of ships) {
       if (!s?.group) continue;
@@ -202,13 +228,14 @@ export class ShipInstancer {
         if (p.name === 'attachmentObject' || String(p.name).startsWith('attachment_')) isAttach = true;
       }
       const local = localMatrixOf(template, o);
-      const inst = new InstancedMesh(o.geometry, o.material, ships.length);
+      // 该网格在舰体本地空间里的包围球半径（用于逐部件投影尺寸剔除；需在包装前算好）
+      if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+      const hiWrap = burnGeoWrap(o.geometry, ships.length);
+      const inst = new InstancedMesh(hiWrap.geo, o.material, ships.length);
       inst.instanceMatrix.setUsage(DynamicDrawUsage);
       inst.frustumCulled = false;                 // 实例跨越整个编队，交给相机裁剪会误判
       inst.renderOrder = o.renderOrder;
       this.root.add(inst);
-      // 该网格在舰体本地空间里的包围球半径（用于逐部件投影尺寸剔除）
-      if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
       const bsR = o.geometry.boundingSphere?.radius ?? 0;
       const lsx = _s.setFromMatrixColumn(local, 0).length();
       const lsy = _s.setFromMatrixColumn(local, 1).length();
@@ -216,10 +243,14 @@ export class ShipInstancer {
       const localR = bsR * Math.max(lsx, lsy, lsz);
       // 远距 LOD 代理（高面数网格；挂载件直接有距离/像素门槛，不再做代理）
       let lodInst = null;
+      let loWrap = null;
+      let rawProxyGeo = null;
       if (!isAttach) {
         const proxy = makeLodProxy(o.geometry);
         if (proxy) {
-          lodInst = new InstancedMesh(proxy, o.material, ships.length);
+          rawProxyGeo = proxy;
+          loWrap = burnGeoWrap(proxy, ships.length);
+          lodInst = new InstancedMesh(loWrap.geo, o.material, ships.length);
           lodInst.instanceMatrix.setUsage(DynamicDrawUsage);
           lodInst.frustumCulled = false;
           lodInst.renderOrder = o.renderOrder;
@@ -227,7 +258,14 @@ export class ShipInstancer {
           this.root.add(lodInst);
         }
       }
-      entries.push({ inst, local, maxDist: isAttach ? lodMaxDist : 0, isAttach, localR, lodInst });
+      entries.push({
+        inst, local, maxDist: isAttach ? lodMaxDist : 0, isAttach, localR, lodInst,
+        origMat: o.material,                 // 未受损原材质（批次切回时用）
+        hiGeo: o.geometry,                   // 原网格几何（摘出后单舰渲染仍用原几何）
+        rawProxyGeo,                         // 未包 burnRow 的代理几何（摘出后单舰渲染用）
+        burnAttrHi: hiWrap.attr,             // burnRow 实例属性
+        burnAttrLo: loWrap ? loWrap.attr : null,
+      });
       paths.push(pathOf(template, o));
     });
     if (!entries.length) return;
@@ -246,7 +284,7 @@ export class ShipInstancer {
       radius = Math.max(radius, _v.length() + bs.radius * Math.max(sx, sy, sz));
     }
     if (!radius) radius = Math.max(150, (ships[0].def?.length_m ?? 300) * 0.75);
-    const batch = { key, ships: ships.slice(), entries, radius: radius * 1.08 };
+    const batch = { key, ships: ships.slice(), entries, radius: radius * 1.08, burnMatOn: false };
     this.batches.push(batch);
     for (const s of ships) {
       const hidden = [];
@@ -255,10 +293,11 @@ export class ShipInstancer {
         const m = resolvePath(s.group, paths[pi]);
         if (!m) continue;
         m.visible = false;
+        m.userData.__instancedHidden = true;
         hidden.push(m);
         const entry = entries[pi];
         const fullGeo = m.geometry;
-        const batchProxy = entry?.lodInst?.geometry ?? null;
+        const batchProxy = entry?.rawProxyGeo ?? null;
         items.push({
           mesh: m, entry, fullGeo, batchProxy,
           proxyGeo: batchProxy || undefined,   // undefined=待构建，null=无代理
@@ -281,6 +320,22 @@ export class ShipInstancer {
     const frustum = camera ? this._frustum : null;
     // 投影矩阵 [5] = 1/tan(fovY/2)（透视）；proj5 的一半把「半径/距离」换算成「占屏幕高度比例」
     const proj5 = camera ? Math.abs(camera.projectionMatrix?.elements?.[5] ?? 0) * 0.5 : 0;
+    // 有舰着火的批次整批换成实例版受损材质（每艘舰按 burnRow 读自己那一行的燃烧数据；
+    // 未着火的舰 burnRow=0 → 着色器读 flags=0 直接跳过）。必须在写实例属性之前完成切换。
+    for (const b of this.batches) {
+      let want = false;
+      for (const s of b.ships) {
+        if (this.burning.has(s)) { want = true; break; }
+      }
+      if (want !== !!b.burnMatOn) {
+        b.burnMatOn = want;
+        for (const e of b.entries) {
+          const mat = want ? damagedMaterialFor(e.origMat, true) : e.origMat;
+          e.inst.material = mat;
+          if (e.lodInst) e.lodInst.material = mat;
+        }
+      }
+    }
     for (const b of this.batches) {
       // 只把当前可见的舰紧凑写进实例缓冲，再把 inst.count 收缩到实际数量：
       // 以前是把隐藏舰写成零矩阵，实例数仍按满编提交，顶点着色器照样跑全量三角形
@@ -303,6 +358,7 @@ export class ShipInstancer {
         _visShips[visN] = s;
         _visRel[visN] = relR;
         _visDist[visN] = dist;
+        _visRow[visN] = getHullBurnRow(s.group);
         visN++;
       }
       for (const e of b.entries) {
@@ -318,16 +374,29 @@ export class ShipInstancer {
           // 小部件/挂载件：投影到屏幕上过小就不画（亚像素细节只烧顶点）
           if (partMin && partRel / Math.max(dist, 1e-3) < partMin) continue;
           _m.multiplyMatrices(s.group.matrix, e.local);
-          if (lod && _visRel[i] < LOD_REL_R) lod.setMatrixAt(kLo++, _m);
-          else e.inst.setMatrixAt(kHi++, _m);
+          if (lod && _visRel[i] < LOD_REL_R) {
+            lod.setMatrixAt(kLo, _m);
+            if (e.burnAttrLo) e.burnAttrLo.array[kLo] = _visRow[i];
+            kLo++;
+          } else {
+            e.inst.setMatrixAt(kHi, _m);
+            e.burnAttrHi.array[kHi] = _visRow[i];
+            kHi++;
+          }
         }
         e.inst.count = kHi;
         e.inst.visible = kHi > 0;
-        if (kHi > 0) e.inst.instanceMatrix.needsUpdate = true;
+        if (kHi > 0) {
+          e.inst.instanceMatrix.needsUpdate = true;
+          e.burnAttrHi.needsUpdate = true;
+        }
         if (lod) {
           lod.count = kLo;
           lod.visible = kLo > 0;
-          if (kLo > 0) lod.instanceMatrix.needsUpdate = true;
+          if (kLo > 0) {
+            lod.instanceMatrix.needsUpdate = true;
+            if (e.burnAttrLo) e.burnAttrLo.needsUpdate = true;
+          }
         }
       }
     }
@@ -366,6 +435,19 @@ export class ShipInstancer {
     }
   }
 
+  /** 着火开始：登记为 burning；update() 会把所在实例批次切到受损材质，燃烧数据走该舰的纹理行 */
+  burnOn(ship) {
+    if (!ship) return;
+    this.burning.add(ship);
+    // 不在实例批次里的舰（玩家舰 / 已摘出舰 / 单舰类别）走独立 Mesh 渲染路径：按需换上独立版受损材质
+    if (!this.byShip.has(ship) && ship.group) applyObjectDamagedMaterials(ship.group);
+  }
+
+  /** 着火结束/熄灭：撤销登记；批次里没有其它着火舰时切回原材质 */
+  burnOff(ship) {
+    this.burning.delete(ship);
+  }
+
   _restoreItems(info) {
     if (!info?.items) return;
     for (const it of info.items) {
@@ -390,12 +472,19 @@ export class ShipInstancer {
       if (it.mesh.geometry !== it.fullGeo) it.mesh.geometry = it.fullGeo;
       it.hiddenByLod = false;
     }
-    for (const m of hidden) m.visible = true;
+    for (const m of hidden) { m.visible = true; m.userData.__instancedHidden = false; }
+    // 这艘舰若在着火，原网格之前没换受损材质（隐藏时跳过），现在要单舰渲染了 → 按需换
+    if (getHullBurnRow(ship.group)) applyObjectDamagedMaterials(ship.group);
     this.byShip.delete(ship);
   }
 
-  detach(ship) { this._detach(ship); }
+  detach(ship) {
+    // 硬摘出（切玩家舰/接管等）：取消着火登记，保持长期摘出状态
+    this.burning.delete(ship);
+    this._detach(ship);
+  }
   destroyed(ship) {
+    this.burning.delete(ship);
     // 先恢复可能的 LOD 隐藏/代理几何，保证爆炸碎片能拆到完整原始模型
     const prev = this.detached.get(ship);
     if (prev) this._restoreItems(prev);
@@ -416,7 +505,7 @@ export class ShipInstancer {
     if (batch.entries[0] && batch.ships.length >= batch.entries[0].inst.instanceMatrix.count) return false;
     this._restoreItems(info);
     batch.ships.push(ship);
-    for (const m of hidden) m.visible = false;
+    for (const m of hidden) { m.visible = false; m.userData.__instancedHidden = true; }
     this.byShip.set(ship, { batch, hidden, items });
     this.detached.delete(ship);
     this.update();
@@ -432,14 +521,15 @@ export class ShipInstancer {
     }
     for (const [, info] of this.byShip) {
       this._restoreItems(info);
-      for (const m of info.hidden) m.visible = true;
+      for (const m of info.hidden) { m.visible = true; m.userData.__instancedHidden = false; }
     }
     for (const [, info] of this.detached) {
       this._restoreItems(info);
-      for (const m of info.hidden) m.visible = true;
+      for (const m of info.hidden) { m.visible = true; m.userData.__instancedHidden = false; }
     }
     this.byShip.clear();
     this.detached.clear();
+    this.burning.clear();
     this.batches.length = 0;
   }
 }

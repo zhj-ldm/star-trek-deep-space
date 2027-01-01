@@ -162,6 +162,8 @@ export const GALAXY_PROFILES = (() => {
       palette: paletteFromColor(sys.star.color),
       mapColor: sys.star.color,
       type: 'star',
+      // 所有星系主星统一使用太阳贴图（按各自配置的 radius_m 等比缩放真实球体）
+      textures: { global: 'app://bundle/assets/textures/solar/2k_sun.jpg', globalUOffset: 0 },
       solar: { key: sys.star.key, name: sys.star.name, radius_m: sys.star.radius, mapColor: sys.star.color, type: 'star' },
       galaxy: { systemId: sys.id, systemName: meta.name, star: true },
     };

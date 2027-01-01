@@ -7,6 +7,7 @@ import { L, isEn, onLangChange, toggleLang } from '../shared/i18n.js';
 import { readTerrainEnabled, writeTerrainEnabled, setTerrainEnabled } from '../shared/planet/terrain.js';
 import { CONFIG } from '../shared/config.js';
 import { CINEMATIC_SCRIPTS } from './cinematics/scripts/index.js';
+import { normalizeCampaignEntry, isClassDenied, findForcedPlayerDef } from '../shared/campaign/campaignEntry.js';
 
 // 阵营名做成中英两套，使用时再按当前语言取（切换语言后重渲染即生效）
 const FACTION_LABEL = {
@@ -194,12 +195,32 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     const worldCancelBtn = document.getElementById('ss-world-cancel');
     const worldApi = !!(window.shipAPI?.worldsList && window.shipAPI?.worldsCreate
       && window.shipAPI?.worldsActivate && window.shipAPI?.worldsRename);
-    // 战役（JSON，叠加在当前世界场景上）
-    const campaignSelect = document.getElementById('ss-campaign-select');
-    const campaignInfo = document.getElementById('ss-campaign-info');
+    // 主界面选项卡：星舰（原主界面）/ 战役（独立选项卡）
+    const tabMainBtn = document.getElementById('ss-tab-main');
+    const tabCampaignBtn = document.getElementById('ss-tab-campaign');
+    const viewMain = document.getElementById('ss-view-main');
+    const viewCampaign = document.getElementById('ss-view-campaign');
+    const mainTitle = document.getElementById('ss-main-title');
+    const campListEl = document.getElementById('ss-camp-list');
+    const campEmptyEl = document.getElementById('ss-camp-empty');
+    const campBodyEl = document.getElementById('ss-camp-body');
+    const campNameEl = document.getElementById('ss-camp-name');
+    const campDescEl = document.getElementById('ss-camp-desc');
+    const campMetaEl = document.getElementById('ss-camp-meta');
+    const campPlayerSec = document.getElementById('ss-camp-player-sec');
+    const campPlayerNote = document.getElementById('ss-camp-player-note');
+    const campPlayerLib = document.getElementById('ss-camp-player-lib');
+    const campFleetSec = document.getElementById('ss-camp-fleet-sec');
+    const campFleetCount = document.getElementById('ss-camp-fleet-count');
+    const campFleetHint = document.getElementById('ss-camp-fleet-hint');
+    const campFleetLib = document.getElementById('ss-camp-fleet-lib');
+    const campSpawnEl = document.getElementById('ss-camp-spawn');
+    const campEnterBtn = document.getElementById('ss-camp-enter');
     const campaignApi = !!(window.shipAPI?.campaignsList && window.shipAPI?.readCampaign);
     let campaigns = [];
     let activeCampaignId = '';
+    let activeTab = campaign ? 'campaign' : 'main';
+    const campaignStates = new Map();
     try {
       activeCampaignId = String(campaign ?? localStorage.getItem('campaignId') ?? '');
     } catch {
@@ -234,7 +255,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     if (autoId) {
       const hit = defs.find((d) => d.id === autoId) ?? available[0] ?? null;
       root.style.display = 'none';
-      resolve({ def: hit, campaignId: activeCampaignId });
+      resolve({ def: hit, campaignId: String(campaign ?? '') });
       return;
     }
 
@@ -244,8 +265,25 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     let byId = new Map(defs.map((d) => [d.id, d]));
     const collapsedGroups = new Set();
 
+    const campaignMode = () => activeTab === 'campaign';
     const syncButtons = () => {
-      startBtn.disabled = !selected?.playable;
+      const inCampaign = campaignMode();
+      if (mainTitle) mainTitle.textContent = inCampaign ? 'CAMPAIGN · 战役' : 'SHIP SELECT · 选择星舰';
+      tabMainBtn?.classList.toggle('on', !inCampaign);
+      tabCampaignBtn?.classList.toggle('on', inCampaign);
+      tabMainBtn?.setAttribute('aria-selected', String(!inCampaign));
+      tabCampaignBtn?.setAttribute('aria-selected', String(inCampaign));
+      viewMain?.classList.toggle('hidden', inCampaign);
+      viewCampaign?.classList.toggle('hidden', !inCampaign);
+      if (inCampaign) {
+        const ok = campaignCanEnter();
+        startBtn.disabled = !ok;
+        startBtn.textContent = L('进入战役', 'Enter Campaign');
+        if (campEnterBtn) campEnterBtn.disabled = !ok;
+      } else {
+        startBtn.disabled = !selected?.playable;
+        startBtn.textContent = L('进入舰桥', 'Enter Bridge');
+      }
       editBtn.disabled = !selected;
       deleteBtn.disabled = !selected;
     };
@@ -392,10 +430,33 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     };
 
     const enter = (arg) => {
-      if (!selected) return;
       const cinematic = typeof arg === 'string' && arg ? arg : '';
+      // 战役选项卡：按战役 entry 解析进入的玩家舰 / 舰队编成；主选项卡始终进入原版世界
+      if (!cinematic && campaignMode()) {
+        const st = campaignStates.get(activeCampaignId);
+        if (!st?.detail || !campaignCanEnter()) return;
+        const def = getCampaignEnterPlayerDef(st);
+        if (!def) return;
+        const entry = st.entry;
+        const fleet = entry.allowFleetSelect
+          ? [...st.fleet.entries()]
+            .filter(([cid, n]) => n > 0 && !isClassDenied(entry, cid, 'fleet'))
+            .map(([classId, count]) => ({ classId, count }))
+          : null;
+        root.style.display = 'none';
+        window.removeEventListener('focus', onFocus);
+        window.shipAPI?.focusWindow?.();
+        resolve({
+          def,
+          campaignId: activeCampaignId,
+          campaignChoice: { playerClassId: st.playerClassId || '', fleet },
+          returnToStart: false,
+        });
+        return;
+      }
+      if (!selected) return;
       // 游戏开场：直接切成窗口全屏播放完整片头（结束/Esc 时由 main.js 的 finishCinematic 恢复窗口）
-      if (cinematic === 'ds9-intro') {
+      if (cinematic === 'ds9-intro' || cinematic === 'voyager-intro') {
         try { window.shipAPI?.setFullscreen?.(true); } catch { /* 忽略 */ }
         // 开场入口先盖一张纯黑遮罩，挡住加载游戏场景的画面（不显示任何片名卡/过场动画），
         // 等导演真正 ready 后再由 main.js 移除，直接进入片头本身
@@ -409,7 +470,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       root.style.display = 'none';
       window.removeEventListener('focus', onFocus);
       window.shipAPI?.focusWindow?.();
-      resolve({ def: selected, campaignId: activeCampaignId, cinematic: cinematic || undefined, returnToStart: !!cinematic });
+      resolve({ def: selected, campaignId: '', cinematic: cinematic || undefined, returnToStart: !!cinematic });
     };
     const onFocus = () => {
       /* 编辑器保存后返回：刷新列表、各世界单位数与飞船管理 */
@@ -427,6 +488,11 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
         selected = available.find((d) => d.playable) ?? available[0] ?? null;
       }
       render();
+      if (campaignMode()) {
+        renderCampaignList();
+        renderCampaignDetail();
+        syncButtons();
+      }
     }
 
     const openEditor = async (classId = null) => {
@@ -667,49 +733,450 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
 
     worldSelect?.addEventListener('change', () => switchWorld(worldSelect.value));
 
-    // ---------------- 战役（读取 ships/campaigns/*.json，可叠加到任意世界上）
-    function updateCampaignInfo() {
-      if (!campaignInfo) return;
-      const c = campaigns.find((x) => x.id === activeCampaignId);
-      if (!c) { campaignInfo.textContent = ''; campaignInfo.title = ''; return; }
-      const cnt = c.missingCount ? `${c.installedCount ?? c.shipCount} ${L('艘', 'ships')}${L(`（缺 ${c.missingCount} 艘将跳过）`, ` (missing ${c.missingCount}, skipped)`)}` : `+${c.shipCount} ${L('艘', 'ships')}`;
-      const txt = c.description
-        ? `${c.name} · ${cnt} · ${c.description}`
-        : `${c.name} · ${cnt}`;
-      campaignInfo.textContent = txt;
-      campaignInfo.title = txt;
+    // ---------------- 战役（独立选项卡：选择战役、指定玩家舰/舰队编成） ----------------
+    function getShipLibrary() {
+      const map = new Map();
+      for (const d of defs) {
+        if (!d) continue;
+        if ((d.kind ?? 'ship') === 'station') continue;
+        const cid = String(d.classId ?? d.id ?? '');
+        if (!cid) continue;
+        const prev = map.get(cid);
+        if (!prev || (!isDeployedDef(prev) && isDeployedDef(d))) map.set(cid, d);
+      }
+      return [...map.values()].map((d) => ({
+        classId: String(d.classId ?? d.id),
+        def: d,
+        name: d.shortName ?? d.name ?? d.classId ?? d.id,
+        fullName: d.name ?? d.shortName ?? d.classId ?? d.id,
+        cls: d.class ?? d.classId ?? d.id,
+      }));
+    }
+
+    function ensureCampaignState(id) {
+      let st = campaignStates.get(id);
+      if (!st) {
+        st = { detail: null, entry: null, loading: false, error: '', playerClassId: '', fleet: new Map(), initialized: false };
+        campaignStates.set(id, st);
+      }
+      return st;
+    }
+
+    function initCampaignState(st) {
+      if (st.initialized || !st.entry) return;
+      st.initialized = true;
+      st.fleet = new Map();
+      for (const it of st.entry.defaultFleet) {
+        st.fleet.set(it.classId, (st.fleet.get(it.classId) || 0) + it.count);
+      }
+      if (!st.entry.player && st.entry.allowPlayerSelect) {
+        const lib = getShipLibrary();
+        const pick = lib.find((x) => String(x.classId) === String(selected?.classId ?? '') && !isClassDenied(st.entry, x.classId, 'player'))
+          ?? lib.find((x) => !isClassDenied(st.entry, x.classId, 'player'));
+        st.playerClassId = pick?.classId ?? '';
+      }
+    }
+
+    function fleetTotalOf(st, entry, lib) {
+      let total = 0;
+      for (const [cid, n] of st.fleet) {
+        if (!(n > 0)) continue;
+        if (!lib.some((x) => x.classId === cid)) continue;
+        if (isClassDenied(entry, cid, 'fleet')) continue;
+        total += n;
+      }
+      return total;
+    }
+
+    function describePlacement(p, fallbackDef = null) {
+      const byId = new Map(defs.map((d) => [String(d.id), d]));
+      if (p?.dockedTo) return L(`停靠至 ${p.dockedTo.targetId ?? '—'}`, `Docked at ${p.dockedTo.targetId ?? '—'}`);
+      if (p?.fixed) {
+        if (p.fixed.bodyKey) {
+          const alt = Math.round((Number(p.fixed.alt_m) || 0) / 1000);
+          return L(`${planetName(p.fixed.bodyKey)}附近定点${alt ? ` · ${alt} km` : ''}`, `Fixed near ${planetName(p.fixed.bodyKey)}${alt ? ` · ${alt} km` : ''}`);
+        }
+        return L('深空定点出生', 'Deep-space fixed spawn');
+      }
+      if (p?.patrol) return L('巡逻航线出生', 'Warp patrol spawn');
+      if (p?.orbit) {
+        const key = p.orbit.bodyKey ?? 'earth';
+        const alt = Math.round((Number(p.orbit.alt_m) || defaultOrbitKm(key) * 1000) / 1000);
+        return L(`${planetName(key)}轨道 · ${alt} km`, `${planetName(key)} orbit · ${alt} km`);
+      }
+      if (fallbackDef && isDeployedDef(fallbackDef)) return placementText(fallbackDef, byId);
+      return L('该舰默认出生地', 'Ship default spawn');
+    }
+
+    function campaignCanEnter() {
+      if (!campaignMode()) return !!selected?.playable;
+      const st = campaignStates.get(activeCampaignId);
+      if (!st?.detail || st.loading || st.error) return false;
+      const entry = st.entry;
+      if (entry.player) return true;                 // 指定玩家舰：主流程按 shipId/classId 解析（找不到再读 ship.json）
+      if (entry.allowPlayerSelect) {
+        const lib = getShipLibrary();
+        return lib.some((x) => x.classId === st.playerClassId && !isClassDenied(entry, x.classId, 'player'));
+      }
+      return !!selected?.playable;                   // 不允许选船：沿用主选项卡当前选中的船
+    }
+
+    function getCampaignEnterPlayerDef(st) {
+      const entry = st.entry;
+      if (entry.player) {
+        const forced = findForcedPlayerDef(defs.filter((d) => (d.kind ?? 'ship') !== 'station'), entry);
+        if (forced) return forced;
+        const lib = getShipLibrary();
+        const probe = entry.player.classId || entry.player.shipId;
+        const hit = lib.find((x) => x.classId === probe || String(x.def?.id) === probe);
+        if (hit) return hit.def;
+        return { id: probe, classId: probe, name: probe, shortName: probe, playable: true, role: 'friendly' };
+      }
+      if (entry.allowPlayerSelect) {
+        const lib = getShipLibrary();
+        const hit = lib.find((x) => x.classId === st.playerClassId && !isClassDenied(entry, x.classId, 'player'))
+          ?? lib.find((x) => !isClassDenied(entry, x.classId, 'player'));
+        if (hit) return hit.def;
+      }
+      return selected;
+    }
+
+    function renderCampaignList() {
+      if (!campListEl) return;
+      campListEl.innerHTML = '';
+      if (!campaignApi) {
+        campListEl.innerHTML = L(
+          '<div class="ss-empty">战役仅桌面版支持</div>',
+          '<div class="ss-empty">Campaigns are desktop-only</div>',
+        );
+        return;
+      }
+      if (!campaigns.length) {
+        campListEl.innerHTML = L(
+          '<div class="ss-empty">还没有战役<br/>在 ships/campaigns 里放一个 JSON</div>',
+          '<div class="ss-empty">No campaigns yet<br/>Add a JSON under ships/campaigns</div>',
+        );
+        return;
+      }
+      for (const c of campaigns) {
+        const meta = normalizeCampaignEntry(c);
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'ss-camp-card' + (c.id === activeCampaignId ? ' on' : '');
+        const nm = document.createElement('div');
+        nm.className = 'ss-camp-card-name';
+        nm.textContent = c.name ?? c.id;
+        const desc = document.createElement('div');
+        desc.className = 'ss-camp-card-desc';
+        desc.textContent = c.description || L('（无描述）', '(no description)');
+        const badges = document.createElement('div');
+        badges.className = 'ss-camp-card-badges';
+        const addBadge = (txt, cls = '') => {
+          const b = document.createElement('span');
+          b.className = 'ss-camp-badge' + (cls ? ' ' + cls : '');
+          b.textContent = txt;
+          badges.appendChild(b);
+        };
+        addBadge(`+${c.missingCount ? (c.installedCount ?? c.shipCount) : c.shipCount} ${L('艘', 'ships')}`);
+        if (c.missingCount) addBadge(L(`缺 ${c.missingCount}`, `${c.missingCount} missing`), 'blue');
+        if (meta.player) addBadge(L('指定玩家舰', 'Fixed player ship'), 'blue');
+        else if (!meta.allowPlayerSelect) addBadge(L('锁定玩家舰', 'Player ship locked'));
+        if (meta.allowFleetSelect) addBadge(L(`可编队 ≤${meta.maxFleet}`, `Fleet ≤${meta.maxFleet}`), 'green');
+        else if (meta.defaultFleet.length) addBadge(L('预设舰队', 'Preset fleet'), 'green');
+        card.append(nm, desc, badges);
+        card.addEventListener('click', () => {
+          if (activeCampaignId === c.id) return;
+          activeCampaignId = c.id;
+          try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
+          renderCampaignList();
+          loadCampaignDetail(activeCampaignId);
+          syncButtons();
+        });
+        campListEl.appendChild(card);
+      }
+    }
+
+    async function loadCampaignDetail(id) {
+      if (!id) { renderCampaignDetail(); syncButtons(); return; }
+      const st = ensureCampaignState(id);
+      if (st.detail) {
+        renderCampaignDetail();
+        syncButtons();
+        return;
+      }
+      if (!campaignApi) { st.error = L('战役仅桌面版支持', 'Campaigns are desktop-only'); renderCampaignDetail(); syncButtons(); return; }
+      st.loading = true;
+      st.error = '';
+      renderCampaignDetail();
+      syncButtons();
+      try {
+        const r = await window.shipAPI.readCampaign(id);
+        if (activeCampaignId !== id) return;
+        if (!r?.ok || !r.campaign) throw new Error(r?.error || L('读取失败', 'read failed'));
+        st.detail = r.campaign;
+        st.entry = normalizeCampaignEntry(r.campaign);
+        initCampaignState(st);
+      } catch (e) {
+        if (activeCampaignId !== id) return;
+        st.error = String(e?.message || e);
+      } finally {
+        if (activeCampaignId === id) {
+          st.loading = false;
+          renderCampaignDetail();
+          syncButtons();
+        }
+      }
+    }
+
+    function makeShipChip(item, { on = false, denied = false, locked = false, extra = '' } = {}) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ss-ship-chip' + (on ? ' on' : '') + (locked ? ' locked' : '');
+      if (denied || locked) btn.disabled = true;
+      const b = document.createElement('b');
+      b.textContent = item.name || item.classId;
+      const sp = document.createElement('span');
+      sp.textContent = `${item.cls || item.classId}${denied ? L(' · 禁用', ' · disabled') : ''}${extra ? ' · ' + extra : ''}`;
+      btn.append(b, sp);
+      return btn;
+    }
+
+    function renderCampaignPlayer(st, entry, lib) {
+      if (!campPlayerSec || !campPlayerLib) return;
+      campPlayerLib.innerHTML = '';
+      campPlayerSec.classList.remove('disabled');
+      if (entry.player) {
+        const probe = entry.player.classId || entry.player.shipId;
+        const hit = findForcedPlayerDef(defs.filter((d) => (d.kind ?? 'ship') !== 'station'), entry);
+        const libHit = lib.find((x) => x.classId === probe || String(x.def?.id) === String(entry.player.shipId));
+        const item = hit ? {
+          classId: String(hit.classId ?? hit.id),
+          name: hit.shortName ?? hit.name ?? hit.classId ?? hit.id,
+          cls: hit.class ?? hit.classId ?? hit.id,
+        } : (libHit ?? { classId: probe, name: probe, cls: probe });
+        if (campPlayerNote) campPlayerNote.textContent = L('战役已指定 · 不可更改', 'Fixed by campaign · locked');
+        const chip = makeShipChip(item, { on: true, locked: true });
+        chip.title = L('本战役指定了玩家飞船', 'This campaign fixes the player ship');
+        campPlayerLib.appendChild(chip);
+        return;
+      }
+      if (!entry.allowPlayerSelect) {
+        campPlayerSec.classList.add('disabled');
+        if (campPlayerNote) {
+          campPlayerNote.textContent = L(
+            `本战役不允许自行指定玩家飞船 · 将使用主选项卡当前飞船：${selected?.shortName ?? selected?.name ?? '—'}`,
+            `Player ship selection is disabled · using the ship chosen in the main tab: ${selected?.shortName ?? selected?.name ?? '—'}`,
+          );
+        }
+        return;
+      }
+      if (campPlayerNote) campPlayerNote.textContent = L('从飞船库选择 1 艘作为玩家舰', 'Pick one ship from the library');
+      if (!campPlayerLib.children.length && !lib.some((x) => x.classId === st.playerClassId && !isClassDenied(entry, x.classId, 'player'))) {
+        const pick = lib.find((x) => String(x.classId) === String(selected?.classId ?? '') && !isClassDenied(entry, x.classId, 'player'))
+          ?? lib.find((x) => !isClassDenied(entry, x.classId, 'player'));
+        st.playerClassId = pick?.classId ?? '';
+      }
+      for (const item of lib) {
+        const denied = isClassDenied(entry, item.classId, 'player');
+        const chip = makeShipChip(item, { on: item.classId === st.playerClassId && !denied, denied });
+        chip.title = `${item.fullName}${denied ? L(' · 本战役禁用', ' · disabled in this campaign') : ''}`;
+        if (!denied) chip.addEventListener('click', () => {
+          st.playerClassId = item.classId;
+          renderCampaignPlayer(st, entry, lib);
+          syncButtons();
+        });
+        campPlayerLib.appendChild(chip);
+      }
+    }
+
+    function renderCampaignFleet(st, entry, lib) {
+      if (!campFleetSec || !campFleetLib) return;
+      const scrollTop = campFleetLib.scrollTop || 0;
+      campFleetLib.innerHTML = '';
+      const total = fleetTotalOf(st, entry, lib);
+      const max = entry.maxFleet;
+      if (!entry.allowFleetSelect) {
+        campFleetSec.classList.add('disabled');
+        if (campFleetCount) campFleetCount.textContent = entry.defaultFleet.length
+          ? L(`预设 ${entry.defaultFleet.reduce((a, b) => a + b.count, 0)} / ${max}`, `Preset ${entry.defaultFleet.reduce((a, b) => a + b.count, 0)} / ${max}`)
+          : L(`上限 ${max}`, `Max ${max}`);
+        if (campFleetHint) {
+          const preset = entry.defaultFleet.length
+            ? entry.defaultFleet.map((it) => {
+              const hit = lib.find((x) => x.classId === it.classId);
+              return `${hit?.name ?? it.classId} ×${it.count}`;
+            }).join('、')
+            : L('不带僚舰', 'no escorts');
+          campFleetHint.textContent = L(
+            `本战役不允许自行指定舰队 · ${preset}（不可修改）`,
+            `Fleet selection is disabled by this campaign · ${preset} (locked)`,
+          );
+        }
+        return;
+      }
+      campFleetSec.classList.remove('disabled');
+      if (campFleetCount) campFleetCount.textContent = L(`${total} / ${max} 艘`, `${total} / ${max} ships`);
+      if (campFleetHint) {
+        campFleetHint.textContent = L(
+          `点击飞船类 +1，或直接输入艘数；舰队上限 ${max} 艘（不含玩家舰）；本战役可不编队`,
+          `Click a class to add +1 or type a count; fleet limit ${max} ships (excluding player); zero escorts is allowed`,
+        );
+      }
+      for (const item of lib) {
+        const denied = isClassDenied(entry, item.classId, 'fleet');
+        const n = denied ? 0 : (st.fleet.get(item.classId) || 0);
+        const row = document.createElement('div');
+        row.className = 'ss-fleet-row' + (denied ? ' denied' : '');
+        const main = document.createElement('div');
+        main.className = 'ss-fleet-row-main';
+        const b = document.createElement('b');
+        b.textContent = item.name || item.classId;
+        const sp = document.createElement('span');
+        sp.textContent = `${item.cls || item.classId}${denied ? L(' · 本战役禁用', ' · disabled in this campaign') : ''}`;
+        main.append(b, sp);
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.min = '0';
+        input.max = String(max);
+        input.step = '1';
+        input.value = String(n);
+        input.disabled = denied;
+        input.title = L('输入该飞船类的艘数', 'Enter ship count for this class');
+        const setCount = (v) => {
+          const other = total - n;
+          let next = Math.max(0, Math.min(max, Math.round(Number(v) || 0)));
+          next = Math.min(next, Math.max(0, max - other));
+          if (next > 0) st.fleet.set(item.classId, next);
+          else st.fleet.delete(item.classId);
+          renderCampaignFleet(st, entry, lib);
+          updateCampaignSpawnText(st, entry, lib);
+          syncButtons();
+        };
+        row.addEventListener('click', (ev) => {
+          if (denied || ev.target === input) return;
+          if (total >= max) return;
+          setCount(n + 1);
+        });
+        input.addEventListener('click', (ev) => ev.stopPropagation());
+        input.addEventListener('change', () => setCount(input.value));
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') { ev.preventDefault(); input.blur(); }
+          if (ev.key === 'Escape') { input.value = String(n); input.blur(); }
+        });
+        row.append(main, input);
+        campFleetLib.appendChild(row);
+      }
+      campFleetLib.scrollTop = scrollTop;
+    }
+
+    function updateCampaignSpawnText(st, entry, lib) {
+      if (!campSpawnEl) return;
+      let spawnTxt = '';
+      if (entry.player) {
+        const forced = findForcedPlayerDef(defs, entry);
+        const ps = entry.playerPlacement;
+        const p = ps || (forced && isDeployedDef(forced) ? forced : null) || entry.spawn;
+        spawnTxt = L('出生地：', 'Spawn: ') + describePlacement(p, forced);
+      } else if (entry.spawn) {
+        spawnTxt = L('出生地：程序指定 · ', 'Spawn: campaign-defined · ') + describePlacement(entry.spawn);
+      } else {
+        spawnTxt = L('出生地：所选飞船自身部署位置', 'Spawn: selected ship deployment');
+      }
+      if (!entry.player && !entry.allowPlayerSelect) spawnTxt += L(' · 玩家舰沿用主选项卡选择', ' · player ship from main tab');
+      if (entry.allowFleetSelect) spawnTxt += L(` · 已编队 ${fleetTotalOf(st, entry, lib)}/${entry.maxFleet}`, ` · fleet ${fleetTotalOf(st, entry, lib)}/${entry.maxFleet}`);
+      campSpawnEl.textContent = spawnTxt;
+    }
+
+    function renderCampaignDetail() {
+      if (!campBodyEl || !campEmptyEl) return;
+      const st = campaignStates.get(activeCampaignId);
+      if (!activeCampaignId) {
+        campBodyEl.classList.add('hidden');
+        campEmptyEl.style.display = '';
+        campEmptyEl.textContent = L('请在左侧选择一个战役', 'Pick a campaign on the left');
+        syncButtons();
+        return;
+      }
+      if (st?.loading) {
+        campBodyEl.classList.add('hidden');
+        campEmptyEl.style.display = '';
+        campEmptyEl.textContent = L('正在读取战役…', 'Loading campaign…');
+        syncButtons();
+        return;
+      }
+      if (st?.error || !st?.detail) {
+        campBodyEl.classList.add('hidden');
+        campEmptyEl.style.display = '';
+        campEmptyEl.textContent = L(`战役读取失败：${st?.error || '未知错误'}`, `Failed to read campaign: ${st?.error || 'unknown error'}`);
+        syncButtons();
+        return;
+      }
+      initCampaignState(st);
+      const entry = st.entry;
+      const lib = getShipLibrary();
+      campEmptyEl.style.display = 'none';
+      campBodyEl.classList.remove('hidden');
+      if (campNameEl) campNameEl.textContent = String(st.detail.name ?? activeCampaignId);
+      if (campDescEl) campDescEl.textContent = String(st.detail.description ?? '');
+      if (campMetaEl) {
+        campMetaEl.innerHTML = '';
+        const meta = campaigns.find((c) => c.id === activeCampaignId);
+        const addMeta = (txt) => {
+          const b = document.createElement('span');
+          b.className = 'ss-camp-badge';
+          b.textContent = txt;
+          campMetaEl.appendChild(b);
+        };
+        addMeta(L(`战役舰 +${meta?.missingCount ? (meta.installedCount ?? meta.shipCount) : (meta?.shipCount ?? (st.detail.ships?.length ?? 0))} 艘`, `Campaign ships +${meta?.missingCount ? (meta.installedCount ?? meta.shipCount) : (meta?.shipCount ?? (st.detail.ships?.length ?? 0))}`));
+        if (meta?.missingCount) addMeta(L(`缺 ${meta.missingCount} 艘将跳过`, `${meta.missingCount} missing will be skipped`));
+        addMeta(entry.player ? L('玩家舰：战役指定', 'Player ship: fixed') : (entry.allowPlayerSelect ? L('玩家舰：可选', 'Player ship: selectable') : L('玩家舰：锁定', 'Player ship: locked')));
+        addMeta(entry.allowFleetSelect ? L(`舰队：可编队 ≤${entry.maxFleet}`, `Fleet: selectable ≤${entry.maxFleet}`) : L('舰队：不可指定', 'Fleet: locked'));
+        if (entry.intro.enabled) addMeta(L('入场：标题 + 绕舰镜头', 'Intro: title + orbit camera'));
+      }
+      renderCampaignPlayer(st, entry, lib);
+      renderCampaignFleet(st, entry, lib);
+      updateCampaignSpawnText(st, entry, lib);
+      syncButtons();
     }
 
     async function refreshCampaigns() {
-      if (!campaignSelect) return;
       if (!campaignApi) {
-        campaignSelect.innerHTML = `<option value="">${L('无（仅桌面版支持）', 'None (desktop only)')}</option>`;
-        campaignSelect.disabled = true;
+        campaigns = [];
+        renderCampaignList();
+        renderCampaignDetail();
+        syncButtons();
         return;
       }
       const r = await window.shipAPI.campaignsList();
       campaigns = (r?.ok ? r.campaigns : []) || [];
-      campaignSelect.innerHTML = '';
-      const none = document.createElement('option');
-      none.value = '';
-      none.textContent = L('无（原版世界）', 'None (vanilla world)');
-      campaignSelect.appendChild(none);
-      for (const c of campaigns) {
-        const opt = document.createElement('option');
-        opt.value = c.id;
-        opt.textContent = `${c.name} · +${c.missingCount ? (c.installedCount ?? c.shipCount) : c.shipCount} ${L('艘', 'ships')}${c.missingCount ? L(`（缺 ${c.missingCount}）`, ` (${c.missingCount} missing)`) : ''}`;
-        campaignSelect.appendChild(opt);
+      if (!campaigns.some((c) => c.id === activeCampaignId)) {
+        activeCampaignId = campaigns[0]?.id ?? '';
       }
-      if (!campaigns.some((c) => c.id === activeCampaignId)) activeCampaignId = '';
-      campaignSelect.value = activeCampaignId;
-      campaignSelect.disabled = false;
-      updateCampaignInfo();
+      renderCampaignList();
+      if (activeTab === 'campaign' && activeCampaignId) {
+        try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
+        await loadCampaignDetail(activeCampaignId);
+      } else {
+        renderCampaignDetail();
+      }
+      syncButtons();
     }
-    campaignSelect?.addEventListener('change', () => {
-      activeCampaignId = campaignSelect.value || '';
-      try { localStorage.setItem('campaignId', activeCampaignId); } catch { /* 忽略 */ }
-      updateCampaignInfo();
-    });
+
+    function switchTab(tab) {
+      activeTab = tab === 'campaign' ? 'campaign' : 'main';
+      syncButtons();
+      if (activeTab === 'campaign') {
+        renderCampaignList();
+        if (!activeCampaignId && campaigns.length) activeCampaignId = campaigns[0].id;
+        if (activeCampaignId) loadCampaignDetail(activeCampaignId);
+        else renderCampaignDetail();
+      }
+    }
+
+    tabMainBtn?.addEventListener('click', () => switchTab('main'));
+    tabCampaignBtn?.addEventListener('click', () => switchTab('campaign'));
+    campEnterBtn?.addEventListener('click', () => enter());
+
     // 星球表面地形开关：永久保存（默认关闭）。关闭=不烘焙高度图、只画最粗 6 块光滑球面，低配电脑不卡；
     // 开启=按各星球贴图预烘焙 0~15 km 地形并流式细分。点击后同步通知主线程（见 main.js 的 planet-terrain-toggle 监听）。
     const terrainBtn = document.getElementById('ss-terrain-toggle');
@@ -772,6 +1239,10 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
         row?.classList.add('hidden');
       } else if (btn) {
         btn.addEventListener('click', () => enter('ds9-intro'));
+      }
+      if (enabled) {
+        const voyBtn = document.getElementById('ss-voy-btn');
+        if (voyBtn) voyBtn.addEventListener('click', () => enter('voyager-intro'));
       }
     }
 

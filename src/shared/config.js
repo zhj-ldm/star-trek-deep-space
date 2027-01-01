@@ -52,6 +52,19 @@ export const CONFIG = {
     // 第一人称走路起伏：水平移动时镜头沿舱体上下的轻微浮动（振幅 m / 步频 Hz）
     interiorBobAmp_m: 0.035,
     interiorBobHz: 1.85,
+    // 室内第一人称视角（坐姿眼高由舰桥模型自动归一化，见 interiorView.js）：
+    // 默认竖直 FOV 比室外小（广角会把舰桥拉变形、显小），滚轮在 min~max 内平滑缩放
+    interiorFovDeg: 50,
+    interiorFovMinDeg: 22,
+    interiorFovMaxDeg: 72,
+    interiorZoomTau_s: 0.12,
+    // 俯仰限幅（度，仿 Bridge Commander：不能翻到头顶正上方/脚底正下方）
+    interiorPitchMin_deg: -38,
+    interiorPitchMax_deg: 55,
+    // 鼠标环视灵敏度（度/像素，按基准 FOV 计；拉近后按 FOV 比例自动变慢）
+    interiorLookSensitivity_degPerPx: 0.22,
+    // 视角平滑时间常数（秒）：0 = 完全跟手；小值只滤掉鼠标抖动
+    interiorLookSmoothTau_s: 0.04,
     // reversedDepthBuffer（depth32float）下远平面可以开得很大且不损失精度：
     // 深度是"相对距离"精度（δ≈6e-8·d），与 far 无关，所以 far 直接开到 4e13：
     // 太阳系尺度（30 AU ≈ 4.5e12）内的天体全部按真实距离渲染，不需要任何压缩距离的远景层。
@@ -109,14 +122,14 @@ export const CONFIG = {
     // 舰体粗糙度下限：温和拆开尖锐点高光白斑，又保留金属光泽（0 = 不干预）
     minRoughness: 0.45,
 
-    // 船壳表面材质（总开关 + 预设 + 细调；默认值 = "拉丝裸金属" 预设：金属度拉满 + 中等粗糙度）
+    // 船壳表面材质（总开关 + 预设 + 细调；默认值 = "拉丝裸金属" 预设：金属度最高 0.7 + 中等粗糙度）
     // true = 新材质（按下面参数算）；false = 旧版船壳（金属度/高光/颜色贴图照旧，只保留上面的粗糙度下限）
     hullMatte: true,
     hullRoughPush: 0.25,       // 粗糙度往 1 推（0=保留贴图原样，1=全推成 1）
     hullRoughFlat: 0.35,       // 粗糙度抹平：贴图纹理向 0.5 收（0=保留纹理，1=全抹平）
     hullRoughFloor: 0.38,      // 粗糙度下限（仅新材质开时生效）
     hullMetalScale: 1,         // 金属度倍率：乘到材质/贴图原有金属度上
-    hullMetalCap: 1,           // 金属度上限：=1 表示直接拉满（成品金属度 1.0 纯金属，无视模型原金属度）
+    hullMetalCap: 0.7,         // 金属度上限：0.7 = 成品金属度最高 0.7（原金属度低的部件保持原值；=1 才是无视原金属度直接拉满）
     hullSpecScale: 1,          // KHR_materials_specular 高光强度倍率（仅带该扩展的 MeshPhysicalMaterial）
     hullAlbedoScale: 1.1,      // 明度（反照率）倍率：<1 压暗，>1 提亮
     hullTint: 0xe6ebf2,        // 色调乘色（hex）
@@ -129,8 +142,8 @@ export const CONFIG = {
     // 主画面 HDR Bloom：阈值 1.5 让普通舰面不进泛光，只有灯带/强高光轻微发光
     bloom: {
       enabled: true,
-      samples: 0,            // 场景离屏目标不开 MSAA（HalfFloat 多重采样带宽太贵）
-      // 抗锯齿走最终 LDR 画面上的单趟 FXAA（sRGB 空间，1 次全屏 pass，代价远低于 MSAA）
+      samples: 4,            // 场景离屏目标开 4x MSAA（几何边缘由硬件多重采样覆盖；掉帧可降到 2 或 0）
+      // 叠加最终 LDR 画面上的一趟 FXAA：MSAA 管几何边缘，FXAA 再扫一遍剩余的高对比硬边
       aa: true,
       strength: 0.10,
       radius: 0.30,

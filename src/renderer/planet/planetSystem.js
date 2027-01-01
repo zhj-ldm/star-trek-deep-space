@@ -41,6 +41,28 @@ function loadSharedTexture(url) {
   return SHARED_TEX.get(url);
 }
 
+/**
+ * 等距圆柱贴图的无缝采样：
+ * equirectUV(dir) 里 u=atan2(z,x) 在经度 ±180° 处会跳变 2π，直接 texture(map, uv) 用隐式导数求 mip 时，
+ * 跳变线上 fwidth 突然爆炸 → 采样落到最低 mip/错误级别 → 球面出现一道细缝（太阳/六星系行星都会中招）。
+ * 这里用连续的球面方向 dir 的屏幕导数解析求 uv 的 dx/dy 梯度，再交给 texture(...).grad()，
+ * 跨缝处 mip 级别连续；u 方向仍靠 RepeatWrapping 自然回绕。
+ */
+function sampleEquirectGrad(texNode, dir, uOffset = 0) {
+  const dx = dir.dFdx();
+  const dy = dir.dFdy();
+  const r2 = max(dir.x.mul(dir.x).add(dir.z.mul(dir.z)), float(1e-6));
+  const kU = r2.mul(2 * Math.PI);
+  const dux = dir.x.mul(dx.z).sub(dir.z.mul(dx.x)).div(kU);
+  const duy = dir.x.mul(dy.z).sub(dir.z.mul(dy.x)).div(kU);
+  const denom = sqrt(max(float(1).sub(dir.y.mul(dir.y)), float(1e-4))).mul(Math.PI);
+  const dvx = dx.y.div(denom);
+  const dvy = dy.y.div(denom);
+  let uvN = equirectUV(dir);
+  if (uOffset) uvN = uvN.add(vec2(uOffset, 0));
+  return texture(texNode, uvN).grad(vec2(dux, duy), vec2(dvx, dvy));
+}
+
 // ---------------- 全局共享地形 Worker 池 ----------------
 // 每个天体不再自带 worker：所有天体都走这一套近景渲染后，同屏可能有上百颗，
 // 每颗 2~4 个线程会直接把浏览器打爆。这里固定若干个线程全局复用，
@@ -518,7 +540,8 @@ export class PlanetSystem {
     if (this.isStar) {
       const tex = glowTexture();
       this.glows = [];
-      for (const [k, op] of [[3.4, 0.85], [7.2, 0.28]]) {
+      // 纹理球体本身已是太阳表面：光晕只保留贴边薄日冕，避免把恒星盖成一个纯光球
+      for (const [k, op] of [[1.18, 0.30], [2.1, 0.10]]) {
         const gm = new MeshBasicMaterial({
           map: tex, transparent: true, opacity: op, blending: AdditiveBlending,
           depthWrite: false, side: DoubleSide, toneMapped: false, fog: false,
@@ -787,14 +810,32 @@ export class PlanetSystem {
 
   /** 加载全球地图 + 无缝细节 + 法线（路径来自 profile；无贴图的天体直接用顶点色） */
   async loadTextures() {
-    // 恒星：不加载贴图，也不吃场景灯光 —— 顶点色（=主星色）直接当自发光输出。
-    // 与行星共用同一套区块几何/LOD，只是材质换成 unlit，走近走远观感一致。
+    // 恒星：不吃场景灯光（自发光），但不再是纯色光球 —— 所有星系恒星统一贴太阳表面贴图，
+    // 球体半径直接用 profile.radius_m（配置多大就渲染多大），按球面方向实时采样等距圆柱 UV。
     if (this.isStar) {
+      const texUrl = this.profile?.textures?.global ?? 'app://bundle/assets/textures/solar/2k_sun.jpg';
+      const sunTex = await loadSharedTexture(texUrl).catch(() => null);
+      if (sunTex) {
+        sunTex.colorSpace = SRGBColorSpace;
+        sunTex.wrapS = RepeatWrapping;
+        sunTex.wrapT = ClampToEdgeWrapping;
+        sunTex.anisotropy = Math.min(16, this.renderer?.capabilities?.getMaxAnisotropy?.() ?? 8);
+        sunTex.needsUpdate = true;
+      }
       const mat = new MeshBasicNodeMaterial({ side: FrontSide, toneMapped: false });
-      mat.colorNode = attribute('color', 'vec3').mul(1.55);
+      if (sunTex) {
+        const dirW = normalize(positionWorld.sub(this.uCenter));
+        const tex = sampleEquirectGrad(sunTex, vec3(dirW.x, dirW.y, dirW.z.mul(-1)), 0);
+        // 自发光输出：保留太阳贴图的米粒组织/黑子/边缘细节，整体略提亮；按主星配置色轻微染色（可见光色差）
+        const tint = attribute('color', 'vec3');
+        const tintK = tint.mul(0.22).add(0.78);
+        mat.colorNode = tex.rgb.mul(tintK).mul(1.42);
+      } else {
+        mat.colorNode = attribute('color', 'vec3').mul(1.55);
+      }
       attachMorph(mat);
       this.material = mat;
-      console.log('PLANET_STAR ' + this.key + ' (unlit)');
+      console.log('PLANET_STAR ' + this.key + ' tex=' + (sunTex ? '2k_sun' : 'fallback') + ' R=' + this.R);
       return;
     }
     // 有云配置的天体（地球与六星系类地行星等）：预先走同一缓存拿到云贴图，供地表投云影与云层共用
@@ -880,8 +921,8 @@ export class PlanetSystem {
       // 改为按方向实时求等距圆柱 UV，任何高度都保持海岸线清晰。
       // 注意 z 取反：本工程 y=北、z=经度正方向，直接 atan2(z,x) 会得到左右镜像的地球。
       const dir = dirW;
-      const uvG = equirectUV(vec3(dir.x, dir.y, dir.z.mul(-1))).add(vec2(cfg.globalUOffset ?? 0, 0));
-      const macro = texture(global, uvG);
+      // 解析梯度采样，跨 ±180° 经度缝时 mip 连续，不再出现细缝
+      const macro = sampleEquirectGrad(global, vec3(dir.x, dir.y, dir.z.mul(-1)), cfg.globalUOffset ?? 0);
       albedo = macro.rgb.mul(lum.mul(dContrast).add(dBase)).mul(tintSoft);
       // 海洋遮罩：蓝色明显强于红/绿 → 降低粗糙度，形成太阳镜面反光
       ocean = clamp(macro.b.sub(max(macro.r, macro.g)).mul(6.0), 0.0, 1.0);
@@ -935,8 +976,7 @@ export class PlanetSystem {
       const tC = max(mu.negate().add(sqrt(max(mu.mul(mu).sub(float(1 - rcK * rcK)), float(0)))), float(0));
       const hitL = normalize(dirL.add(sunL.mul(tC)));
       // 与 SphereGeometry 原生 uv 一致的等距圆柱映射（equirectUV 已按本工程 y=北、-z 经度约定对齐）
-      const uvC = equirectUV(vec3(hitL.x, hitL.y, hitL.z.negate()));
-      const cden = texture(this.cloudTexShadow, uvC).r;
+      const cden = sampleEquirectGrad(this.cloudTexShadow, vec3(hitL.x, hitL.y, hitL.z.negate()), 0).r;
       const ccut = smoothstep(float(ccfg.alphaMin ?? 0.05), float(ccfg.alphaMax ?? 0.55), cden);
       const shadow = ccut.mul(smoothstep(float(0.0), float(0.2), mu)).mul(float(cloudShadowK));
       albedoS = albedo.mul(oneMinus(shadow));

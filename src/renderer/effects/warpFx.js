@@ -613,6 +613,15 @@ export class WarpFx {
     if (this.interiorMode) this._prepInteriorStreaks();
   }
 
+  /** 直接进入曲速巡航态（战役开场本来就在曲速里，不播蓄力/拉长/飞走） */
+  startCruising() {
+    this._hardResetVisual();
+    this.state = 'cruising';
+    this.t = 0;
+    this.streakPending = true;
+    this._setShip(1, true);
+  }
+
   /** 清掉所有渐隐特效并把船体恢复到“正常可见常长”，不切换状态 */
   _hardResetVisual() {
     this.t = 0;

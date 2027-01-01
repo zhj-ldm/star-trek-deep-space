@@ -62,7 +62,7 @@ export const HULL_PRESETS = [
   },
   {
     id: 'brushed', name: '拉丝裸金属',
-    values: { hullMatte: 1, hullRoughPush: 0.25, hullRoughFlat: 0.35, hullRoughFloor: 0.38, hullMetalScale: 1, hullMetalCap: 1, hullSpecScale: 1, hullAlbedoScale: 1.1, hullTint: 0xe6ebf2 },
+    values: { hullMatte: 1, hullRoughPush: 0.25, hullRoughFlat: 0.35, hullRoughFloor: 0.38, hullMetalScale: 1, hullMetalCap: 0.7, hullSpecScale: 1, hullAlbedoScale: 1.1, hullTint: 0xe6ebf2 },
   },
   {
     id: 'aged', name: '做旧旧漆',

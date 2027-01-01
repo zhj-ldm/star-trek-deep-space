@@ -834,6 +834,28 @@
   box-shadow:inset 0 1px 0 rgba(255,255,255,.28), inset 0 -1px 0 rgba(0,0,0,.22);
 }
 #ops-info .hud-meter.shield .hud-fill{ background:linear-gradient(180deg,#a3abf2 0%,#6f79c9 55%,#4d5596 100%); }
+/* 护盾开关：关闭整条灰；升降过程中隐藏填充、显示 5 个点逐个亮/灭；全部点亮后恢复整条变亮 */
+#ops-info .hud-meter.shield .hud-dots{
+  display:none; position:absolute; left:54px; right:12px; top:50%; transform:translateY(-50%);
+  z-index:3; align-items:center; justify-content:space-between; pointer-events:none;
+}
+#ops-info .hud-meter.shield.transitioning .hud-dots{ display:flex; }
+#ops-info .hud-meter.shield .hud-dots i{
+  width:7px; height:7px; border-radius:50%; flex:none;
+  background:rgba(42,46,74,.42);
+  box-shadow:inset 0 0 0 1px rgba(24,28,58,.5), 0 1px 0 rgba(255,255,255,.18);
+  transition:background .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+#ops-info .hud-meter.shield .hud-dots i.lit{
+  background:#f2f5ff;
+  box-shadow:0 0 5px rgba(196,210,255,.98), 0 0 11px rgba(126,146,255,.85), inset 0 0 0 1px rgba(255,255,255,.7);
+  transform:scale(1.12);
+}
+#ops-info .hud-meter.shield.off .hud-fill,
+#ops-info .hud-meter.shield.transitioning .hud-fill{ display:none; }
+#ops-info .hud-meter.shield.off .btn-text{ opacity:.55; }
+#ops-info .hud-meter.shield.transitioning .btn-text{ opacity:.82; }
+#ops-info .hud-meter.shield.on .hud-fill{ filter:brightness(1.06); }
 #ops-info .hud-meter.hull .hud-fill{ background:linear-gradient(180deg,#fbe29e 0%,#f7d480 55%,#c79f4c 100%); }
 #ops-info .hud-meter.hull .hud-fill.low{ background:linear-gradient(180deg,#d4553f 0%,#972a20 60%,#6b1b13 100%); }
 #ops-info .hud-meter.shield .btn-text{ color:#141a5c; }
@@ -1117,6 +1139,15 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
 }
 #start-screen #ss-intro-btn:hover{ filter:brightness(1.16); }
 #start-screen #ss-intro-btn:active{ transform:translateY(1px); }
+#start-screen .ss-intro-btns{ display:flex; flex-direction:column; gap:5px; }
+#start-screen #ss-voy-btn{
+  width:100%; min-width:0; height:30px; padding:0 10px; text-align:left; cursor:pointer;
+  color:#e3f2ff; background:linear-gradient(180deg,rgba(22,58,96,.55),rgba(10,22,40,.68));
+  border:1px solid rgba(110,170,236,.65); border-left:5px solid #4da3ff;
+  border-radius:2px 10px 10px 2px; font:italic 700 14px/1 var(--font); letter-spacing:.4px; outline:none;
+}
+#start-screen #ss-voy-btn:hover{ filter:brightness(1.16); }
+#start-screen #ss-voy-btn:active{ transform:translateY(1px); }
 /* ---- 游戏开场 · DS9 片头叠层（由 ds9-intro 脚本自管透明度） ---- */
 #cinematic-overlay .cine-custom{ position:absolute; inset:0; pointer-events:none; }
 #cinematic-overlay .ds9-flash{ position:absolute; inset:0; background:#e6f1ff; opacity:0; mix-blend-mode:screen; }
@@ -1180,6 +1211,75 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
 #cinematic-overlay .ds9-credit .duo .amp{
   color:#f2f0ea; font-size:clamp(15px,2vw,30px); font-weight:500; align-self:center; padding-top:.3em;
 }
+/* ---- 游戏开场 · 航海家号片头叠层（由 voyager-intro 脚本自管透明度；排版沿用 DS9 片头那套字体/渐变体系） ---- */
+#cinematic-overlay .voy-root{ position:absolute; inset:0; overflow:hidden; pointer-events:none; }
+#cinematic-overlay .voy-flash{ position:absolute; inset:0; background:#fff4dd; opacity:0; mix-blend-mode:screen; }
+#cinematic-overlay .voy-dim{ position:absolute; inset:0; background:#000; opacity:0; }
+#cinematic-overlay .voy-title{
+  position:absolute; left:50%; top:41%; transform:translate(-50%,-50%);
+  display:flex; flex-direction:column; align-items:center; opacity:0; white-space:nowrap;
+  font-family:"Arial Black","Helvetica Neue",Impact,var(--font),sans-serif;
+  filter:drop-shadow(0 6px 14px rgba(0,0,0,.85)) drop-shadow(0 0 22px rgba(90,140,255,.22));
+}
+#cinematic-overlay .voy-title .st{
+  font-size:clamp(30px,5vw,80px); font-weight:900; font-style:italic; letter-spacing:.10em;
+  line-height:1.02; padding-right:.10em;
+  background:linear-gradient(180deg,#ffffff 0%,#d5e8ff 26%,#84a9d8 52%,#eef7ff 72%,#8db0dc 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+  filter:drop-shadow(0 2px 0 rgba(30,55,110,.55));
+}
+#cinematic-overlay .voy-title .bar{
+  width:min(540px,62vw); height:clamp(2px,.28vw,4px); margin:clamp(4px,.7vw,10px) 0;
+  background:linear-gradient(90deg,rgba(230,176,74,0) 0%,#f3cd7a 12%,#b97f22 50%,#f3cd7a 88%,rgba(230,176,74,0) 100%);
+  box-shadow:0 0 10px rgba(240,190,90,.35);
+}
+#cinematic-overlay .voy-title .sub{
+  font-size:clamp(34px,5.6vw,92px); font-weight:900; font-style:italic; letter-spacing:.075em;
+  line-height:1.02; padding-right:.075em;
+  background:linear-gradient(180deg,#fff7d2 0%,#ffdf86 20%,#e3a536 46%,#9a6416 64%,#e8b94d 82%,#fff2c2 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+}
+#cinematic-overlay .voy-credit{
+  position:absolute; left:50%; top:71%; transform:translate(-50%,-50%);
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  text-align:center; opacity:0; white-space:nowrap; width:94vw;
+  font-family:"Trebuchet MS","Avenir Next","Helvetica Neue",Arial,var(--font),sans-serif;
+  text-shadow:0 3px 14px rgba(0,0,0,.95), 0 0 30px rgba(0,0,0,.72);
+}
+#cinematic-overlay .voy-credit .small{
+  color:#d8e6ff; font-size:clamp(15px,1.85vw,30px); font-weight:500; letter-spacing:.26em;
+  line-height:1.5; text-shadow:0 0 14px rgba(50,110,230,.7), 0 2px 10px rgba(0,0,0,.95);
+}
+#cinematic-overlay .voy-credit .small.as{ margin-top:clamp(8px,1.2vw,20px); letter-spacing:.20em; color:#8fb6ff; }
+#cinematic-overlay .voy-credit .actor{
+  margin-top:clamp(4px,.7vw,12px);
+  font-size:clamp(34px,5.0vw,86px); font-weight:800; letter-spacing:.11em; line-height:1.08; text-transform:uppercase;
+  background:linear-gradient(180deg,#ffe3a0 0%,#f6a93a 38%,#e07a14 70%,#ffbf54 100%);
+  -webkit-background-clip:text; background-clip:text; color:transparent;
+  filter:drop-shadow(0 3px 3px rgba(0,0,0,.75)) drop-shadow(0 0 16px rgba(255,150,30,.28));
+}
+#cinematic-overlay .voy-credit .role{
+  margin-top:clamp(4px,.6vw,10px);
+  color:#d9e8ff; font-size:clamp(20px,2.7vw,46px); font-weight:500; letter-spacing:.12em; line-height:1.2;
+  text-shadow:0 0 14px rgba(50,110,230,.7), 0 2px 10px rgba(0,0,0,.95);
+}
+#cinematic-overlay .voy-credit .duo{
+  display:flex; align-items:center; justify-content:center; gap:clamp(12px,2vw,34px);
+  margin-top:clamp(10px,1.4vw,22px);
+}
+#cinematic-overlay .voy-credit .duo .actor{
+  margin-top:0; font-size:clamp(24px,3.5vw,62px); letter-spacing:.08em; line-height:1.02; white-space:normal; text-align:center;
+}
+#cinematic-overlay .voy-credit .duo .amp{
+  color:#8fb6ff; font-size:clamp(18px,2.4vw,40px); font-weight:500; align-self:center;
+}
+#cinematic-overlay .voy-credit.pos-top{ top:71%; }
+#cinematic-overlay .voy-credit.pos-low{ top:71%; }
+#cinematic-overlay .voy-credit.pos-midright{ left:50%; top:71%; }
+#cinematic-overlay .voy-credit.pos-centerlow{ top:70%; }
+#cinematic-overlay .voy-credit.pos-center{ top:70%; }
+#cinematic-overlay .voy-credit.pos-upleft{ left:50%; top:71%; }
+#cinematic-overlay .voy-credit.pos-created{ top:64%; }
 
 body.cinematic-mode #start-screen{ display:none !important; }
 /* UI 显隐由影片脚本/导演程序化控制（api.ui.hide()/show()/set(bool)，见 director.js 的 setUiVisible） */
@@ -1359,6 +1459,134 @@ body.cinematic-mode{ cursor:none; }
   #start-screen .ss-top-actions button{ padding:0 10px; font-size:13px; }
   #start-screen .ss-grid{ grid-template-columns:repeat(auto-fill, minmax(150px,1fr)); padding-left:14px; }
 }
+
+/* ===== 主界面选项卡：星舰 / 战役 ===== */
+.ss-tabs{ flex:0 0 auto; display:flex; align-items:center; gap:6px; }
+.ss-tab{
+  height:28px; padding:0 18px; cursor:pointer; border:none; white-space:nowrap;
+  border-radius:3px 12px 12px 3px; color:#cfc4a6; letter-spacing:.4px;
+  background:linear-gradient(180deg,rgba(179,163,125,.22),rgba(179,163,125,.08));
+  box-shadow:inset 0 0 0 1px rgba(179,163,125,.25);
+  font:italic 800 14px/1 var(--font);
+}
+.ss-tab:hover{ filter:brightness(1.14); }
+.ss-tab.on{
+  color:#221504; background:linear-gradient(180deg,#fbe29e 0%,#f7d480 55%,#d2ac5c 100%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.35), inset 0 -1px 0 rgba(0,0,0,.22);
+}
+.ss-view-main{ flex:1 1 auto; min-height:0; display:flex; flex-direction:column; gap:8px; }
+.ss-view-main.hidden, .ss-view-campaign.hidden{ display:none !important; }
+.ss-view-campaign{ flex:1 1 auto; min-height:0; display:grid; grid-template-columns:236px minmax(0,1fr); gap:10px; }
+.ss-camp-list{
+  min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:6px;
+  padding:2px 5px 4px 2px; scrollbar-width:thin; scrollbar-color:#6f79c9 rgba(10,13,22,.7);
+}
+.ss-camp-list::-webkit-scrollbar, .ss-camp-detail::-webkit-scrollbar, .ss-ship-lib::-webkit-scrollbar, .ss-fleet-lib::-webkit-scrollbar{ width:7px; }
+.ss-camp-list::-webkit-scrollbar-thumb, .ss-camp-detail::-webkit-scrollbar-thumb, .ss-ship-lib::-webkit-scrollbar-thumb, .ss-fleet-lib::-webkit-scrollbar-thumb{ background:linear-gradient(180deg,#7f84d6,#5b62a8); border-radius:4px; }
+.ss-camp-card{
+  display:flex; flex-direction:column; gap:4px; text-align:left; cursor:pointer;
+  padding:7px 9px 7px 10px; border:none; border-left:5px solid #69c993;
+  border-radius:2px 10px 10px 2px; color:#efe8d3;
+  background:linear-gradient(180deg,rgba(179,163,125,.20),rgba(179,163,125,.07));
+  box-shadow:inset 0 0 0 1px rgba(179,163,125,.18); font:inherit;
+}
+.ss-camp-card:hover{ filter:brightness(1.14); }
+.ss-camp-card.on{
+  color:#2b1c06; border-left-color:#f7d480;
+  background:linear-gradient(180deg,#fbe29e 0%,#f7d480 58%,#d2ac5c 100%);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.3);
+}
+.ss-camp-card-name{ font:italic 800 15px/1.15 var(--font); letter-spacing:.2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-camp-card-desc{ font:600 11px/1.35 var(--font); color:#bdb295; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.ss-camp-card.on .ss-camp-card-desc{ color:#4b3910; }
+.ss-camp-card-badges{ display:flex; flex-wrap:wrap; gap:3px; }
+.ss-camp-badge{ font:700 9.5px/1 var(--font); padding:2px 5px; border-radius:6px; background:rgba(0,0,0,.28); color:#c8c0a8; white-space:nowrap; }
+.ss-camp-badge.green{ color:#86f0ab; background:rgba(95,224,138,.16); }
+.ss-camp-badge.blue{ color:#a9c4ff; background:rgba(110,150,255,.16); }
+.ss-camp-card.on .ss-camp-badge{ background:rgba(43,28,6,.14); color:#4a3510; }
+.ss-camp-detail{ min-height:0; overflow-y:auto; padding:2px 6px 4px 2px; scrollbar-width:thin; }
+.ss-camp-body{ display:flex; flex-direction:column; gap:8px; min-height:100%; }
+.ss-camp-head{ border-left:5px solid #69c993; padding:3px 0 3px 10px; }
+.ss-camp-kicker{ color:#69c993; font:italic 700 11px/1 var(--font); letter-spacing:1.4px; }
+#ss-camp-name{ margin:4px 0 3px; color:#fbe29e; font:italic 900 24px/1.1 var(--font); letter-spacing:.5px; }
+#ss-camp-desc{ margin:0; color:#cfc4a6; font:600 12.5px/1.5 var(--font); }
+.ss-camp-meta{ display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }
+.ss-camp-sec{
+  border-left:4px solid #7f84d6; border-radius:2px 9px 9px 2px; padding:7px 9px;
+  background:rgba(10,13,22,.56); box-shadow:inset 0 0 0 1px rgba(179,163,125,.16);
+}
+.ss-camp-sec.disabled{ opacity:.42; filter:grayscale(.85); pointer-events:none; }
+.ss-camp-sec-head{ display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:5px; }
+.ss-camp-sec-title{ color:#f7d480; font:italic 800 14px/1 var(--font); letter-spacing:.4px; }
+.ss-camp-sec-note{ color:#a99f86; font:600 11px/1.35 var(--font); }
+.ss-camp-fleet-count{ color:#86f0ab; font:700 12px/1 var(--num-font); white-space:nowrap; }
+.ss-camp-sec.disabled .ss-camp-fleet-count{ color:#a99f86; }
+.ss-ship-lib{
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(132px,1fr)); gap:5px;
+  max-height:132px; overflow-y:auto; padding-right:3px;
+}
+.ss-ship-chip{
+  display:flex; flex-direction:column; gap:2px; min-width:0; text-align:left; cursor:pointer;
+  padding:5px 7px; border:none; border-left:4px solid #7f84d6; border-radius:2px 8px 8px 2px;
+  color:#efe8d3; background:linear-gradient(180deg,rgba(179,163,125,.20),rgba(179,163,125,.07));
+  box-shadow:inset 0 0 0 1px rgba(179,163,125,.16); font:inherit;
+}
+.ss-ship-chip:hover{ filter:brightness(1.15); }
+.ss-ship-chip.on{ color:#2b1c06; border-left-color:#f7d480; background:linear-gradient(180deg,#fbe29e,#d2ac5c); }
+.ss-ship-chip:disabled{ opacity:.34; cursor:not-allowed; filter:grayscale(1); }
+.ss-ship-chip.locked{ opacity:.9; filter:none; cursor:default; border-left-color:#f7d480; }
+.ss-ship-chip b{ font:italic 700 12.5px/1.15 var(--font); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-ship-chip span{ font:600 10px/1.15 var(--font); color:#a9b1ef; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-ship-chip.on span{ color:#3b2c09; }
+.ss-fleet-lib{ display:flex; flex-direction:column; gap:4px; max-height:168px; overflow-y:auto; padding-right:3px; }
+.ss-fleet-row{
+  display:flex; align-items:center; gap:8px; padding:4px 6px 4px 8px; cursor:pointer;
+  border-left:4px solid #69c993; border-radius:2px 8px 8px 2px;
+  background:rgba(179,163,125,.12); box-shadow:inset 0 0 0 1px rgba(179,163,125,.14);
+}
+.ss-fleet-row:hover{ background:rgba(179,163,125,.18); }
+.ss-fleet-row.denied{ opacity:.35; filter:grayscale(1); cursor:not-allowed; }
+.ss-fleet-row-main{ flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:1px; }
+.ss-fleet-row-main b{ font:italic 700 12.5px/1.15 var(--font); color:#efe8d3; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-fleet-row-main span{ font:600 10px/1.15 var(--font); color:#a99f86; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ss-fleet-row input{
+  flex:0 0 58px; width:58px; height:25px; text-align:center; color:#f7d480;
+  background:#0a0d16; border:1px solid rgba(179,163,125,.45); border-radius:2px 8px 8px 2px;
+  font:700 13px/1 var(--num-font); outline:none;
+}
+.ss-fleet-row input:focus{ border-color:#f7d480; }
+.ss-fleet-row input:disabled{ opacity:.5; }
+.ss-camp-foot{ margin-top:auto; display:flex; align-items:center; justify-content:space-between; gap:10px; padding-top:3px; }
+.ss-camp-spawn{ flex:1 1 auto; min-width:0; color:#a99f86; font:600 11px/1.4 var(--font); }
+.ss-camp-enter{
+  flex:none; height:38px; padding:0 28px; cursor:pointer; border:none; white-space:nowrap;
+  border-radius:4px 15px 15px 4px; color:#2a1a05;
+  background:linear-gradient(180deg,#fbe29e 0%,#f7d480 55%,#d2ac5c 100%);
+  font:italic 800 17px/1 var(--font); letter-spacing:.6px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.35), inset 0 -1px 0 rgba(0,0,0,.22);
+}
+.ss-camp-enter:hover{ filter:brightness(1.08); }
+.ss-camp-enter:disabled{ opacity:.36; cursor:not-allowed; filter:none; }
+@media (max-width: 900px){
+  .ss-view-campaign{ grid-template-columns:190px minmax(0,1fr); }
+}
+/* ===== 战役入场标题（仅进入时短暂显示） ===== */
+#campaign-intro-title{
+  position:fixed; inset:0; z-index:68; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:14px; padding:0 6vw;
+  pointer-events:none; opacity:0; transition:opacity .55s ease;
+  text-align:center;
+}
+#campaign-intro-title.show{ opacity:1; }
+#campaign-intro-title .c-title{
+  color:#46a8ff; font-weight:900; font-style:italic;
+  font:900 clamp(34px,5.2vw,78px)/1.08 var(--font), "Arial Black", sans-serif;
+  letter-spacing:.08em; text-shadow:0 0 28px rgba(50,150,255,.55), 0 3px 14px rgba(0,0,0,.85);
+}
+#campaign-intro-title .c-sub{
+  color:#b9dcff; font:700 clamp(12px,1.4vw,20px)/1.45 var(--font); letter-spacing:.16em;
+  text-shadow:0 2px 10px rgba(0,0,0,.85); max-width:82vw;
+}
 </style>
 <script type="importmap">
 {
@@ -1432,7 +1660,7 @@ body.cinematic-mode{ cursor:none; }
             <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">曲速</span><span class="lr-v" id="hud-warp">关闭</span></span></div></div>
             <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">到达</span><span class="lr-v" id="hud-eta">—</span></span></div></div>
             <div class="lcars-row"><div class="btn-cap cap-red"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-red"><span class="btn-text"><span class="lr-k">武器</span><span class="lr-v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></span></span></div></div>
-            <div class="lcars-row hud-meter shield"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-shield"></i><span class="btn-text"><span class="lr-k">护盾</span></span></div></div>
+            <div class="lcars-row hud-meter shield" id="hud-shield-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-shield"></i><span class="hud-dots" id="hud-shield-dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="btn-text"><span class="lr-k">护盾</span></span></div></div>
             <div class="lcars-row hud-meter hull"><div class="btn-cap cap-gold"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-hull"></i><span class="btn-text"><span class="lr-k">舰体</span></span></div></div>
             <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">鱼雷</span><span class="lr-v" id="wp-torp-text">5/5</span></span></div></div>
             <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">脉冲</span><span class="lr-v" id="hud-pulse">就绪</span></span></div></div>
@@ -1551,6 +1779,12 @@ body.cinematic-mode{ cursor:none; }
     </div>
   </div>
 
+  <!-- 战役入场标题：进入战役时屏幕中央蓝色粗字显示战役名（左侧按钮区不加战役信息栏） -->
+  <div id="campaign-intro-title" aria-hidden="true">
+    <div class="c-title"></div>
+    <div class="c-sub"></div>
+  </div>
+
   <!-- 开始界面 -->
   <div id="start-screen" style="display:none">
     <div class="ss-shell">
@@ -1599,11 +1833,6 @@ body.cinematic-mode{ cursor:none; }
                   </div>
                 </div>
                 <div class="ss-world">
-                  <span class="ss-world-label" data-en="CAMPAIGN">战役</span>
-                  <select id="ss-campaign-select" title="战役 = 在当前世界场景基础上追加舰船、AI 行为与舰队 HUD 的 JSON（不改就默认）"></select>
-                  <span id="ss-campaign-info" class="ss-campaign-info"></span>
-                </div>
-                <div class="ss-world">
                   <span class="ss-world-label" data-en="FPS CAP">帧率上限</span>
                   <select id="ss-fps-cap" title="限制渲染帧率：30 帧帧间隔固定更稳，减少帧率大跳变带来的顿挫" data-en-title="Cap rendering FPS: 30 FPS gives a steadier frame interval and avoids stutter from frame-rate swings">
                     <option value="120">120 FPS</option>
@@ -1617,7 +1846,10 @@ body.cinematic-mode{ cursor:none; }
                 </div>
                 <div class="ss-world" id="ss-intro-row">
                   <span class="ss-world-label" data-en="GAME INTRO">游戏开场</span>
-                  <button id="ss-intro-btn" type="button" title="全屏播放完整游戏开场动画（Star Trek Deep Space 开场片头；Esc 可随时退出）" data-en-title="Play the full game intro cinematic in fullscreen (Esc exits)" data-en="Game Intro · Fullscreen">▶ 游戏开场 · 全屏播放</button>
+                  <div class="ss-intro-btns">
+                    <button id="ss-intro-btn" type="button" title="全屏播放完整游戏开场动画（Star Trek Deep Space 开场片头；Esc 可随时退出）" data-en-title="Play the full game intro cinematic in fullscreen (Esc exits)" data-en="Game Intro · Fullscreen">▶ 游戏开场 · 全屏播放</button>
+                    <button id="ss-voy-btn" type="button" title="全屏播放航海家号片头复刻（约 104 秒；Esc 可随时退出）" data-en-title="Play the Star Trek Voyager intro cinematic in fullscreen (Esc exits)" data-en="Voyager Intro · Fullscreen">▶ 游戏开场 · 航海家号</button>
+                  </div>
                 </div>
                 <div class="ss-world" id="ss-cinematic-row">
                   <span class="ss-world-label" data-en="CINEMATIC">影片 / 开场动画</span>
@@ -1653,23 +1885,62 @@ body.cinematic-mode{ cursor:none; }
           <div class="f-corner"></div>
           <div class="f-head">
             <div class="f-corner-sp"></div>
-            <div class="f-title">SHIP SELECT · 选择星舰</div>
+            <div class="f-title" id="ss-main-title">SHIP SELECT · 选择星舰</div>
             <div class="f-fill"></div>
           </div>
           <div class="f-body">
             <div class="f-rail"></div>
             <div class="f-inner">
               <div class="ss-main-inner">
-                <div class="ss-search-row">
-                  <label class="ss-search-wrap">
-                    <span class="ss-search-ico">⌕</span>
-                    <input id="ss-search" type="search" autocomplete="off" spellcheck="false"
-                      placeholder="搜索飞船 / 舰级 / 星系 / 星球"
-                      data-en-placeholder="Search ship, class, system or planet" />
-                  </label>
-                  <span class="ss-count" id="ss-count">—</span>
+                <div class="ss-tabs" role="tablist" aria-label="主界面选项卡">
+                  <button id="ss-tab-main" class="ss-tab on" type="button" role="tab" aria-selected="true" data-en="STARSHIPS">星舰</button>
+                  <button id="ss-tab-campaign" class="ss-tab" type="button" role="tab" aria-selected="false" data-en="CAMPAIGNS">战役</button>
                 </div>
-                <div class="ss-list" id="ss-list"></div>
+                <div id="ss-view-main" class="ss-view-main">
+                  <div class="ss-search-row">
+                    <label class="ss-search-wrap">
+                      <span class="ss-search-ico">⌕</span>
+                      <input id="ss-search" type="search" autocomplete="off" spellcheck="false"
+                        placeholder="搜索飞船 / 舰级 / 星系 / 星球"
+                        data-en-placeholder="Search ship, class, system or planet" />
+                    </label>
+                    <span class="ss-count" id="ss-count">—</span>
+                  </div>
+                  <div class="ss-list" id="ss-list"></div>
+                </div>
+                <div id="ss-view-campaign" class="ss-view-campaign hidden">
+                  <div id="ss-camp-list" class="ss-camp-list"></div>
+                  <div id="ss-camp-detail" class="ss-camp-detail">
+                    <div id="ss-camp-empty" class="ss-empty"></div>
+                    <div id="ss-camp-body" class="ss-camp-body hidden">
+                      <div class="ss-camp-head">
+                        <div class="ss-camp-kicker">CAMPAIGN · 战役</div>
+                        <h2 id="ss-camp-name">—</h2>
+                        <p id="ss-camp-desc"></p>
+                        <div id="ss-camp-meta" class="ss-camp-meta"></div>
+                      </div>
+                      <section id="ss-camp-player-sec" class="ss-camp-sec">
+                        <div class="ss-camp-sec-head">
+                          <span class="ss-camp-sec-title">玩家飞船</span>
+                          <span id="ss-camp-player-note" class="ss-camp-sec-note"></span>
+                        </div>
+                        <div id="ss-camp-player-lib" class="ss-ship-lib"></div>
+                      </section>
+                      <section id="ss-camp-fleet-sec" class="ss-camp-sec">
+                        <div class="ss-camp-sec-head">
+                          <span class="ss-camp-sec-title">舰队编成</span>
+                          <span id="ss-camp-fleet-count" class="ss-camp-fleet-count"></span>
+                        </div>
+                        <div id="ss-camp-fleet-hint" class="ss-camp-sec-note"></div>
+                        <div id="ss-camp-fleet-lib" class="ss-fleet-lib"></div>
+                      </section>
+                      <div class="ss-camp-foot">
+                        <div id="ss-camp-spawn" class="ss-camp-spawn"></div>
+                        <button id="ss-camp-enter" type="button" class="ss-camp-enter" data-en="Enter Campaign">进入战役</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
