@@ -142,8 +142,10 @@ export const CONFIG = {
     // 主画面 HDR Bloom：阈值 1.5 让普通舰面不进泛光，只有灯带/强高光轻微发光
     bloom: {
       enabled: true,
-      samples: 4,            // 场景离屏目标开 4x MSAA（几何边缘由硬件多重采样覆盖；掉帧可降到 2 或 0）
-      // 叠加最终 LDR 画面上的一趟 FXAA：MSAA 管几何边缘，FXAA 再扫一遍剩余的高对比硬边
+      samples: 0,            // 场景离屏目标不开 MSAA：HalfFloat 多重采样在 Retina 全屏下带宽太贵
+      // （实测 2x 就把 7ms 的帧拖到 22ms；4x 在 M4 上把室内/室外全压到 30fps）。
+      // 想要更干净的几何边缘可试 2，但帧率会明显下降；0 = GitHub 流畅版本的默认。
+      // 抗锯齿走最终 LDR 画面上的一趟 FXAA（sRGB 空间，1 次全屏 pass，代价远低于 MSAA）
       aa: true,
       strength: 0.10,
       radius: 0.30,

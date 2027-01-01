@@ -291,7 +291,7 @@ async function createRenderer() {
   // 固定像素比（Retina 上 = 2 的整数倍原生分辨率），不再做自适应分辨率降档：
   // 之前按 0.25 步进降到 1.75/1.5/1.25 这类分数 DPR，渲染缓冲不再是 CSS 尺寸的整数倍，
   // 合成器双线性放大后细节发糊、像素映射不均（“进入之后变糙”），已整段移除。
-  // 帧率吃紧时改 CONFIG.look.bloom.samples（4x MSAA 降到 2 或 0）来调节，不再动分辨率。
+  // 帧率靠 CONFIG.look.bloom.samples 控制 MSAA 开销（默认 0=关；HalfFloat MSAA 带宽太贵），不动分辨率。
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.toneMapping = ACESFilmicToneMapping;
@@ -325,10 +325,10 @@ async function initEnvironmentLighting() {
 }
 
 /**
- * 主画面 HDR 管线：场景先画进 HalfFloat 离屏目标（默认 4x MSAA），叠加 Bloom 后再由渲染器统一做 ACES + sRGB 输出。
- * 抗锯齿 = 场景 pass 的硬件 MSAA（CONFIG.look.bloom.samples，默认 4；掉帧可降到 2 或 0）+ 最终 LDR 画面的 FXAA。
- * 性能：HalfFloat 多重采样在 Retina 全屏下带宽开销很大（早期实测 2x MSAA 会把 7ms 的帧拖到 22ms），
- * 所以 samples 留在配置里可随时回退；帧率吃紧时把 bloom.samples 降到 2 或 0，不再做自适应分辨率降档。
+ * 主画面 HDR 管线：场景先画进 HalfFloat 离屏目标，叠加 Bloom 后再由渲染器统一做 ACES + sRGB 输出。
+ * 抗锯齿 = 最终 LDR 画面上的单趟 FXAA；CONFIG.look.bloom.samples 默认 0（场景不开 MSAA）。
+ * 性能：HalfFloat 多重采样在 Retina 全屏下带宽开销很大（实测 2x MSAA 把 7ms 的帧拖到 22ms，
+ * 4x 在 M4 上把室内/室外都压到 30fps），默认关闭；想要硬件 MSAA 可调到 2/4，帧率代价自负。
  * 任何环节创建失败都自动退回 renderer.render 直出，不影响可玩性。
  */
 function createMainPipeline() {
@@ -346,9 +346,9 @@ function createMainPipeline() {
     fxLayer?.setMainDepth(scenePass.renderTarget.depthTexture ?? null);
     const sceneColor = scenePass.getTextureNode('output');
     mainPassColor = sceneColor;
-    // 抗锯齿：场景 pass 先由 CONFIG.look.bloom.samples 开硬件 MSAA（几何边缘/细线覆盖率抗锯齿；
-    // 注意 MSAA 开启时 depthTexture 是多采样的，FX 层用 textureLoad 读 sample 0 做遮挡，three 已支持）；
-    // 再在最终 LDR 画面上叠 1 趟 FXAA：renderOutput 先做 ACES 色调映射 + sRGB 编码，FXAA 在 sRGB 空间平滑剩余高对比硬边，
+    // 抗锯齿：场景 pass 默认不开 MSAA（samples=0，HalfFloat 多重采样带宽太贵）；若配置开启，
+    // depthTexture 会是多采样的，FX 层用 textureLoad 读 sample 0 做遮挡，three 已支持。
+    // 最终 LDR 画面上叠 1 趟 FXAA：renderOutput 先做 ACES 色调映射 + sRGB 编码，FXAA 在 sRGB 空间平滑高对比硬边，
     // 之后管线不再重复做色彩变换（outputColorTransform=false）。
     const aaOn = b.aa !== false;
     const mkOut = (col) => (aaOn ? fxaa(renderOutput(col, renderer.toneMapping, renderer.outputColorSpace)) : col);
