@@ -268,7 +268,7 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
     const campaignMode = () => activeTab === 'campaign';
     const syncButtons = () => {
       const inCampaign = campaignMode();
-      if (mainTitle) mainTitle.textContent = inCampaign ? 'CAMPAIGN · 战役' : 'SHIP SELECT · 选择星舰';
+      if (mainTitle) mainTitle.textContent = inCampaign ? L('CAMPAIGN · 战役', 'CAMPAIGN') : L('SHIP SELECT · 选择星舰', 'SHIP SELECT');
       tabMainBtn?.classList.toggle('on', !inCampaign);
       tabCampaignBtn?.classList.toggle('on', inCampaign);
       tabMainBtn?.setAttribute('aria-selected', String(!inCampaign));

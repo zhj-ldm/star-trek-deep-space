@@ -3446,6 +3446,8 @@ export class FleetAI {
 
   // ---------------- 星图：选舰 + 集结
   _bindStarmap() {
+    // 语言切换后由 main.js 的 onLangChange 调用，刷新集结面板内的中英文案
+    window.__refreshFleetRally = () => { try { this._refreshRallyList(); } catch { /* 面板未显示 */ } };
     document.getElementById('sm-fleet-sel')?.addEventListener('click', () => {
       this.selecting = !this.selecting;
       if (!this.selecting) this.selected.clear();
@@ -3467,10 +3469,10 @@ export class FleetAI {
     const selBtn = document.getElementById('sm-fleet-sel');
     if (selBtn) {
       selBtn.classList.toggle('on', this.selecting);
-      selBtn.textContent = this.selecting ? '选舰中' : '选舰';
+      selBtn.textContent = this.selecting ? L('选舰中', 'Picking') : L('选舰', 'Pick');
     }
     const info = document.getElementById('sm-fleet-info');
-    if (info) info.textContent = this.selected.size ? `已选 ${this.selected.size} 艘` : '未选舰船';
+    if (info) info.textContent = this.selected.size ? L(`已选 ${this.selected.size} 艘`, `${this.selected.size} selected`) : L('未选舰船', 'No ship selected');
     const list = document.getElementById('sm-fleet-list');
     if (list) {
       list.innerHTML = '';
@@ -3478,7 +3480,7 @@ export class FleetAI {
       if (!ships.length) {
         const d = document.createElement('div');
         d.className = 'sm-empty';
-        d.textContent = '在星图上点选要集结的友舰';
+        d.textContent = L('在星图上点选要集结的友舰', 'Click friendly ships on the map to rally');
         list.appendChild(d);
       }
       for (const s of ships) {
@@ -3488,7 +3490,7 @@ export class FleetAI {
         const nm = document.createElement('b');
         nm.textContent = s.short;
         const ds = document.createElement('span');
-        ds.textContent = s.dockedTo ? '对接中' : '在航';
+        ds.textContent = s.dockedTo ? L('对接中', 'Docked') : L('在航', 'Underway');
         b.append(nm, ds);
         b.addEventListener('click', () => this.toggleShip(s.id));
         list.appendChild(b);

@@ -6043,7 +6043,11 @@ el.interiorLampBtn?.addEventListener('click', (e) => {
   el.interiorLampBtn.blur();          // 避免之后按空格/回车误触
 });
 el.interiorLampBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
-onLangChange(() => syncInteriorLampUi());
+onLangChange(() => {
+  syncInteriorLampUi();
+  try { opsMenu?.render?.(); } catch { /* 菜单尚未创建 */ }
+  try { window.__refreshFleetRally?.(); } catch { /* 星图未打开 */ }
+});
 syncInteriorLampUi();
 
 /** U 解锁进入第一人称环视：隐藏鼠标并尽量请求 Pointer Lock；

@@ -2563,7 +2563,7 @@ export class CombatSystem {
           ? L(` 装填${Math.max(0, this.def.torpedo.reload_s - t.reloadT).toFixed(1)}s`,
             ` RL${Math.max(0, this.def.torpedo.reload_s - t.reloadT).toFixed(1)}s`)
           : '';
-        el.torpText.textContent = `${t.loaded}/${this.def.torpedo.magazine} 备${t.reserve}${reload}`;
+        el.torpText.textContent = `${t.loaded}/${this.def.torpedo.magazine}${L(' 备', ' RES ')}${t.reserve}${reload}`;
       }
     }
     const torpLoaded = this.hasTorpedo ? this.torp.loaded : 0;

@@ -138,6 +138,7 @@ const state = {
   interiorGroup: null,        // 舰桥内饰模型（可整体拖动）
   interiorSourcePath: null,   // 待写入类文件夹的内饰模型原始路径
   interiorBinary: null,       // 已转好的内饰 GLB 二进制
+  dirty: false,               // 是否有未保存改动（保存按钮文案带 * 标记）
   hideHull: false,            // 临时隐藏主舰体（只在编辑器里生效）
   carvedHull: null,           // 挖空后的舰体网格（替换原舰体显示）
   attachGroup: null,          // 附加模型（机库等）根节点：与舰体局部坐标绑定，随整船旋转变换
@@ -212,11 +213,41 @@ function clearSceneObjects({ keepAttachments = false } = {}) {
 }
 
 function markDirty() {
+  state.dirty = true;
   $('btn-save').textContent = L('保存类文件夹 *', 'Save Class Folder *');
 }
 
 function cleanMark() {
+  state.dirty = false;
   $('btn-save').textContent = L('保存类文件夹', 'Save Class Folder');
+}
+
+/** 语言切换后把编辑器里所有 JS 动态生成的文案按新语言重刷一遍（静态 HTML 由 i18n.applyDomLang 处理） */
+function refreshLangUi() {
+  const sv = $('btn-save');
+  if (sv) sv.textContent = state.dirty ? L('保存类文件夹 *', 'Save Class Folder *') : L('保存类文件夹', 'Save Class Folder');
+  const pb = $('ed-toggle-pick');
+  if (pb) pb.textContent = L(`表面取点：${state.surfacePick ? '开' : '关'}`, `Surface pick: ${state.surfacePick ? 'On' : 'Off'}`);
+  const lb = $('ed-toggle-light');
+  if (lb) lb.textContent = L(`内部灯光：${state.interiorLights ? '开' : '关'}`, `Interior lights: ${state.interiorLights ? 'On' : 'Off'}`);
+  const meta = PAGES[state.page];
+  if (meta) {
+    if ($('page-title')) $('page-title').textContent = L(meta.title[0], meta.title[1]);
+    if ($('page-sub')) $('page-sub').textContent = L(meta.sub[0], meta.sub[1]);
+  }
+  renderMarkerLists();
+  updateProperties();
+  syncClassFields();
+  renderInstanceSelect();
+  renderInstanceFields();
+  updateModelLabel();
+  syncInteriorFields();
+  renderAudioFields();
+  if (state.page === 'lighting') syncLightingFields();
+  if ($('nc-model') && state.newClassModelPath) {
+    const ext = extOf(state.newClassModelPath);
+    $('nc-model').textContent = `${state.newClassModelPath}${ext === 'glb' ? '' : L('  ·  将转换为 GLB', '  ·  will be converted to GLB')}`;
+  }
 }
 
 /* ---------------------------------------------------------------- 读取飞船类 */
@@ -3729,7 +3760,7 @@ function bindUI() {
   langBtn?.addEventListener('click', () => toggleLang());
   onLangChange(() => {
     syncLangBtn();
-    if (state.page === 'lighting') syncLightingFields();
+    refreshLangUi();
   });
   syncLangBtn();
 

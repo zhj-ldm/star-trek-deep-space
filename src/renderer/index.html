@@ -1611,11 +1611,11 @@ body.cinematic-mode{ cursor:none; }
     <span id="ops-foot"></span>
     <div id="hud-msg"></div>
     <div id="bgm-vol-pop" hidden>
-      <span class="bgm-vol-label">♪ 背景音乐音量</span>
+      <span class="bgm-vol-label" data-en="♪ Music volume">♪ 背景音乐音量</span>
       <input id="bgm-vol-range" type="range" min="0" max="100" step="1" />
       <span id="bgm-vol-val" class="bgm-vol-val">50%</span>
-      <button id="bgm-vol-save" class="save" type="button">保存</button>
-      <button id="bgm-vol-cancel" type="button">取消</button>
+      <button id="bgm-vol-save" class="save" type="button" data-en="Save">保存</button>
+      <button id="bgm-vol-cancel" type="button" data-en="Cancel">取消</button>
     </div>
     <button id="starmap-btn" title="星图" data-en-title="Stellar map" aria-label="星图">
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
@@ -1629,7 +1629,7 @@ body.cinematic-mode{ cursor:none; }
   <div id="world-save-pop" hidden>
     <div class="ws-card">
       <div class="ws-title" id="world-save-title" data-en="Save scene as world">另存为世界</div>
-      <input id="world-save-name" type="text" maxlength="40" autocomplete="off" spellcheck="false" placeholder="世界名称" />
+      <input id="world-save-name" type="text" maxlength="40" autocomplete="off" spellcheck="false" data-en-placeholder="World name" placeholder="世界名称" />
       <div class="ws-hint" id="world-save-hint" data-en="Saves all ship positions, attitudes, velocities, orbits and health. Planet data is not modified.">保存当前所有飞船的位置、姿态、速度、轨道、血量等状态；不会修改星球数据。</div>
       <div class="ws-actions">
         <button id="world-save-ok" class="save" type="button" data-en="Save">保存</button>
@@ -1653,19 +1653,19 @@ body.cinematic-mode{ cursor:none; }
         <div class="f-rail"></div>
         <div class="f-inner">
           <div id="ops-info">
-            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">速度</span><span class="lr-v" id="hud-speed">0 m/s</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">高度</span><span class="lr-v" id="hud-alt">0 m</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">垂速</span><span class="lr-v" id="hud-vspeed">0.0 m/s</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-gold"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gold"><span class="btn-text"><span class="lr-k">推进</span><span class="lr-v" id="hud-throttle">滑行</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">曲速</span><span class="lr-v" id="hud-warp">关闭</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">到达</span><span class="lr-v" id="hud-eta">—</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-red"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-red"><span class="btn-text"><span class="lr-k">武器</span><span class="lr-v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></span></span></div></div>
-            <div class="lcars-row hud-meter shield" id="hud-shield-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-shield"></i><span class="hud-dots" id="hud-shield-dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="btn-text"><span class="lr-k">护盾</span></span></div></div>
-            <div class="lcars-row hud-meter hull"><div class="btn-cap cap-gold"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-hull"></i><span class="btn-text"><span class="lr-k">舰体</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">鱼雷</span><span class="lr-v" id="wp-torp-text">5/5</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k">脉冲</span><span class="lr-v" id="hud-pulse">就绪</span></span></div></div>
-            <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">时间</span><span class="lr-v" id="hud-time">1×</span></span></div></div>
-            <div class="lcars-row" id="hud-fps-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k">帧率</span><span class="lr-v" id="hud-fps">—</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k" data-en="Speed">速度</span><span class="lr-v" id="hud-speed">0 m/s</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k" data-en="Altitude">高度</span><span class="lr-v" id="hud-alt">0 m</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k" data-en="V/S">垂速</span><span class="lr-v" id="hud-vspeed">0.0 m/s</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-gold"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gold"><span class="btn-text"><span class="lr-k" data-en="Impulse">推进</span><span class="lr-v" id="hud-throttle">滑行</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k" data-en="Warp">曲速</span><span class="lr-v" id="hud-warp">关闭</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k" data-en="ETA">到达</span><span class="lr-v" id="hud-eta">—</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-red"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-red"><span class="btn-text"><span class="lr-k" data-en="Weapons">武器</span><span class="lr-v"><span id="wp-state">STANDBY</span> · <span id="wp-phaser-text">就绪</span></span></span></div></div>
+            <div class="lcars-row hud-meter shield" id="hud-shield-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-shield"></i><span class="hud-dots" id="hud-shield-dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="btn-text"><span class="lr-k" data-en="Shield">护盾</span></span></div></div>
+            <div class="lcars-row hud-meter hull"><div class="btn-cap cap-gold"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><i class="hud-fill" id="hud-hull"></i><span class="btn-text"><span class="lr-k" data-en="Hull">舰体</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k" data-en="Torpedo">鱼雷</span><span class="lr-v" id="wp-torp-text">5/5</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k" data-en="Pulse">脉冲</span><span class="lr-v" id="hud-pulse">就绪</span></span></div></div>
+            <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k" data-en="Time">时间</span><span class="lr-v" id="hud-time">1×</span></span></div></div>
+            <div class="lcars-row" id="hud-fps-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k" data-en="FPS">帧率</span><span class="lr-v" id="hud-fps">—</span></span></div></div>
             <button class="lcars-row interior-lamp-btn" id="btn-interior-lamp" type="button" hidden aria-pressed="false"><span class="btn-cap cap-gray"></span><span class="btn-spacer a"></span><span class="btn-spacer b"></span><span class="btn-main th-gray"><span class="btn-text"><span class="lr-k" id="hud-interior-lamp-k">室内灯</span><span class="lr-v" id="hud-interior-lamp-v">关</span></span></span></button>
           </div>
         </div>
@@ -1688,8 +1688,8 @@ body.cinematic-mode{ cursor:none; }
               <b id="tractor-value">同步</b>
             </div>
             <input id="tractor-slider" type="range" min="-100" max="100" step="1" value="0" aria-label="牵引/推斥 / Tractor-Push" />
-            <div class="tr-scale"><span>推斥</span><span>同步</span><span>牵引</span></div>
-            <div class="tr-hint">F 关闭 · 双击滑条回中位</div>
+            <div class="tr-scale"><span data-en="Push">推斥</span><span data-en="Sync">同步</span><span data-en="Pull">牵引</span></div>
+            <div class="tr-hint" data-en="F close · Double-click slider to re-center">F 关闭 · 双击滑条回中位</div>
           </div>
         </div>
       </div>
@@ -1771,7 +1771,7 @@ body.cinematic-mode{ cursor:none; }
   <div id="death-screen">
     <div class="ds-panel">
       <div class="ds-title" data-en="SHIP DESTROYED">本舰已被摧毁</div>
-      <div class="ds-hint" id="ds-hint">正在记录战斗残骸… 10 秒后可选择其他飞船</div>
+      <div class="ds-hint" id="ds-hint" data-en="Recording combat wreck… other ships selectable in 10 s">正在记录战斗残骸… 10 秒后可选择其他飞船</div>
       <div class="ds-ships" id="ds-ships"></div>
       <div class="ds-actions">
         <button id="ds-exit" type="button" data-en="Exit to main menu">退出到主界面</button>
@@ -1801,7 +1801,7 @@ body.cinematic-mode{ cursor:none; }
             <div class="ss-banner-inner">
               <span class="ss-eyebrow">LCARS 01 · 238X · DEEP SPACE</span>
               <div class="ss-top-actions">
-                <button id="ss-lang" type="button" title="切换界面语言 / Switch UI language">EN</button>
+                <button id="ss-lang" type="button" data-en-title="Switch UI language" title="切换界面语言 / Switch UI language">EN</button>
                 <button id="ss-ship-manager" type="button" title="管理可被场景引用的飞船型号：重编辑 / 删除" data-en-title="Manage ship classes that worlds can reference: re-edit or delete" data-en="Ship Library">飞船管理</button>
                 <button id="ss-scene-editor" type="button" title="编辑星系内的友舰 / 敌舰 / 空间站部署" data-en-title="Deploy friendly ships, hostiles and stations in the galaxy" data-en="Scene Editor">场景编辑器</button>
                 <button id="ss-new-ship" type="button" title="导入自己的模型，制作新的飞船" data-en-title="Import your own model and build a new ship" data-en="+ New Ship">＋ 制作新飞船</button>
@@ -1817,7 +1817,7 @@ body.cinematic-mode{ cursor:none; }
           <div class="f-corner"></div>
           <div class="f-head">
             <div class="f-corner-sp"></div>
-            <div class="f-title">CONTROL · 控制</div>
+            <div class="f-title" data-en="CONTROL">CONTROL · 控制</div>
             <div class="f-fill"></div>
           </div>
           <div class="f-body">
@@ -1842,7 +1842,7 @@ body.cinematic-mode{ cursor:none; }
                 </div>
                 <div class="ss-world">
                   <span class="ss-world-label" data-en="PLANET TERRAIN">星球表面地形</span>
-                  <button id="ss-terrain-toggle" type="button" aria-pressed="false" title="关闭时只渲染低模光滑球面，不烘焙地形；开启后按星球贴图生成地形起伏">星球表面地形：关闭（默认）</button>
+                  <button id="ss-terrain-toggle" type="button" aria-pressed="false" data-en="Planet surface terrain: OFF (default)" data-en-title="OFF: smooth low-poly planets only, no terrain baking; turn on before entering the bridge" title="关闭时只渲染低模光滑球面，不烘焙地形；开启后按星球贴图生成地形起伏">星球表面地形：关闭（默认）</button>
                 </div>
                 <div class="ss-world" id="ss-intro-row">
                   <span class="ss-world-label" data-en="GAME INTRO">游戏开场</span>
@@ -1855,9 +1855,9 @@ body.cinematic-mode{ cursor:none; }
                   <span class="ss-world-label" data-en="CINEMATIC">影片 / 开场动画</span>
                   <div class="ss-cine-line">
                     <select id="ss-cinematic-select" title="选择一段程序化影片（开场动画 / 短片），点「放映」在游戏内直接播放" data-en-title="Pick a procedural cinematic (intro / short film) and press Play to run it in-game">
-                      <option value="">不播放（正常进入）</option>
+                      <option value="" data-en="None (normal entry)">不播放（正常进入）</option>
                     </select>
-                    <button id="ss-cinematic-play" type="button" class="primary" data-en="Play" title="在游戏内直接放映所选影片（Esc 可随时退出）">放映</button>
+                    <button id="ss-cinematic-play" type="button" class="primary" data-en="Play" data-en-title="Play the selected film in-game (Esc to exit anytime)" title="在游戏内直接放映所选影片（Esc 可随时退出）">放映</button>
                   </div>
                 </div>
                 <div class="ss-world-create hidden" id="ss-world-create">
@@ -1874,7 +1874,7 @@ body.cinematic-mode{ cursor:none; }
                   <button id="ss-open-ships" data-en="Open Ships Folder">打开飞船文件夹</button>
                   <button id="ss-refresh" data-en="Refresh List">刷新列表</button>
                 </div>
-                <div class="ss-hint" id="ss-hint">读取 ships/ 飞船文件夹…</div>
+                <div class="ss-hint" id="ss-hint" data-en="Reading ships/ folder…">读取 ships/ 飞船文件夹…</div>
               </div>
             </div>
           </div>
@@ -1885,7 +1885,7 @@ body.cinematic-mode{ cursor:none; }
           <div class="f-corner"></div>
           <div class="f-head">
             <div class="f-corner-sp"></div>
-            <div class="f-title" id="ss-main-title">SHIP SELECT · 选择星舰</div>
+            <div class="f-title" id="ss-main-title" data-en="SHIP SELECT">SHIP SELECT · 选择星舰</div>
             <div class="f-fill"></div>
           </div>
           <div class="f-body">
@@ -1914,21 +1914,21 @@ body.cinematic-mode{ cursor:none; }
                     <div id="ss-camp-empty" class="ss-empty"></div>
                     <div id="ss-camp-body" class="ss-camp-body hidden">
                       <div class="ss-camp-head">
-                        <div class="ss-camp-kicker">CAMPAIGN · 战役</div>
+                        <div class="ss-camp-kicker" data-en="CAMPAIGN">CAMPAIGN · 战役</div>
                         <h2 id="ss-camp-name">—</h2>
                         <p id="ss-camp-desc"></p>
                         <div id="ss-camp-meta" class="ss-camp-meta"></div>
                       </div>
                       <section id="ss-camp-player-sec" class="ss-camp-sec">
                         <div class="ss-camp-sec-head">
-                          <span class="ss-camp-sec-title">玩家飞船</span>
+                          <span class="ss-camp-sec-title" data-en="Player ship">玩家飞船</span>
                           <span id="ss-camp-player-note" class="ss-camp-sec-note"></span>
                         </div>
                         <div id="ss-camp-player-lib" class="ss-ship-lib"></div>
                       </section>
                       <section id="ss-camp-fleet-sec" class="ss-camp-sec">
                         <div class="ss-camp-sec-head">
-                          <span class="ss-camp-sec-title">舰队编成</span>
+                          <span class="ss-camp-sec-title" data-en="Fleet roster">舰队编成</span>
                           <span id="ss-camp-fleet-count" class="ss-camp-fleet-count"></span>
                         </div>
                         <div id="ss-camp-fleet-hint" class="ss-camp-sec-note"></div>
@@ -1977,7 +1977,7 @@ body.cinematic-mode{ cursor:none; }
     <div class="f-corner"></div>
     <div class="f-head">
       <div class="f-corner-sp"></div>
-      <div class="f-title">STELLAR MAP · 星图</div>
+      <div class="f-title" data-en="STELLAR MAP">STELLAR MAP · 星图</div>
       <div class="f-fill"></div>
     </div>
     <div class="f-body">
@@ -1989,7 +1989,7 @@ body.cinematic-mode{ cursor:none; }
           <span class="sm-tools">
             <button id="starmap-locate" title="定位到我：切到所在恒星系并以我的位置居中" data-en-title="Locate me: your star system, centered on your position">◎</button>
             <button id="starmap-size" title="放大 / 还原" data-en-title="Expand / restore">⛶</button>
-            <button id="starmap-close" title="关闭星图">×</button>
+            <button id="starmap-close" data-en-title="Close starmap" title="关闭星图">×</button>
           </span>
         </div>
         <div class="sm-levels" role="tablist" aria-label="星图视图层级">
@@ -2022,7 +2022,7 @@ body.cinematic-mode{ cursor:none; }
             <div class="sm-fleet-head">
               <button id="sm-fleet-sel" type="button" title="在星图上逐个点选友舰" data-en-title="Pick friendly ships on the map" data-en="Select">选舰</button>
               <button id="sm-fleet-go" type="button" class="primary" title="集结已选中的友舰，最高曲速约 30 秒抵达" data-en-title="Rally selected ships at max warp, ~30 s" data-en="Rally">集结</button>
-              <span id="sm-fleet-info">未选舰船</span>
+              <span id="sm-fleet-info" data-en="No ship selected">未选舰船</span>
             </div>
             <div id="sm-fleet-list"></div>
           </div>
@@ -2063,7 +2063,7 @@ body.cinematic-mode{ cursor:none; }
             <button id="sm-pc-warp" type="button" data-en="Warp Nav">曲速导航</button>
           </div>
         </div>
-        <div id="starmap-status">未选择目标</div>
+        <div id="starmap-status" data-en="No target selected">未选择目标</div>
   
         </div>
       </div>

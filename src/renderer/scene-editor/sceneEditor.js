@@ -1933,7 +1933,18 @@ $('btn-close')?.addEventListener('click', () => window.shipAPI?.closeWindow?.())
 const langBtn = $('btn-lang');
 const syncLangBtn = () => { if (langBtn) langBtn.textContent = isEn() ? '中文' : 'EN'; };
 langBtn?.addEventListener('click', () => toggleLang());
-onLangChange(syncLangBtn);
+onLangChange(() => {
+  syncLangBtn();
+  // 视图标签 / 部署目标星球 / 状态栏 / 提示语
+  try {
+    const tag = $('view-tag');
+    const v = activeSystem?.view;
+    if (tag && v) tag.textContent = L(`${viewLabel(v)} · 1 AU = 100 单位`, `${viewLabel(v)} · 1 AU = 100 units`);
+    updateSelectedPlanetUi();
+    if (statusEl && state.dirty) setStatus(L(`未保存 · ${state.dir || 'ships/'}`, `Unsaved · ${state.dir || 'ships/'}`), '');
+    if (hintEl && !state.editing) setHint(L('在左侧选择飞船型号，右侧选阵营后点「新建单舰」或「新建编队」。', 'Pick a ship class on the left, choose a faction on the right, then click "New Ship" or "New Fleet".'));
+  } catch { /* 界面尚未初始化完 */ }
+});
 syncLangBtn();
 
 const labelProj = new THREE.Vector3();
