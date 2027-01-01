@@ -39,7 +39,7 @@ Author, license and source URL are taken from each file's embedded Sketchfab met
 Notes / 说明
 - Several files were later repaired in-game or re-exported (e.g. z-fighting cleanup, the `_fixed` / `_optimized` suffixes); geometry belongs to the original authors above.
 - `Fshipyard` (`Type 1 Drydock [Star Trek]` by ZEO CMF) is licensed **CC-BY-NC-ND-4.0** — non-commercial, no derivatives. The author has been credited and the model is not modified beyond format conversion; if the author objects, it will be removed. / 该模型为 CC-BY-NC-ND 许可（禁止商用、禁止改编），如作者有异议将立即移除。
-- Repo README also credits the Enterprise-D example ship to Sketchfab: *Star Trek TNG Galaxy Class Model* by **Crusty Bread** (CC-BY-4.0) — https://sketchfab.com/3d-models/star-trek-tng-galaxy-class-model-6029fefcfbd44908b2dfa9938cafecf5 . Note: the `galaxy/Galaxy.glb` file in this pack matches the Bridge Commander Remastered Galaxy-class hull (see §2); both credits are listed.
+- The bundled example ship in the game repository (Enterprise-D / `galaxy`) is credited to **Bridge Commander Remastered** in the README, matching the `galaxy/Galaxy.glb` file in this pack (see §2).
 
 ---
 
