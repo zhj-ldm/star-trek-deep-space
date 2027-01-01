@@ -14,9 +14,9 @@
 
 ## 演示视频
 
-https://github.com/user-attachments/assets/db435506-11d0-4f17-b1e8-bef49da7807d
+https://github.com/user-attachments/assets/cb1eb1d0-fbe9-4a34-b498-083d55f58d85
 
-> 如果上方播放器没有显示，可以直接下载仓库中的 [demo.mp4](docs/media/demo.mp4)（H.264，约 8.3 MB）。
+> 如果上方播放器没有显示，可以直接下载仓库中的 [demo.mp4](docs/media/demo.mp4)（H.264 1080p，约 22.5 MB）。
 
 ---
 
