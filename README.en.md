@@ -145,6 +145,8 @@ Recommended way to create a ship: start screen → **+ New Ship** → import the
 
 **To avoid copyright risk, neither the repository nor the installer distributes any third-party ship 3D models.** The repository keeps a single example ship (Galaxy-class) for demo and testing; all other models, including their history in this repository, have been removed.
 
+The bundled Enterprise-D (Galaxy-class `galaxy`) example model comes from the Bridge Commander mod **Bridge Commander Remastered** (converted from NIF to GLB with this repo's `bc-nif31-extractor`); the model remains the property of its original mod authors and Activision / Paramount and is used for non-commercial demo only. The repository does not distribute any other third-party models — see [ships/CREDITS.md](ships/CREDITS.md) for the full credit list.
+
 Making more ships is easy with the built-in editor — no code changes required:
 
 1. Click **+ New Ship** on the start screen;
