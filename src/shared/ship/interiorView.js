@@ -2,8 +2,11 @@
 // 保证「编辑器实时预览」和「游戏内 I 键室内视角」看到的画面一致。
 //
 // 坐标约定见 ship/shipConfig.js：+Z 船头、+Y 舰体上方、单位米、原点 = 模型包围盒中心。
-// 内饰模型按 def.interior.position / rotation_deg / scale 摆到舰体局部坐标系里；
-// 第一人称相机再相对内饰模型原点偏移 + 朝向（yaw/pitch，度）。
+// 内饰来源 source：
+//   'model'（默认）= 单独导入的内饰模型，按 def.interior.position / rotation_deg / scale 摆到舰体局部坐标系里，
+//                    第一人称相机再相对内饰模型原点偏移 + 朝向（yaw/pitch，度）；
+//   'hull'          = 直接用飞船模型自带的内饰：不加载额外模型、不缩放不挖空，
+//                    第一人称相机坐标直接就是舰体局部坐标（米），放进船模内部看它自己的内饰。
 
 import {
   Box3, BoxGeometry, BufferAttribute, Euler, Matrix4, Quaternion, Vector3,
@@ -26,7 +29,7 @@ const interiorFitCache = new WeakMap();
 /** 由「原始（未缩放）模型包围盒 + def.interior」计算自动缩放；盒子无效 / 关闭 autoFit 返回 null */
 export function computeInteriorFit(def, rawBox) {
   const it = def?.interior;
-  if (!it || it.autoFit === false || !rawBox || rawBox.isEmpty()) return null;
+  if (!it || it.source === 'hull' || it.autoFit === false || !rawBox || rawBox.isEmpty()) return null;
   const e = it.rotation_deg ?? [0, 0, 0];
   const q = new Quaternion().setFromEuler(new Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));
   // 旋转后的包围盒（只用于求地板/舱顶高度）
@@ -61,6 +64,7 @@ export function getInteriorFit(def) { return def ? interiorFitCache.get(def) ?? 
 
 /** 实际生效缩放：已登记自动适配就用它，没加载模型时退回 ship.json 里的手动 scale */
 export function interiorScale(def) {
+  if (def?.interior?.source === 'hull') return 1;   // 自带内饰不缩放（缩放的是船模本身）
   const fit = getInteriorFit(def);
   if (fit) return fit.scale;
   const s = Number(def?.interior?.scale);
@@ -71,7 +75,7 @@ export function interiorScale(def) {
 export function interiorMatrix(def) {
   const it = def?.interior;
   const m = new Matrix4();
-  if (!it) return m;
+  if (!it || it.source === 'hull') return m;   // 自带内饰：相机/内饰坐标就是舰体局部坐标，不做摆放变换
   const p = new Vector3().fromArray(it.position ?? [0, 0, 0]);
   const e = it.rotation_deg ?? [0, 0, 0];
   const q = new Quaternion().setFromEuler(new Euler(e[0] * D2R, e[1] * D2R, e[2] * D2R, 'XYZ'));

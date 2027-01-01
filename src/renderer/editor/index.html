@@ -386,6 +386,14 @@
   <!-- 舰桥内饰 / 室内视角 -->
   <section class="page" data-page="interior">
     <div class="section">
+      <div class="sec-title" data-en="Interior Source">内饰来源</div>
+      <div class="row">
+        <button id="it-src-model" class="primary" data-en="Separate Interior Model">独立内饰模型</button>
+        <button id="it-src-hull" data-en="Use Ship Model's Built-in Interior">使用飞船模型自带内饰</button>
+      </div>
+      <div class="hint tight" data-en="Separate model: import an extra interior model, place it on the hull and auto-cut the hull. Built-in interior: for ship models that already contain cabin geometry — no extra model is loaded and nothing is cut; the first-person camera is placed directly inside the hull model (camera coordinates are hull-local meters).">独立内饰模型：另外导入一个内饰模型，摆到舰体上并自动挖空舰体。自带内饰：适合模型内部本身就有船舱结构的飞船——不加载额外模型、不挖空，直接把第一人称相机放进船模内部（相机坐标就是舰体局部坐标，单位米）。</div>
+    </div>
+    <div class="section">
       <div class="sec-title" data-en="Interior Model">内饰模型</div>
       <div class="row">
         <button id="it-pick" class="primary" data-en="Import Interior Model…">导入内饰模型…</button>

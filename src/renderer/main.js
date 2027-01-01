@@ -5944,8 +5944,14 @@ function setInteriorFov(v, snap = true) {
   if (snap) interiorFov = interiorFovTarget;
 }
 
+/** 当前舰是否用「飞船模型自带内饰」：不加载独立内饰模型，直接把相机放进船模内部 */
+function interiorBuiltIn() {
+  return playerDef?.interior?.configured === true && playerDef.interior.source === 'hull';
+}
+
 function interiorAvailable() {
-  return !!interiorGroup && playerDef?.interior?.configured === true;
+  if (playerDef?.interior?.configured !== true) return false;
+  return interiorBuiltIn() || !!interiorGroup;
 }
 
 /** 舰体模型根节点（几何都在它下面，挖空时整体替换显示） */
@@ -5964,12 +5970,13 @@ function applyInteriorScene(on) {
   if (attachRoot) attachRoot.visible = !on;
   if (interiorGroup) interiorGroup.visible = on;
   if (interiorCarved) interiorCarved.visible = on;
-  // 还没算过挖空时，室内也只能先显示原始舰体，至少不会丢模型
-  if (modelRot) modelRot.visible = !on || !interiorCarved;
+  // 自带内饰：舰体本身就是内饰，进室内不能收起来；独立内饰：还没算过挖空时也先显示原始舰体
+  if (modelRot) modelRot.visible = interiorBuiltIn() ? true : (!on || !interiorCarved);
 }
 
 /** 首次进室内才做挖空（一次性，之后缓存），室外视角永远看不到挖空痕迹 */
 function ensureInteriorCarve() {
+  if (interiorBuiltIn()) return false;   // 自带内饰不挖空（船舱已经在模型里）
   if (interiorCarved) return true;
   if (!interiorGroup || !playerGroup) return false;
   const carved = buildCarvedHull(playerGroup, interiorGroup, playerDef);
@@ -6117,6 +6124,14 @@ async function refreshPlayerInterior(group, def) {
   const modelRot = hullModelRoot(group);
   if (modelRot) modelRot.visible = true;
   if (!group || def?.interior?.configured !== true) { syncInteriorLampUi(); return; }
+  // 自带内饰：不加载独立内饰模型、不挖空；只需把暖灯挂上（相机位姿直接取 ship.json 里的舰体局部坐标）
+  if (def.interior.source === 'hull') {
+    placeInteriorWarmLamp();
+    group.add(interiorWarmLight);
+    console.log('INTERIOR_READY ' + (def.classId ?? def.id) + ' (hull built-in interior)');
+    syncInteriorLampUi();
+    return;
+  }
   try {
     const it = await loadShipInterior(def);
     if (!it) { syncInteriorLampUi(); return; }
@@ -8557,6 +8572,7 @@ async function boot() {
       return {
         on: interiorOn,
         available: interiorAvailable(),
+        builtIn: interiorBuiltIn(),
         hasModel: !!interiorGroup,
         carved: !!interiorCarved,
         near: camera.near,

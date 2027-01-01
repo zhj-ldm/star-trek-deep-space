@@ -436,6 +436,7 @@ function gradeInteriorMaterials(root) {
  * 摆到舰体局部坐标系。没有配置内饰时返回 null。
  */
 export async function loadShipInterior(def) {
+  if (def?.interior?.source === 'hull') return null;   // 自带内饰：直接用船模本身，不加载额外模型
   const url = resolveShipInteriorUrl(def);
   if (!url) return null;
   const loader = registerGltfCompat(new GLTFLoader());

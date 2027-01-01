@@ -3186,10 +3186,15 @@ function interiorUrl() {
   return shipFileUrl(state.def, it.model);
 }
 
+/** 是否使用「飞船模型自带内饰」（不加载独立内饰模型、不挖空） */
+function interiorIsBuiltIn() {
+  return state.def?.interior?.source === 'hull';
+}
+
 /** 主舰体是否显示：临时隐藏开关，或本页正在看挖空效果（内饰页）时才收起原舰体 */
 function refreshHullVisibility() {
   if (!state.modelGroup) return;
-  const showCarved = !!state.carvedHull && state.page === 'interior';
+  const showCarved = !!state.carvedHull && state.page === 'interior' && !interiorIsBuiltIn();
   if (state.carvedHull) state.carvedHull.visible = showCarved;
   state.modelGroup.visible = !(state.hideHull || showCarved);
 }
@@ -3252,6 +3257,7 @@ function removeInterior() {
 
 async function loadInteriorModel() {
   removeInterior();
+  if (interiorIsBuiltIn()) { syncInteriorFields(); return; }   // 自带内饰：没有独立模型要加载
   const url = interiorUrl();
   if (!url) return;
   try {
@@ -3272,6 +3278,7 @@ async function loadInteriorModel() {
 function applyCarve() {
   disposeCarved();
   const it = state.def?.interior;
+  if (interiorIsBuiltIn()) { refreshHullVisibility(); return null; }   // 自带内饰不挖空
   if (!it || !state.interiorGroup || !state.modelGroup) { refreshHullVisibility(); return null; }
   if (it.carve?.enabled === false) { refreshHullVisibility(); return null; }
   const box = interiorBox(state.interiorGroup);
@@ -3334,10 +3341,20 @@ function renderInteriorCamFields() {
 
 function syncInteriorFields() {
   const it = state.def?.interior;
+  const hull = interiorIsBuiltIn();
+  if ($('it-src-model')) $('it-src-model').classList.toggle('primary', !hull);
+  if ($('it-src-hull')) $('it-src-hull').classList.toggle('primary', hull);
+  // 自带内饰模式下：独立模型/挖空这些控件用不上，置灰
+  for (const id of ['it-pick', 'it-remove', 'it-carve', 'it-carve-apply', 'it-carve-forward', 'it-carve-pad']) {
+    const el = $(id);
+    if (el) el.disabled = hull;
+  }
   if ($('it-model')) {
-    $('it-model').textContent = it?.model
-      ? L(`当前内饰模型：${it.model}`, `Current interior model: ${it.model}`)
-      : L('未配置内饰', 'No interior configured');
+    $('it-model').textContent = hull
+      ? L('使用飞船模型自带内饰：无需单独内饰模型，直接进船模内部看', "Using the ship model's built-in interior: no separate interior model needed")
+      : (it?.model
+        ? L(`当前内饰模型：${it.model}`, `Current interior model: ${it.model}`)
+        : L('未配置内饰', 'No interior configured'));
   }
   if ($('it-enable')) {
     $('it-enable').textContent = it?.configured
@@ -3371,8 +3388,9 @@ function setPreview(on) {
     const it = state.def.interior;
     pvYaw = 0;
     pvPitch = 0;
-    // 第一次打开预览时没有内饰模型就先给个提示，不让窗口空着
-    if (!state.interiorGroup) setStatus(L('还没有内饰模型：先“导入内饰模型…”', 'No interior model yet: use "Import Interior Model…" first'), false);
+    // 第一次打开预览时没有内饰模型就先给个提示，不让窗口空着；自带内饰直接用船模，不需要内饰模型
+    if (interiorIsBuiltIn()) setStatus(L('预览：相机直接放在飞船模型内部（自带内饰）', 'Preview: camera sits inside the ship model (built-in interior)'));
+    else if (!state.interiorGroup) setStatus(L('还没有内饰模型：先“导入内饰模型…”', 'No interior model yet: use "Import Interior Model…" first'), false);
     else void it;
   }
   syncInteriorFields();
@@ -3386,7 +3404,9 @@ function previewPose() {
 }
 
 function renderPreview() {
-  if (!pvOn || state.page !== 'interior' || !state.def?.interior?.model || !state.interiorGroup) return;
+  if (!pvOn || state.page !== 'interior' || !state.def?.interior) return;
+  const hull = interiorIsBuiltIn();
+  if (hull ? !state.modelGroup : (!state.def.interior.model || !state.interiorGroup)) return;
   const el = $('pv-body');
   if (!el) return;
   const r = el.getBoundingClientRect();
@@ -3487,6 +3507,27 @@ window.addEventListener('keydown', (e) => {
 });
 
 function bindInteriorUI() {
+  // 内饰来源切换：独立内饰模型 <-> 飞船模型自带内饰
+  $('it-src-model')?.addEventListener('click', () => {
+    const it = state.def?.interior;
+    if (!it || it.source !== 'hull') return;
+    it.source = 'model';
+    it.autoFit = true;
+    markDirty();
+    if (it.model) { void loadInteriorModel(); }
+    else { removeInterior(); syncInteriorFields(); }
+    setStatus(L('内饰来源：独立内饰模型（先“导入内饰模型…”）', 'Interior source: separate interior model (use "Import Interior Model…" first)'));
+  });
+  $('it-src-hull')?.addEventListener('click', () => {
+    const it = state.def?.interior;
+    if (!it || it.source === 'hull') return;
+    it.source = 'hull';
+    removeInterior();          // 收起独立内饰模型与挖空结果（不改 model / configured 字段）
+    markDirty();
+    syncInteriorFields();
+    setStatus(L('内饰来源：飞船模型自带内饰——把相机坐标调到船模内部即可（坐标=舰体局部坐标，米）', 'Interior source: ship model built-in interior — place the camera inside the hull model (hull-local meters)'));
+  });
+
   $('it-pick')?.addEventListener('click', async () => {
     if (!state.def) { setStatus(L('先创建或选择一艘飞船', 'Create or pick a ship first'), false); return; }
     if (!API?.pickFile) { setStatus(L('浏览器模式无法选择模型', 'Picking a model is not available in browser mode'), false); return; }
@@ -3513,6 +3554,8 @@ function bindInteriorUI() {
         const gltf = await new GLTFLoader().parseAsync(toArrayBuffer(bin), '');
         setInteriorObject(gltf.scene);
       }
+      state.def.interior.source = 'model';
+      state.def.interior.autoFit = true;
       state.def.interior.configured = true;
       markDirty();
       syncInteriorFields();
@@ -3539,7 +3582,7 @@ function bindInteriorUI() {
   $('it-enable')?.addEventListener('click', () => {
     const it = state.def?.interior;
     if (!it) return;
-    if (!it.model) { setStatus(L('先导入内饰模型，再勾“已配置内饰”', 'Import an interior model first, then enable "interior configured"'), false); return; }
+    if (it.source !== 'hull' && !it.model) { setStatus(L('先导入内饰模型，再勾“已配置内饰”', 'Import an interior model first, then enable "interior configured"'), false); return; }
     it.configured = !it.configured;
     markDirty();
     syncInteriorFields();

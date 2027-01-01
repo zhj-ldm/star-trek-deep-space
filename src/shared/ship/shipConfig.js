@@ -113,19 +113,22 @@ function normalizeInterior(raw) {
   const model = String(it.model ?? '');
   const cam = it.camera && typeof it.camera === 'object' ? it.camera : {};
   const carve = it.carve && typeof it.carve === 'object' ? it.carve : {};
+  // 内饰来源：'model' = 单独导入的内饰模型（默认）；'hull' = 直接用飞船模型自带的内饰（不加载额外模型）
+  const source = it.source === 'hull' ? 'hull' : 'model';
   return {
-    // 标记：只有勾了“启用内饰”且确实有模型，游戏里 I 键才能切室内
-    configured: it.configured === true && !!model,
+    source,
+    // 标记：只有勾了“启用内饰”且确有可用内饰（独立模型有文件 / 自带内饰不需要文件），游戏里 I 键才能切室内
+    configured: it.configured === true && (source === 'hull' || !!model),
     model,
     // 内饰模型相对舰体局部坐标（米）的位置 / 朝向 / 缩放
     position: vec3(it.position, [0, 0, 0]),
     rotation_deg: vec3(it.rotation_deg, [0, 0, 0]),
     scale: Math.max(0.001, num(it.scale, 1)),
     // 自动归一化：默认开 —— 加载后按坐姿眼高（默认 1.25 m）自动换算缩放，scale 只作手动回退值；
-    // 编辑器里手动拖缩放手柄 / 手填 autoFit=false 时才用 scale
-    autoFit: it.autoFit !== false,
+    // 编辑器里手动拖缩放手柄 / 手填 autoFit=false 时才用 scale（自带内饰 source='hull' 时恒为 1，不归一化）
+    autoFit: source === 'hull' ? false : it.autoFit !== false,
     eyeHeight_m: Math.max(0.3, num(it.eyeHeight_m, 1.25)),
-    // 第一人称相机：相对内饰模型原点的偏移与朝向（度）
+    // 第一人称相机：偏移与朝向（度）。source='model' 时相对内饰模型原点；source='hull' 时直接是舰体局部坐标（米）
     camera: {
       position: vec3(cam.position, [0, 1.6, -2.4]),
       yaw_deg: num(cam.yaw_deg, 0),
@@ -510,6 +513,7 @@ export function resolveShipAttachmentUrl(def, att) {
 /** 舰桥内饰模型 URL：没配置 / 没模型文件时返回空串（游戏里 I 键不切室内） */
 export function resolveShipInteriorUrl(def) {
   const m = def?.interior?.model || '';
+  if (def?.interior?.source === 'hull') return '';   // 自带内饰：没有单独的模型文件
   if (!m || def?.interior?.configured !== true) return '';
   if (/^(app|https?):\/\//.test(m)) return m;
   return shipFileUrl(def, m);
