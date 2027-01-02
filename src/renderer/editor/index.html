@@ -407,14 +407,21 @@
       <div class="sec-title" data-en="Alignment">对位</div>
       <div class="row">
         <button id="it-hide-hull">隐藏主舰体：关</button>
+        <button id="it-sel-model" data-en="Select Interior Model">选中内饰模型</button>
         <button id="it-reset-transform" data-en="Reset Placement">摆放复位</button>
       </div>
       <div class="hint tight" data-en="Hiding the main hull is an editing aid only (never written to config) that makes it easy to aim the camera into the cockpit. Drag the interior's move / rotate gizmo in the 3D view to place the whole interior where it belongs on the hull.">开启隐藏主舰体只是编辑辅助（不写进配置），方便把相机对进座舱。在 3D 视图里拖内饰的移动/旋转手柄，可把整块内饰摆到舰体对应位置。</div>
     </div>
     <div class="section">
-      <div class="sec-title" data-en="Camera Fine-tune">相机微调</div>
+      <div class="sec-title" data-en="Preset Cameras">预设相机（可多个）</div>
+      <div id="it-cam-list" class="chips"></div>
+      <div class="row" style="margin-top:4px">
+        <button id="it-cam-add" class="primary" data-en="＋ Add Camera">＋ 添加相机</button>
+        <button id="it-cam-del" class="danger" data-en="Delete Current Camera">删除当前相机</button>
+      </div>
+      <div class="hint tight" data-en="Every ship defaults to preset 1 (the old single camera). In game: press I for interior view, then G to cycle through presets. In the editor: each preset shows a camera marker in the 3D view — click it or a preset button below to select it, drag the marker (move gizmo) to reposition, and fine-tune with the fields below. The game always starts from preset 1 when entering the interior.">所有飞船默认都是第 1 个预设（即原来的单个相机）。游戏里按 I 进室内后，按 G 在预设相机间循环切换；每次进室内都从第 1 个开始。编辑器 3D 视图里每个预设直接显示一个相机标记（橙色 = 当前，青蓝 = 其它）：点击标记或下面按钮选择，拖动手柄改位置，或用下方字段微调朝向。</div>
       <div id="it-cam-fields"></div>
-      <div class="hint tight" data-en="Arrow keys ↑ ↓ ← → = nudge forward / back / left / right, P / L = nudge up / down (hold Shift for 1 m steps, default 0.1 m). The camera pose is saved relative to the interior model.">方向键 ↑ ↓ ← → = 前后 / 左右微移，P / L = 上下微移（按住 Shift 每次 1 米，默认 0.1 米）。相机位姿相对内饰模型保存。</div>
+      <div class="hint tight" data-en="Fine-tune acts on the currently selected preset. Arrow keys ↑ ↓ ← → = nudge forward / back / left / right, P / L = nudge up / down (hold Shift for 1 m steps, default 0.1 m). The camera pose is saved relative to the interior model (or in hull-local meters for built-in interiors).">微调作用于当前选中的预设：方向键 ↑ ↓ ← → = 前后 / 左右微移，P / L = 上下微移（按住 Shift 每次 1 米，默认 0.1 米）。相机位姿相对内饰模型保存（自带内饰时为舰体局部坐标，单位米）。</div>
     </div>
     <div class="section">
       <div class="sec-title" data-en="Auto Carve">自动挖空</div>

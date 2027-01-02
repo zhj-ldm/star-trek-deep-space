@@ -87,11 +87,13 @@ export function interiorMatrix(def) {
 /** 内饰相机的位姿（已乘上内饰变换，仍在舰体局部坐标）
  *  yaw / pitch 单位度；yaw=0 且 pitch=0 时朝船头（+Z）平视，
  *  yaw 增大 = 视角向左看，pitch 增大 = 抬头。 */
-export function interiorCameraPose(def) {
+export function interiorCameraPose(def, camIndex = 0) {
   const it = def?.interior;
-  const local = new Vector3().fromArray(it?.camera?.position ?? [0, 1.6, -2.4]);
-  const yaw = (it?.camera?.yaw_deg ?? 0) * D2R;
-  const pitch = (it?.camera?.pitch_deg ?? 0) * D2R;
+  const list = Array.isArray(it?.cameras) && it.cameras.length ? it.cameras : null;
+  const cam = (list && list[camIndex]) || (list && list[0]) || it?.camera || {};
+  const local = new Vector3().fromArray(cam.position ?? [0, 1.6, -2.4]);
+  const yaw = (cam.yaw_deg ?? 0) * D2R;
+  const pitch = (cam.pitch_deg ?? 0) * D2R;
   // 相机在 three 里看向自身 -Z，所以额外转 180° 让 yaw=0 时朝 +Z
   const qLocal = new Quaternion().setFromEuler(new Euler(pitch, yaw + Math.PI, 0, 'YXZ'));
   const m = interiorMatrix(def);
@@ -145,11 +147,78 @@ export function carvePrism(box, def) {
   };
 }
 
-/** 由 carvePrism 结果生成柱体几何 */
+/** 由 carvePrism 结果生成柱体几何（prism.quaternion 存在时柱体沿该朝向摆放） */
 export function buildPrismGeometry(prism) {
   const g = new BoxGeometry(prism.size[0], prism.size[1], prism.size[2]);
-  g.translate(prism.center[0], prism.center[1], prism.center[2]);
+  if (prism.quaternion) {
+    const m = new Matrix4().compose(
+      new Vector3().fromArray(prism.center),
+      prism.quaternion,
+      new Vector3(1, 1, 1),
+    );
+    g.applyMatrix4(m);
+  } else {
+    g.translate(prism.center[0], prism.center[1], prism.center[2]);
+  }
   return g;
+}
+
+/**
+ * 附加模型“推子”挖空柱体（舰体局部坐标）：
+ * 取附件包围盒，沿 carve.dir 方向推出一个柱体；截面宽度 = 附件包围盒在垂直于 dir 的平面上的投影宽度
+ * （方向一变，宽度自动跟着这个角度重新投出来），长度 = 附件自身在该方向上的范围 + length_m。
+ * 返回 { center, size, quaternion }。
+ */
+export function attachmentCarvePrism(box, attach) {
+  const c = attach?.carve;
+  if (!box || box.isEmpty() || !c || c.enabled !== true) return null;
+  const dir = new Vector3().fromArray(c.dir ?? [0, 0, 1]);
+  if (!(dir.lengthSq() > 1e-12)) dir.set(0, 0, 1);
+  dir.normalize();
+  // 以 dir 为本地 +Z 建正交基（选一个不与 dir 平行的参考轴）
+  const ref = Math.abs(dir.y) > 0.95 ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+  const xAxis = new Vector3().crossVectors(ref, dir).normalize();
+  const yAxis = new Vector3().crossVectors(dir, xAxis).normalize();
+  const quaternion = new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(xAxis, yAxis, dir));
+  // 把包围盒 8 个角投影到 (xAxis, yAxis, dir) 三个轴上
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  const v = new Vector3();
+  for (let i = 0; i < 8; i++) {
+    v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+    const px = v.dot(xAxis), py = v.dot(yAxis), pz = v.dot(dir);
+    if (px < minX) minX = px; if (px > maxX) maxX = px;
+    if (py < minY) minY = py; if (py > maxY) maxY = py;
+    if (pz < minZ) minZ = pz; if (pz > maxZ) maxZ = pz;
+  }
+  const pad = Math.max(0, Number(c.padding_m) || 0);
+  const forward = Math.max(1, Number(c.length_m) || 3000);
+  const w = Math.max(0.1, (maxX - minX) + pad * 2);
+  const h = Math.max(0.1, (maxY - minY) + pad * 2);
+  const z1 = Math.max(maxZ, minZ + 0.1) + forward;
+  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, cz = (minZ + z1) / 2;
+  const center = new Vector3()
+    .addScaledVector(xAxis, cx)
+    .addScaledVector(yAxis, cy)
+    .addScaledVector(dir, cz);
+  return { center: [center.x, center.y, center.z], size: [w, h, Math.max(0.1, z1 - minZ)], quaternion };
+}
+
+/** 收集整艘船上所有启用“推子挖空”的附件对应的柱体（舰体局部坐标，root 为舰体局部根） */
+export function attachmentCarvePrisms(root, attachRoot, def) {
+  const out = [];
+  const list = def?.attachments ?? [];
+  if (!root || !attachRoot || !list.length) return out;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (!a || a.carve?.enabled !== true) continue;
+    const holder = attachRoot.children.find((c) => c.userData?.attachIndex === i || c.name === `attachment_${i}` || c.name === `attach_${i}`);
+    if (!holder) continue;
+    const box = interiorBox(holder, root);
+    if (box.isEmpty()) continue;
+    const prism = attachmentCarvePrism(box, a);
+    if (prism) out.push(prism);
+  }
+  return out;
 }
 
 /** 把舰体所有网格合并成一份「可参与布尔」的几何（保留逐网格材质分组）
@@ -191,6 +260,8 @@ function mergeHull(meshes, inv, tmp) {
  */
 export function carveHull(root, prism) {
   if (!root || !prism) return null;
+  const prisms = (Array.isArray(prism) ? prism : [prism]).filter(Boolean);
+  if (!prisms.length) return null;
   root.updateMatrixWorld(true);
   const inv = new Matrix4().copy(root.matrixWorld).invert();
   const tmp = new Matrix4();
@@ -212,18 +283,53 @@ export function carveHull(root, prism) {
   });
   const merged = mergeHull(meshes, inv, tmp);
   if (!merged) return null;
-  const brushA = new Brush(merged.geometry, merged.materials);
-  brushA.updateMatrixWorld(true);
-  const prismGeo = buildPrismGeometry(prism);
-  const brushB = new Brush(prismGeo);
-  brushB.updateMatrixWorld(true);
   const evaluator = new Evaluator();
   evaluator.attributes = ['position', 'normal', 'uv'];
-  const out = evaluator.evaluate(brushA, brushB, SUBTRACTION);
-  brushA.geometry.dispose();
-  prismGeo.dispose();
-  const geometry = out.geometry;
+  // 切面统一用舰体自身的主材质（取三角形最多的那个网格的材质；切面 UV=0，呈该材质贴图的单色），
+  // 不能用默认材质：CSG 会把材质并入分组，用独立材质会多出一份无贴图材质，还可能打乱顺序。
+  let cutMat = merged.materials.find(Boolean) ?? null;
+  {
+    const totalByMat = new Map();
+    for (const gr of merged.geometry.groups ?? []) {
+      totalByMat.set(gr.materialIndex, (totalByMat.get(gr.materialIndex) ?? 0) + gr.count);
+    }
+    let bestIdx = -1, bestCount = -1;
+    for (const [mi, cnt] of totalByMat) {
+      if (cnt > bestCount && merged.materials[mi]) { bestCount = cnt; bestIdx = mi; }
+    }
+    if (bestIdx >= 0) cutMat = merged.materials[bestIdx];
+  }
+  let cur = new Brush(merged.geometry, merged.materials);
+  cur.updateMatrixWorld(true);
+  let first = true;
+  for (const p of prisms) {
+    const prismGeo = buildPrismGeometry(p);
+    const brushB = cutMat ? new Brush(prismGeo, cutMat) : new Brush(prismGeo);
+    brushB.updateMatrixWorld(true);
+    const prev = cur;
+    cur = evaluator.evaluate(cur, brushB, SUBTRACTION);
+    cur.updateMatrixWorld(true);
+    if (!first || prev !== cur) prev.geometry?.dispose?.();
+    first = false;
+    prismGeo.dispose();
+  }
+  const geometry = cur.geometry;
+  // 关键：CSG 结果自带「实际使用的材质表」（cur.material），会重新编号并剔除完全没用上的材质
+  // （例如退化三角的网格、被整块挖掉的网格），必须按它返回，不能继续用合并前的 merged.materials，
+  // 否则材质索引整体错位 → 整船贴图张冠李戴。
+  let matsOut;
+  if (Array.isArray(cur.material)) matsOut = cur.material.slice();
+  else if (cur.material) matsOut = [cur.material];
+  else matsOut = merged.materials.slice();
+  if (!matsOut.length) matsOut = merged.materials.slice();
+  // 兜底：空材质槽用 cutMat 顶替，越界 materialIndex 夹回最后一个
+  if (cutMat) matsOut = matsOut.map((m) => m ?? cutMat);
+  if (Array.isArray(geometry.groups) && matsOut.length) {
+    for (const gr of geometry.groups) {
+      if (gr.materialIndex == null || gr.materialIndex >= matsOut.length) gr.materialIndex = matsOut.length - 1;
+    }
+  }
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
-  return { geometry, materials: merged.materials };
+  return { geometry, materials: matsOut };
 }

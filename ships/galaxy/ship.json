@@ -12,7 +12,7 @@
   "playable": true,
   "sceneDefault": true,
   "kind": "ship",
-  "interior_lights": true,
+  "interior_lights": false,
   "lighting": {},
   "cloak": {
     "capable": true
@@ -44,16 +44,29 @@
     },
     {
       "position": [
-        0,
-        42.8,
-        12.22
+        -11.89,
+        53.57,
+        26.44
       ],
       "direction": [
         0,
         0,
-        1
+        -1
       ],
-      "radius_m": 8
+      "radius_m": 1
+    },
+    {
+      "position": [
+        12,
+        53.55,
+        26
+      ],
+      "direction": [
+        0,
+        0,
+        -1
+      ],
+      "radius_m": 1
     }
   ],
   "defense": null,
@@ -192,13 +205,25 @@
     "energyRegen": 5,
     "duration_s": 1.28
   },
+  "tractor": {
+    "emitter": [
+      0,
+      -9.08,
+      0
+    ],
+    "auto": true,
+    "color": "#4db8ff"
+  },
   "audio": {
     "phaser": "audio/PhaserFire_20s.wav",
     "torpedoLaunch": "audio/TorpedoLaunch.mp3",
     "torpedoHit": "audio/TorpedoHit.mp3",
-    "pulse": ""
+    "pulse": "",
+    "tractor": "",
+    "tractorVolume": 0.55
   },
   "interior": {
+    "source": "model",
     "configured": true,
     "model": "DBridge.glb",
     "position": [
@@ -212,6 +237,28 @@
       0
     ],
     "scale": 0.1,
+    "autoFit": true,
+    "eyeHeight_m": 1.25,
+    "cameras": [
+      {
+        "position": [
+          0,
+          42.2,
+          38
+        ],
+        "yaw_deg": 0,
+        "pitch_deg": 0
+      },
+      {
+        "position": [
+          7525.819,
+          -592.022,
+          97.198
+        ],
+        "yaw_deg": 0,
+        "pitch_deg": 0
+      }
+    ],
     "camera": {
       "position": [
         0,
@@ -227,7 +274,248 @@
       "padding_m": 0.6
     }
   },
-  "attachments": [],
+  "attachments": [
+    {
+      "name": "main_warp_core_and_engineering_fixed_副本",
+      "model": "att_0_main_warp_core_and_engineering_fixed__.glb",
+      "position": [
+        0,
+        42.876,
+        121.409
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        0.03677,
+        0.03677,
+        0.03677
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": false,
+        "dir": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "two_forward_tng_fixed_副本",
+      "model": "att_1_two_forward_tng_fixed__.glb",
+      "position": [
+        222.108,
+        34.62,
+        149.542
+      ],
+      "rotation_deg": [
+        0,
+        -10.14,
+        0
+      ],
+      "scale": [
+        0.0581,
+        0.0581,
+        0.0581
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": true,
+        "dir": [
+          0.9988,
+          0,
+          0.0494
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "low_poly_corridor_-_star_trek",
+      "model": "att_2_low_poly_corridor_-_star_trek.glb",
+      "position": [
+        59.615,
+        38.521,
+        115.647
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.0229,
+        1.0229,
+        1.0229
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": false,
+        "dir": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "Nine+Forward",
+      "model": "att_3_Nine_Forward.glb",
+      "position": [
+        -220.304,
+        33.211,
+        143.99
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.22377,
+        1.22377,
+        1.22377
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": true,
+        "dir": [
+          -0.9995,
+          0,
+          0.032
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "Enterprise+D+Ten+Forward",
+      "model": "att_4_Enterprise_D_Ten_Forward.glb",
+      "position": [
+        -200.367,
+        31.462,
+        195.41
+      ],
+      "rotation_deg": [
+        0,
+        28.564,
+        0
+      ],
+      "scale": [
+        3.01575,
+        3.01575,
+        3.01575
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": true,
+        "dir": [
+          -0.9042,
+          0,
+          0.4272
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "Main+Shuttlebay+1of5",
+      "model": "att_5_Main_Shuttlebay_1of5.glb",
+      "position": [
+        0,
+        56.194,
+        61.206
+      ],
+      "rotation_deg": [
+        0,
+        0,
+        0
+      ],
+      "scale": [
+        1.26536,
+        1.26536,
+        1.26536
+      ],
+      "visibility": "always",
+      "carve": {
+        "enabled": false,
+        "dir": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "Observation+Room",
+      "model": "att_6_Observation_Room.glb",
+      "position": [
+        -134.114,
+        34.157,
+        259.607
+      ],
+      "rotation_deg": [
+        0,
+        57.32,
+        0
+      ],
+      "scale": [
+        5.09536,
+        5.09536,
+        5.09536
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": true,
+        "dir": [
+          -0.5871,
+          0,
+          0.8095
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    },
+    {
+      "name": "ready",
+      "model": "att_7_ready.glb",
+      "position": [
+        -79.398,
+        34.296,
+        278.509
+      ],
+      "rotation_deg": [
+        -180,
+        74.826,
+        -180
+      ],
+      "scale": [
+        1.78715,
+        1.78715,
+        1.78715
+      ],
+      "visibility": "interior",
+      "carve": {
+        "enabled": false,
+        "dir": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 3000,
+        "padding_m": 0
+      }
+    }
+  ],
   "colliders": [
     {
       "type": "obb",

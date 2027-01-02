@@ -1246,6 +1246,79 @@ export function presentStartScreen(defs, { auto = null, campaign = null, preferr
       }
     }
 
+    // ---------------- 画质设置：主场景抗锯齿（默认 MSAA 2x）+ 远距低模 LOD（默认关）
+    // 永久保存到 localStorage；改动时通知主线程即时生效（见 main.js 的 main-aa-mode / far-lod-enabled 监听）。
+    {
+      const aaSel = document.getElementById('ss-main-aa');
+      const AA_IDS = ['fxaa', 'msaa2', 'msaa4', 'msaa4_1x', 'off'];
+      const savedAA = (() => { try { return localStorage.getItem('mainSceneAA'); } catch { return null; } })();
+      let initAA = AA_IDS.includes(savedAA) ? savedAA : 'fxaa';
+      try {
+        const savedAAVer = +(localStorage.getItem('mainSceneAAVer') || 0);
+        if (savedAAVer < 2) {
+          initAA = 'fxaa';
+          localStorage.setItem('mainSceneAA', 'fxaa');
+          localStorage.setItem('mainSceneAAVer', '2');
+        }
+      } catch { /* 忽略 */ }
+      if (aaSel) {
+        aaSel.value = initAA;
+        aaSel.addEventListener('change', () => {
+          const v = AA_IDS.includes(aaSel.value) ? aaSel.value : 'fxaa';
+          try { localStorage.setItem('mainSceneAA', v); localStorage.setItem('mainSceneAAVer', '2'); } catch { /* 忽略 */ }
+          window.dispatchEvent(new CustomEvent('main-aa-mode', { detail: v }));
+        });
+      }
+      const lodBtn = document.getElementById('ss-far-lod');
+      const savedLod = (() => { try { const v = localStorage.getItem('farLodEnabled'); return v === null ? true : v === '1'; } catch { return true; } })();
+      let lodOn = savedLod;
+      const syncLodBtn = () => {
+        if (!lodBtn) return;
+        lodBtn.classList.toggle('on', lodOn);
+        lodBtn.setAttribute('aria-pressed', String(lodOn));
+        lodBtn.textContent = lodOn
+          ? L('远距低模：开启（默认，省性能）', 'Far ship low LOD: ON (default, faster)')
+          : L('远距低模：关闭（完整模型）', 'Far ship low LOD: OFF (full model)');
+        lodBtn.title = lodOn
+          ? L('当前开启：远处 AI 舰切换低模 LOD 代理，省 GPU；近处与本舰仍为完整模型', 'ON: distant AI ships use low-poly LOD proxies to save GPU; nearby ships and your own stay full detail')
+          : L('当前关闭：远处 AI 舰也绘制完整模型（更精细，但舰队场景更耗 GPU）', 'OFF: distant AI ships also use full models (sharper, but heavier in fleet scenes)');
+      };
+      syncLodBtn();
+      lodBtn?.addEventListener('click', () => {
+        lodOn = !lodOn;
+        try { localStorage.setItem('farLodEnabled', lodOn ? '1' : '0'); } catch { /* 忽略 */ }
+        syncLodBtn();
+        window.dispatchEvent(new CustomEvent('far-lod-enabled', { detail: lodOn }));
+      });
+      onLangChange(() => { syncLodBtn(); });
+    }
+
+    // ---------------- 贴图直出模式：所有飞船/空间站/内饰跳过光照直接输出贴图 + 彻底关闭主画面 HDR ----------------
+    {
+      const btn = document.getElementById('ss-unlit-textures');
+      let unlitOn = false;
+      try { unlitOn = localStorage.getItem('unlitTextures') === '1'; } catch { /* 忽略 */ }
+      const syncBtn = () => {
+        if (!btn) return;
+        btn.classList.toggle('on', unlitOn);
+        btn.setAttribute('aria-pressed', String(unlitOn));
+        btn.textContent = unlitOn
+          ? L('贴图直出：开启（无光照 · HDR 已关）', 'Texture direct: ON (unlit · HDR off)')
+          : L('贴图直出：关闭（正常光照）', 'Texture direct: OFF (normal PBR lighting)');
+        btn.title = unlitOn
+          ? L('当前开启：飞船/空间站/内饰不参与光照与 PBR，直接输出贴图颜色；主画面 HDR 管线已彻底关闭（无 Bloom / 半浮点离屏）', 'ON: ships/stations/interiors skip lighting & PBR and output textures directly; main HDR pipeline fully disabled (no Bloom / HalfFloat offscreen)')
+          : L('开启：所有飞船/空间站/内饰模型不做光照与 PBR，直接输出贴图颜色，同时彻底关闭主画面 HDR 管线；用于性能对比，行星表面保持正常渲染', 'ON: all ship/station/interior models skip lighting & PBR and output textures directly, and the main HDR pipeline is fully disabled; for performance comparison, planets stay normal');
+      };
+      syncBtn();
+      btn?.addEventListener('click', () => {
+        unlitOn = !unlitOn;
+        try { localStorage.setItem('unlitTextures', unlitOn ? '1' : '0'); } catch { /* 忽略 */ }
+        syncBtn();
+        window.dispatchEvent(new CustomEvent('unlit-textures', { detail: unlitOn }));
+      });
+      onLangChange(() => { syncBtn(); });
+    }
+
     // 帧率上限（120 / 60 / 30）：存 localStorage，并通知主循环即时生效（见 main.js 的 fpscap 监听）
     const fpsCapSelect = document.getElementById('ss-fps-cap');
     if (fpsCapSelect) {

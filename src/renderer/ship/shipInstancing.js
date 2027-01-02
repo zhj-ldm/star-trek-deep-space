@@ -28,6 +28,18 @@ const LOD_REL_R = 0.028;            // 实例投影半径 < 屏高 2.8%（直径
 const MIN_INSTANCE_REL_R = 0.0015;  // 整艘实例投影半径低于此值（直径约 3px @1080p）不画
 const MIN_PART_REL_R = 0.0010;      // 单个小部件投影半径低于此值不画
 const MIN_ATTACH_REL_R = 0.010;     // 挂载件（attachment_*）投影半径低于此值不画（约 22px 直径 @1080p）
+const LONE_BATCH_MIN_TRIS = 60000;  // 单艘类别达到该面数才建批（享受远距低模/像素剔除）；小艇保持普通渲染
+
+/** 舰体组里所有普通网格的三角形总数（用于判断单艘高面数模型是否值得建批） */
+function templateTriCount(group) {
+  let n = 0;
+  group?.traverse?.((o) => {
+    if (!o.isMesh || !o.geometry || o.isInstancedMesh || o.isSkinnedMesh) return;
+    if (!o.visible) return;
+    n += triCountOf(o.geometry);
+  });
+  return n;
+}
 
 function pathOf(root, obj) {
   const out = [];
@@ -82,22 +94,28 @@ function burnGeoWrap(src, count) {
 
 /**
  * 远距 LOD 代理：顶点聚类（网格量化）减面。
- * 只处理属性集合为 position / normal / uv 且均为 Float32 的普通静态网格；
- * 带切线/多套 UV/顶点色/骨骼等材质强相关属性的网格直接放弃（返回 null，保持全模型绘制）。
+ * 处理属性集合为 position / normal / uv / tangent / color 且均为 Float32 的普通静态网格；
+ * 切线（tangent）与顶点色（color）按保留顶点原样拷贝，保证法线贴图/顶点色材质在代理上仍正确。
+ * 带多套 UV / 骨骼 / morph 等属性的网格直接放弃（返回 null，保持全模型绘制）。
+ * 注：早期版本遇到 tangent/color 就放弃，导致带切线的船坞（Fshipyard 一半大网格）与
+ * 带顶点色的联邦综合体（fedcomplex 全部大网格）永远拿不到代理——远距低模开关对它们完全无效。
  */
 export function makeLodProxy(geo) {
   const posAttr = geo?.getAttribute?.('position');
   if (!posAttr || posAttr.itemSize !== 3) return null;
   for (const n of Object.keys(geo.attributes)) {
-    if (n !== 'position' && n !== 'normal' && n !== 'uv') return null;
+    if (n !== 'position' && n !== 'normal' && n !== 'uv' && n !== 'tangent' && n !== 'color') return null;
   }
   if (geo.morphAttributes && Object.keys(geo.morphAttributes).length) return null;
   const normalAttr = geo.getAttribute('normal');
   const uvAttr = geo.getAttribute('uv');
-  for (const a of [posAttr, normalAttr, uvAttr]) {
+  const tangentAttr = geo.getAttribute('tangent');
+  const colorAttr = geo.getAttribute('color');
+  for (const a of [posAttr, normalAttr, uvAttr, tangentAttr, colorAttr]) {
     if (a && !(a.array instanceof Float32Array)) return null;
   }
   if (uvAttr && uvAttr.itemSize < 2) return null;
+  if (tangentAttr && tangentAttr.itemSize !== 4) return null;
 
   const index = geo.getIndex();
   const triCount = (index ? index.count : posAttr.count) / 3;
@@ -154,20 +172,29 @@ export function makeLodProxy(geo) {
   const pos = new Float32Array(kn * 3);
   const nor = normalAttr ? new Float32Array(kn * 3) : null;
   const uv = uvAttr ? new Float32Array(kn * 2) : null;
+  const tan = tangentAttr ? new Float32Array(kn * 4) : null;
+  const col = colorAttr ? new Float32Array(kn * colorAttr.itemSize) : null;
   const srcNor = normalAttr?.array;
   const srcUv = uvAttr?.array;
+  const srcTan = tangentAttr?.array;
+  const srcCol = colorAttr?.array;
   const uvStride = uvAttr?.itemSize ?? 2;
+  const colStride = colorAttr?.itemSize ?? 3;
   const keep = best.keep;
   for (let k = 0; k < kn; k++) {
     const i = keep[k];
     pos[k * 3] = pa[i * 3]; pos[k * 3 + 1] = pa[i * 3 + 1]; pos[k * 3 + 2] = pa[i * 3 + 2];
     if (nor) { nor[k * 3] = srcNor[i * 3]; nor[k * 3 + 1] = srcNor[i * 3 + 1]; nor[k * 3 + 2] = srcNor[i * 3 + 2]; }
     if (uv) { uv[k * 2] = srcUv[i * uvStride]; uv[k * 2 + 1] = srcUv[i * uvStride + 1]; }
+    if (tan) { tan[k * 4] = srcTan[i * 4]; tan[k * 4 + 1] = srcTan[i * 4 + 1]; tan[k * 4 + 2] = srcTan[i * 4 + 2]; tan[k * 4 + 3] = srcTan[i * 4 + 3]; }
+    if (col) { for (let c = 0; c < colStride; c++) col[k * colStride + c] = srcCol[i * colStride + c]; }
   }
   const g = new BufferGeometry();
   g.setAttribute('position', new BufferAttribute(pos, 3));
   if (nor) g.setAttribute('normal', new BufferAttribute(nor, 3));
   if (uv) g.setAttribute('uv', new BufferAttribute(uv, 2));
+  if (tan) g.setAttribute('tangent', new BufferAttribute(tan, 4));
+  if (col) g.setAttribute('color', new BufferAttribute(col, colStride));
   g.setIndex(best.outIdx);   // 普通数组交给 three 自动选 Uint16/Uint32 索引缓冲
   return g;
 }
@@ -188,13 +215,15 @@ export class ShipInstancer {
     // 逐实例视锥剔除：相机在原点、AI 舰组用相机相对坐标，剔除掉背身/屏幕外的实例
     this._frustum = new Frustum();
     this._camera = null;
+    // 运行时临时开关：false = 始终全模型（默认）；true = 远处 AI 舰切换低模 LOD 代理
+    this.lodEnabled = false;
   }
 
-  /** 按舰级分组；同类 ≥2 艘才实例化 */
-  build(ships) {
-    this.clear();
-    // build 前就在着火的舰（燃烧数据行还在 hullBurn 里）要重新登记，否则批次不会切到受损材质
-    for (const s of ships) if (s?.group && getHullBurnRow(s.group)) this.burning.add(s);
+  /** 运行时临时开关远处舰低模 LOD 代理（下一帧 update 立即生效，无需重建批次） */
+  setLodEnabled(on) { this.lodEnabled = on !== false; }
+
+  /** 按舰级分组并筛出需要建批的组（同类 ≥2 艘；单艘但高面数空间站/旗舰也建批） */
+  _batchGroups(ships) {
     const byClass = new Map();
     for (const s of ships) {
       if (!s?.group) continue;
@@ -204,10 +233,58 @@ export class ShipInstancer {
       if (!arr) { arr = []; byClass.set(key, arr); }
       arr.push(s);
     }
+    const out = [];
     for (const [key, arr] of byClass) {
-      if (arr.length >= 2) this._makeBatch(key, arr);
+      if (arr.length >= 2) { out.push([key, arr]); continue; }
+      // 单艘类别：只有高面数模型（如地球船坞 20 万面、DS9 57 万面）才值得建批，
+      // 否则它永远走普通渲染、没有任何远距低模/像素剔除，从远处看也白烧全量顶点。
+      if (arr.length === 1 && templateTriCount(arr[0].group) >= LONE_BATCH_MIN_TRIS) out.push([key, arr]);
+    }
+    return out;
+  }
+
+  _bakeStats() {
+    let hiTris = 0, loTris = 0, meshes = 0, proxies = 0;
+    for (const b of this.batches) {
+      for (const e of b.entries) {
+        meshes++;
+        hiTris += triCountOf(e.hiGeo);
+        if (e.lodInst) { proxies++; loTris += triCountOf(e.lodInst.geometry); }
+        else loTris += triCountOf(e.hiGeo);
+      }
+    }
+    return { batches: this.batches.length, meshes, proxies, hiTris: Math.round(hiTris), loTris: Math.round(loTris) };
+  }
+
+  /** 按舰级分组；同类 ≥2 艘实例化；单艘但高面数（空间站/旗舰）也建批，让它享受逐实例剔除 + 远距低模 */
+  build(ships) {
+    this.clear();
+    // build 前就在着火的舰（燃烧数据行还在 hullBurn 里）要重新登记，否则批次不会切到受损材质
+    for (const s of ships) if (s?.group && getHullBurnRow(s.group)) this.burning.add(s);
+    for (const [key, arr] of this._batchGroups(ships)) this._makeBatch(key, arr);
+    this.update();
+    return this._bakeStats();
+  }
+
+  /** 加载阶段异步版 build：每建完一个批次让出事件循环并回报进度，顺便烘焙好远距低模代理 */
+  async buildAsync(ships, onProgress = null, yieldFn = null) {
+    this.clear();
+    const t0 = performance.now();
+    for (const s of ships) if (s?.group && getHullBurnRow(s.group)) this.burning.add(s);
+    const groups = this._batchGroups(ships);
+    const total = Math.max(1, groups.length);
+    for (let i = 0; i < groups.length; i++) {
+      const [key, arr] = groups[i];
+      this._makeBatch(key, arr);
+      onProgress?.(i + 1, total, key);
+      if (yieldFn) await yieldFn();
+      else await new Promise((r) => setTimeout(r, 0));
     }
     this.update();
+    const st = this._bakeStats();
+    st.ms = Math.round(performance.now() - t0);
+    console.log('GEO_BAKE ' + JSON.stringify(st));
+    return st;
   }
 
   _makeBatch(key, ships) {
@@ -224,6 +301,7 @@ export class ShipInstancer {
       if (Array.isArray(o.material)) return;      // 多材质网格保留普通渲染
       let isAttach = false;
       for (let p = o; p && p !== template; p = p.parent) {
+        if (!p.visible) return;   // 父级（如“仅室内显示”的 attachment holder）被隐藏 → 整个子树不参与合批
         if (p.name === 'colliderDebug' || p.name === 'noseAxisDebug') return;
         if (p.name === 'attachmentObject' || String(p.name).startsWith('attachment_')) isAttach = true;
       }
@@ -309,6 +387,73 @@ export class ShipInstancer {
     }
   }
 
+  /**
+   * 加载期全批次预热：把每条实例条目（高模 + 远距代理）临时设为「画 1 个实例且可见」，
+   * 让 warmupGpu 的 compileAsync / 预热帧真正为这些 InstancedMesh 上传顶点/索引/实例缓冲、
+   * 上传贴图并编译管线（否则启动时舰队 group.visible=false，count 全为 0，预热完全碰不到它们，
+   * 首次飞入/进入视锥才会同步上传、编译 → 飞着飞着卡一下）。
+   * 结束后必须调用 endWarmup() 还原，由下一帧 update() 重新写入真实 count。
+   */
+  beginWarmup() {
+    if (this._warmup) return this._warmupCount;
+    const saved = [];
+    const ident = new Matrix4();
+    const attrs = [];
+    let n = 0;
+    for (const b of this.batches) {
+      for (const e of b.entries) {
+        for (const inst of [e.inst, e.lodInst]) {
+          if (!inst) continue;
+          saved.push([inst, inst.count, inst.visible, inst.frustumCulled]);
+          inst.setMatrixAt(0, ident);
+          inst.instanceMatrix.needsUpdate = true;
+          inst.count = 1;
+          inst.visible = true;
+          inst.frustumCulled = false;
+          n++;
+        }
+        if (e.burnAttrHi) {
+          attrs.push([e.burnAttrHi, e.burnAttrHi.array[0], e.burnAttrHi.array[1] ?? 0]);
+          e.burnAttrHi.array[0] = 0;
+          e.burnAttrHi.needsUpdate = true;
+        }
+        if (e.burnAttrLo) {
+          attrs.push([e.burnAttrLo, e.burnAttrLo.array[0], e.burnAttrLo.array[1] ?? 0]);
+          e.burnAttrLo.array[0] = 0;
+          e.burnAttrLo.needsUpdate = true;
+        }
+      }
+      // 燃烧材质切回原材质（预热原材质，受损材质在材质组合预热里单独编译）
+      if (b.burnMatOn) {
+        b.burnMatOn = false;
+        for (const e of b.entries) {
+          e.inst.material = e.origMat;
+          if (e.lodInst) e.lodInst.material = e.origMat;
+        }
+      }
+    }
+    this._warmup = { saved, attrs };
+    this._warmupCount = n;
+    return n;
+  }
+
+  endWarmup() {
+    const w = this._warmup;
+    if (!w) return;
+    this._warmup = null;
+    this._warmupCount = 0;
+    for (const [inst, count, visible, frustumCulled] of w.saved) {
+      inst.count = count;
+      inst.visible = visible;
+      inst.frustumCulled = frustumCulled;
+    }
+    for (const [attr, a0, a1] of w.attrs) {
+      attr.array[0] = a0;
+      if (attr.array.length > 1) attr.array[1] = a1;
+      attr.needsUpdate = true;
+    }
+  }
+
   /** 每帧：用舰体组矩阵 × 网格局部矩阵写实例矩阵；传入 camera 时顺带做逐实例视锥剔除 + 像素 LOD */
   update(camera = this._camera) {
     if (camera) {
@@ -374,7 +519,7 @@ export class ShipInstancer {
           // 小部件/挂载件：投影到屏幕上过小就不画（亚像素细节只烧顶点）
           if (partMin && partRel / Math.max(dist, 1e-3) < partMin) continue;
           _m.multiplyMatrices(s.group.matrix, e.local);
-          if (lod && _visRel[i] < LOD_REL_R) {
+          if (lod && this.lodEnabled && _visRel[i] < LOD_REL_R) {
             lod.setMatrixAt(kLo, _m);
             if (e.burnAttrLo) e.burnAttrLo.array[kLo] = _visRow[i];
             kLo++;
@@ -420,7 +565,7 @@ export class ShipInstancer {
           it.hiddenByLod = false;
           // 整舰很小、或单个部件在屏幕上已经很小（直径不足屏高约 11%）时都切低模代理：
           // 近距离大舰的主船体部件仍保留全模型，只有小部件在像素不足时降面，观感与实例化舰队一致。
-          const wantProxy = rel < LOD_REL_R || partRel < LOD_REL_R;
+          const wantProxy = this.lodEnabled && (rel < LOD_REL_R || partRel < LOD_REL_R);
           let want = it.fullGeo;
           if (wantProxy) {
             if (!it.proxyGeo && it.tryProxy) {

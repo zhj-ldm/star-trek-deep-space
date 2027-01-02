@@ -51,9 +51,9 @@ export const NEBULA_KEY = 'nebula';
 export const NEBULA_LABEL = '体积星云';
 const EARTH_KEY = 'earth';
 const HIDE_DIST_M = 2.0e13;    // 相机 far = 4e13；从地球（39 AU ≈ 5.8e12 m）也能看到
-const STEPS_MAX = 96;
-const STEPS_DEFAULT = 80;
-const STEPS_MIN = 44;
+const STEPS_MAX = 72;
+const STEPS_DEFAULT = 56;
+const STEPS_MIN = 16;
 
 /* ============================ 烘焙（一次性） ============================ */
 const VS = `#version 300 es

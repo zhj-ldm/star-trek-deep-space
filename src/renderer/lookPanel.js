@@ -133,7 +133,7 @@ const SCHEMA = [
   { id: 'surfaceLight', label: '表面光照强度倍率', min: 0, max: 1.5, step: 0.01 },
 ];
 
-export function createLookPanel({ params, onChange: onChangeProp, defaults, preset, canToggle }) {
+export function createLookPanel({ params, onChange: onChangeProp, defaults, preset, canToggle, gfx: gfxApi }) {
   if (!document.getElementById('look-panel-style')) {
     const st = document.createElement('style');
     st.id = 'look-panel-style';
@@ -314,9 +314,88 @@ export function createLookPanel({ params, onChange: onChangeProp, defaults, pres
     root.appendChild(row);
   }
 
+  // ---------------- 渲染 / 画质设置（与光照面板合并到同一个入口） ----------------
+  const gfxInputs = new Map();
+  const addGfxGroup = (title) => {
+    const g = document.createElement('div');
+    g.className = 'lp-group';
+    g.textContent = title;
+    root.appendChild(g);
+  };
+  const addGfxSelect = (id, label, options, onChange) => {
+    const row = document.createElement('div');
+    row.className = 'lp-row';
+    const lab = document.createElement('span');
+    lab.className = 'lp-label';
+    lab.textContent = label;
+    const sel = document.createElement('select');
+    sel.className = 'lp-select';
+    for (const o of options) {
+      const op = document.createElement('option');
+      op.value = o.v; op.textContent = o.t;
+      sel.appendChild(op);
+    }
+    const sync = () => { try { sel.value = String(onChange.get()); } catch (_) { /* ignore */ } };
+    sel.addEventListener('change', () => { onChange.set(sel.value); sync(); });
+    gfxInputs.set(id, sync);
+    row.append(lab, sel);
+    root.appendChild(row);
+  };
+  const addGfxToggle = (id, label, onLabel, offLabel, onChange) => {
+    const row = document.createElement('div');
+    row.className = 'lp-row';
+    const lab = document.createElement('span');
+    lab.className = 'lp-label';
+    lab.textContent = label;
+    const wrap = document.createElement('label');
+    wrap.className = 'lp-toggle';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    const st = document.createElement('span');
+    const paint = (on) => { cb.checked = !!on; st.textContent = on ? onLabel : offLabel; };
+    const sync = () => { try { paint(onChange.get()); } catch (_) { /* ignore */ } };
+    cb.addEventListener('change', () => { onChange.set(cb.checked); sync(); });
+    gfxInputs.set(id, sync);
+    wrap.append(cb, st);
+    row.append(lab, wrap);
+    root.appendChild(row);
+    sync();
+  };
+  if (gfxApi && typeof gfxApi.get === 'function') {
+    addGfxGroup('渲染 / 画质设置（即时生效）');
+    addGfxToggle('unlit', '贴图直出（无光照）', '开启 · HDR关', '关闭', {
+      get: () => gfxApi.get().unlit, set: (v) => gfxApi.set('unlit', v),
+    });
+    addGfxToggle('hdr', 'HDR 主画面管线', '开启（Bloom/FXAA）', '关闭（直出）', {
+      get: () => gfxApi.get().hdr, set: (v) => gfxApi.set('hdr', v),
+    });
+    addGfxToggle('fxaa', 'FXAA 抗锯齿', '开', '关', {
+      get: () => gfxApi.get().fxaa, set: (v) => gfxApi.set('fxaa', v),
+    });
+    addGfxSelect('samples', 'MSAA', [
+      { v: '0', t: '关' }, { v: '2', t: 'MSAA 2x' }, { v: '4', t: 'MSAA 4x' },
+    ], { get: () => gfxApi.get().samples, set: (v) => gfxApi.set('samples', Number(v)) });
+    addGfxSelect('resMode', '3D 渲染分辨率', [
+      { v: 'native', t: '原生 Retina' }, { v: 'low', t: 'CSS 1x' }, { v: 'half', t: '0.5x（省性能）' },
+    ], { get: () => gfxApi.get().resMode, set: (v) => gfxApi.set('resMode', v) });
+    addGfxSelect('tone', '色调映射', [
+      { v: 'aces', t: 'ACES' }, { v: 'agx', t: 'AgX' }, { v: 'neutral', t: 'Neutral' },
+      { v: 'reinhard', t: 'Reinhard' }, { v: 'linear', t: 'Linear' },
+    ], { get: () => gfxApi.get().tone, set: (v) => gfxApi.set('tone', v) });
+    addGfxToggle('farLod', '远距低模 LOD', '开（省性能）', '关（完整模型）', {
+      get: () => gfxApi.get().farLod, set: (v) => gfxApi.set('farLod', v),
+    });
+    addGfxToggle('bloom', 'Bloom 泛光', '开', '关', {
+      get: () => gfxApi.get().bloom, set: (v) => gfxApi.set('bloom', v),
+    });
+    addGfxGroup('光照与画面（布光参数）');
+  }
+
+  const refreshGfx = () => { for (const fn of gfxInputs.values()) { try { fn(); } catch (_) { /* ignore */ } } };
+
   const hint = document.createElement('div');
   hint.className = 'lp-hint';
-  hint.textContent = '按 ` 或 F2（或点顶栏“布光”按钮）呼出/隐藏 · 改完可点右上角复制全部数据';
+  hint.textContent = '按 ` 或 F2（或点顶栏“画质·光照”按钮）呼出/隐藏 · 改完可点右上角复制全部数据';
   root.appendChild(hint);
 
   // 面板内按下鼠标/按键不传给游戏（避免拖到相机/触发快捷键）
@@ -405,11 +484,13 @@ export function createLookPanel({ params, onChange: onChangeProp, defaults, pres
     el: root,
     params,
     visible: false,
-    show(v = true) { panel.visible = v; root.classList.toggle('open', v); },
+    show(v = true) { panel.visible = v; root.classList.toggle('open', v); if (v) refreshGfx(); },
     toggle() {
       if (canToggle && !canToggle()) return;
+      if (!panel.visible) refreshGfx();
       panel.show(!panel.visible);
     },
+    refreshGfx,
     copyAll,
     sync() {
       for (const item of SCHEMA) {
@@ -424,8 +505,8 @@ export function createLookPanel({ params, onChange: onChangeProp, defaults, pres
   // 顶栏也放一个可点的小按钮（鼠标用户 / 键盘布局差异时兜底）
   const btnTop = document.createElement('button');
   btnTop.id = 'look-toggle';
-  btnTop.textContent = '布光`';
-  btnTop.title = '布光调参面板（快捷键 `）';
+  btnTop.textContent = '画质·光照';
+  btnTop.title = '画质 / 渲染 / 光照设置（快捷键 `）';
   btnTop.style.cssText = 'flex:none;margin-left:8px;background:rgba(127,196,255,0.12);color:#cfe3f5;'
     + 'border:1px solid rgba(120,170,220,0.35);border-radius:4px;padding:2px 7px;font:10.5px/1 ui-monospace,Menlo,monospace;cursor:pointer;';
   for (const ev of ['pointerdown', 'mousedown']) btnTop.addEventListener(ev, (e) => e.stopPropagation());

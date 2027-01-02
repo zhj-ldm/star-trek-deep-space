@@ -1,8 +1,9 @@
 // 渲染层入口：行星（cube-sphere LOD + 大气单次散射）+ 企业号 D + 飞行控制 + HUD
 import {
   Scene, PerspectiveCamera, Color, Vector3, Quaternion, Group, Matrix4,
-  DirectionalLight, HemisphereLight, AmbientLight, PointLight, ACESFilmicToneMapping,
-  Mesh, SphereGeometry, BoxGeometry, CylinderGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
+  DirectionalLight, HemisphereLight, AmbientLight, PointLight,
+  ACESFilmicToneMapping, AgXToneMapping, NeutralToneMapping, ReinhardToneMapping, LinearToneMapping,
+  Mesh, InstancedMesh, InstancedBufferAttribute, SphereGeometry, BoxGeometry, CylinderGeometry, MeshStandardMaterial, MeshBasicMaterial, Euler,
 } from 'three';
 import { WebGPURenderer, RenderPipeline, PMREMGenerator } from 'three/webgpu';
 import { pass, renderOutput } from 'three/tsl';
@@ -40,6 +41,7 @@ import { ShipAudio } from './audio/shipAudio.js';
 import { BgmPlayer } from './audio/bgmPlayer.js';
 import { Autopilot } from './autopilot.js';
 import { loadShipCatalog, presentStartScreen } from './startScreen.js';
+import { showLoading, setLoading, hideLoading, loadingError, yieldForPaint } from './loadingScreen.js';
 import { prepareCampaign, readCampaign, listCampaigns } from './campaign/campaignRuntime.js';
 import { CombatSystem } from './combat/CombatSystem.js';
 import { NpcCombat } from './combat/npcCombat.js';
@@ -48,6 +50,7 @@ import { FleetAI } from './fleet/fleetAI.js';
 import { FxLayer } from './combat/fxLayer.js';
 import { SpatialGrid } from './combat/spatialGrid.js';
 import { ShipExplosion, buildExplosionWarmupGroup } from './combat/shipExplosion.js';
+import { damagedMaterialFor, prewarmHullBurn } from './combat/hullBurn.js';
 import { updatePhaserImpactFx, updatePhaserHitFlashFx } from './combat/phaserImpactFx.js';
 import { resolveShipModelUrl, mergeShipInstance } from '../shared/ship/shipConfig.js';
 import { normalizeCampaignEntry, findForcedPlayerDef, withPlacement, hasPlacement, resolveFleetList, CAMPAIGN_FLEET_ID } from '../shared/campaign/campaignEntry.js';
@@ -134,9 +137,16 @@ const el = {
   time: document.getElementById('hud-time'),
   fps: document.getElementById('hud-fps'),
   banner: document.getElementById('hud-msg'),
-  interiorLampBtn: document.getElementById('btn-interior-lamp'),
-  interiorLampK: document.getElementById('hud-interior-lamp-k'),
-  interiorLampV: document.getElementById('hud-interior-lamp-v'),
+  interiorLampBtn: document.getElementById('btn-interior-lamp'),       // 整行容器（白/暖两半共用一个显隐）
+  interiorLampWhiteBtn: document.getElementById('btn-interior-lamp-white'),
+  interiorLampWarmBtn: document.getElementById('btn-interior-lamp-warm'),
+  interiorLampWhiteK: document.getElementById('hud-interior-lamp-white-k'),
+  interiorLampWarmK: document.getElementById('hud-interior-lamp-warm-k'),
+  interiorLampLevelRow: document.getElementById('row-interior-lamp-level'),
+  interiorLampLevelBar: document.getElementById('interior-lamp-level-bar'),
+  interiorLampLevelFill: document.getElementById('interior-lamp-level-fill'),
+  interiorLampLevelK: document.getElementById('hud-interior-lamp-level-k'),
+  interiorLampLevelV: document.getElementById('hud-interior-lamp-level-v'),
 };
 // ---------------- 本舰被摧毁：爆炸 → 10 秒后接管其他飞船（保留当前世界）或退出
 const deathEl = {
@@ -257,10 +267,245 @@ let mainPassColor = null;        // 主画面离屏场景颜色节点（bloomStr
 let mainBloomOut = null;         // sceneColor + bloomNode（预建一次，切换时复用节点树，不重复编译）
 let mainBloomActive = false;     // 当前输出节点是否挂着 Bloom
 let mainOutNodes = null;         // { bloom, plain }：最终输出节点（含 FXAA 抗锯齿包装；aa 关时就是裸场景色）
+let mainScenePass = null;        // 当前主场景 scenePass（重建抗锯齿模式时用于释放旧 RT）
+let mainFxaaNodes = [];          // 当前管线创建的 FXAA 输入 RTT 节点（重建时释放）
 function mainOutNode(useBloom) {
   if (mainOutNodes) return useBloom && mainOutNodes.bloom ? mainOutNodes.bloom : mainOutNodes.plain;
   return useBloom ? mainBloomOut : mainPassColor;
 }
+// ---------------- 主场景画质开关（开始界面预设 + 游戏内调试面板独立切换）
+// 开始界面预设只负责给出初始组合；游戏内面板可分别开关 HDR / FXAA / MSAA / 3D 分辨率做性能对比。
+// dpr: null = 跟随 `min(devicePixelRatio, 2)`；dpr: 1 = 3D 场景用 CSS 1x 渲染，HUD(DOM) 仍保持 Retina 锐利。
+const MAIN_AA_MODES = [
+  { id: 'fxaa', label: 'FXAA', samples: 0, fxaa: true, dpr: null },
+  { id: 'msaa2', label: 'MSAA 2x', samples: 2, fxaa: true, dpr: null },
+  { id: 'msaa4', label: 'MSAA 4x', samples: 4, fxaa: true, dpr: null },
+  { id: 'msaa4_1x', label: 'MSAA 4x · 1x', samples: 4, fxaa: true, dpr: 1 },
+  { id: 'off', label: '关', samples: 0, fxaa: false, dpr: null },
+];
+let mainAAModeIdx = (() => {
+  // 开始界面永久保存的档位优先；默认 = FXAA（MSAA 关闭，实测 MSAA 对观感提升不大且很吃性能）
+  let saved = null;
+  let ver = 0;
+  try {
+    saved = localStorage.getItem('mainSceneAA');
+    ver = +(localStorage.getItem('mainSceneAAVer') || 0);
+    // v2 迁移：旧版默认 msaa2 → 统一改为默认 FXAA（只迁移一次，之后用户手动选什么就保留什么）
+    if (ver < 2) {
+      saved = 'fxaa';
+      localStorage.setItem('mainSceneAA', 'fxaa');
+      localStorage.setItem('mainSceneAAVer', '2');
+    }
+  } catch (_) { /* ignore */ }
+  const si = MAIN_AA_MODES.findIndex((m) => m.id === saved);
+  if (si >= 0) return si;
+  const di = MAIN_AA_MODES.findIndex((m) => m.id === 'fxaa');
+  return di >= 0 ? di : 0;
+})();
+const baseDisplayDpr = () => Math.min(window.devicePixelRatio || 1, 2);
+const TONE_MAPPING_MODES = [
+  { id: 'aces', label: 'ACES', v: ACESFilmicToneMapping },
+  { id: 'agx', label: 'AgX', v: AgXToneMapping },
+  { id: 'neutral', label: 'Neutral', v: NeutralToneMapping },
+  { id: 'reinhard', label: 'Reinhard', v: ReinhardToneMapping },
+  { id: 'linear', label: 'Linear', v: LinearToneMapping },
+];
+function toneMappingValue(id) { return (TONE_MAPPING_MODES.find((m) => m.id === id) || TONE_MAPPING_MODES[0]).v; }
+// 运行时画质状态（游戏内面板独立修改，不写 localStorage；开始界面下拉框仍是持久预设）
+// resMode: 'native' = Retina 原生（min(dpr,2)）；'low' = CSS 1x；'half' = 0.5x（省性能测试档）
+const gfxState = (() => {
+  const m = MAIN_AA_MODES[mainAAModeIdx] || MAIN_AA_MODES[0];
+  return {
+    hdr: true, fxaa: m.fxaa !== false, samples: Math.max(0, m.samples | 0),
+    resMode: m.dpr === 1 ? 'low' : 'native',
+    tone: 'aces',
+  };
+})();
+function currentMainAAPixelRatio() {
+  const base = baseDisplayDpr();
+  if (gfxState.resMode === 'low') return Math.min(1, base);
+  if (gfxState.resMode === 'half') return Math.max(0.5, base * 0.5);
+  return base;
+}
+function currentMainAAMode() {
+  // 返回当前独立开关最接近的预设名（供调试/日志）
+  if (!gfxState.hdr) return { id: 'hdr_off', label: 'HDR关' };
+  const low = gfxState.resMode === 'low';
+  const m = gfxState.resMode === 'half' ? null
+    : MAIN_AA_MODES.find((x) => x.fxaa === gfxState.fxaa && x.samples === gfxState.samples && ((x.dpr === 1) === low));
+  return m || { id: 'custom', label: `FXAA${gfxState.fxaa ? '开' : '关'}·MSAA${gfxState.samples || '关'}·${gfxState.resMode}` };
+}
+function disposeMainPipeline() {
+  try { renderPipeline?.dispose?.(); } catch (_) { /* ignore */ }
+  try { mainScenePass?.dispose?.(); } catch (_) { /* ignore */ }
+  try { window.__bloomNode?.dispose?.(); } catch (_) { /* ignore */ }
+  for (const n of mainFxaaNodes) { try { n?.dispose?.(); } catch (_) { /* ignore */ } }
+  mainFxaaNodes = [];
+  window.__bloomNode = null;
+  window.__renderPipeline = null;
+  renderPipeline = null;
+  mainScenePass = null;
+  mainPassColor = null;
+  mainBloomOut = null;
+  mainOutNodes = null;
+  mainBloomActive = false;
+  fxLayer?.setMainDepth(null);
+}
+function logGfxState(tag = 'GFX_STATE') {
+  console.log(tag + ' ' + JSON.stringify({
+    hdr: gfxState.hdr, fxaa: gfxState.fxaa, msaa: gfxState.samples, resMode: gfxState.resMode,
+    tone: gfxState.tone, pixelRatio: currentMainAAPixelRatio(),
+    drawingBuffer: renderer ? `${renderer.domElement?.width}x${renderer.domElement?.height}` : '',
+  }));
+}
+function applyGfxRuntime() {
+  if (!renderer) {
+    logGfxState('GFX_STATE_STAGED');
+    return gfxState.hdr ? (MAIN_AA_MODES.find((m) => m.fxaa === gfxState.fxaa && m.samples === gfxState.samples && ((m.dpr === 1) === (gfxState.resMode === 'low')) && gfxState.resMode !== 'half')?.id || 'custom') : 'hdr_off';
+  }
+  if (renderer.toneMapping !== toneMappingValue(gfxState.tone)) renderer.toneMapping = toneMappingValue(gfxState.tone);
+  renderer.setPixelRatio(currentMainAAPixelRatio());
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  disposeMainPipeline();
+  if (gfxState.hdr && LOOK.useMainPipeline !== false) createMainPipeline();
+  try { applyLook(lookParams); } catch (_) { /* 启动早期尚未初始化 lookParams */ }
+  logGfxState();
+  return gfxState.hdr ? (MAIN_AA_MODES.find((m) => m.fxaa === gfxState.fxaa && m.samples === gfxState.samples && ((m.dpr === 1) === (gfxState.resMode === 'low')) && gfxState.resMode !== 'half')?.id || 'custom') : 'hdr_off';
+}
+function applyMainAAMode(idx) {
+  const n = MAIN_AA_MODES.length;
+  mainAAModeIdx = ((Number(idx) | 0) % n + n) % n;
+  const mode = MAIN_AA_MODES[mainAAModeIdx];
+  // 开始界面预设：统一把 HDR 打开、色调映射回 ACES，并按预设设置三维抗锯齿组合
+  gfxState.hdr = true;
+  gfxState.fxaa = mode.fxaa !== false;
+  gfxState.samples = Math.max(0, mode.samples | 0);
+  gfxState.resMode = mode.dpr === 1 ? 'low' : 'native';
+  gfxState.tone = 'aces';
+  if (unlitTextureMode) gfxState.hdr = false;   // 贴图直出模式下保持 HDR 关闭
+  return applyGfxRuntime();
+}
+function setMainAAMode(idOrIdx) {
+  if (typeof idOrIdx === 'number') return applyMainAAMode(idOrIdx);
+  const i = MAIN_AA_MODES.findIndex((m) => m.id === idOrIdx || m.label === idOrIdx);
+  if (i < 0) return currentMainAAMode().id;
+  return applyMainAAMode(i);
+}
+function cycleMainAAMode() { return applyMainAAMode(mainAAModeIdx + 1); }
+let gfxBloomRestoreStrength = 0.10;
+function currentBloomOn() {
+  const bn = window.__bloomNode;
+  const st = bn ? bn.strength.value : (lookParams?.bloomStrength ?? LOOK.bloom?.strength ?? 0);
+  return gfxState.hdr && (st > 0.0005);
+}
+function setGfxField(key, value) {
+  if (key === 'hdr') gfxState.hdr = !!value;
+  else if (key === 'fxaa') gfxState.fxaa = !!value;
+  else if (key === 'samples') gfxState.samples = (value === 2 || value === 4) ? value : 0;
+  else if (key === 'resMode') gfxState.resMode = (value === 'low' || value === 'half') ? value : 'native';
+  else if (key === 'lowRes') gfxState.resMode = value ? 'low' : 'native';
+  else if (key === 'tone') gfxState.tone = TONE_MAPPING_MODES.some((m) => m.id === value) ? value : 'aces';
+  else if (key === 'bloom') {
+    const on = !!value;
+    if (on) {
+      if (lookParams.bloomStrength <= 0.0005) lookParams.bloomStrength = gfxBloomRestoreStrength || 0.10;
+    } else {
+      if (lookParams.bloomStrength > 0.0005) gfxBloomRestoreStrength = lookParams.bloomStrength;
+      lookParams.bloomStrength = 0;
+    }
+    applyLook(lookParams);
+    return currentMainAAMode().id;
+  } else return currentMainAAMode().id;
+  return applyGfxRuntime();
+}
+window.__setMainAA = setMainAAMode;
+window.__cycleMainAA = cycleMainAAMode;
+window.__getMainAA = () => currentMainAAMode().id;
+window.__setGfx = setGfxField;
+window.__getGfx = () => ({ ...gfxState, pixelRatio: currentMainAAPixelRatio() });
+window.addEventListener('main-aa-mode', (e) => { setMainAAMode(e.detail); });
+
+// ---------------- 贴图直出模式（开始界面开关） ----------------
+// 开启后：所有飞船 / 空间站 / 内饰模型把 PBR 材质替换成无光照 MeshBasicMaterial，
+// 直接输出 albedo 贴图（toneMapped=false，不经过色调映射）；同时彻底关闭主画面 HDR 管线
+// （gfxState.hdr=false → renderer.render 直出，无 scenePass HalfFloat 离屏、无 Bloom、无 FXAA）。
+// 关闭时把原材质对象原样还原（原材质上的节点/环境/受损逻辑一直保留，不受影响）。
+let unlitTextureMode = false;
+let unlitPrevHdr = null;
+const unlitMatCache = new Map();   // 原材质 -> 贴图直出材质
+function makeUnlitTextureMaterial(m) {
+  if (!m || !m.isMeshStandardMaterial || m.isMeshBasicMaterial) return m;
+  let u = unlitMatCache.get(m);
+  if (u) return u;
+  const hasMap = !!m.map;
+  u = new MeshBasicMaterial({
+    map: hasMap ? m.map : null,
+    color: hasMap ? 0xffffff : (m.color ? m.color.clone() : new Color(0xffffff)),
+    transparent: !!m.transparent,
+    opacity: m.opacity ?? 1,
+    alphaTest: m.alphaTest || 0,
+    side: m.side,
+    depthWrite: m.depthWrite !== false,
+    depthTest: m.depthTest !== false,
+    blending: m.blending,
+    vertexColors: !!m.vertexColors,
+    toneMapped: false,          // 贴图直出：不做 ACES/色调映射
+    fog: false,
+    wireframe: !!m.wireframe,
+  });
+  if (hasMap) u.color.setRGB(1, 1, 1);   // 贴图直出：不再乘材质固有色
+  u.name = 'unlitTex_' + (m.name || '');
+  u.needsUpdate = true;
+  unlitMatCache.set(m, u);
+  return u;
+}
+function swapMeshToUnlit(o, on) {
+  if (!on) {
+    const orig = o.userData.__unlitOrigMat;
+    if (!orig) return false;
+    delete o.userData.__unlitOrigMat;
+    o.material = orig;
+    return true;
+  }
+  if (o.userData.__unlitOrigMat) return false;
+  const cur = o.material;
+  const arr = Array.isArray(cur) ? cur : [cur];
+  if (!arr.some((m) => m && m.isMeshStandardMaterial && !m.isMeshBasicMaterial)) return false;
+  o.userData.__unlitOrigMat = cur;
+  o.material = Array.isArray(cur) ? cur.map((m) => makeUnlitTextureMaterial(m)) : makeUnlitTextureMaterial(cur);
+  return true;
+}
+function applyUnlitTextureMode(on) {
+  const next = !!on;
+  const changed = next !== unlitTextureMode;
+  unlitTextureMode = next;
+  const roots = [];
+  try { if (playerGroup) roots.push(playerGroup); } catch (_) { /* ignore */ }
+  try { for (const s of aiShips) if (s?.group) roots.push(s.group); } catch (_) { /* ignore */ }
+  try { if (shipInstancer?.root) roots.push(shipInstancer.root); } catch (_) { /* ignore */ }
+  let converted = 0, restored = 0;
+  for (const root of roots) {
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      if (next) { if (swapMeshToUnlit(o, true)) converted++; }
+      else if (swapMeshToUnlit(o, false)) restored++;
+    });
+  }
+  if (next) {
+    if (unlitPrevHdr === null) unlitPrevHdr = gfxState.hdr;
+    if (gfxState.hdr) { gfxState.hdr = false; applyGfxRuntime(); }
+  } else if (changed) {
+    const back = unlitPrevHdr === null ? true : unlitPrevHdr;
+    unlitPrevHdr = null;
+    if (gfxState.hdr !== back) { gfxState.hdr = back; applyGfxRuntime(); }
+  }
+  console.log('UNLIT_TEXTURE_MODE ' + JSON.stringify({ on: next, converted, restored, hdr: gfxState.hdr }));
+  return next;
+}
+window.__setUnlitTextures = applyUnlitTextureMode;
+window.__getUnlitTextures = () => unlitTextureMode;
+window.addEventListener('unlit-textures', (e) => { applyUnlitTextureMode(!!e.detail); });
+
 let backendName = 'unknown';
 async function createRenderer() {
   try {
@@ -291,10 +536,10 @@ async function createRenderer() {
   // 固定像素比（Retina 上 = 2 的整数倍原生分辨率），不再做自适应分辨率降档：
   // 之前按 0.25 步进降到 1.75/1.5/1.25 这类分数 DPR，渲染缓冲不再是 CSS 尺寸的整数倍，
   // 合成器双线性放大后细节发糊、像素映射不均（“进入之后变糙”），已整段移除。
-  // 帧率靠 CONFIG.look.bloom.samples 控制 MSAA 开销（默认 0=关；HalfFloat MSAA 带宽太贵），不动分辨率。
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  // 画质状态决定像素比（Retina 2x 或 CSS 1x）。
+  renderer.setPixelRatio(currentMainAAPixelRatio());
   renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.toneMapping = ACESFilmicToneMapping;
+  renderer.toneMapping = toneMappingValue(gfxState.tone);
   renderer.toneMappingExposure = LOOK.exposure ?? 1.0;
 }
 
@@ -332,16 +577,18 @@ async function initEnvironmentLighting() {
  * 任何环节创建失败都自动退回 renderer.render 直出，不影响可玩性。
  */
 function createMainPipeline() {
-  if (LOOK.useMainPipeline === false) {
-    console.log('MAIN_PIPELINE off (direct render)');
+  if (LOOK.useMainPipeline === false || !gfxState.hdr) {
+    console.log('MAIN_PIPELINE off (direct render)' + (gfxState.hdr ? '' : ' · HDR off'));
     fxLayer?.setMainDepth(null);
     return;
   }
   const b = LOOK.bloom ?? {};
   try {
     const rp = new RenderPipeline(renderer);
-    const samples = Math.max(0, b.samples ?? 0);
+    const aaMode = currentMainAAMode();
+    const samples = Math.max(0, gfxState.samples | 0);
     const scenePass = pass(scene, camera, { samples });
+    mainScenePass = scenePass;
     // 武器特效层直接复用主场景真实深度做遮挡（所有主场景物体自动挡光束/鱼雷/爆炸）
     fxLayer?.setMainDepth(scenePass.renderTarget.depthTexture ?? null);
     const sceneColor = scenePass.getTextureNode('output');
@@ -350,23 +597,30 @@ function createMainPipeline() {
     // depthTexture 会是多采样的，FX 层用 textureLoad 读 sample 0 做遮挡，three 已支持。
     // 最终 LDR 画面上叠 1 趟 FXAA：renderOutput 先做 ACES 色调映射 + sRGB 编码，FXAA 在 sRGB 空间平滑高对比硬边，
     // 之后管线不再重复做色彩变换（outputColorTransform=false）。
-    const aaOn = b.aa !== false;
-    const mkOut = (col) => (aaOn ? fxaa(renderOutput(col, renderer.toneMapping, renderer.outputColorSpace)) : col);
+    const aaOn = gfxState.fxaa === true;
+    const mkOut = (col) => {
+      if (!aaOn) return col;
+      const fx = fxaa(renderOutput(col, renderer.toneMapping, renderer.outputColorSpace));
+      if (fx?.textureNode) mainFxaaNodes.push(fx.textureNode);
+      return fx;
+    };
     rp.outputColorTransform = !aaOn;
     if (b.enabled === false) {
       mainBloomOut = null;
       mainBloomActive = false;
       mainOutNodes = { bloom: null, plain: mkOut(sceneColor) };
       rp.outputNode = mainOutNodes.plain;
-      console.log('MAIN_PIPELINE_READY (pass-through, bloom off) ' + JSON.stringify({ samples, aa: aaOn ? 'fxaa' : 'off' }));
+      console.log('MAIN_PIPELINE_READY (pass-through, bloom off) ' + JSON.stringify({ aaMode: aaMode.id, samples, aa: aaOn ? 'fxaa' : 'off', pixelRatio: currentMainAAPixelRatio() }));
     } else {
       const bloomNode = bloom(sceneColor, b.strength ?? 0.22, b.radius ?? 0.36, b.threshold ?? 1.5);
+      // Bloom 内部再降一档分辨率（默认 0.5 → 0.25）：5 级 mip 模糊总像素量降为 1/4，泛光本来就糊，观感几乎无差
+      bloomNode.setResolutionScale(0.25);
       mainBloomOut = sceneColor.add(bloomNode);
       mainBloomActive = (b.strength ?? 0.22) > 0.0005;
       mainOutNodes = { bloom: mkOut(mainBloomOut), plain: mkOut(mainPassColor) };
       rp.outputNode = mainOutNode(mainBloomActive);
       window.__bloomNode = bloomNode;
-      console.log('MAIN_PIPELINE_READY ' + JSON.stringify({ samples, strength: b.strength, radius: b.radius, threshold: b.threshold, bloomActive: mainBloomActive, aa: aaOn ? 'fxaa' : 'off' }));
+      console.log('MAIN_PIPELINE_READY ' + JSON.stringify({ aaMode: aaMode.id, samples, strength: b.strength, radius: b.radius, threshold: b.threshold, bloomActive: mainBloomActive, aa: aaOn ? 'fxaa' : 'off', pixelRatio: currentMainAAPixelRatio() }));
     }
     renderPipeline = rp;
     window.__renderPipeline = rp;
@@ -378,12 +632,79 @@ function createMainPipeline() {
 }
 
 /**
+ * 预热辅助：按「原材质结构签名」收集一批代表性船壳材质（避免几百个同构材质重复编译）。
+ * 受损/燃烧材质是给船壳标准材质叠加损伤节点生成的克隆；同结构签名的材质共用同一管线组合。
+ */
+function collectDamagedWarmupReps() {
+  const seen = new Set();
+  const reps = [];
+  const visit = (root) => root?.traverse?.((o) => {
+    if (!o.isMesh || !o.material) return;
+    const arr = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of arr) {
+      if (!m?.isMeshStandardMaterial || m.isNodeMaterial) continue;
+      if (m.transparent || m.depthWrite === false) continue;
+      if (m.userData?.__hullBurnDamaged) continue;
+      const sig = [
+        m.isMeshPhysicalMaterial ? 'P' : 'S', m.map ? 1 : 0, m.normalMap ? 1 : 0, m.roughnessMap ? 1 : 0,
+        m.metalnessMap ? 1 : 0, m.emissiveMap ? 1 : 0, m.aoMap ? 1 : 0, m.vertexColors ? 1 : 0,
+        m.side, m.flatShading ? 1 : 0, m.alphaTest > 0 ? 1 : 0, m.isMeshPhysicalMaterial && m.clearcoat ? 1 : 0,
+      ].join('|');
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      reps.push(m);
+    }
+  });
+  visit(playerGroup);
+  for (const s of aiShips) visit(s?.group);
+  return reps;
+}
+
+function buildDamagedWarmupGroup(materials, { objectVariant = true, instancedVariant = true } = {}) {
+  const g = new Group();
+  if (!materials?.length) return g;
+  let geoObj = null, geoInst = null;
+  for (const m of materials) {
+    if (objectVariant) {
+      let dm = null;
+      try { dm = damagedMaterialFor(m, false); } catch { dm = null; }
+      if (dm && dm !== m) {
+        if (!geoObj) geoObj = new BoxGeometry(0.05, 0.05, 0.05);
+        const mesh = new Mesh(geoObj, dm);
+        mesh.frustumCulled = false;
+        g.add(mesh);
+      }
+    }
+    if (instancedVariant) {
+      let dm = null;
+      try { dm = damagedMaterialFor(m, true); } catch { dm = null; }
+      if (dm && dm !== m) {
+        if (!geoInst) geoInst = new BoxGeometry(0.05, 0.05, 0.05);
+        const ig = geoInst.clone();
+        ig.setAttribute('burnRow', new InstancedBufferAttribute(new Float32Array([0]), 1));
+        const im = new InstancedMesh(ig, dm, 1);
+        im.frustumCulled = false;
+        g.add(im);
+      }
+    }
+  }
+  return g;
+}
+
+/**
  * 预编译 / 预热：加载阶段把全场景的材质管线、贴图与顶点缓冲先提交给 GPU。
  * 否则飞行中第一次看到星球表面、空间站或其他舰级时，WebGPU 会在渲染帧内
  * 临时编译管线/上传贴图，出现 100~300 ms 的一次性掉帧。
+ *
+ * 本轮补齐：
+ *  - 全批次 GPU 预热：实例化舰队（高模 + 远距代理）启动时 group.visible=false、count=0，
+ *    以前 compileAsync 完全碰不到它们；现在临时每条实例条目画 1 个实例并可见，把顶点/索引/
+ *    实例缓冲、贴图、管线全部提前上传编译；
+ *  - 隐藏内饰/附件预热：玩家舰的 interior-only 附件、interiorGroup、AI 舰组等隐藏子树临时展开参与预热；
+ *  - 材质管线组合预热：船壳受损/燃烧材质（对象版 + 实例版）、爆炸透明材质、HDR 开/关、FX 层。
  */
-async function warmupGpu() {
-  if (!renderer?.compileAsync) return;
+async function warmupGpu(onProgress = null) {
+  if (!renderer?.compileAsync) { onProgress?.(1); return; }
   const t0 = performance.now();
   const restore = [];
   scene.traverse((o) => {
@@ -398,18 +719,54 @@ async function warmupGpu() {
   for (const ps of planets.values()) {
     if (ps.root?.visible) { ps.root.visible = false; hiddenRoots.push(ps.root); }
   }
+  // 全批次预热：实例条目临时可见、各画 1 个实例
+  let instWarm = 0;
+  try { instWarm = shipInstancer?.beginWarmup?.() ?? 0; } catch (e) { console.warn('INST_WARMUP_FAIL ' + (e?.message || e)); }
+
+  // 隐藏子树临时显示（内饰附件 / interiorGroup / AI 舰组等）；__instancedHidden 原网格与调试线不动
+  const restoreVis = [];
+  const skipReveal = (o) => o.userData?.__instancedHidden || o.name === 'colliderDebug' || o.name === 'noseAxisDebug';
+  const revealTree = (root) => {
+    if (!root) return;
+    const walk = (o) => {
+      if (!o || skipReveal(o)) return;
+      if (!o.visible) { restoreVis.push(o); o.visible = true; }
+      const ch = o.children;
+      if (ch) for (let i = 0; i < ch.length; i++) walk(ch[i]);
+    };
+    walk(root);
+  };
+  try {
+    revealTree(playerGroup);
+    for (const s of aiShips) revealTree(s?.group);
+  } catch (e) { console.warn('REVEAL_WARMUP_FAIL ' + (e?.message || e)); }
+
+  let compileEl = null, compileTotal = 0;
   try {
     await renderer.compileAsync(scene, camera, null, (e) => {
       if (!e?.total) return;
+      compileEl = e.loaded; compileTotal = e.total;
+      onProgress?.(e.loaded / e.total);
       el.banner.style.display = 'block';
       el.banner.textContent = L(`预编译渲染管线… ${e.loaded}/${e.total}`, `Precompiling render pipelines… ${e.loaded}/${e.total}`);
     });
   } catch (err) {
     console.warn('GPU_WARMUP_FAIL ' + (err?.message || err));
-  } finally {
-    for (const o of restore) o.frustumCulled = true;
-    for (const r of hiddenRoots) r.visible = true;
   }
+
+  // 船壳受损/燃烧材质组合预热（对象版 + 实例版）：首次被击中不再现场编译管线
+  let dmgStat = { reps: 0, nodes: 0 };
+  try {
+    const reps = collectDamagedWarmupReps();
+    const dmgGroup = buildDamagedWarmupGroup(reps);
+    dmgStat.reps = reps.length;
+    dmgStat.nodes = dmgGroup.children.length;
+    if (dmgGroup.children.length) await renderer.compileAsync(dmgGroup, camera);
+    onProgress?.(Math.min(0.98, 1 - 0.02));
+  } catch (err) {
+    console.warn('DMG_WARMUP_FAIL ' + (err?.message || err));
+  }
+
   // 舰船爆炸碎片透明材质预热：提前编译透明管线，避免首次击毁敌舰时现场编译卡顿
   try {
     const exGroups = [playerGroup];
@@ -426,8 +783,10 @@ async function warmupGpu() {
       if (mainBloomOut && mainPassColor) {
         // 把 Bloom 开/关两套输出节点（各自带 FXAA 包装）都提前跑一遍，首次切换不现场编译管线
         renderPipeline.outputNode = mainOutNode(!mainBloomActive);
+        renderPipeline.needsUpdate = true;
         renderPipeline.render();
         renderPipeline.outputNode = mainOutNode(mainBloomActive);
+        renderPipeline.needsUpdate = true;
         renderPipeline.render();
       }
     } catch (err) { console.warn('MAIN_PIPELINE_WARMUP_FAIL ' + (err?.message || err)); }
@@ -452,9 +811,42 @@ async function warmupGpu() {
       for (const [o, v, f] of restoreFx) { o.visible = v; o.frustumCulled = f; }
     }
   }
+  // 还原隐藏子树 / 实例预热状态 / 行星根 / 视锥剔除标记
+  for (let i = restoreVis.length - 1; i >= 0; i--) restoreVis[i].visible = false;
+  try { shipInstancer?.endWarmup?.(); } catch (e) { console.warn('INST_WARMUP_END_FAIL ' + (e?.message || e)); }
+  for (const r of hiddenRoots) r.visible = true;
+  for (const o of restore) o.frustumCulled = true;
+  try { if (planetReady) shipInstancer?.update?.(); } catch {}
   console.log('GPU_WARMUP ' + JSON.stringify({
     ms: Math.round(performance.now() - t0), objects: restore.length,
+    compiled: compileTotal, instWarm, revealed: restoreVis.length,
+    dmg: dmgStat,
   }));
+}
+
+/** 进入场景后分帧后台预热剩余船壳受损材质变体（不阻塞首帧；避免攻击火星船坞等首次开火卡顿） */
+function scheduleFleetDamagedWarmup() {
+  try {
+    const reps = collectDamagedWarmupReps();
+    if (!reps.length) return;
+    let i = 0;
+    const step = () => {
+      if (i >= reps.length) { window.__dmgBgWarm = { total: reps.length, done: reps.length }; return; }
+      const batch = reps.slice(i, i + 1);
+      i += 1;
+      try {
+        const g = buildDamagedWarmupGroup(batch);
+        if (g.children.length && renderer?.compileAsync) {
+          renderer.compileAsync(g, camera).catch(() => {});
+        }
+      } catch {}
+      window.__dmgBgWarm = { total: reps.length, done: i };
+      const next = () => (i < reps.length ? (typeof requestIdleCallback === 'function' ? requestIdleCallback(step, { timeout: 4000 }) : setTimeout(step, 1200)) : null);
+      next();
+    };
+    const start = () => (typeof requestIdleCallback === 'function' ? requestIdleCallback(step, { timeout: 5000 }) : setTimeout(step, 1500));
+    start();
+  } catch (e) { console.warn('DMG_BG_WARMUP_FAIL ' + (e?.message || e)); }
 }
 
 // ---------------- 光照（太阳方向与大气散射一致；强度可在 profile.lighting 覆盖）
@@ -745,6 +1137,7 @@ function applyLook(p) {
     const want = p.bloomStrength > 0.0005;
     if (want !== mainBloomActive) {
       renderPipeline.outputNode = mainOutNode(want);
+      renderPipeline.needsUpdate = true;
       mainBloomActive = want;
     }
   }
@@ -780,6 +1173,21 @@ warpFx.onEngaged = () => {
 // ---------------- AI 舰船（同级舰共享一个类文件夹，实例来自 ships/index.json）
 const aiShips = [];
 const shipInstancer = new ShipInstancer(scene);
+// 远处 AI 舰是否切低模 LOD 代理：默认开。只在整艘舰投影直径 < 约 5.6% 屏高（≈45px）时才换代理，
+// 近处/玩家本舰始终全模型，观感无损；关掉则远处舰队也全量绘制（火星船坞群可达近千万三角形/帧）。
+let farLodEnabled = (() => {
+  try { const v = localStorage.getItem('farLodEnabled'); return v === null ? true : v === '1'; } catch (_) { return true; }
+})();
+function setFarLodEnabled(on) {
+  farLodEnabled = on === true || on === 1 || on === '1' || on === 'true';
+  shipInstancer.setLodEnabled(farLodEnabled);
+  return farLodEnabled;
+}
+window.__setFarLod = setFarLodEnabled;
+window.__getFarLod = () => farLodEnabled;
+window.addEventListener('far-lod-enabled', (e) => { setFarLodEnabled(e.detail); });
+// 启动时把开始界面保存的远距低模设置同步给实例化渲染器（默认开 = 远处舰用低模代理省 GPU）
+shipInstancer.setLodEnabled(farLodEnabled);
 let playerDef = null;
 let playerGroup = null;
 let combat = null;
@@ -798,6 +1206,7 @@ let worldCatalogDefs = [];       // 世界原始飞船配置（未被战役合�
 let interiorGroup = null;          // 玩家舰的内饰模型（null = 这艘船没配置内饰）
 let interiorCarved = null;         // 挖空后的舰体（替换原舰体显示）
 let interiorOn = false;            // 当前是否处于室内视角
+let interiorCamIdx = 0;            // 室内预设相机索引（第 1 个为默认；室内按 G 循环切换）
 // curYaw/curPitch 是渲染实际用的平滑后角度，yaw/pitch 是输入目标（俯仰限幅、视角平滑见 placeInteriorCamera）
 const interiorLook = { yaw: 0, pitch: 0, curYaw: 0, curPitch: 0 };
 let interiorFov = CONFIG.camera.interiorFovDeg ?? 50;   // 室内视角滚轮缩放（当前显示值，平滑趋近 target）
@@ -816,13 +1225,26 @@ let shiftHeld = false;          // 全局 Shift 状态
 // 座舱补光：只给室内视角用。渲染是“相机在原点”，所以灯放在原点就等于放在镜头位置；
 // 只照亮舱内附近，不改任何模型材质（内饰模型保持原样）。
 const interiorCabLight = new PointLight(0xdfe9ff, 0, 45, 2);
+interiorCabLight.visible = false;   // 室外不挂进灯光列表：可见点光数量会直接决定所有场景材质片元着色循环次数
 scene.add(interiorCabLight);
 const INTERIOR_CAB_LIGHT_INTENSITY = 2.2;
-// 暖黄色室内灯：左侧栏按钮开关，只在室内视角生效；挂在玩家舰体上（米制局部坐标），
-// 位置由内饰相机位姿通用推算，不按具体舰名写特判。关灯 = 强度 0，不影响室外。
+// 室内灯（左侧栏按钮分两半：白光 / 暖黄光）：只在室内视角生效；两盏灯都挂在玩家舰体上
+// （米制局部坐标），位置由内饰相机位姿通用推算，不按具体舰名写特判。关灯 = 强度 0，不影响室外。
 const interiorWarmLight = new PointLight(0xffbf6e, 0, 240, 1.3);
+const interiorWhiteLight = new PointLight(0xe6efff, 0, 240, 1.3);
+interiorWarmLight.visible = false;
+interiorWhiteLight.visible = false;
 const INTERIOR_WARM_LAMP_INTENSITY = 14;
-let interiorWarmLampOn = false;
+const INTERIOR_WHITE_LAMP_INTENSITY = 15;
+let interiorLampMode = 'off';       // 'off' | 'white' | 'warm'：当前室内灯颜色，进入室内重置为 off
+let interiorLampLevel = 1;          // 室内灯强度倍率 0–2（左侧栏滑条拖动，默认 1 = 100%）
+const INTERIOR_LAMP_LEVEL_MAX = 2;
+// 室内灯同色柔和补光：挂在相机原点（本作把相机放在原点渲染世界），随灯亮起，照到远处的附加模型
+// （机库、可走动的室内模块等）——它们不像主内饰那样贴在镜头旁，靠原有近距离点光根本照不到。
+const interiorLampFill = new PointLight(0xe6efff, 0, 600, 1.05);
+const INTERIOR_LAMP_FILL_INTENSITY = 12;
+interiorLampFill.visible = false;
+scene.add(interiorLampFill);
 
 const DEFAULT_AI_ORBITS = [
   { alt_m: 1200e3, inc_deg: 28, node_deg: 20, phase: 0.6 },
@@ -890,8 +1312,18 @@ function sanitizeAiShipClone(g) {
   const prune = (o) => {
     for (let i = o.children.length - 1; i >= 0; i--) {
       const c = o.children[i];
-      if (c === interiorGroup || c === interiorCarved || c === interiorWarmLight) { o.remove(c); continue; }
+      if (c === interiorGroup || c === interiorCarved || c === interiorWarmLight || c === interiorWhiteLight || c === interiorLampFill) { o.remove(c); continue; }
       if (c.isLight || c.name === 'bridgeInterior' || c.name === 'hullCarved' || c.name === 'hullCarvedShell') { o.remove(c); continue; }
+      // 附加模型：AI 舰永远不进室内视角，只保留一直显示的对外附件；
+      // “仅室内显示”的舱室/舰桥模块从 AI 克隆中整块移除（否则会被实例化合批当成可见网格画出来）
+      if (c.name === 'shipAttachments') {
+        for (let j = c.children.length - 1; j >= 0; j--) {
+          const h = c.children[j];
+          if (h.userData?.attachVisibility === 'interior') c.remove(h);
+        }
+        if (!c.children.length) { o.remove(c); continue; }
+        continue;
+      }
       prune(c);
     }
   };
@@ -1051,7 +1483,7 @@ function createAiShipEntity(def, g, metrics, aiIdx) {
   return ent;
 }
 
-async function buildAiShips(otherDefs, playerModelGroup) {
+async function buildAiShips(otherDefs, playerModelGroup, onProgress = null) {
   const earth = env.bodies.find((b) => b.key === 'earth');
   if (!earth) return;
   const playerUrl = resolveShipModelUrl(playerDef);
@@ -1062,18 +1494,27 @@ async function buildAiShips(otherDefs, playerModelGroup) {
     const key = templateKeyOf(def);
     if (!shipModelTemplates.has(key) && !preload.has(key)) preload.set(key, def);
   }
+  const totalUnits = Math.max(1, preload.size + otherDefs.length);
+  let doneUnits = 0;
+  const tick = (detail) => { onProgress?.(doneUnits, totalUnits, detail); };
+  tick(L('预载舰级模型…', 'Preloading ship classes…'));
   await Promise.all([...preload.entries()].map(async ([key, def]) => {
     try {
       const r = await loadShip(resolveShipModelUrl(def), null, def, { debug: false });
       shipModelTemplates.set(key, { group: r.group, metrics: r.metrics });
     } catch (e) {
       console.warn('SHIP_TEMPLATE_FAIL ' + (def.id ?? def.classId) + ' :: ' + (e?.message || e));
+    } finally {
+      doneUnits++;
+      tick(L('预载舰级模型…', 'Preloading ship classes…') + ' ' + (def.classId ?? def.id ?? ''));
     }
   }));
 
   let idx = 0;
   for (const def of otherDefs) {
     const gm = await createAiShipGroup(def, playerModelGroup);
+    doneUnits++;
+    tick(L('部署舰船…', 'Deploying ships…') + ' ' + (def.classId ?? def.id ?? ''));
     if (!gm) {
       console.warn('SHIP_SKIP_MISSING ' + (def.id ?? def.classId));
       continue;
@@ -2739,7 +3180,7 @@ function updateTerrainFullPin() {
 }
 
 /** 等待出生天体地形完整建齐（加载阶段帧循环里持续建块；带超时兜底，避免卡死启动） */
-async function waitEntryTerrainReady(key, maxMs = 90000) {
+async function waitEntryTerrainReady(key, maxMs = 90000, onProgress = null) {
   if (!isTerrainEnabled()) return;
   const ps = planets.get(key);
   if (!ps) return;
@@ -2748,8 +3189,11 @@ async function waitEntryTerrainReady(key, maxMs = 90000) {
     if (ps.isEntryTerrainReady?.()) {
       console.log('TERRAIN_ENTRY_READY ' + key + ' ms=' + Math.round(performance.now() - t0)
         + ' cache=' + ps.cache.size + ' mode=' + ps.viewMode);
+      onProgress?.(1, ps);
       return;
     }
+    const t = performance.now() - t0;
+    onProgress?.(Math.min(0.96, 1 - 1 / (1 + t / 1200)), ps);
     await new Promise((r) => requestAnimationFrame(() => r()));
   }
   console.warn('TERRAIN_ENTRY_TIMEOUT ' + key + ' cache=' + ps.cache.size + ' mode=' + ps.viewMode
@@ -5063,7 +5507,6 @@ opsMenu = new OpsMenu({
     toggleDev: (on) => {
       devOptionsOn = typeof on === 'boolean' ? on : !devOptionsOn;
       applyDevHudVisibility();
-      if (!devOptionsOn) lookPanel?.show(false);   // 关掉开发选项时一并收起布光面板
       opsMenu?.render();
     },
     // 开发页第 5 项：单独显示/隐藏左侧帧率行与顶栏「布光」按钮（只隐藏入口，布光面板快捷键 ` 仍可用）
@@ -5133,10 +5576,10 @@ opsMenu = new OpsMenu({
         try {
           lines.push('');
           lines.push('=== PERF DIAG (室内/室外掉帧定位) ===');
-          lines.push(`interiorOn=${interiorOn} cameraMode=${cameraMode} interiorAvailable=${interiorAvailable()} interiorCarved=${!!interiorCarved} interiorWarmLampOn=${interiorWarmLampOn}`);
+          lines.push(`interiorOn=${interiorOn} cameraMode=${cameraMode} interiorAvailable=${interiorAvailable()} interiorCarved=${!!interiorCarved} interiorLampMode=${interiorLampMode}`);
           lines.push(`fpsCap=${fpsCap} rendererSize=${renderer?.domElement?.width}x${renderer?.domElement?.height} pixelRatio=${renderer?.getPixelRatio?.()}`);
           lines.push(`camera: near=${camera?.near} far=${camera?.far} fov=${camera?.fov}`);
-          lines.push(`lights: cab=${interiorCabLight?.intensity} warm=${interiorWarmLight?.intensity}`);
+          lines.push(`lights: cab=${interiorCabLight?.intensity} warm=${interiorWarmLight?.intensity} white=${interiorWhiteLight?.intensity} fill=${interiorLampFill?.intensity} visiblePointLights=${[interiorCabLight, interiorWarmLight, interiorWhiteLight, interiorLampFill].filter((l) => l?.visible).length}`);
 
           // 逐帧环形缓冲统计（含室内/室外分组）
           const fr = __frameRing.slice();
@@ -5699,6 +6142,10 @@ window.addEventListener('keydown', (e) => {
   else if (k === '[' || e.code === 'BracketLeft') { e.preventDefault(); keys.rcsFwd = true; }
   else if (k === ']' || e.code === 'BracketRight') { e.preventDefault(); keys.rcsBack = true; }
   else if (k === '/' || e.code === 'Slash') resetCameraView();
+  else if (k === 'g' && interiorOn && interiorAvailable()) {
+    // 室内视角：G 在多个预设相机间循环切换（室外仍是船头轴线调试显示）
+    cycleInteriorCamera();
+  }
   else if (k === 'g' && axisLine) axisLine.visible = !axisLine.visible;
   else if (k === 'i') {
     // 室内 / 室外视角切换（曲速中也可直接切，不会打断曲速；停曲速用 Z）
@@ -5977,15 +6424,48 @@ function applyInteriorScene(on) {
   }
   if (interiorGroup) interiorGroup.visible = on;
   if (interiorCarved) interiorCarved.visible = on;
-  // 自带内饰：舰体本身就是内饰，进室内不能收起来；独立内饰：还没算过挖空时也先显示原始舰体
-  if (modelRot) modelRot.visible = interiorBuiltIn() ? true : (!on || !interiorCarved);
+  // 有挖空结果时（内饰挖空或附件推子挖空）：室内用挖空后的舰体替换原舰体，室外显示原舰体；
+  // 没有挖空结果时原舰体一直显示（自带内饰的船模本身就是内饰，进室内不能收起来）
+  if (modelRot) modelRot.visible = interiorCarved ? !on : true;
+}
+
+// 室内视角距离裁剪：仅对“仅室内显示”的附加模型生效。按相机到附件包围盒的距离判断，
+// 不在房间内/附近（超出余量）就隐藏——这些室内房间模型单个可达 50 万~70 万三角、几千个网格，
+// 站在舰桥时完全用不到，没必要整帧渲染。模型本身不做任何减面/删减，走近或飞到跟前自动显示。
+const INTERIOR_ATTACH_CULL_MARGIN_M = 6;
+function updateInteriorAttachmentCulling(camLocal) {
+  if (!interiorOn || !camLocal || !playerGroup) return;
+  const attachRoot = playerGroup.children?.find((c) => c.name === 'shipAttachments');
+  if (!attachRoot) return;
+  const marginSq = INTERIOR_ATTACH_CULL_MARGIN_M * INTERIOR_ATTACH_CULL_MARGIN_M;
+  const hull = playerGroup?.userData?.hullLocalBox;
+  for (const c of attachRoot.children) {
+    const b = c.userData?.attachBounds;
+    if (!b || !b.min || !b.max) { c.visible = true; continue; }
+    const isInteriorOnly = c.userData?.attachVisibility === 'interior';
+    // 仅室内显示附件始终参与距离裁剪；always 附件只有当包围盒中心位于舰体内部时，
+    // 才在室内远离该房间时隐藏（例如银河级的主穿梭机库 38 万三角 / 76 材质），室外始终显示不受影响。
+    let cullable = isInteriorOnly;
+    if (!cullable && hull && hull.min && hull.max) {
+      const cx = (b.min.x + b.max.x) * 0.5, cy = (b.min.y + b.max.y) * 0.5, cz = (b.min.z + b.max.z) * 0.5;
+      cullable = cx >= hull.min[0] && cx <= hull.max[0] && cy >= hull.min[1] && cy <= hull.max[1] && cz >= hull.min[2] && cz <= hull.max[2];
+    }
+    if (!cullable) { c.visible = true; continue; }
+    const dx = camLocal.x < b.min.x ? b.min.x - camLocal.x : (camLocal.x > b.max.x ? camLocal.x - b.max.x : 0);
+    const dy = camLocal.y < b.min.y ? b.min.y - camLocal.y : (camLocal.y > b.max.y ? camLocal.y - b.max.y : 0);
+    const dz = camLocal.z < b.min.z ? b.min.z - camLocal.z : (camLocal.z > b.max.z ? camLocal.z - b.max.z : 0);
+    c.visible = dx * dx + dy * dy + dz * dz <= marginSq;
+  }
 }
 
 /** 首次进室内才做挖空（一次性，之后缓存），室外视角永远看不到挖空痕迹 */
 function ensureInteriorCarve() {
-  if (interiorBuiltIn()) return false;   // 自带内饰不挖空（船舱已经在模型里）
   if (interiorCarved) return true;
-  if (!interiorGroup || !playerGroup) return false;
+  if (!playerGroup) return false;
+  // 自带内饰的船模本身不挖（船舱已经在模型里），但附加模型开了“推子挖空”仍然要挖
+  const hasAttachCarve = Array.isArray(playerDef?.attachments) && playerDef.attachments.some((a) => a?.carve?.enabled === true);
+  if (interiorBuiltIn() && !hasAttachCarve) return false;
+  if (!interiorGroup && !interiorBuiltIn() && !hasAttachCarve) return false;
   const carved = buildCarvedHull(playerGroup, interiorGroup, playerDef);
   if (!carved) return false;
   carved.visible = false;
@@ -5995,54 +6475,187 @@ function ensureInteriorCarve() {
   return true;
 }
 
+/** 当前飞船的室内预设相机列表（旧配置无 cameras 时退回单 camera） */
+function interiorCameraList() {
+  const it = playerDef?.interior;
+  if (Array.isArray(it?.cameras) && it.cameras.length) return it.cameras;
+  return it?.camera ? [it.camera] : [];
+}
+
+/** 室内按 G：循环切换预设相机，并清掉第一人称偏移/环视、重新摆放暖灯 */
+function cycleInteriorCamera(dir = 1) {
+  const list = interiorCameraList();
+  const n = list.length;
+  if (!n) return 0;
+  if (n > 1) {
+    interiorCamIdx = ((interiorCamIdx + dir) % n + n) % n;
+    interiorMove.offset.set(0, 0, 0);
+    setInteriorLook(0, 0);
+    interiorLook.curYaw = interiorLook.yaw;
+    interiorLook.curPitch = interiorLook.pitch;
+    interiorBob.phase = 0; interiorBob.amp = 0;
+    placeInteriorWarmLamp();
+    if (interiorOn) updateInteriorAttachmentCulling(interiorCameraPose(playerDef, interiorCamIdx).position);
+    flashBanner(L(`室内视角 · 预设相机 ${interiorCamIdx + 1}/${n}`, `Interior · Preset camera ${interiorCamIdx + 1}/${n}`));
+  } else {
+    flashBanner(L('室内视角 · 只有 1 个预设相机（可在编辑器内饰页添加）', 'Interior · Only 1 preset camera (add more in the editor Interior page)'));
+  }
+  opsMenu?.render?.();
+  return interiorCamIdx;
+}
+
 /** 暖灯位置：内饰相机在舰体局部坐标（米），灯放在镜头上方偏前一点的舱顶位置 */
 function placeInteriorWarmLamp() {
   if (!playerDef) return;
-  // 内饰相机位姿在舰体局部坐标（米），灯放在镜头上方偏前一点的舱顶位置
-  const pose = interiorCameraPose(playerDef);
+  // 内饰相机位姿在舰体局部坐标（米），灯放在镜头上方偏前一点的舱顶位置（暖光/白光同一位置）
+  const pose = interiorCameraPose(playerDef, interiorCamIdx);
   interiorWarmLight.position.copy(pose.position);
   interiorWarmLight.position.y += 1.15;
   interiorWarmLight.position.z += 0.35;
+  interiorWhiteLight.position.copy(interiorWarmLight.position);
 }
 
-/** 室内补光 / 暖灯强度与按钮显示统一刷新：按钮只在室内视角且该船有内饰时显示 */
+/** 室内灯当前是否亮着（白光或暖黄光任一） */
+function interiorLampLit() { return interiorLampMode === 'white' || interiorLampMode === 'warm'; }
+
+/** 室内补光 / 灯光强度与按钮显示统一刷新：按钮只在室内视角且该船有内饰时显示 */
 function syncInteriorLampUi() {
-  const btn = el.interiorLampBtn;
-  if (!btn) return;
+  const wrap = el.interiorLampBtn;
+  if (!wrap) return;
   const show = interiorOn && interiorAvailable();
-  const lit = show && interiorWarmLampOn;
-  btn.hidden = !show;
-  btn.classList.toggle('on', lit);
-  btn.setAttribute('aria-pressed', lit ? 'true' : 'false');
-  if (el.interiorLampK) setText(el.interiorLampK, L('室内灯', 'Lamp'));
-  if (el.interiorLampV) setText(el.interiorLampV, lit ? L('开', 'On') : L('关', 'Off'));
-  const title = L('开启 / 关闭暖黄色室内灯（仅室内视角）', 'Toggle warm interior lamp (interior view only)');
-  if (btn.title !== title) btn.title = title;
+  const whiteOn = show && interiorLampMode === 'white';
+  const warmOn = show && interiorLampMode === 'warm';
+  wrap.hidden = !show;
+  const wBtn = el.interiorLampWhiteBtn;
+  const yBtn = el.interiorLampWarmBtn;
+  if (wBtn) {
+    wBtn.classList.toggle('on', whiteOn);
+    wBtn.setAttribute('aria-pressed', whiteOn ? 'true' : 'false');
+  }
+  if (yBtn) {
+    yBtn.classList.toggle('on', warmOn);
+    yBtn.setAttribute('aria-pressed', warmOn ? 'true' : 'false');
+  }
+  if (el.interiorLampWhiteK) setText(el.interiorLampWhiteK, L('白光', 'White'));
+  if (el.interiorLampWarmK) setText(el.interiorLampWarmK, L('暖光', 'Warm'));
+  // 光强滑条
+  const row = el.interiorLampLevelRow;
+  if (row) {
+    row.hidden = !show;
+    row.classList.toggle('warm', warmOn);
+    row.classList.toggle('off', !whiteOn && !warmOn);
+    const pct = Math.round(Math.max(0, Math.min(INTERIOR_LAMP_LEVEL_MAX, interiorLampLevel)) / INTERIOR_LAMP_LEVEL_MAX * 100);
+    if (el.interiorLampLevelFill) el.interiorLampLevelFill.style.width = pct + '%';
+    if (el.interiorLampLevelBar) el.interiorLampLevelBar.setAttribute('aria-valuenow', String(Math.round(interiorLampLevel * 100)));
+    if (el.interiorLampLevelK) setText(el.interiorLampLevelK, L('光强', 'Brightness'));
+    if (el.interiorLampLevelV) setText(el.interiorLampLevelV, Math.round(interiorLampLevel * 100) + '%');
+  }
+  const tW = L('室内白光灯（再点一次关闭）', 'White interior lamp (click again to turn off)');
+  const tY = L('室内暖黄色灯（再点一次关闭）', 'Warm interior lamp (click again to turn off)');
+  if (wBtn && wBtn.title !== tW) wBtn.title = tW;
+  if (yBtn && yBtn.title !== tY) yBtn.title = tY;
 }
 
 function applyInteriorLampState() {
-  const lit = interiorOn && interiorWarmLampOn;
-  interiorWarmLight.intensity = lit ? INTERIOR_WARM_LAMP_INTENSITY : 0;
-  // 暖灯开启时把冷白补光压低一些，让暖黄色更明显；关灯恢复原补光
+  const mode = interiorOn ? interiorLampMode : 'off';
+  const warm = mode === 'warm';
+  const white = mode === 'white';
+  const litAny = warm || white;
+  const lv = Math.max(0, Math.min(INTERIOR_LAMP_LEVEL_MAX, interiorLampLevel));
+  // 关键性能项：点光源即使 intensity=0，只要 visible=true 也会被 three 收集进灯光列表，
+  // 所有材质（整屏行星/舰体/星云）每个片元都要跑对应数量的点光循环。
+  // 因此只在室内视角且真正用到的灯才 visible=true：室外 0 盏，室内关灯 1 盏，开灯最多 3 盏。
+  interiorCabLight.visible = interiorOn;
+  interiorWarmLight.visible = warm;
+  interiorWhiteLight.visible = white;
+  interiorLampFill.visible = litAny;
+  interiorWarmLight.intensity = warm ? INTERIOR_WARM_LAMP_INTENSITY * lv : 0;
+  interiorWhiteLight.intensity = white ? INTERIOR_WHITE_LAMP_INTENSITY * lv : 0;
+  // 灯亮时把镜头冷白补光压低一些，让所选灯色更明显；关灯恢复原补光
   interiorCabLight.intensity = interiorOn
-    ? (lit ? INTERIOR_CAB_LIGHT_INTENSITY * 0.65 : INTERIOR_CAB_LIGHT_INTENSITY)
+    ? (litAny ? INTERIOR_CAB_LIGHT_INTENSITY * 0.6 : INTERIOR_CAB_LIGHT_INTENSITY)
     : 0;
+  // 同色柔和补光照到附加模型等远处几何体（只有灯亮时开启，强度随滑条一起变）
+  interiorLampFill.color.setHex(warm ? 0xffbf6e : 0xe6efff);
+  interiorLampFill.intensity = litAny ? INTERIOR_LAMP_FILL_INTENSITY * lv : 0;
   syncInteriorLampUi();
 }
 
-function toggleInteriorWarmLamp() {
-  if (!interiorOn || !interiorAvailable()) return false;
-  interiorWarmLampOn = !interiorWarmLampOn;
+/** 设置室内灯强度倍率（0–2，对应 0%–200%） */
+function setInteriorLampLevel(v) {
+  interiorLampLevel = Math.max(0, Math.min(INTERIOR_LAMP_LEVEL_MAX, Number(v) || 0));
   applyInteriorLampState();
-  return interiorWarmLampOn;
+  return interiorLampLevel;
 }
 
-el.interiorLampBtn?.addEventListener('click', (e) => {
+/** 点按钮的某一半：切到该颜色；再点当前已亮的颜色 = 关灯 */
+function toggleInteriorLamp(mode) {
+  if (!interiorOn || !interiorAvailable()) return 'off';
+  if (mode !== 'white' && mode !== 'warm') mode = 'warm';
+  interiorLampMode = interiorLampMode === mode ? 'off' : mode;
+  applyInteriorLampState();
+  return interiorLampMode;
+}
+/** 兼容旧入口：开关暖黄光 */
+function toggleInteriorWarmLamp() {
+  const was = interiorLampMode === 'warm';
+  if (!interiorOn || !interiorAvailable()) return false;
+  interiorLampMode = was ? 'off' : 'warm';
+  applyInteriorLampState();
+  return interiorLampMode === 'warm';
+}
+
+const onInteriorLampClick = (mode) => (e) => {
   e.stopPropagation();
-  toggleInteriorWarmLamp();
-  el.interiorLampBtn.blur();          // 避免之后按空格/回车误触
-});
+  toggleInteriorLamp(mode);
+  e.currentTarget?.blur?.();
+};
+for (const [btn, mode] of [[el.interiorLampWhiteBtn, 'white'], [el.interiorLampWarmBtn, 'warm']]) {
+  btn?.addEventListener('click', onInteriorLampClick(mode));
+  btn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+}
 el.interiorLampBtn?.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+// 光强滑条：按住主块左右拖动实时调亮度（0–200%），不让事件漏给相机/开火
+{
+  const bar = el.interiorLampLevelBar;
+  let dragging = false;
+  const applyFromX = (clientX) => {
+    const r = bar.getBoundingClientRect();
+    if (r.width <= 0) return;
+    const t = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
+    setInteriorLampLevel(t * INTERIOR_LAMP_LEVEL_MAX);
+  };
+  bar?.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    dragging = true;
+    try { bar.setPointerCapture(e.pointerId); } catch {}
+    applyFromX(e.clientX);
+  });
+  bar?.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    e.stopPropagation();
+    applyFromX(e.clientX);
+  });
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    try { bar.releasePointerCapture?.(e.pointerId); } catch {}
+    e.stopPropagation?.();
+  };
+  bar?.addEventListener('pointerup', endDrag);
+  bar?.addEventListener('pointercancel', endDrag);
+  bar?.addEventListener('click', (e) => e.stopPropagation());
+  // 键盘也能微调（左右方向键 ±10%）
+  bar?.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+    setInteriorLampLevel(interiorLampLevel + (e.key === 'ArrowRight' ? 0.1 : -0.1));
+  });
+}
 onLangChange(() => {
   syncInteriorLampUi();
   try { opsMenu?.render?.(); } catch { /* 菜单尚未创建 */ }
@@ -6091,8 +6704,9 @@ function toggleInteriorView(force) {
   interiorBob.phase = 0;
   interiorBob.amp = 0;
   interiorUCount = 0;
-  interiorWarmLampOn = false;         // 每次进出室内都从关灯开始，离开室内必关
+  interiorLampMode = 'off';           // 每次进出室内都从关灯开始，离开室内必关
   if (want) {
+    interiorCamIdx = 0;               // 进入室内总是从第 1 个预设相机开始
     setInteriorLook(0, 0);
     interiorMove.offset.set(0, 0, 0);
     // 曲速中从室外切进室内时沿用当前视野角（限制在室内范围内）；否则用室内专用默认 FOV
@@ -6104,10 +6718,11 @@ function toggleInteriorView(force) {
     applyInteriorScene(true);
     warpFx?.setInteriorMode?.(true);   // 室内曲速：拉丝只从窗户看见，启动改成慢慢拉长
     placeInteriorWarmLamp();
+    updateInteriorAttachmentCulling(interiorCameraPose(playerDef, interiorCamIdx).position);
     applyInteriorLampState();          // 舱内补光（不改模型材质）+ 暖灯初始关闭 + 按钮显示
     camera.near = 0.03;             // 座舱内部离得近，室外那一档近平面会切掉仪表台
     camera.updateProjectionMatrix();
-    flashBanner(L('室内视角 · 按 U 进入第一人称移动（移动鼠标环视 · WASD / N-M · Shift 加速）· 再按 U 锁定 · 三按 U 复位 · I 切回室外', 'Interior · U: first-person move & look (mouse look · WASD / N-M · Shift fast) · U again locks · triple U reset · I exterior'));
+    flashBanner(L('室内视角 · G 切换预设相机 · 按 U 进入第一人称移动（移动鼠标环视 · WASD / N-M · Shift 加速）· 再按 U 锁定 · 三按 U 复位 · I 切回室外', 'Interior · G: cycle preset cameras · U: first-person move & look (mouse look · WASD / N-M · Shift fast) · U again locks · triple U reset · I exterior'));
   } else {
     applyInteriorScene(false);
     warpFx?.setInteriorMode?.(false);
@@ -6127,9 +6742,17 @@ function toggleInteriorView(force) {
  */
 async function refreshPlayerInterior(group, def) {
   if (interiorOn) toggleInteriorView(false);
-  interiorWarmLampOn = false;
+  interiorCamIdx = 0;               // 换船后从第 1 个预设相机开始
+  interiorLampMode = 'off';
   interiorWarmLight.intensity = 0;
+  interiorWarmLight.visible = false;
   interiorWarmLight.parent?.remove(interiorWarmLight);
+  interiorWhiteLight.intensity = 0;
+  interiorWhiteLight.visible = false;
+  interiorWhiteLight.parent?.remove(interiorWhiteLight);
+  interiorLampFill.intensity = 0;
+  interiorLampFill.visible = false;
+  interiorCabLight.visible = false;
   if (interiorGroup) { interiorGroup.parent?.remove(interiorGroup); interiorGroup = null; }
   if (interiorCarved) { interiorCarved.parent?.remove(interiorCarved); interiorCarved = null; }
   const modelRot = hullModelRoot(group);
@@ -6138,7 +6761,7 @@ async function refreshPlayerInterior(group, def) {
   // 自带内饰：不加载独立内饰模型、不挖空；只需把暖灯挂上（相机位姿直接取 ship.json 里的舰体局部坐标）
   if (def.interior.source === 'hull') {
     placeInteriorWarmLamp();
-    group.add(interiorWarmLight);
+    group.add(interiorWarmLight, interiorWhiteLight);
     console.log('INTERIOR_READY ' + (def.classId ?? def.id) + ' (hull built-in interior)');
     syncInteriorLampUi();
     return;
@@ -6150,7 +6773,7 @@ async function refreshPlayerInterior(group, def) {
     group.add(it);
     interiorGroup = it;
     placeInteriorWarmLamp();
-    group.add(interiorWarmLight);    // 暖灯随舰体一起移动，室内关闭时强度为 0
+    group.add(interiorWarmLight, interiorWhiteLight);    // 暖光/白光随舰体一起移动，室内关闭时强度为 0
     console.log('INTERIOR_READY ' + (def.classId ?? def.id));
   } catch (e) {
     console.warn('INTERIOR_LOAD_FAIL ' + (e?.message || e));
@@ -6189,7 +6812,7 @@ function updateInteriorMove(pose, dt) {
 
 function placeInteriorCamera(groundLift = null, dt = 0) {
   if (env._relDirty) env.resyncRel();
-  const pose = interiorCameraPose(playerDef);
+  const pose = interiorCameraPose(playerDef, interiorCamIdx);
   updateInteriorMove(pose, dt);
   // 视角平滑：输入目标 yaw/pitch 先过低通再到相机，滤掉鼠标抖动；dt<=0（暂停）直接落位
   const lookTau = Math.max(0, CONFIG.camera.interiorLookSmoothTau_s ?? 0.04);
@@ -6210,6 +6833,7 @@ function placeInteriorCamera(groundLift = null, dt = 0) {
   const bobY = (dt > 0 && interiorBob.amp > 0) ? Math.sin(interiorBob.phase) * interiorBob.amp : 0;
   _camTmp.copy(pose.position).add(interiorMove.offset);
   _camTmp.y += bobY;
+  updateInteriorAttachmentCulling(_camTmp);   // 室内：按相机到各室内附件包围盒的距离显隐
   const off = _camOff.copy(_camTmp).applyQuaternion(shipQ);
   let ox = off.x, oy = off.y, oz = off.z;
   if (groundLift) { ox += groundLift[0]; oy += groundLift[1]; oz += groundLift[2]; }
@@ -8168,13 +8792,51 @@ async function boot() {
   controller.setThrottleLevel(2);
   el.banner.style.display = 'block';
   el.banner.textContent = `LOADING ${selected.shortName}…`;
+  showLoading();
+  setLoading(0.01, L('初始化渲染器…', 'Initializing renderer…'), selected.shortName ?? '');
+  await yieldForPaint();
 
   await createRenderer();
   await initEnvironmentLighting();
   // 面板行为约定："默认" = 启动时这套 CONFIG.look 调校值（与进游戏第一眼完全一致）；"原版" = 我改布光之前的老画面
   applyLook(lookParams);
   bootLookSnapshot = readLookFromScene();   // 先抓一版，船加载完后再抓一次最终版
-  lookPanel = createLookPanel({ params: lookParams, defaults: () => bootLookSnapshot, preset: lookDefaults, onChange: applyLook, canToggle: () => devOptionsOn });
+  lookPanel = createLookPanel({
+    params: lookParams, defaults: () => bootLookSnapshot, preset: lookDefaults, onChange: applyLook,
+    canToggle: () => true,
+    gfx: {
+      get: () => {
+        const bloomOn = (() => {
+          try {
+            const bn = window.__bloomNode;
+            const st = bn ? bn.strength.value : (lookParams?.bloomStrength ?? LOOK.bloom?.strength ?? 0);
+            return gfxState.hdr && st > 0.0005;
+          } catch (_) { return false; }
+        })();
+        return {
+          hdr: gfxState.hdr, fxaa: gfxState.fxaa, samples: gfxState.samples, resMode: gfxState.resMode,
+          tone: gfxState.tone, unlit: unlitTextureMode, farLod: farLodEnabled, bloom: bloomOn,
+        };
+      },
+      set: (key, value) => {
+        if (key === 'unlit') {
+          applyUnlitTextureMode(!!value);
+          // 贴图直出材质 toneMapped=false，但 HDR 关/开由 applyUnlitTextureMode 统一处理
+        } else if (key === 'farLod') {
+          setFarLodEnabled(!!value);
+          try { localStorage.setItem('farLodEnabled', farLodEnabled ? '1' : '0'); } catch (_) { /* ignore */ }
+        } else if (key === 'bloom') {
+          setGfxField('bloom', !!value);
+        } else if (key === 'hdr') {
+          if (value && unlitTextureMode) { applyUnlitTextureMode(false); gfxState.hdr = true; applyGfxRuntime(); }
+          else setGfxField('hdr', !!value);
+        } else if (key === 'fxaa' || key === 'samples' || key === 'resMode' || key === 'tone') {
+          setGfxField(key, value);
+        }
+        try { lookPanel?.refreshGfx?.(); } catch (_) { /* ignore */ }
+      },
+    },
+  });
   window.__lookPanel = lookPanel;
   window.__applyLook = applyLook;
   applyLook(lookParams);
@@ -8183,10 +8845,15 @@ async function boot() {
   applyLook(lookParams);   // createMainPipeline 可能刚建好 bloomNode，把面板当前值同步过去
   placeCamera();
   renderer.setAnimationLoop(frame);
+  setLoading(0.05, L('加载玩家舰船…', 'Loading player ship…'), selected.shortName ?? '');
+  await yieldForPaint();
 
   const { group, axisLine: ax, colliderGroup: cg, metrics } = await loadShip(
     resolveShipModelUrl(selected),
-    (p) => { el.banner.textContent = `LOADING ${selected.shortName}… ${(p * 100).toFixed(0)}%`; },
+    (p) => {
+      el.banner.textContent = `LOADING ${selected.shortName}… ${(p * 100).toFixed(0)}%`;
+      setLoading(0.05 + 0.13 * p, L('加载玩家舰船…', 'Loading player ship…'), selected.shortName ?? '');
+    },
     selected,
   );
   shipRoot.add(group);
@@ -8195,13 +8862,18 @@ async function boot() {
   bootLookSnapshot = readLookFromScene();
   // 舰桥内饰：配置了就加载 + 自动挖空（没配置的船 I 键不切室内）
   const wantInterior = new URLSearchParams(location.search).get('interior') === '1';
-  void refreshPlayerInterior(group, selected).then(() => {
-    if (wantInterior) toggleInteriorView(true);   // ?interior=1：截图/巡检直接进室内
-  });
+  setLoading(0.18, L('准备舰桥内饰…', 'Preparing bridge interior…'), selected.classId ?? selected.id ?? '');
+  await yieldForPaint();
+  await refreshPlayerInterior(group, selected);
+  if (wantInterior) toggleInteriorView(true);   // ?interior=1：截图/巡检直接进室内
   // 同级舰共享模型；其它 AI 舰按各自 class 文件夹加载（或克隆玩家模型）
   // 场景只放 index.json 里显式配置的舰；未配置的类只在开始列表里可选，不自动刷进场景
   const others = defs.filter((d) => d.id !== selected.id && d.sceneDefault !== false);
-  await buildAiShips(others, group);
+  setLoading(0.20, L('加载 AI 舰队…', 'Loading AI fleet…'), '');
+  await yieldForPaint();
+  await buildAiShips(others, group, (done, total, detail) => {
+    setLoading(0.20 + 0.22 * (done / Math.max(1, total)), L('加载 AI 舰队…', 'Loading AI fleet…'), detail || `${done}/${total}`);
+  });
   // AI 舰（敌舰/友舰）的武器音效按各自 ship.json 的 audio 配置预载；URL 组合相同的舰只解码一次
   for (const s of aiShips) void shipAudio.prepareCombatFor?.(s.def);
   // 场景编辑器里把舰船编进了编队，玩家又选了其中一艘友舰：
@@ -8212,8 +8884,15 @@ async function boot() {
       if (s.def?.fleet?.id === pf.id) s.playerFleet = true;
     }
   }
-  // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call
-  shipInstancer.build(aiShips);
+  // 同型舰合并为实例化网格，舰队规模下大幅减少 draw call；同时烘焙远距低模代理（几何烘焙）
+  setLoading(0.42, L('几何烘焙：实例化合批与远距低模…', 'Baking geometry · instancing & LOD…'), '');
+  await yieldForPaint();
+  const geoBake = await shipInstancer.buildAsync(aiShips, (done, total, key) => {
+    setLoading(0.42 + 0.14 * (done / Math.max(1, total)), L('几何烘焙：实例化合批与远距低模…', 'Baking geometry · instancing & LOD…'), `${done}/${total} ${key || ''}`);
+  }, yieldForPaint);
+  window.__geoBake = geoBake;
+  setLoading(0.56, L('初始化战斗与 AI 系统…', 'Initializing combat & AI systems…'), '');
+  await yieldForPaint();
 
   // 巴久兰虫洞：Bajor 侧洞口在 DS9 旁约 40 km、比 DS9 略高约 3 km（按场景里手动摆放的 DS9 位置），另一端在 7 万光年外 Idran 星系的 New Bajor
   wormholeSystem = new BajoranWormholeSystem({
@@ -8415,6 +9094,8 @@ async function boot() {
   // 玩家从场景编队选的舰：开局首帧就把整支编队排到玩家周围（和场景里一样已经成型）
   // 从运行态快照加载时保留保存下来的编队位姿，不在这里重新吸附。
   if ((!activeWorldSnapshot || campaignFleetActive) && playerDef?.fleet?.id && (playerDef.role !== 'enemy' || campaignFleetActive)) fleetAI.snapFleetToPlayer();
+  setLoading(0.60, L('预载战斗音效…', 'Preparing combat audio…'), '');
+  await yieldForPaint();
   await combat.prepareAudio();
 
   axisLine = ax;
@@ -8424,6 +9105,8 @@ async function boot() {
   shipReady = true;
   el.banner.style.display = 'block';
   el.banner.textContent = L('构建行星地形…', 'Building planet terrain…');
+  setLoading(0.63, L('构建行星地形…', 'Building planet terrain…'), '');
+  await yieldForPaint();
 
   // 开局：出生星球（以及所在星系的主星）先建好，其余天体在靠近时按需启动。
   // 注意出生点不一定在 PLANET_KEY（地球）附近：世界 4 的星系战场等定点出生会在青托卡三星等
@@ -8440,17 +9123,34 @@ async function boot() {
   const bootSysId = PROFILES[bootPlanetKey]?.galaxy?.systemId;
   if (bootSysId) bootKeys.add(`gx:${bootSysId}:star`);
   await Promise.all([...bootKeys].map((k) => planetSystemOf(k).init()));
+  setLoading(0.66, L('烘焙行星地形区块…', 'Building terrain chunks…'), '');
+  await yieldForPaint();
+
+  // 等出生天体地形完整建齐再进世界（加载阶段的帧循环会持续建块）：
+  // 不把"地形还没建完"带进可操作阶段，否则每次进入全靠加载耗时碰运气 →
+  // 有时完整、有时缺一块、有时几乎看不到地形。
+  // 只等实际出生点附近的行星；深空出生附近没有行星时不等，避免等一颗看不见的星。
+  if (entryPlanetKey) {
+    await waitEntryTerrainReady(entryPlanetKey, 90000, (f, ps) => {
+      setLoading(0.66 + 0.08 * f, L('烘焙行星地形区块…', 'Building terrain chunks…'), `${ps?.cache?.size ?? 0} 区块`);
+    });
+  }
 
   // 体积星云：一次性烘焙 3D 体积（离屏 WebGL2）并入场景，随后由 warmupGpu 一并预编译
   el.banner.style.display = 'block';
   el.banner.textContent = L('生成体积星云…', 'Generating volumetric nebula…');
+  setLoading(0.74, L('生成体积星云…', 'Generating volumetric nebula…'), '');
+  await yieldForPaint();
   nebula = new NebulaSystem({ scene, env });
   await nebula.init();
   window.__nebula = nebula;
+  setLoading(0.79, L('生成体积星云…', 'Generating volumetric nebula…'), '');
 
   // V'Ger 星云：仅「世界一」烘焙（288×320×192 体积 + 96³ 颗粒纹理），独立目标（地月外侧 4×）
   if (vgerWorldEnabled()) {
     el.banner.textContent = L("烘焙 V'Ger 星云…", "Baking V'Ger nebula…");
+    setLoading(0.79, L("烘焙 V'Ger 星云…", "Baking V'Ger nebula…"), '');
+    await yieldForPaint();
     vgerNebula = new VGerNebulaSystem({ scene, env });
     await vgerNebula.init();
     window.__vgerNebula = vgerNebula;
@@ -8458,22 +9158,31 @@ async function boot() {
     vgerNebula = null;
     window.__vgerNebula = null;
   }
-
-  // 等出生天体地形完整建齐再进世界（加载阶段的帧循环会持续建块）：
-  // 不把"地形还没建完"带进可操作阶段，否则每次进入全靠加载耗时碰运气 →
-  // 有时完整、有时缺一块、有时几乎看不到地形。
-  // 只等实际出生点附近的行星；深空出生附近没有行星时不等，避免等一颗看不见的星。
-  if (entryPlanetKey) await waitEntryTerrainReady(entryPlanetKey);
+  // 贴图直出模式（开始界面开关 localStorage）：在预热前应用，让预编译直接覆盖贴图直出材质
+  try {
+    const savedUnlit = localStorage.getItem('unlitTextures') === '1';
+    if (savedUnlit) applyUnlitTextureMode(true);
+  } catch { /* 忽略 */ }
+  setLoading(0.84, L('预编译渲染管线…', 'Precompiling render pipelines…'), '');
 
   // 加载阶段预编译渲染管线：把首次入镜的管线/贴图上传开销挪出游戏过程
   renderer.setAnimationLoop(null);
   el.banner.style.display = 'block';
   el.banner.textContent = L('预编译渲染管线…', 'Precompiling render pipelines…');
-  await warmupGpu();
+  await yieldForPaint();
+  await warmupGpu((f) => {
+    setLoading(0.84 + 0.14 * Math.max(0, Math.min(1, f)), L('预编译渲染管线…', 'Precompiling render pipelines…'), `${Math.round(f * 100)}%`);
+  });
   renderer.setAnimationLoop(frame);
 
+  setLoading(0.99, L('进入场景…', 'Entering scene…'), '');
+  await yieldForPaint();
   planetReady = true;
   el.banner.style.display = 'none';
+  hideLoading();
+  // 进入游戏后：初始化玩家舰燃烧状态纹理 + 后台分帧预热剩余受损材质组合（不阻塞首帧）
+  try { prewarmHullBurn(playerGroup, 300); } catch {}
+  scheduleFleetDamagedWarmup();
   // 战役入场：屏幕蓝色粗字显示战役名，镜头绕玩家舰一圈后回到玩家视角（?nointro=1 可关闭）
   if (campaignRuntime && startCampaignId && params.get('nointro') !== '1') {
     startCampaignIntro(campaignRuntime.name, campaignRuntime.entry);
@@ -8567,7 +9276,15 @@ async function boot() {
   window.__interior = {
     toggle: (v) => toggleInteriorView(v),
     toggleLamp: () => toggleInteriorWarmLamp(),
-    get lamp() { return { on: interiorWarmLampOn, intensity: interiorWarmLight.intensity, parent: interiorWarmLight.parent?.name || null }; },
+    toggleLampMode: (mode) => toggleInteriorLamp(mode),
+    get lampMode() { return interiorLampMode; },
+    get lampLevel() { return interiorLampLevel; },
+    setLampLevel: (v) => setInteriorLampLevel(v),
+    cycleCamera: (dir = 1) => cycleInteriorCamera(dir),
+    setCamera: (i) => { const n = interiorCameraList().length; if (!n) return 0; interiorCamIdx = ((i|0) % n + n) % n; placeInteriorWarmLamp(); return interiorCamIdx; },
+    get camIdx() { return interiorCamIdx; },
+    get camCount() { return interiorCameraList().length; },
+    get lamp() { return { mode: interiorLampMode, on: interiorLampLit(), level: interiorLampLevel, warm: interiorWarmLight.intensity, white: interiorWhiteLight.intensity, fill: interiorLampFill.intensity, intensity: interiorWarmLight.intensity, parent: interiorWarmLight.parent?.name || null }; },
     look: (yaw, pitch) => { setInteriorLook(yaw, pitch); },
     get offset() { return interiorMove.offset.toArray(); },
     setOffset: (x, y, z) => { interiorMove.offset.set(x, y, z); },
@@ -8588,6 +9305,8 @@ async function boot() {
         carved: !!interiorCarved,
         near: camera.near,
         look: { yaw: interiorLook.yaw, pitch: interiorLook.pitch },
+        camIdx: interiorCamIdx,
+        camCount: interiorCameraList().length,
         offset: interiorMove.offset.toArray(),
         active: interiorMove.active,
       };
@@ -8598,6 +9317,7 @@ async function boot() {
 
 boot().catch((e) => {
   console.error('BOOT_FAIL', e?.stack || e?.message || e);
+  try { loadingError('BOOT FAILED: ' + (e?.message || e)); } catch { /* 忽略 */ }
   const b = document.getElementById('hud-msg');
   if (b) { b.style.display = 'block'; b.textContent = 'BOOT FAILED: ' + (e?.message || e); }
 });

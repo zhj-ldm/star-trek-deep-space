@@ -22,6 +22,8 @@ import { spaceViewAltFor } from '../../shared/planet/terrainScale.js';
 import { ATMO_RIM_K } from '../../shared/planet/atmoPresets.js';
 import { sunTransmittance, pathAerial, integrateViewColumn, outerLimbGlow } from './atmosphereNodes.js';
 import { albedoGainOf } from '../../shared/planet/albedo.js';
+import { downscaleTexture } from '../bake/textureBake.js';
+import { TerrainChunkBatcher } from './chunkBatcher.js';
 
 // 全局贴图缓存：同一张图（全球图 / 4K 细节 / 法线）只加载一次，多星球共享 → 省内存
 const EMPTY_CLOUD_TEX = new DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
@@ -33,7 +35,11 @@ const sharedTexLoader = new TextureLoader();
 
 function loadSharedTexture(url) {
   if (!SHARED_TEX.has(url)) {
-    SHARED_TEX.set(url, sharedTexLoader.loadAsync(url).catch((e) => {
+    SHARED_TEX.set(url, sharedTexLoader.loadAsync(url).then(async (t) => {
+      // 贴图烘焙：8K 星球贴图在首次上传前降到 4K（显存/采样带宽降 75%，远中景观感不变）
+      try { await downscaleTexture(t, { huge: 4096, large: 4096 }); } catch (e) { console.warn('PLANET_TEX_BAKE_FAIL ' + url + ' :: ' + (e?.message || e)); }
+      return t;
+    }).catch((e) => {
       console.warn('PLANET_TEX missing ' + url + ' :: ' + (e?.message || e));
       return null;
     }));
@@ -488,6 +494,8 @@ export class PlanetSystem {
 
     this.material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0, side: DoubleSide });
     this.material.color.setScalar(1.25); // 贴图整体偏暗，提亮以保留细节
+    // 地形块合批：4 个兄弟区块合并成 1 个 draw call（逻辑仍由原区块 Mesh 承载）
+    this._chunkBatcher = new TerrainChunkBatcher(this.root, () => this.material);
     this.cache = new Map();        // key -> Mesh
     this.pending = new Map();      // key -> true
     // key -> 请求发出时刻：worker 消息偶发丢失时，靠它发现"永远等不到"的请求并重发
@@ -523,6 +531,11 @@ export class PlanetSystem {
     this._fullRevealQ = null;     // 整球就绪后分批显现队列（按离相机由近到远）
     this._fullKeep = new Set();   // full 模式建过的区块（离开预载区后也不淘汰、不占常规缓存配额）
     this._fullRefineT = 0;        // 上次细化调度时刻
+    this._fullRecut = null;       // 回退中：{ chunks, set } 按当前相机重切的整球切片（建齐后原子替换）
+    this._fullRecutT = 0;         // 上次回退替换完成的时刻（限流）
+    this._fullCutCam = null;      // 当前整球切片的锚点相机位置（判断是否需要回退）
+    this._horizonT = 0;           // 上次地平线剔除扫查时刻
+    this._horizonHidden = 0;      // 当前被地平线剔除的区块数（诊断用）
     this._terrainMapPayload = null; // 发给 worker 的高度图载荷（worker 重建时补发用）
     this._frontier = new Set();   // space 模式当前正在显示的完整区块集
     this._frontierReady = false;
@@ -774,6 +787,7 @@ export class PlanetSystem {
    *  three 的 RenderObjects._renderObjects 会强引用每个渲染过的 RenderObject，
    *  只 dispose geometry 不会释放它，绕飞反复建块/淘汰会越积越多。 */
   _releaseChunk(mesh) {
+    this._chunkBatcher?.removeChunk(mesh);
     this.root.remove(mesh);
     mesh.dispose();
     mesh.geometry.dispose();
@@ -784,6 +798,7 @@ export class PlanetSystem {
     if (!this.started) return;
     for (const mesh of this.cache.values()) this._releaseChunk(mesh);
     this.cache.clear();
+    this._chunkBatcher?.clear();
     this.pending.clear();
     this.pendingAt.clear();
     this.inQueue.length = 0;
@@ -798,6 +813,9 @@ export class PlanetSystem {
     this._fullRevealQ = null;
     this._fullCut = null;
     this._fullKeep.clear();
+    this._fullRecut = null;
+    this._fullCutCam = null;
+    this._horizonHidden = 0;
     this._frontier.clear();
     this._frontierReady = false;
     this._warmSel = null;
@@ -1149,6 +1167,7 @@ export class PlanetSystem {
     this.cache.set(data.key, mesh);
     this.stats.built++;
     this.root.add(mesh);
+    this._chunkBatcher?.addChunk(mesh);
     // 整体预载：整球块建好即接入（在 update 的 place 循环之前，同帧摆到相机相对位置）
     if (this.viewMode === 'full') {
       const wanted = this._fullWanted.has(data.key);
@@ -1258,6 +1277,151 @@ export class PlanetSystem {
     }
   }
 
+  /** 把区块摆到当前相机相对位置（与 update 内 place 等价；供 _lastCam 场景下复用） */
+  _placeChunk(m) {
+    const cam = this._lastCam;
+    const o = m.userData.origin;
+    if (cam) { m.position.set(o[0] - cam[0], o[1] - cam[1], o[2] - cam[2]); m.updateMatrix(); }
+  }
+
+  /** 地平线剔除（每 100ms 扫一遍整球叶子）：
+   *  相机在行星阴影锥（以相机为顶点、与行星相切的圆锥，半角 α=asin(R/d)）内、
+   *  且整块都在切线圆之外的叶子一律隐藏 —— 它们被行星本体挡住，画了也是白画。
+   *  判定用区块几何包围球（含地形起伏，高山不会被误藏）：
+   *    ① 距离条件：最近点超过切线圆距离 L=sqrt(d²-R²)（近处块绝不剔除）；
+   *    ② 角度条件：区块切线锥完全落在阴影锥内，即 θ + γ ≤ α
+   *       （θ=区块中心相对锥轴的偏角，γ=包围球角半径；等价写成 cosθ > cos(α-γ) 免三角函数调用）。
+   *  旧尝试按"中心方向"剔除，跨地平线的小块被误隐藏 → 地平线缺块；包围球判定没有这个问题。 */
+  _fullHorizonTick(cam, now) {
+    if (this.viewMode !== 'full' || !this._fullSwapDone) return;
+    if (now - this._horizonT < 100) return;
+    this._horizonT = now;
+    const d = Math.hypot(cam[0], cam[1], cam[2]);
+    const R = this.R;
+    if (!(d > R + 5)) {
+      // 相机几乎贴海面（<5m）/在行星内：切线几何退化，全部保持显示
+      if (this._horizonHidden) {
+        for (const key of this._fullLeaves) {
+          const m = this.cache.get(key);
+          if (m && !m.visible) { m.visible = true; m.userData.horizonHidden = false; this._placeChunk(m); }
+        }
+        this._horizonHidden = 0;
+      }
+      return;
+    }
+    const L = Math.sqrt(d * d - R * R);   // 相机到切线圆的距离
+    const sinA = R / d, cosA = L / d;     // 阴影锥半角 α：sinα=R/d, cosα=L/d
+    let hidden = 0;
+    for (const key of this._fullLeaves) {
+      const m = this.cache.get(key);
+      if (!m) continue;
+      const bs = m.geometry.boundingSphere;
+      const rho = bs ? bs.radius : 0;
+      const o = m.userData.origin;
+      // 区块包围球心（局部中心 + origin），含地形起伏
+      const K0 = o[0] + (bs ? bs.center.x : 0);
+      const K1 = o[1] + (bs ? bs.center.y : 0);
+      const K2 = o[2] + (bs ? bs.center.z : 0);
+      const dx = K0 - cam[0], dy = K1 - cam[1], dz = K2 - cam[2];
+      const D = Math.hypot(dx, dy, dz);
+      const vis = m.visible, hid = !!m.userData.horizonHidden;
+      let occ = false;
+      if (rho > 0 && D > rho && D - rho > L) {
+        const sinG = Math.min(1, rho / D);
+        const cosG = Math.sqrt(1 - sinG * sinG);
+        // cosθ = (K-C)·(-C) / (D·d)
+        const cosT = -(dx * cam[0] + dy * cam[1] + dz * cam[2]) / (D * d);
+        if (cosT > cosA * cosG + sinA * sinG) occ = true;
+      }
+      if (occ) {
+        if (vis) { m.visible = false; m.userData.horizonHidden = true; }
+        hidden++;   // 统计当前被剔除总数（诊断用），而非本次新增
+      } else if (hid) {
+        m.userData.horizonHidden = false;
+        m.visible = true;
+        this._placeChunk(m);
+      }
+    }
+    this._horizonHidden = hidden;
+  }
+
+  /** 回退检查（每 2s 一次）：相机离开当前整球切片的锚点足够远（水平 >2% 半径或高度变化 >25%）
+   *  且新旧切片差异明显时，按当前相机位置重切整球 CDLOD 切片。
+   *  细化"只前进不回退"曾让绕飞一圈后整球被钉在最细层（地球 8862 块、显存 2.5GB）；
+   *  重切让远处的细块降回粗层，配合缓存上限重新生效，显存随飞随降。 */
+  _fullRecutCheck(cam, camForward) {
+    this._fullRecutT = performance.now();
+    if (!this._fullCut || !this._fullCutCam) return;
+    const pa = this._fullCutCam;
+    {
+      const moved = Math.hypot(cam[0] - pa[0], cam[1] - pa[1], cam[2] - pa[2]);
+      const alt = Math.hypot(cam[0], cam[1], cam[2]) - this.R;
+      const pAlt = Math.hypot(pa[0], pa[1], pa[2]) - this.R;
+      const altChanged = Math.abs(alt - pAlt) > Math.max(20000, Math.abs(pAlt) * 0.25);
+      if (moved < this.R * 0.02 && !altChanged) return;
+    }
+    const cut2 = this._fullCutChunks(cam, camForward);
+    // 与当前叶子集差异 <8%：白折腾，放弃（防止悬停/慢速巡航时反复整组换块）
+    const cur = this._fullLeaves;
+    let diff = 0;
+    for (const k of cut2.set) if (!cur.has(k)) diff++;
+    for (const k of cur) if (!cut2.set.has(k)) diff++;
+    if (diff * 12 < cut2.set.size + cur.size) return;
+    this._fullRecut = { chunks: cut2.chunks, set: cut2.set };
+    // 立即切换"需要"判定：回退期间 worker 只服务新切片；旧叶子的细化请求不再发起
+    this._fullWanted = new Set(cut2.set);
+    console.log('PLANET_FULL_RECUT_START ' + this.key + ' cut=' + cut2.chunks.length
+      + ' missing=' + cut2.chunks.filter(c => !this.cache.has(c.key)).length);
+  }
+
+  /** 回退执行（每帧）：按预算补发新切片缺失区块的请求；全部建齐后一帧内原子替换显示。
+   *  替换时旧细块直接隐藏（几何与新粗层 m≈1 等价，不露洞），_fullKeep 收缩到新切片 →
+   *  不再被保留的旧块交给缓存上限淘汰，显存随之回落。 */
+  _fullRecutTick(now) {
+    const rc = this._fullRecut;
+    if (!rc) return;
+    // 兜底：30s 还没建齐（worker 丢响应且 sweep 也补不齐）→ 放弃本次回退，恢复原状态继续细化
+    if (!rc.t0) rc.t0 = now;
+    if (now - rc.t0 > 30000) {
+      console.warn('PLANET_FULL_RECUT_TIMEOUT ' + this.key + ' cut=' + rc.chunks.length);
+      this._fullWanted = new Set(this._fullLeaves);
+      this._fullRecut = null;
+      this._fullRefineT = now;
+      return;
+    }
+    const maxPending = Math.max(this.lodCfg.maxPending ?? 64, 64);
+    let left = Math.min(24, Math.max(0, maxPending - this.pending.size));
+    for (const c of rc.chunks) {
+      if (left <= 0) break;
+      if (this.cache.has(c.key) || this.pending.has(c.key)) continue;
+      if (!this._request(c)) break;
+      left--;
+    }
+    for (const k of rc.set) {
+      if (!this.cache.has(k)) return;   // 还有缺失：下一帧继续
+    }
+    // 全部就绪 → 原子替换
+    for (const [key, mesh] of this.cache) {
+      const want = rc.set.has(key);
+      if (want && !mesh.visible) { mesh.visible = true; mesh.userData.horizonHidden = false; this._placeChunk(mesh); }
+      else if (!want && mesh.visible) { mesh.visible = false; mesh.userData.horizonHidden = false; }
+    }
+    this._fullLeaves = new Set(rc.set);
+    this._fullWanted = new Set(rc.set);   // 丢弃细化期间混进来的旧叶子子块占位
+    this._fullCut = { chunks: rc.chunks, set: rc.set };
+    this._fullKeep = new Set(rc.set);
+    let ml = 0;
+    for (const c of rc.chunks) if (c.level > ml) ml = c.level;
+    this.maxLevel = ml;
+    this.chunkCount = rc.chunks.length;
+    this.selection = new Set(rc.set);
+    this._fullCutCam = this._lastCam ? this._lastCam.slice() : null;
+    this._fullRecut = null;
+    this._fullRefineT = now;
+    this._horizonT = 0;   // 下一帧立即重扫地平线
+    console.log('PLANET_FULL_RECUT ' + this.key + ' cut=' + rc.chunks.length + ' cache=' + this.cache.size);
+  }
+
   /** 每帧最多花约 ms 毫秒（且不超过 cap 个）建区块 */
   _drainQueue(ms, cap) {
     let n = 0;
@@ -1362,6 +1526,7 @@ export class PlanetSystem {
       // 切片建齐前旧模式可见块保持显示；建齐后整体接管，之后只做"整组细化、只前进不回退"。
       const cut = this._fullCutChunks(cam, camForward);
       this._fullCut = cut;
+      this._fullCutCam = cam.slice();   // 回退检查的移动基准
       this._fullWanted = new Set(cut.set);
       this._fullLeaves = new Set();
       this._fullSwapDone = false;
@@ -1385,6 +1550,8 @@ export class PlanetSystem {
       this._fullSwapDone = false;
       this._fullRevealQ = null;
       this._fullCut = null;
+      this._fullRecut = null;
+      this._fullCutCam = null;
       this._sel = null;
       this._warmSel = null; this._warmChunks = null; this._warmT = 0;
       this._frontier.clear(); this._frontierReady = false;
@@ -1404,6 +1571,10 @@ export class PlanetSystem {
     // 先把上一帧可见区块同步到相机相对位置（后面判断旧块是否仍在镜头前方要用当前位置）；
     // 隐藏块跳过：它们真正显示时再 place，缓存很大时省掉大量无效矩阵计算。
     for (const mesh of this.cache.values()) if (mesh.visible) place(mesh);
+    // 地形块合批同步（可见性变化本帧会被下一帧同步；合并几何按时间预算渐进构建）
+    if (this._chunkBatcher && this._chunkBatcher.groups.size) {
+      this._chunkBatcher.sync(cam, this.viewMode === 'full' ? 2.5 : 1.2);
+    }
 
     const rebuild = (makeSel) => {
       const tSel = performance.now();
@@ -1578,14 +1749,31 @@ export class PlanetSystem {
           }
         }
       } else if (cut) {
-        // 整球定死不动：所有叶子常显，绝不做任何按相机位置/朝向的隐藏
-        //（曾加过"地平线剔除"省 draw call，但细化后的小块跨地平线时被误隐藏 → 地平线一圈缺块）。
-        // 画面外的块交给 mesh.frustumCulled=true 由渲染器自动剔除，背面块被星球自身深度遮挡，不影响正确性。
-        // 即时细化换块由 _buildChunk → _fullTrySwap 在子块建好时完成（O(1)）；
-        // 周期调度还负责补齐"四兄弟已在缓存却没换块 / 叶子块丢失重请求"这些 _buildChunk 触发不到的情况。
-        if (now - this._fullRefineT > 150) {
-          this._fullRefineT = now;
-          this._fullRefineTick(cam, maxPending);
+        // 整球定死后的运行期调度：
+        //  1) 地平线剔除（每 100ms）：整块位于行星阴影锥内的叶子不画 —— 从前只靠视锥剔除，
+        //     背面/地平线下的几千个区块每帧都提交 draw call（4771 次），是贴地飞行的最大静态税。
+        //     （旧的失败尝试是"中心方向点剔除"，细化后跨地平线的小块被误隐藏造成缺块；
+        //      现在用区块包围球 + 阴影锥精确判定，整块都在锥内才隐藏，不会切掉跨线块。）
+        //  2) 即时细化换块由 _buildChunk → _fullTrySwap 在子块建好时完成（O(1)）；
+        //     周期调度还负责补齐"四兄弟已在缓存却没换块 / 叶子块丢失重请求"的情况。
+        //  3) 回退（_fullRecutCheck）：细化只前进曾导致绕飞一圈后整球全被钉在最细层
+        //     （8862 块缓存、显存 2.5GB）——相机移动足够远后按当前位置重切整球切片，
+        //     新切片在后台建齐再原子替换，远处的细块降回粗层、缓存随飞随收。
+        this._fullHorizonTick(cam, now);
+        if (this._fullRecut) {
+          // 回退建齐期间细化继续跑：旧叶子在新相机附近的细化结果与新切片高度重合，
+          // 相当于提前建好新切片的精细块，不白烧 worker
+          if (now - this._fullRefineT > 150) {
+            this._fullRefineT = now;
+            this._fullRefineTick(cam, maxPending);
+          }
+          this._fullRecutTick(now);
+        } else {
+          if (now - this._fullRefineT > 150) {
+            this._fullRefineT = now;
+            this._fullRefineTick(cam, maxPending);
+          }
+          if (now - this._fullRecutT > 2000) this._fullRecutCheck(cam, camForward);
         }
       }
     } else if (this.viewMode === 'space') {
@@ -1886,6 +2074,9 @@ export class PlanetSystem {
         camFwd: camForward ? camForward.map(v => +v.toFixed(3)) : null,
         cam: cam.map(v => Math.round(v)),
         lodCfg: [this.lodCfg.maxLevel, this.lodCfg.threshold, this.lodCfg.maxChunks],
+        fullPin: this._fullPin, swapDone: this._fullSwapDone,
+        leaves: this._fullLeaves.size, hHidden: this._horizonHidden,
+        recut: this._fullRecut ? 1 : 0,
       }));
     }
   }

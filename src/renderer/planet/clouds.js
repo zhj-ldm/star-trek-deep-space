@@ -11,6 +11,7 @@ import {
   texture, uv, vec3, float, smoothstep, uniform, normalize, dot, positionWorld, length, max, min, mix, oneMinus,
 } from 'three/tsl';
 import { pathAerial, integrateViewColumn } from './atmosphereNodes.js';
+import { downscaleTexture } from '../bake/textureBake.js';
 
 // 模块级缓存 Promise：多颗有云星球若配置同一张云图也只解码一次，共享同一显存纹理
 const cloudTexCache = new Map();
@@ -18,11 +19,13 @@ const cloudTexCache = new Map();
 export function loadCloudTexture(path) {
   let p = cloudTexCache.get(path);
   if (!p) {
-    p = new TextureLoader().loadAsync(path).then((t) => {
+    p = new TextureLoader().loadAsync(path).then(async (t) => {
       t.wrapS = RepeatWrapping;
       t.wrapT = ClampToEdgeWrapping;
       t.colorSpace = SRGBColorSpace;
       t.anisotropy = 8;
+      // 贴图烘焙：8K 云图首次上传前降到 4K
+      try { await downscaleTexture(t, { huge: 4096, large: 4096 }); } catch (e) { console.warn('CLOUD_TEX_BAKE_FAIL ' + (e?.message || e)); }
       t.needsUpdate = true;
       return t;
     });

@@ -112,6 +112,17 @@ function normalizeInterior(raw) {
   const it = raw && typeof raw === 'object' ? raw : {};
   const model = String(it.model ?? '');
   const cam = it.camera && typeof it.camera === 'object' ? it.camera : {};
+  const normCam = (c) => {
+    const o = c && typeof c === 'object' ? c : {};
+    return {
+      position: vec3(o.position, [0, 1.6, -2.4]),
+      yaw_deg: num(o.yaw_deg, 0),
+      pitch_deg: num(o.pitch_deg, 0),
+    };
+  };
+  // 多预设相机：优先读 cameras 数组；旧的单 camera 配置自动成为第一个预设（默认）
+  const rawCams = Array.isArray(it.cameras) && it.cameras.length ? it.cameras : [cam];
+  const cameras = rawCams.map(normCam);
   const carve = it.carve && typeof it.carve === 'object' ? it.carve : {};
   // 内饰来源：'model' = 单独导入的内饰模型（默认）；'hull' = 直接用飞船模型自带的内饰（不加载额外模型）
   const source = it.source === 'hull' ? 'hull' : 'model';
@@ -129,12 +140,10 @@ function normalizeInterior(raw) {
     // 编辑器里手动拖缩放手柄 / 手填 autoFit=false 时才用 scale（自带内饰 source='hull' 时恒为 1，不归一化）
     autoFit: source === 'hull' ? false : it.autoFit !== false,
     eyeHeight_m: Math.max(0.3, num(it.eyeHeight_m, 1.25)),
-    // 第一人称相机：偏移与朝向（度）。source='model' 时相对内饰模型原点；source='hull' 时直接是舰体局部坐标（米）
-    camera: {
-      position: vec3(cam.position, [0, 1.6, -2.4]),
-      yaw_deg: num(cam.yaw_deg, 0),
-      pitch_deg: num(cam.pitch_deg, 0),
-    },
+    // 第一人称相机预设列表（偏移与朝向°，第 1 个为默认）。source='model' 时相对内饰模型原点；source='hull' 时直接是舰体局部坐标（米）
+    cameras,
+    // 兼容旧读法：camera 始终等于第 1 个预设
+    camera: { ...cameras[0] },
     // 自动挖空：内饰最大包围矩形沿 +Z 向前延伸成柱体，与舰体布尔相减
     carve: {
       enabled: carve.enabled !== false,
@@ -174,6 +183,19 @@ function normalizeAttachments(raw) {
       scale: sc.map((v) => Math.max(1e-4, Math.abs(v))),
       // 显示时机：'always'（默认，室外/室内都显示）| 'interior'（仅按 I 进室内视角时显示，如可走动的室内模块）
       visibility: it.visibility === 'interior' ? 'interior' : 'always',
+      // 推子挖空：从这个附件沿 dir 方向推出一个柱体与舰体布尔相减（舷窗/观察窗等）。
+      // 截面宽度自动取该方向下附件模型自身的投影宽度，可加 padding_m 余量；默认关。
+      carve: (() => {
+        const c = it.carve && typeof it.carve === 'object' ? it.carve : {};
+        let dir = vec3(c.dir, [0, 0, 1]);
+        if (!(Math.abs(dir[0]) + Math.abs(dir[1]) + Math.abs(dir[2]) > 1e-9)) dir = [0, 0, 1];
+        return {
+          enabled: c.enabled === true,
+          dir,
+          length_m: Math.max(1, num(c.length_m, 3000)),
+          padding_m: Math.max(0, num(c.padding_m, 0)),
+        };
+      })(),
     });
   }
   return out;

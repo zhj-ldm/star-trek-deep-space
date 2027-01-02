@@ -487,12 +487,12 @@
   /* ---------------- 世界（场景）选择 ---------------- */
   .ss-world { display: flex; align-items: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
   .ss-world-label { font: 10px ui-monospace, Menlo, monospace; letter-spacing: .22em; color: var(--dim); }
-  #ss-world-select, #ss-fps-cap, #ss-campaign-select {
+  #ss-world-select, #ss-fps-cap, #ss-campaign-select, #ss-main-aa, #ss-far-lod {
     min-width: 210px; max-width: 380px; padding: 7px 10px; border-radius: 9px;
     color: var(--fg); background: rgba(8, 18, 32, 0.9); border: 1px solid var(--line);
     font: 11px ui-monospace, Menlo, monospace; outline: none;
   }
-  #ss-world-select:focus, #ss-fps-cap:focus { border-color: var(--accent); }
+  #ss-world-select:focus, #ss-fps-cap:focus, #ss-main-aa:focus { border-color: var(--accent); }
   .ss-world button {
     cursor: pointer; padding: 7px 12px; border-radius: 9px; white-space: nowrap;
     color: var(--fg); background: rgba(120, 170, 220, 0.08); border: 1px solid var(--line);
@@ -810,21 +810,52 @@
 .lcars-row .lr-k{ flex:none; opacity:.82; }
 .lcars-row .lr-v{ flex:1 1 auto; text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
 .lcars-row[hidden]{ display:none !important; }
-/* 室内视角专属：暖黄色室内灯开关（伪按钮行，仅在室内视角显示） */
-.lcars-row.interior-lamp-btn{
+/* 室内视角专属：室内灯开关，按钮分两半 —— 左半白光、右半暖黄光，再点亮的半边 = 关灯（仅室内视角显示） */
+.lcars-row.interior-lamp-btn{ display:flex; align-items:center; gap:2px; }
+.lamp-half{
+  flex:1 1 0; min-width:0; display:flex; align-items:center; height:21px;
   appearance:none; -webkit-appearance:none; background:none; border:0; padding:0; margin:0;
   font:inherit; color:inherit; text-align:left; cursor:pointer; outline:none;
   -webkit-tap-highlight-color:transparent;
 }
-.lcars-row.interior-lamp-btn:hover .btn-main,
-.lcars-row.interior-lamp-btn:hover .btn-cap{ filter:brightness(1.07); }
-.lcars-row.interior-lamp-btn:active{ transform:translateY(1px); }
-.lcars-row.interior-lamp-btn:focus-visible{ outline:1px solid #ffd77a; outline-offset:1px; border-radius:0 9px 9px 0; }
-.lcars-row.interior-lamp-btn.on .btn-main{
+.lamp-half .btn-cap{ flex:0 0 12px; width:12px; height:18px; border-radius:7px 0 0 7px; }
+.lamp-half .btn-main{ flex:1 1 auto; min-width:0; height:21px; }
+.lamp-half-white .btn-main{ border-radius:0 2px 2px 0; }
+.lamp-half-warm .btn-cap{ border-radius:2px 0 0 2px; }
+.lamp-half-warm .btn-main{ border-radius:0 9px 9px 0; }
+.lamp-half .btn-text{ justify-content:center; padding:0 4px; gap:0; font-size:12.5px; letter-spacing:.2px; }
+.lamp-half .lr-k{ flex:1 1 auto; text-align:center; opacity:.92; }
+.lamp-half:hover .btn-main,
+.lamp-half:hover .btn-cap{ filter:brightness(1.07); }
+.lamp-half:active{ transform:translateY(1px); }
+.lamp-half:focus-visible{ outline:1px solid #ffd77a; outline-offset:1px; border-radius:0 9px 9px 0; }
+.lamp-half-white.on .btn-main{
+  --b-grad:linear-gradient(180deg,#ffffff 0%, #eef4ff 20%, #dfe9fa 66%, #b9c8de 100%);
+  --b-text:#1c2a3a;
+}
+.lamp-half-white.on .btn-cap{ --c-hi:#ffffff; --c:#e6eefb; --c-lo:#b9c8de; }
+.lamp-half-warm.on .btn-main{
   --b-grad:linear-gradient(180deg,#fbe29e 0%, #f8d783 18%, #f7d480 66%, #d6b060 100%);
   --b-text:#3b2409;
 }
-.lcars-row.interior-lamp-btn.on .btn-cap{ --c-hi:#fbe29e; --c:#f7d480; --c-lo:#d2ac5c; }
+.lamp-half-warm.on .btn-cap{ --c-hi:#fbe29e; --c:#f7d480; --c-lo:#d2ac5c; }
+/* 室内灯强度：同一套 LCARS 行样式，主块本身就是可拖动滑条（0–200%） */
+.lcars-row.interior-lamp-level .btn-main{
+  position:relative; flex:1 1 auto; min-width:0; overflow:hidden;
+  cursor:ew-resize; touch-action:none; user-select:none;
+}
+.lcars-row.interior-lamp-level .lamp-level-fill{
+  position:absolute; left:0; top:0; bottom:0; width:100%; z-index:1; pointer-events:none;
+  border-radius:0 9px 9px 0;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.28), inset 0 -1px 0 rgba(0,0,0,.22);
+  background:linear-gradient(180deg,#ffffff 0%, #eef4ff 20%, #dfe9fa 66%, #b9c8de 100%);
+}
+.lcars-row.interior-lamp-level.warm .lamp-level-fill{
+  background:linear-gradient(180deg,#fbe29e 0%, #f8d783 18%, #f7d480 66%, #d6b060 100%);
+}
+.lcars-row.interior-lamp-level .btn-text{ position:relative; z-index:2; }
+.lcars-row.interior-lamp-level.off .btn-text{ opacity:.62; }
+.lcars-row.interior-lamp-level:focus-within .btn-main{ outline:1px solid #ffd77a; outline-offset:1px; }
 #wp-state.on{ color:#ffd77a; }
 /* 护盾/舰体：整个主块本身就是进度条，填充宽度随数值变化，底块保持灰色轨道 */
 #ops-info .hud-meter .btn-main{ position:relative; }
@@ -1023,8 +1054,8 @@
 #starmap.sm-lcars{ background: transparent !important; }
 #target-panel.lcars-frame{ background: transparent !important; }
 /* 开发人员选项：一键隐藏左侧帧率行与顶栏「布光」按钮 */
-body.hide-dev-hud #hud-fps-row,
-body.hide-dev-hud #look-toggle{ display:none !important; }
+body.hide-dev-hud #hud-fps-row{ display:none !important; }
+/* 画质·光照 设置按钮常驻顶栏（不再随开发选项隐藏） */
 
 /* ===== 锁定目标：LCARS 护盾仪表 ===== */
 #target-panel.lcars-frame{
@@ -1107,23 +1138,28 @@ body:has(#starmap:not(.hidden)) #target-panel.lcars-frame{ display:none !importa
   display:flex; flex-direction:column; align-items:stretch; gap:4px; margin:0; flex-wrap:nowrap;
 }
 .ss-world-label{ font:italic 700 12.5px/1 var(--font); letter-spacing:1.1px; color:#f7d480; }
-#start-screen #ss-world-select, #start-screen #ss-fps-cap, #start-screen #ss-campaign-select{
+#start-screen #ss-world-select, #start-screen #ss-fps-cap, #start-screen #ss-campaign-select, #start-screen #ss-main-aa{
   width:100%; min-width:0; max-width:none; height:28px; padding:0 9px;
   color:#f2ead5; background:#0a0d16; border:1px solid rgba(179,163,125,.55); border-left:5px solid #7f84d6;
   border-radius:2px 10px 10px 2px; font:italic 600 13.5px/1 var(--font); letter-spacing:.3px; outline:none;
 }
 #start-screen #ss-fps-cap{ border-left-color:#f7d480; }
-#start-screen #ss-terrain-toggle{
+#start-screen #ss-main-aa{ border-left-color:#69c993; }
+#start-screen #ss-terrain-toggle, #start-screen #ss-far-lod, #start-screen #ss-unlit-textures{
   width:100%; min-width:0; height:28px; padding:0 9px; text-align:left; cursor:pointer;
   color:#f2ead5; background:#0a0d16; border:1px solid rgba(179,163,125,.55); border-left:5px solid #7f84d6;
   border-radius:2px 10px 10px 2px; font:italic 600 13.5px/1 var(--font); letter-spacing:.3px; outline:none;
 }
-#start-screen #ss-terrain-toggle:hover{ filter:brightness(1.15); }
-#start-screen #ss-terrain-toggle.on{ border-left-color:#69c993; color:#c8f6d9; background:rgba(48,110,74,.22); }
-#start-screen #ss-terrain-toggle:focus{ outline:1px solid rgba(247,212,128,.55); }
+#start-screen #ss-terrain-toggle:hover, #start-screen #ss-far-lod:hover, #start-screen #ss-unlit-textures:hover{ filter:brightness(1.15); }
+#start-screen #ss-terrain-toggle.on, #start-screen #ss-far-lod.on, #start-screen #ss-unlit-textures.on{ border-left-color:#69c993; color:#c8f6d9; background:rgba(48,110,74,.22); }
+#start-screen #ss-terrain-toggle:focus, #start-screen #ss-far-lod:focus, #start-screen #ss-unlit-textures:focus{ outline:1px solid rgba(247,212,128,.55); }
+#start-screen #ss-far-lod{ border-left-color:#b9a06a; }
+#start-screen #ss-far-lod.on{ border-left-color:#69c993; }
+#start-screen #ss-unlit-textures{ border-left-color:#d68a5e; }
+#start-screen #ss-unlit-textures.on{ border-left-color:#69c993; }
 #start-screen #ss-campaign-select{ border-left-color:#69c993; }
 #start-screen select option{ background:#0a0d16; color:#f2ead5; }
-#start-screen #ss-world-select:focus, #start-screen #ss-fps-cap:focus, #start-screen #ss-campaign-select:focus{
+#start-screen #ss-world-select:focus, #start-screen #ss-fps-cap:focus, #start-screen #ss-campaign-select:focus, #start-screen #ss-main-aa:focus{
   outline:1px solid rgba(247,212,128,.55);
 }
 /* ---------------- 程序化影片 / 开场动画（Cinematic Director） ---------------- */
@@ -1666,7 +1702,17 @@ body.cinematic-mode{ cursor:none; }
             <div class="lcars-row"><div class="btn-cap cap-blue"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-blue"><span class="btn-text"><span class="lr-k" data-en="Pulse">脉冲</span><span class="lr-v" id="hud-pulse">就绪</span></span></div></div>
             <div class="lcars-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k" data-en="Time">时间</span><span class="lr-v" id="hud-time">1×</span></span></div></div>
             <div class="lcars-row" id="hud-fps-row"><div class="btn-cap cap-gray"></div><div class="btn-spacer a"></div><div class="btn-spacer b"></div><div class="btn-main th-gray"><span class="btn-text"><span class="lr-k" data-en="FPS">帧率</span><span class="lr-v" id="hud-fps">—</span></span></div></div>
-            <button class="lcars-row interior-lamp-btn" id="btn-interior-lamp" type="button" hidden aria-pressed="false"><span class="btn-cap cap-gray"></span><span class="btn-spacer a"></span><span class="btn-spacer b"></span><span class="btn-main th-gray"><span class="btn-text"><span class="lr-k" id="hud-interior-lamp-k">室内灯</span><span class="lr-v" id="hud-interior-lamp-v">关</span></span></span></button>
+            <div class="lcars-row interior-lamp-btn" id="btn-interior-lamp" hidden>
+              <button class="lamp-half lamp-half-white" id="btn-interior-lamp-white" type="button" aria-pressed="false" title="室内白光灯"><span class="btn-cap cap-blue"></span><span class="btn-spacer a"></span><span class="btn-main th-gray"><span class="btn-text"><span class="lr-k" id="hud-interior-lamp-white-k" data-en="White">白光</span></span></span></button>
+              <button class="lamp-half lamp-half-warm" id="btn-interior-lamp-warm" type="button" aria-pressed="false" title="室内暖黄色灯"><span class="btn-cap cap-gold"></span><span class="btn-spacer a"></span><span class="btn-main th-gray"><span class="btn-text"><span class="lr-k" id="hud-interior-lamp-warm-k" data-en="Warm">暖光</span></span></span></button>
+            </div>
+            <div class="lcars-row interior-lamp-level" id="row-interior-lamp-level" hidden title="左右拖动调节室内灯光强度">
+              <span class="btn-cap cap-blue"></span><span class="btn-spacer a"></span><span class="btn-spacer b"></span>
+              <div class="btn-main th-gray" id="interior-lamp-level-bar" role="slider" aria-valuemin="0" aria-valuemax="200" aria-valuenow="100" tabindex="0">
+                <i class="lamp-level-fill" id="interior-lamp-level-fill"></i>
+                <span class="btn-text"><span class="lr-k" id="hud-interior-lamp-level-k" data-en="Brightness">光强</span><span class="lr-v" id="hud-interior-lamp-level-v">100%</span></span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1843,6 +1889,24 @@ body.cinematic-mode{ cursor:none; }
                 <div class="ss-world">
                   <span class="ss-world-label" data-en="PLANET TERRAIN">星球表面地形</span>
                   <button id="ss-terrain-toggle" type="button" aria-pressed="false" data-en="Planet surface terrain: OFF (default)" data-en-title="OFF: smooth low-poly planets only, no terrain baking; turn on before entering the bridge" title="关闭时只渲染低模光滑球面，不烘焙地形；开启后按星球贴图生成地形起伏">星球表面地形：关闭（默认）</button>
+                </div>
+                <div class="ss-world">
+                  <span class="ss-world-label" data-en="MAIN AA">主场景抗锯齿</span>
+                  <select id="ss-main-aa" title="主场景抗锯齿档位：默认 FXAA、MSAA 关闭（性能与观感平衡最好）" data-en-title="Main scene anti-aliasing: FXAA with MSAA off by default (best balance of quality and FPS)">
+                    <option value="fxaa" selected data-en="FXAA (default, MSAA off)">FXAA（默认，MSAA 关）</option>
+                    <option value="msaa2" data-en="MSAA 2x">MSAA 2x</option>
+                    <option value="msaa4" data-en="MSAA 4x (best quality)">MSAA 4x（画质最好）</option>
+                    <option value="msaa4_1x" data-en="MSAA 4x · 1x resolution (balanced)">MSAA 4x · 1x分辨率（平衡）</option>
+                    <option value="off" data-en="Off">关闭</option>
+                  </select>
+                </div>
+                <div class="ss-world">
+                  <span class="ss-world-label" data-en="TEXTURE DIRECT">贴图直出</span>
+                  <button id="ss-unlit-textures" type="button" aria-pressed="false" data-en="Texture direct output: OFF (normal PBR lighting)" data-en-title="ON: all ships / stations / interiors skip lighting and PBR and output their albedo texture directly, and the main HDR pipeline is fully disabled (no Bloom / HalfFloat offscreen). For performance comparison only; planets keep normal shading" title="开启：所有飞船/空间站/内饰模型不做光照与 PBR，直接输出贴图颜色，同时彻底关闭主画面 HDR 管线（无 Bloom/半浮点离屏）；用于性能对比，行星表面保持正常渲染">贴图直出：关闭（正常光照）</button>
+                </div>
+                <div class="ss-world">
+                  <span class="ss-world-label" data-en="FAR LOD">远距低模 LOD</span>
+                  <button id="ss-far-lod" type="button" aria-pressed="true" data-en="Far ship low LOD: ON (default, faster)" data-en-title="ON: distant AI ships switch to low-poly LOD proxies (saves GPU); nearby ships and your own stay full detail. OFF: distant ships also full models" title="开启（默认）：远处 AI 舰切换低模 LOD 代理省 GPU，近处与本舰仍完整模型；关闭：远处也绘制完整模型">远距低模：开启（默认，省性能）</button>
                 </div>
                 <div class="ss-world" id="ss-intro-row">
                   <span class="ss-world-label" data-en="GAME INTRO">游戏开场</span>

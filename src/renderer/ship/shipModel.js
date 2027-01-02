@@ -1,8 +1,10 @@
 // 飞船模型加载：自动缩放 / 自动识别船头 / 居中 / 调试轴线 / 碰撞代理可视化
 import {
   Group, Box3, Vector3, BufferGeometry, LineSegments, LineBasicMaterial, EdgesGeometry,
-  Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler, Color,
+  Box3Helper, Line, BufferAttribute, Mesh, MeshBasicMaterial, SphereGeometry, Euler, Color, Matrix4,
 } from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { bakeObjectTextures } from '../bake/textureBake.js';
 import { materialRoughness, materialMetalness, materialSpecularIntensity, materialColor, materialEmissive, materialEnvIntensity, uniform, max, min, mix, vec3, vec4, float, select } from 'three/tsl';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { registerGltfCompat } from '../../shared/gltfSpecGloss.js';
@@ -10,7 +12,7 @@ import { CONFIG } from '../../shared/config.js';
 import { detectNoseAxis, noseAxisToYaw } from '../../shared/noseDetect.js';
 import { colliderLocalAABB } from '../../shared/colliders.js';
 import { resolveShipInteriorUrl, resolveShipAttachmentUrl } from '../../shared/ship/shipConfig.js';
-import { interiorMatrix, interiorBox, carvePrism, carveHull, registerInteriorFit } from '../../shared/ship/interiorView.js';
+import { interiorMatrix, interiorBox, carvePrism, carveHull, registerInteriorFit, attachmentCarvePrisms } from '../../shared/ship/interiorView.js';
 import { attachHullSurfacePoints, HULL_HIT_POINT_COUNT, attachTractorSurfacePoints, TRACTOR_HULL_POINT_COUNT } from './hullSurfacePoints.js';
 
 const SAMPLE_STRIDE = 5;
@@ -231,6 +233,23 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   });
   const model = gltf.scene;
   model.updateMatrixWorld(true);
+  // 贴图烘焙：在舰船挂进场景前把超大贴图降采样（改的是同一个 Texture 源，材质绑定不变）
+  let texStat = null;
+  try { texStat = await bakeObjectTextures(model, { log: !!options.logBake }); } catch (e) { console.warn('SHIP_TEX_BAKE_FAIL :: ' + (e?.message || e)); }
+  // 附加模型原始场景提前加载：与舰体一起做跨对象同材质去重（贴图/材质共享）后再包装
+  let rawAttach = null;
+  let matDedupeStat = null;
+  if (options.attachments !== false && Array.isArray(def.attachments) && def.attachments.length) {
+    rawAttach = await loadRawAttachmentScenes(def);
+    if (rawAttach.length) {
+      for (const r of rawAttach) { try { await bakeObjectTextures(r.scene, { log: !!options.logBake }); } catch (e) { console.warn('ATTACH_TEX_BAKE_FAIL :: ' + (e?.message || e)); } }
+      try {
+        const st = dedupeMaterialsAcross([model, ...rawAttach.map((r) => r.scene)]);
+        matDedupeStat = st;
+        if (st.merged) console.log('MAT_DEDUPE ' + (def?.classId ?? def?.id ?? '') + ' ' + JSON.stringify(st));
+      } catch (e) { console.warn('MAT_DEDUPE_FAIL :: ' + (e?.message || e)); }
+    }
+  }
 
   const length_m = Number(def.length_m) || CONFIG.ship.realLength_m;
   const debug = options.debug !== false;
@@ -294,10 +313,25 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
   // 局部坐标系下最长轴始终是 Z
   const localHalfZ = length_m / 2;
 
+  // 全局静态合并：同材质静态舰体网格烘焙进 modelRot 局部坐标后合并，减少 draw call
+  // （≥8 个网格才合；保留在 modelRot 内部，室内视角隐藏舰体、挖空舰体等逻辑不受影响）
+  let mergeStat = null;
+  try {
+    mergeStat = batchStaticMeshes(modelRot, { minMeshes: 8, minGroup: 2 });
+    if (mergeStat.removed) {
+      console.log('STATIC_MERGE ' + (def?.classId ?? def?.id ?? '') + ' ' + JSON.stringify(mergeStat));
+    }
+  } catch (e) { console.warn('SHIP_STATIC_MERGE_FAIL :: ' + (e?.message || e)); }
+  if (texStat && texStat.baked) {
+    console.log('SHIP_TEX_BAKE ' + (def?.classId ?? def?.id ?? '') + ' ' + JSON.stringify(texStat));
+  }
+
   // 舰体宽度（舰体局部 X 方向），相位环汇聚张角要用
   ship.updateMatrixWorld(true);
   const hullBox = new Box3().setFromObject(ship);
   const hullWidth = hullBox.max.x - hullBox.min.x;
+  // 舰体自身局部包围盒（此时还未挂附加模型）：供室内视角判断哪些 always 附件其实在舰体内部，可参与距离裁剪
+  ship.userData.hullLocalBox = { min: hullBox.min.toArray(), max: hullBox.max.toArray() };
 
   // 舰体表面预采样命中点（舰体局部坐标，约 12 个，按表面积均匀铺开；同型舰克隆共享 userData）
   // 护盾掉了 / 双方护盾椭球相交时，相位炮与鱼雷取这些点中离发射点最近的一个作为命中点。
@@ -373,9 +407,51 @@ export async function loadShip(url, onProgress, def = {}, options = {}) {
 
   // --- 6. 附加模型（机库等）：挂在舰体局部坐标系（米，+Z 船头）下，跟船一起显示与转向 ---
   // 编辑器自己加载可编辑的副本，传 attachments:false 跳过这里。
-  if (options.attachments !== false && Array.isArray(def.attachments) && def.attachments.length) {
-    const attachRoot = await loadShipAttachments(def);
-    if (attachRoot) ship.add(attachRoot);
+  if (rawAttach && rawAttach.length) {
+    const attachRoot = await buildShipAttachmentsFromRaw(def, rawAttach);
+    if (attachRoot) {
+      ship.add(attachRoot);
+      // 跨对象同材质合并：只合并显示/隐藏生命周期一致、且不会被室内距离裁剪的常显外部附件
+      try {
+        const hullBox = ship.userData?.hullLocalBox || null;
+        const hbMin = Array.isArray(hullBox?.min) ? hullBox.min : (hullBox?.min ? [hullBox.min.x, hullBox.min.y, hullBox.min.z] : null);
+        const hbMax = Array.isArray(hullBox?.max) ? hullBox.max : (hullBox?.max ? [hullBox.max.x, hullBox.max.y, hullBox.max.z] : null);
+        const carveEnabled = Array.isArray(def.attachments) && def.attachments.some((a) => a?.carve?.enabled === true);
+        const hasInteriorCfg = !!(def?.interior && (def.interior.configured || def.interior.model || def.interior.source));
+        const safeHolders = [];
+        let skippedInside = 0;
+        for (const holder of attachRoot.children) {
+          const vis = holder.userData?.attachVisibility === 'interior' ? 'interior' : 'always';
+          if (vis !== 'always') continue;
+          const b = holder.userData?.attachBounds;
+          let inside = false;
+          if (b && hbMin && hbMax) {
+            const cx = (b.min.x + b.max.x) * 0.5, cy = (b.min.y + b.max.y) * 0.5, cz = (b.min.z + b.max.z) * 0.5;
+            inside = cx >= hbMin[0] && cx <= hbMax[0] && cy >= hbMin[1] && cy <= hbMax[1] && cz >= hbMin[2] && cz <= hbMax[2];
+          }
+          if (inside) skippedInside++;
+          else safeHolders.push(holder);
+        }
+        let crossStat = null;
+        if (safeHolders.length) {
+          if (!hasInteriorCfg && !carveEnabled) {
+            // 无室内/无挖空的舰：外部常显附件直接并入舰体（同材质跨对象合并）
+            crossStat = mergeStaticMeshesAcross([modelRot, ...safeHolders], modelRot, { minGroup: 2 });
+            for (const h of safeHolders) if (!h.children.length) h.parent?.remove(h);
+            if (attachRoot.children.length === 0) attachRoot.parent?.remove(attachRoot);
+          } else if (safeHolders.length >= 2) {
+            // 有室内/挖空的舰：外部常显附件彼此合并（不并入会随室内隐藏的舰体），挂在 attachRoot 下（始终显示）
+            crossStat = mergeStaticMeshesAcross(safeHolders, attachRoot, { minGroup: 2 });
+            for (const h of safeHolders) if (!h.children.length) h.parent?.remove(h);
+          }
+        }
+        ship.userData.crossMergeStat = crossStat;
+        ship.userData.matDedupeStat = matDedupeStat;
+        if (crossStat?.removed) {
+          console.log('CROSS_MERGE ' + (def?.classId ?? def?.id ?? '') + ' holders=' + safeHolders.length + ' skipInside=' + skippedInside + ' ' + JSON.stringify({ meshes: crossStat.meshes, removed: crossStat.removed }));
+        }
+      } catch (e) { console.warn('CROSS_MERGE_FAIL :: ' + (e?.message || e)); }
+    }
   }
 
   const metrics = {
@@ -441,6 +517,7 @@ export async function loadShipInterior(def) {
   if (!url) return null;
   const loader = registerGltfCompat(new GLTFLoader());
   const gltf = await loader.loadAsync(url);
+  try { await bakeObjectTextures(gltf.scene); } catch (e) { console.warn('INTERIOR_TEX_BAKE_FAIL :: ' + (e?.message || e)); }
   gradeInteriorMaterials(gltf.scene);
   applyShipEnv(gltf.scene, { lighting: def?.lighting ?? null });
   // 自动归一化：按原始模型包围盒 + 相机眼位算出缩放（不写回 ship.json；autoFit:false 时退回手动 scale）
@@ -463,12 +540,21 @@ export async function loadShipInterior(def) {
  * 返回替换舰体的新网格（调用方负责挂到 shipGroup 下并隐藏原舰体）。
  */
 export function buildCarvedHull(shipGroup, interiorGroup, def) {
-  if (!shipGroup || !interiorGroup) return null;
-  if (def?.interior?.carve?.enabled === false) return null;
-  const box = interiorBox(interiorGroup, shipGroup);
-  if (!box || box.isEmpty()) return null;
-  const prism = carvePrism(box, def);
-  const r = carveHull(shipGroup, prism);
+  if (!shipGroup) return null;
+  const prisms = [];
+  // 舰桥内饰柱体（自带内饰不挖空；独立内饰按包围盒沿 +Z 推）
+  if (def?.interior?.source !== 'hull' && interiorGroup && def?.interior?.carve?.enabled !== false) {
+    const box = interiorBox(interiorGroup, shipGroup);
+    if (box && !box.isEmpty()) {
+      const prism = carvePrism(box, def);
+      if (prism) prisms.push(prism);
+    }
+  }
+  // 附加模型的“推子挖空”：每个启用的附件沿自己可调的方向推出柱体（截面宽度取该方向下的自身投影）
+  const attachRoot = shipGroup.getObjectByName?.('shipAttachments') ?? shipGroup.children?.find((c) => c.name === 'shipAttachments');
+  if (attachRoot) prisms.push(...attachmentCarvePrisms(shipGroup, attachRoot, def));
+  if (!prisms.length) return null;
+  const r = carveHull(shipGroup, prisms);
   if (!r) return null;
   const mesh = new Mesh(r.geometry, r.materials.length > 1 ? r.materials : r.materials[0]);
   mesh.name = 'hullCarved';
@@ -481,8 +567,10 @@ export function buildCarvedHull(shipGroup, interiorGroup, def) {
 const ATT_D2R = Math.PI / 180;
 
 /** 把解析出来的附加模型包成“包围盒中心 = 原点”的组，并挂上与舰体一致的 IBL/自发光材质节点 */
-function wrapAttachmentScene(scene3d, lighting = null) {
+async function wrapAttachmentScene(scene3d, lighting = null) {
   scene3d.updateMatrixWorld(true);
+  // 贴图烘焙：附加模型（机库/舷窗内饰等）首次上传前降采样超大贴图
+  try { await bakeObjectTextures(scene3d); } catch (e) { console.warn('ATTACH_TEX_BAKE_FAIL :: ' + (e?.message || e)); }
   const box = new Box3().setFromObject(scene3d);
   const center = box.isEmpty() ? new Vector3() : box.getCenter(new Vector3());
   scene3d.position.sub(center);
@@ -492,8 +580,293 @@ function wrapAttachmentScene(scene3d, lighting = null) {
   wrap.updateMatrixWorld(true);
   applyShipEnv(wrap, { lighting });
   applyShipSpec(wrap, { lighting });
+  batchStaticAttachmentMeshes(wrap);
   return wrap;
 }
+
+/**
+ * 静态附加模型合批：复杂 Sketchfab 室内模型常把同一材质拆成成百上千个小网格
+ * （主穿梭机库 5100 个 Mesh / 仅 76 个材质，观察室 2167 / 32，Nine Forward 2260 / 59）。
+ * 这里把「同一材质、静态、非透明、无蒙皮/变形」的网格按材质合并成一个大 Mesh：
+ *  - 顶点、三角面、UV、材质、贴图全部保留，不删任何面；只是把节点层级烘焙进顶点并减少 draw call；
+ *  - 透明材质保留原网格（排序/半透明观感不变）；
+ *  - 合批后再裁掉空壳节点，避免几千个空 Group 每帧参与场景遍历。
+ * 少于 48 个网格的简单附件不动（本身很轻，没必要增加加载时间）。
+ */
+// 烘焙矩阵后若行列式为负（GLB 里常见的镜像缩放节点），三角形绕序会翻转 → 必须手动翻转绕序，
+// 否则合批后这些面的正反面与原来相反（会被背面剔除/法线看起来反掉）。
+function flipGeometryWinding(g) {
+  if (g.index) {
+    const a = g.index.array;
+    for (let i = 0; i + 2 < a.length; i += 3) {
+      const t = a[i + 1]; a[i + 1] = a[i + 2]; a[i + 2] = t;
+    }
+    g.index.needsUpdate = true;
+  } else {
+    for (const name of Object.keys(g.attributes)) {
+      const at = g.attributes[name];
+      const arr = at.array, sz = at.itemSize;
+      for (let v = 0; v + 2 < at.count; v += 3) {
+        const o1 = (v + 1) * sz, o2 = (v + 2) * sz;
+        for (let k = 0; k < sz; k++) { const t = arr[o1 + k]; arr[o1 + k] = arr[o2 + k]; arr[o2 + k] = t; }
+      }
+      at.needsUpdate = true;
+    }
+  }
+}
+
+function commonKeepAttrs(list) {
+  const names = ['position', 'normal', 'uv', 'uv1', 'uv2', 'tangent', 'color'];
+  const keep = [];
+  for (const name of names) {
+    if (name === 'position') { keep.push(name); continue; }
+    let itemSize = -1, normalized = null, ok = true, floatOnly = true;
+    for (const o of list) {
+      const a = o.geometry.getAttribute(name);
+      if (!a) { ok = false; break; }
+      if (itemSize < 0) { itemSize = a.itemSize; normalized = !!a.normalized; }
+      else if (a.itemSize !== itemSize || !!a.normalized !== normalized) { ok = false; break; }
+      if (a.array && a.array.constructor !== Float32Array) floatOnly = false;
+    }
+    if (!ok || itemSize <= 0) continue;
+    // 切线与顶点色可能被量化成整数属性，类型不一致会让 mergeGeometries 失败 → 只保留全 float 的
+    if ((name === 'tangent' || name === 'color') && !floatOnly) continue;
+    keep.push(name);
+  }
+  return keep;
+}
+
+/**
+ * 全局静态合并：把 root 子树下「同一材质、静态、非透明、无蒙皮/变形」的网格按材质合并成单个 Mesh。
+ * 顶点、三角面、UV、法线、切线、顶点色、材质、贴图全部保留；只把节点层级烘焙进顶点并减少 draw call。
+ * 透明材质、多材质网格、蒙皮、实例化、变形目标、带 noBatch 标记的网格原样保留。
+ * 少于 minMeshes 个网格的根不动（避免给简单模型增加无谓加载时间）。
+ */
+export function batchStaticMeshes(root, opts = {}) {
+  const minMeshes = opts.minMeshes ?? 48;
+  const minGroup = opts.minGroup ?? 2;
+  const stats = { meshes: 0, beforeEach: 0, afterEach: 0, removed: 0 };
+  if (!root) return stats;
+  root.updateMatrixWorld(true);
+  const meshes = [];
+  root.traverse((o) => {
+    if (!o.isMesh || o.isSkinnedMesh || o.isInstancedMesh) return;
+    if (Array.isArray(o.material) || !o.material) return;
+    if (o.material.transparent || o.material.depthWrite === false) return;
+    if (o.morphTargetInfluences && o.morphTargetInfluences.length) return;
+    if (o.userData?.noBatch) return;
+    const pos = o.geometry?.getAttribute?.('position');
+    if (!pos) return;
+    if (pos.isInterleavedBufferAttribute) return;   // 交错缓冲不参与（clone/变换会改到共享缓冲）
+    meshes.push(o);
+  });
+  stats.meshes = meshes.length;
+  if (meshes.length < minMeshes) return stats;
+  _mergeStaticMeshList(meshes, root, minGroup, stats);
+  // 清理合并后留下的空节点（不删 root 本身）
+  const prune = (node) => {
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      const c = node.children[i];
+      prune(c);
+      if (!c.isMesh && !c.isLight && !c.isLine && !c.isLineSegments && !c.isPoints && !c.isCamera && c.children.length === 0) node.remove(c);
+    }
+  };
+  prune(root);
+  return stats;
+}
+
+/** 把已收集的静态网格按材质合并到 targetRoot（矩阵烘焙到 targetRoot 局部空间） */
+function _mergeStaticMeshList(meshes, targetRoot, minGroup, stats) {
+  if (!meshes.length || !targetRoot) return stats;
+  targetRoot.updateMatrixWorld(true);
+  stats.beforeEach = meshes.length;
+  const invRoot = new Matrix4().copy(targetRoot.matrixWorld).invert();
+  const byMat = new Map();
+  for (const o of meshes) {
+    let arr = byMat.get(o.material);
+    if (!arr) { arr = []; byMat.set(o.material, arr); }
+    arr.push(o);
+  }
+  const removeList = [];
+  for (const [mat, list] of byMat) {
+    if (list.length < minGroup) continue;
+    const keepNames = commonKeepAttrs(list);
+    const needNormal = !keepNames.includes('normal');
+    const temps = [];
+    let ok = true;
+    for (const o of list) {
+      try {
+        const g = o.geometry.clone();
+        const m4 = new Matrix4().multiplyMatrices(invRoot, o.matrixWorld);
+        g.applyMatrix4(m4);
+        if (m4.determinant() < 0) flipGeometryWinding(g);
+        for (const name of Object.keys(g.attributes)) {
+          if (!keepNames.includes(name)) g.deleteAttribute(name);
+        }
+        if (needNormal) g.computeVertexNormals();
+        temps.push(g);
+      } catch { ok = false; break; }
+    }
+    if (!ok) { for (const g of temps) g.dispose(); continue; }
+    // 有部分带索引、部分不带时统一转非索引，避免 mergeGeometries 报格式不一致
+    const anyIndexed = temps.some((g) => !!g.index);
+    const allIndexed = temps.every((g) => !!g.index);
+    let use = temps;
+    if (anyIndexed && !allIndexed) {
+      use = temps.map((g) => {
+        if (!g.index) return g;
+        const ng = g.toNonIndexed();
+        g.dispose();
+        return ng;
+      });
+    }
+    let merged = null;
+    try { merged = mergeGeometries(use, false); } catch { merged = null; }
+    for (const g of use) g.dispose();
+    if (!merged) continue;
+    merged.computeBoundingBox();
+    merged.computeBoundingSphere();
+    const bm = new Mesh(merged, mat);
+    bm.name = 'batch_' + (mat.name || 'mat');
+    targetRoot.add(bm);
+    for (const o of list) removeList.push(o);
+  }
+  if (!removeList.length) return stats;
+  for (const o of removeList) o.parent?.remove(o);
+  stats.removed = (stats.removed || 0) + removeList.length;
+  stats.afterEach = stats.beforeEach - removeList.length + (() => {
+    let n = 0;
+    targetRoot.traverse((o) => { if (o.isMesh && String(o.name).startsWith('batch_')) n++; });
+    return n;
+  })();
+  return stats;
+}
+
+/**
+ * 跨对象同材质合并：把多个根（例如舰体与多个常显附件 holder、或多个外部附件）下
+ * 共享同一材质对象的静态不透明网格合并成 targetRoot 下的单个 Mesh。
+ * 只合并调用方确认“显示/隐藏生命周期一致”的根；合并后原网格从各自树上移除。
+ */
+export function mergeStaticMeshesAcross(roots, targetRoot, opts = {}) {
+  const minGroup = opts.minGroup ?? 2;
+  const stats = { meshes: 0, beforeEach: 0, afterEach: 0, removed: 0 };
+  if (!targetRoot || !Array.isArray(roots) || !roots.length) return stats;
+  targetRoot.updateMatrixWorld(true);
+  for (const r of roots) r?.updateMatrixWorld?.(true);
+  const meshes = [];
+  const seen = new Set();
+  for (const root of roots) {
+    if (!root) continue;
+    root.traverse((o) => {
+      if (seen.has(o)) return;
+      seen.add(o);
+      if (!o.isMesh || o.isSkinnedMesh || o.isInstancedMesh) return;
+      if (Array.isArray(o.material) || !o.material) return;
+      if (o.material.transparent || o.material.depthWrite === false) return;
+      if (o.morphTargetInfluences && o.morphTargetInfluences.length) return;
+      if (o.userData?.noBatch) return;
+      const pos = o.geometry?.getAttribute?.('position');
+      if (!pos || pos.isInterleavedBufferAttribute) return;
+      meshes.push(o);
+    });
+  }
+  stats.meshes = meshes.length;
+  _mergeStaticMeshList(meshes, targetRoot, minGroup, stats);
+  return stats;
+}
+
+// ---------------- 跨对象同材质去重（贴图内容哈希签名） ----------------
+// 不同 GLB 各自加载时，同一张贴图/同一套材质参数会被重复创建成不同材质对象（管线/贴图/采样器各一份）。
+// 这里按“贴图内容（缩略图像素哈希 + 尺寸 + 采样参数）+ 材质标量参数”生成签名，签名相同的材质只保留一个，
+// 所有引用旧材质的网格改指向保留材质 → 贴图/管线共享，并为后续跨对象合并/实例化打基础。
+// 任何贴图内容哈希失败（0）都直接放弃该材质的去重，宁可少合并也不误合并。
+const _imgHashCache = new WeakMap();
+let _hashCanvas = null;
+function imageHashSync(img) {
+  if (!img) return 0;
+  if (_imgHashCache.has(img)) return _imgHashCache.get(img);
+  let h = 0;
+  try {
+    if (!_hashCanvas) {
+      if (typeof OffscreenCanvas !== 'undefined') _hashCanvas = new OffscreenCanvas(16, 16);
+      else if (typeof document !== 'undefined') { const c = document.createElement('canvas'); c.width = 16; c.height = 16; _hashCanvas = c; }
+    }
+    const ctx = _hashCanvas?.getContext?.('2d', { willReadFrequently: true });
+    if (ctx) {
+      ctx.clearRect(0, 0, 16, 16);
+      ctx.drawImage(img, 0, 0, 16, 16);
+      const d = ctx.getImageData(0, 0, 16, 16).data;
+      h = 2166136261 >>> 0;
+      for (let i = 0; i < d.length; i++) { h ^= d[i]; h = Math.imul(h, 16777619) >>> 0; }
+      const w = img.width || img.videoWidth || 0, hh = img.height || img.videoHeight || 0;
+      h = (h ^ Math.imul(w, 73856093) ^ Math.imul(hh, 19349663)) >>> 0;
+    }
+  } catch { h = 0; }
+  _imgHashCache.set(img, h);
+  return h;
+}
+const TEX_SLOTS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'bumpMap', 'aoMap', 'alphaMap',
+  'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap', 'sheenColorMap', 'specularColorMap', 'specularIntensityMap', 'transmissionMap', 'thicknessMap'];
+function materialSignature(m) {
+  if (!m || !m.isMeshStandardMaterial || m.isNodeMaterial) return null;
+  let sig = (m.isMeshPhysicalMaterial ? 'P|' : 'S|')
+    + `${m.color?.getHex?.()}|${m.roughness}|${m.metalness}|${m.emissive?.getHex?.()}|${m.emissiveIntensity}|`
+    + `${m.opacity}|${m.transparent ? 1 : 0}|${m.alphaTest}|${m.depthWrite ? 1 : 0}|${m.depthTest ? 1 : 0}|${m.side}|${m.vertexColors ? 1 : 0}|${m.flatShading ? 1 : 0}|${m.blending}|${m.premultipliedAlpha ? 1 : 0}|${m.toneMapped ? 1 : 0}|`;
+  if (m.isMeshPhysicalMaterial) {
+    sig += `${m.clearcoat}|${m.clearcoatRoughness}|${m.transmission}|${m.thickness}|${m.ior}|${m.sheen}|${m.iridescence}|`;
+  }
+  for (const k of TEX_SLOTS) {
+    const t = m[k];
+    if (!t) { sig += `${k}:-;`; continue; }
+    const ih = imageHashSync(t.source?.data);
+    if (!ih) return null;
+    sig += `${k}:${ih},${t.colorSpace},${t.wrapS},${t.wrapT},${t.repeat?.x},${t.repeat?.y},${t.offset?.x},${t.offset?.y},${t.rotation},${t.center?.x},${t.center?.y},${t.flipY ? 1 : 0},${t.channel},${t.minFilter},${t.magFilter},${t.anisotropy},${t.generateMipmaps ? 1 : 0};`;
+  }
+  return sig;
+}
+export function dedupeMaterialsAcross(roots) {
+  const mats = new Set();
+  const uses = new Map();   // material -> [{ o, idx }]
+  for (const root of roots) {
+    root?.traverse?.((o) => {
+      if (!o.isMesh) return;
+      const arr = Array.isArray(o.material) ? o.material : [o.material];
+      for (let i = 0; i < arr.length; i++) {
+        const m = arr[i];
+        if (!m || !m.isMeshStandardMaterial) continue;
+        mats.add(m);
+        let u = uses.get(m);
+        if (!u) { u = []; uses.set(m, u); }
+        u.push({ o, idx: arr.length > 1 ? i : -1 });
+      }
+    });
+  }
+  const canon = new Map();
+  let scanned = 0, merged = 0;
+  for (const m of mats) {
+    let sig = null;
+    try { sig = materialSignature(m); } catch { sig = null; }
+    if (!sig) continue;
+    scanned++;
+    const kept = canon.get(sig);
+    if (!kept) { canon.set(sig, m); continue; }
+    for (const u of uses.get(m) || []) {
+      const o = u.o;
+      if (!o) continue;
+      if (u.idx < 0) { if (o.material === m) o.material = kept; }
+      else if (Array.isArray(o.material)) {
+        const na = o.material.slice(); na[u.idx] = kept; o.material = na;
+      }
+    }
+    merged++;
+  }
+  return { materials: mats.size, scanned, merged };
+}
+
+function batchStaticAttachmentMeshes(root) {
+  return batchStaticMeshes(root, { minMeshes: 48, minGroup: 2 });
+}
+
 
 /** 从 URL（类文件夹里的 GLB）加载一个附加模型，返回已居中的组 */
 export async function loadShipAttachment(url, lighting = null) {
@@ -507,22 +880,34 @@ export async function parseShipAttachment(buffer, lighting = null) {
   return wrapAttachmentScene(gltf.scene, lighting);
 }
 
-/**
- * 加载一艘船的全部附加模型，返回名为 shipAttachments 的组（舰体局部坐标）。
- * 每个附加模型包一层 holder（应用 position/rotation/scale），holder 名 attachment_<i>。
- * 某个文件缺失/损坏只跳过它自己，不影响主舰体和其它附加模型。
- */
-export async function loadShipAttachments(def) {
+/** 只加载附件原始 glTF 场景（不烘焙/不应用环境/不合批），供跨对象材质去重后统一包装 */
+async function loadRawAttachmentScenes(def) {
   const list = Array.isArray(def?.attachments) ? def.attachments : [];
-  if (!list.length) return null;
-  const root = new Group();
-  root.name = 'shipAttachments';
+  const out = [];
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     const url = resolveShipAttachmentUrl(def, a);
     if (!url) continue;
     try {
-      const obj = await loadShipAttachment(url, def?.lighting ?? null);
+      const gltf = await registerGltfCompat(new GLTFLoader()).loadAsync(url);
+      out.push({ index: i, a, scene: gltf.scene });
+    } catch (e) {
+      console.warn('SHIP_ATTACH_FAIL ' + (def?.classId ?? def?.id ?? '') + ' #' + i + ' ' + (a?.model ?? '') + ' :: ' + (e?.message || e));
+    }
+  }
+  return out;
+}
+
+/** 用已去重材质的原始附件场景构建 shipAttachments 组（包装/烘焙/环境/合批在这里做） */
+async function buildShipAttachmentsFromRaw(def, rawList) {
+  if (!rawList?.length) return null;
+  const root = new Group();
+  root.name = 'shipAttachments';
+  for (const raw of rawList) {
+    const i = raw.index;
+    const a = raw.a;
+    try {
+      const obj = await wrapAttachmentScene(raw.scene, def?.lighting ?? null);
       const holder = new Group();
       holder.name = `attachment_${i}`;
       const p = a.position ?? [0, 0, 0];
@@ -545,5 +930,31 @@ export async function loadShipAttachments(def) {
       console.warn('SHIP_ATTACH_FAIL ' + (def?.classId ?? def?.id ?? '') + ' #' + i + ' ' + (a?.model ?? '') + ' :: ' + (e?.message || e));
     }
   }
-  return root.children.length ? root : null;
+  if (!root.children.length) return null;
+  // 记录每个 holder 在舰体局部坐标（米）下的包围盒，供主循环室内距离裁剪使用
+  root.updateMatrixWorld(true);
+  for (const holder of root.children) {
+    const box = new Box3().setFromObject(holder);
+    if (!box.isEmpty()) holder.userData.attachBounds = box.clone();
+  }
+  return root;
+}
+
+/**
+ * 加载一艘船的全部附加模型，返回名为 shipAttachments 的组（舰体局部坐标）。
+ * 每个附加模型包一层 holder（应用 position/rotation/scale），holder 名 attachment_<i>。
+ * 某个文件缺失/损坏只跳过它自己，不影响主舰体和其它附加模型。
+ */
+export async function loadShipAttachments(def) {
+  const raw = await loadRawAttachmentScenes(def);
+  if (!raw.length) return null;
+  // 附件彼此之间先做跨对象同材质去重（同贴图/同参数的材质共享一份）
+  try {
+    const roots = raw.map((r) => r.scene);
+    if (roots.length >= 2) {
+      const st = dedupeMaterialsAcross(roots);
+      if (st.merged) console.log('MAT_DEDUPE_ATT ' + (def?.classId ?? def?.id ?? '') + ' ' + JSON.stringify(st));
+    }
+  } catch (e) { console.warn('MAT_DEDUPE_ATT_FAIL :: ' + (e?.message || e)); }
+  return buildShipAttachmentsFromRaw(def, raw);
 }

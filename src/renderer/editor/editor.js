@@ -19,6 +19,7 @@ import {
 import {
   interiorMatrix, interiorCameraPose, interiorBox, carvePrism, carveHull,
   registerInteriorFit, clearInteriorFit, interiorScale, getInteriorFit,
+  attachmentCarvePrism, attachmentCarvePrisms, buildPrismGeometry,
 } from '../../shared/ship/interiorView.js';
 import { CONFIG } from '../../shared/config.js';
 import { L, isEn, onLangChange, toggleLang } from '../../shared/i18n.js';
@@ -89,6 +90,26 @@ tc.addEventListener('dragging-changed', (e) => {
     updateProperties();
     // 内饰挪完位置后挖空区域会变，松手时重算一次
     if (state.selected?.kind === 'interior') applyCarve();
+    if (state.selected?.kind === 'interiorCam') { syncInteriorCameraAlias(); renderInteriorCamFields(); markDirty(); }
+    if (state.selected?.kind === 'attach') {
+      syncAttachCarveHelper();
+      if (state.def?.attachments?.[state.selected.index]?.carve?.enabled === true) applyCarve();
+    }
+    if (state.selected?.kind === 'attachCarveDir') {
+      // 松手后把方向手柄吸附回固定半径，并重算挖空
+      const h = state.attachCarveHelper;
+      const a = state.def?.attachments?.[state.selected.index];
+      if (h && a?.carve) {
+        const d = new THREE.Vector3().fromArray(a.carve.dir ?? [0, 0, 1]);
+        if (d.lengthSq() < 1e-10) d.set(0, 0, 1);
+        d.normalize();
+        h.handle.position.copy(h.center).addScaledVector(d, h.arrowLen);
+        h.handle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
+        updateAttachCarvePreview(h, a);
+      }
+      markDirty();
+      applyCarve();
+    }
   }
 });
 tc.addEventListener('objectChange', () => {
@@ -136,6 +157,9 @@ const state = {
   interiorLights: false,      // 内部补光（左侧开关）
   navGroup: null,             // 地面船头/上方标注
   interiorGroup: null,        // 舰桥内饰模型（可整体拖动）
+  interiorCamGroup: null,     // 室内预设相机标记组（3D 里可见/可拖动）
+  interiorCamIdx: 0,          // 当前选中的预设相机索引
+  attachCarveHelper: null,    // 附加模型“推子挖空”辅助：{ group, handle, prismMesh, center, box, arrowLen, index }
   interiorSourcePath: null,   // 待写入类文件夹的内饰模型原始路径
   interiorBinary: null,       // 已转好的内饰 GLB 二进制
   dirty: false,               // 是否有未保存改动（保存按钮文案带 * 标记）
@@ -201,6 +225,9 @@ function clearSceneObjects({ keepAttachments = false } = {}) {
   state.hideHull = false;
   state.interiorSourcePath = null;
   state.interiorBinary = null;
+  if (state.interiorCamGroup) { state.shipRoot?.remove(state.interiorCamGroup); disposeObject(state.interiorCamGroup); state.interiorCamGroup = null; }
+  state.interiorCamIdx = 0;
+  disposeAttachCarveHelper();
   state.markerProxies = [];
   state.selectables = [];
   if (state.modelGroup) {
@@ -335,6 +362,7 @@ async function openClass(classId) {
     buildRing();
     buildShield();
     buildBow();
+    buildInteriorCameras();
     void loadInteriorModel();
     $('new-class-form').classList.add('hidden');
     $('hull-section').classList.remove('hidden');
@@ -416,6 +444,7 @@ function reloadModelOnly() {
     buildRing();
     buildShield();
     buildBow();
+    buildInteriorCameras();
     state.selected = null;
     tc.detach();
     updateProperties();
@@ -1034,6 +1063,8 @@ function refreshSelectables() {
   addFrom(state.markerGroup);
   addFrom(state.ringProxy);
   addFrom(state.shieldProxy);
+  addFrom(state.interiorCamGroup);
+  if (state.attachCarveHelper?.handle) addFrom(state.attachCarveHelper.handle);
   state.selectables = list;
 }
 
@@ -1073,13 +1104,19 @@ function proxyForSel(sel) {
   if (sel.kind === 'ring') return state.ringProxy;
   if (sel.kind === 'shield') return state.shieldProxy;
   if (sel.kind === 'interior') return state.interiorGroup;
+  if (sel.kind === 'interiorCam') return state.interiorCamGroup?.children[sel.index] ?? null;
   if (sel.kind === 'attach') return state.attachList[sel.index] ?? null;
+  if (sel.kind === 'attachCarveDir') {
+    const h = state.attachCarveHelper;
+    return h && h.index === sel.index ? h.handle : null;
+  }
   return state.markerProxies.find((m) => m.kind === sel.kind && m.index === sel.index)?.proxy ?? null;
 }
 
 function selectSel(sel) {
   if (state.wholeShip && sel) setWholeShipMode(false);
   state.selected = sel ? { ...sel } : null;
+  syncAttachCarveHelper();     // 附件推子手柄/柱体预览跟着当前选中重建（要在取代理之前）
   const proxy = proxyForSel(sel);
   if (!proxy) { tc.detach(); updateProperties(); return; }
   tc.attach(proxy);
@@ -1094,6 +1131,7 @@ function configureTC() {
   let mode = state.gizmo;
   if (kind === 'warp' || kind === 'torpedo' || kind === 'emitter' || kind === 'pulse' || kind === 'tractor' || (kind === 'dock' && mode === 'scale')) mode = 'translate';
   if (kind === 'shield' && mode === 'rotate') mode = 'translate';
+  if (kind === 'interiorCam' || kind === 'attachCarveDir') mode = 'translate';   // 只拖位置：相机用 yaw/pitch，推子手柄用拖动方向
   tc.setMode(mode);
   tc.setRotationSnap(null);
   tc.setSpace((kind === 'ring' || kind === 'dock') && mode === 'rotate' ? 'local' : 'world');
@@ -1101,7 +1139,7 @@ function configureTC() {
   tc.showY = true;
   tc.showZ = true;
   // 内饰模型是按舰体局部坐标摆放的，手柄用世界轴即可（shipRoot 在编辑时是单位变换）
-  if (kind === 'interior' || kind === 'attach') tc.setSpace('world');
+  if (kind === 'interior' || kind === 'attach' || kind === 'attachCarveDir') tc.setSpace('world');
   // 环是平面物体：法线方向（本地 Z）缩放没有意义，只留环面内的 X/Y 两个方向
   if (kind === 'ring' && mode === 'scale') tc.showZ = false;
 }
@@ -1176,6 +1214,31 @@ function applyGizmo() {
     } else if (it.autoFit === false) {
       it.scale = ns;
     }
+  } else if (sel.kind === 'attachCarveDir') {
+    const h = state.attachCarveHelper;
+    const a = state.def?.attachments?.[sel.index];
+    if (!h || !a || !h.handle) return;
+    if (!a.carve) a.carve = { enabled: false, dir: [0, 0, 1], length_m: 3000, padding_m: 0 };
+    const d = h.handle.position.clone().sub(h.center);
+    if (d.lengthSq() < 1e-10) return;
+    d.normalize();
+    a.carve.dir = [round(d.x, 4), round(d.y, 4), round(d.z, 4)];
+    updateAttachCarvePreview(h, a);
+    markDirty();
+  } else if (sel.kind === 'interiorCam') {
+    const p = state.interiorCamGroup?.children[sel.index];
+    const c = state.def?.interior?.cameras?.[sel.index];
+    if (!p || !c) return;
+    // 标记拖的是舰体局部坐标（米）；camera.position 存的是相对内饰模型局部坐标（source='model' 时
+    // interiorMatrix 含 autoFit 缩放/摆放，非单位变换），必须用 interiorMatrix 的逆矩阵换算回去，
+    // 否则拖完保存的位置和预览/游戏里看到的位置对不上（自带内饰是单位矩阵，不受影响）
+    const m = new THREE.Matrix4().copy(interiorMatrix(state.def));
+    if (m.determinant() !== 0) m.invert();
+    const local = p.position.clone().applyMatrix4(m);
+    c.position = [round(local.x, 3), round(local.y, 3), round(local.z, 3)];
+    syncInteriorCameraAlias();
+    markDirty();
+    renderInteriorCamFields();
   } else if (sel.kind === 'attach') {
     const g = state.attachList[sel.index];
     const a = state.def.attachments?.[sel.index];
@@ -1214,7 +1277,7 @@ const PAGES = {
   },
   interior: {
     title: ['舰桥内饰 / 室内视角', 'Bridge Interior / Interior View'],
-    sub: ['导入第一人称内饰，摆到舰体上并对准相机；游戏里按 I 键切室内。', 'Import a first-person interior, place it on the hull and aim the camera; press I in game for interior view.'],
+    sub: ['导入第一人称内饰，摆到舰体上并设好预设相机；游戏里按 I 切室内、室内按 G 循环切换预设相机。', 'Import a first-person interior, place it on the hull and set up preset cameras; press I in game for interior view, G inside to cycle presets.'],
     mode: 'view',
     kind: 'interior',
   },
@@ -1299,15 +1362,15 @@ function applyPageVisibility() {
   if (state.shieldProxy) state.shieldProxy.visible = show.shield;
   if (state.bowGroup) state.bowGroup.visible = page === 'ship';
   if (state.interiorGroup) state.interiorGroup.visible = page === 'interior';
+  if (state.interiorCamGroup) state.interiorCamGroup.visible = page === 'interior';
   // 附加模型：船体总览/附加模型/光照页显示（只显示“一直显示”的）；内饰页按室内视角显示（全部显示）
   // 其余标点页收起来免得挡视线
   if (state.attachGroup) {
     state.attachGroup.visible = page === 'ship' || page === 'attach' || page === 'lighting' || page === 'interior';
-    for (const g of state.attachGroup.children) {
-      const isInteriorOnly = g.userData?.attachVisibility === 'interior';
-      g.visible = page === 'interior' ? true : !isInteriorOnly;
-    }
+    // 编辑器里附加模型始终显示（即使配置为“仅室内视角”——那个只在游戏里生效），方便摆放和调整
+    for (const g of state.attachGroup.children) g.visible = true;
   }
+  if (state.attachCarveHelper) state.attachCarveHelper.group.visible = page === 'attach';
   refreshHullVisibility();
 }
 
@@ -1335,7 +1398,13 @@ function setPage(page) {
   rebuildRingProjection();
   // 选中对象只保留本页那一类；环和护盾只有一份，进入页面直接选中
   if (meta.kind === 'ring' || meta.kind === 'shield') selectSel({ kind: meta.kind, index: 0 });
-  else if (meta.kind === 'interior') selectSel(state.interiorGroup ? { kind: 'interior', index: 0 } : null);
+  else if (meta.kind === 'interior') {
+    // 内饰页默认选中当前预设相机（手柄直接可用）；要摆整体内饰模型点「选中内饰模型」
+    if (interiorCamList().length) {
+      activeInteriorCam();
+      selectSel({ kind: 'interiorCam', index: state.interiorCamIdx });
+    } else selectSel(state.interiorGroup ? { kind: 'interior', index: 0 } : null);
+  }
   else if (meta.kind === 'attach' && state.selected?.kind !== 'attach') {
     // 进附加模型页：有模型就直接选中第一个，手柄立刻可用
     selectSel(state.def?.attachments?.length ? { kind: 'attach', index: 0 } : null);
@@ -1475,18 +1544,19 @@ function updateProperties() {
   const sec = $('sel-section');
   const title = $('prop-title');
   const body = $('prop-body');
-  const kinds = meta.kind === 'ring' ? ['ring', 'emitter'] : [meta.kind];
+  const kinds = meta.kind === 'ring' ? ['ring', 'emitter'] : (meta.kind === 'interior' ? ['interior', 'interiorCam'] : (meta.kind === 'attach' ? ['attach', 'attachCarveDir'] : [meta.kind]));
   const show = !!sel && kinds.includes(sel.kind);
   sec.classList.toggle('hidden', !show);
   body.innerHTML = '';
   if (!show) return;
   title.textContent = L(
-    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', tractor: '牵引光束发射点', interior: '舰桥内饰模型', attach: '附加模型' }[sel.kind] ?? sel.kind,
-    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', tractor: 'Tractor Beam Emitter', interior: 'Bridge Interior Model', attach: 'Attached Model' }[sel.kind] ?? sel.kind,
+    { warp: '曲速灯', torpedo: '鱼雷发射点', ring: '相位阵列环', emitter: '相位发射点', shield: '护盾椭球', dock: '对接口', pulse: '脉冲炮发射口对', tractor: '牵引光束发射点', interior: '舰桥内饰模型', interiorCam: '室内预设相机', attach: '附加模型', attachCarveDir: '附加模型 · 推子方向' }[sel.kind] ?? sel.kind,
+    { warp: 'Warp Light', torpedo: 'Torpedo Tube', ring: 'Phaser Array Ring', emitter: 'Phaser Emitter', shield: 'Shield Ellipsoid', dock: 'Docking Port', pulse: 'Pulse Emitter Pair', tractor: 'Tractor Beam Emitter', interior: 'Bridge Interior Model', interiorCam: 'Interior Preset Camera', attach: 'Attached Model', attachCarveDir: 'Attachment · Push Direction' }[sel.kind] ?? sel.kind,
   );
-  if (sel.kind === 'attach') {
+  if (sel.kind === 'attach' || sel.kind === 'attachCarveDir') {
     const a = state.def.attachments[sel.index];
     if (!a) return;
+    if (!a.carve) a.carve = { enabled: false, dir: [0, 0, 1], length_m: 3000, padding_m: 0 };
     addTextRow(body, L('名称', 'Name'), a.name, (v) => {
       a.name = v.trim() || a.name;
       renderMarkerLists();
@@ -1518,6 +1588,44 @@ function updateProperties() {
       },
       a.visibility === 'interior' ? 'primary' : '',
     ]]);
+    // ---- 推子挖空：沿可调方向从附件推出柱体与舰体相减（截面宽度取该方向下附件自身投影宽度） ----
+    const carveTouch = () => {
+      const h = state.attachCarveHelper;
+      if (h && h.index === sel.index) {
+        updateAttachCarvePreview(h, a);
+        const d = new THREE.Vector3().fromArray(a.carve.dir ?? [0, 0, 1]);
+        if (d.lengthSq() < 1e-10) d.set(0, 0, 1);
+        d.normalize();
+        h.handle.position.copy(h.center).addScaledVector(d, h.arrowLen);
+        h.handle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
+      }
+      applyCarve();
+    };
+    addBtnRow(body, [[
+      a.carve.enabled
+        ? L('推子挖空舰体：开', 'Hull carve (push-out): On')
+        : L('推子挖空舰体：关', 'Hull carve (push-out): Off'),
+      () => {
+        a.carve.enabled = !a.carve.enabled;
+        syncAttachCarveHelper();
+        applyCarve();
+        updateProperties();
+        setStatus(a.carve.enabled
+          ? L('已开启推子挖空：拖动 3D 里的橙色箭头手柄调整推进方向', 'Push-out carve on: drag the orange arrow handle in the 3D view to aim it')
+          : L('已关闭该附加模型的推子挖空', 'Push-out carve off for this attachment'));
+      },
+      a.carve.enabled ? 'primary' : '',
+    ]]);
+    if (a.carve.enabled) {
+      addVecRow(body, L('推进方向 X/Y/Z', 'Push dir X/Y/Z'), a.carve.dir, carveTouch, 0.1);
+      addRow(body, L('推进长度 m', 'Push length m'), a.carve.length_m, (v) => { a.carve.length_m = Math.max(1, v); carveTouch(); }, 10);
+      addRow(body, L('截面余量 m', 'Section padding m'), a.carve.padding_m, (v) => { a.carve.padding_m = Math.max(0, v); carveTouch(); }, 0.1);
+      body.appendChild(document.createElement('div')).className = 'hint';
+      body.lastChild.textContent = L(
+        '推子挖空：从该附件沿「推进方向」推出柱体与舰体相减（舷窗/观察窗等）。截面宽度自动取该方向下附件模型自身的投影宽度，方向一变宽度跟着重新投出；3D 里点橙色箭头选中后用移动手柄直接拖方向。室内视角（游戏按 I）显示挖空后的舰体。',
+        'Push-out carve: extrudes a prism from this attachment along the push direction and subtracts it from the hull (portholes / windows). Section width is auto-projected from the model itself at that angle; click the orange arrow and drag the move gizmo to aim it. In game the carved hull shows in interior view (I).',
+      );
+    }
     body.appendChild(document.createElement('div')).className = 'hint';
     body.lastChild.textContent = L(
       `文件：${a.model} · 位置/旋转/缩放都相对舰体局部坐标（+Z 船头，米）。模型已按包围盒中心对齐原点；缩放手柄中间的方块是等比缩放，三根轴可以单独拉某一维。显示时机：一直显示（默认，机库等室外部件）或仅室内视角（按 I 进室内才显示，如可走动的室内模块）。`,
@@ -1531,6 +1639,24 @@ function updateProperties() {
       setStatus(L('已删除附加模型（保存类文件夹后才会从磁盘清理模型文件）', 'Attached model removed (its model file is cleaned from disk when you save the class folder)'));
     }, 'danger']]);
     return;
+  } else if (sel.kind === 'interiorCam') {
+    const list = interiorCamList();
+    const c = list[sel.index];
+    if (!c) return;
+    const touchCam = () => { syncInteriorCameraAlias(); refreshInteriorCamPose(); renderInteriorCamFields(); markDirty(); };
+    addVecRow(body, L('位置 m', 'Position m'), c.position, touchCam, 0.1);
+    addRow(body, L('左右 yaw°', 'Yaw°'), c.yaw_deg, (v) => { c.yaw_deg = v; touchCam(); }, 1);
+    addRow(body, L('上下 pitch°', 'Pitch°'), c.pitch_deg, (v) => { c.pitch_deg = v; touchCam(); }, 1);
+    body.appendChild(document.createElement('div')).className = 'hint';
+    body.lastChild.textContent = L(
+      `预设相机 ${sel.index + 1}/${list.length}${sel.index === 0 ? '（默认：进室内先从这个开始）' : ''}。3D 视图里直接拖动相机标记改位置；方向键 / P、L 微调当前相机；游戏里室内按 G 循环切换预设。`,
+      `Preset camera ${sel.index + 1}/${list.length}${sel.index === 0 ? ' (default: entering interior always starts here)' : ''}. Drag the camera marker in the 3D view to move it; arrow keys / P, L fine-tune the current camera; in game press G inside to cycle presets.`,
+    );
+    addBtnRow(body, [
+      [L('设为当前', 'Make Current'), () => setActiveInteriorCam(sel.index), sel.index === state.interiorCamIdx ? 'primary' : ''],
+      [L('添加相机', 'Add Camera'), () => addInteriorCamera()],
+      [L('删除', 'Delete'), () => deleteInteriorCamera(), 'danger'],
+    ]);
   } else if (sel.kind === 'interior') {
     const it = state.def.interior;
     addVecRow(body, L('位置', 'Position'), it.position, () => applyInteriorTransform());
@@ -1847,9 +1973,32 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 || tc.dragging || tc.axis) return;
   if (state.wholeShip) return;                       // 整船旋转中：交给手柄
   if (state.page === 'attach') {
+    // 先看有没有点到推子方向手柄（橙色箭头）；点到了就选中它直接拖方向
+    const h = state.attachCarveHelper;
+    if (h && h.group.visible && h.handle) {
+      updateNdc(e);
+      raycaster.setFromCamera(ndc, camera);
+      const hits = raycaster.intersectObjects(h.handle.children, true);
+      if (hits.length) { e.stopPropagation(); selectSel({ kind: 'attachCarveDir', index: h.index }); return; }
+    }
     // 附加模型页：点到模型本体就选中它（手柄跟着换目标），点空白处仍然交给 OrbitControls 转视角
     const idx = pickAttachment(e);
     if (idx != null) { e.stopPropagation(); selectSel({ kind: 'attach', index: idx }); }
+    return;
+  }
+  if (state.page === 'interior' && state.interiorCamGroup?.visible) {
+    // 内饰页：点到预设相机标记就选中它（手柄跟着换目标），点空白处仍然交给 OrbitControls 转视角
+    updateNdc(e);
+    raycaster.setFromCamera(ndc, camera);
+    const hits = raycaster.intersectObjects(state.interiorCamGroup.children, true);
+    if (hits.length) {
+      const sc = hits[0].object.userData?.sel;
+      if (sc?.kind === 'interiorCam') {
+        e.stopPropagation();
+        if (sc.index !== state.interiorCamIdx) setActiveInteriorCam(sc.index, { select: false });
+        selectSel({ kind: 'interiorCam', index: sc.index });
+      }
+    }
     return;
   }
   if (state.mode === 'view') return;                 // 这一页不标点：只转视角
@@ -2849,6 +2998,8 @@ async function saveClass() {
   state.attachPending.clear();
   const keepSel = state.selected;
   state.def = normalizeShipDef(r.classDef);
+  state.interiorCamIdx = 0;
+  buildInteriorCameras();
   cleanMark();
   renderAudioFields();
   syncClassFields();
@@ -3084,10 +3235,13 @@ function syncAttachTransform(index) {
   const g = state.attachList[index];
   if (!a || !g) return;
   applyAttachTransform(g, a);
+  if (selectedAttachIndex() === index) syncAttachCarveHelper();
+  if (a.carve?.enabled === true) applyCarve();
 }
 
 function disposeAttachments() {
-  if (state.selected?.kind === 'attach') { state.selected = null; tc.detach(); }
+  if (state.selected?.kind === 'attach' || state.selected?.kind === 'attachCarveDir') { state.selected = null; tc.detach(); }
+  disposeAttachCarveHelper();
   if (state.attachGroup) {
     state.attachGroup.parent?.remove(state.attachGroup);
     disposeObject(state.attachGroup);
@@ -3106,8 +3260,9 @@ async function loadAttachments() {
     state.attachGroup = null;
   }
   state.attachList = [];
+  disposeAttachCarveHelper();
   const list = state.def?.attachments ?? [];
-  if (!list.length) { applyPageVisibility(); renderMarkerLists(); return; }
+  if (!list.length) { applyPageVisibility(); renderMarkerLists(); if (state.modelGroup) applyCarve(); return; }
   const root = new THREE.Group();
   root.name = 'shipAttachments';
   state.attachGroup = root;
@@ -3145,16 +3300,19 @@ async function loadAttachments() {
   applyLightingPreview();
   renderMarkerLists();
   // 选中的附加模型保持选中，手柄重新挂到新的对象上
-  if (state.selected?.kind === 'attach') {
+  if (state.selected?.kind === 'attach' || state.selected?.kind === 'attachCarveDir') {
     const i = state.selected.index;
-    if (state.attachList[i]) { selectSel({ kind: 'attach', index: i }); } else { selectSel(null); }
-  }
+    if (state.attachList[i]) { selectSel({ kind: state.selected.kind, index: i }); } else { selectSel(null); }
+  } else syncAttachCarveHelper();
+  if (state.modelGroup) applyCarve();
 }
 
 /** 整船旋转后：按新的 def.attachments 把编辑器里的附加模型摆到旋转后的位置 */
 function refreshAttachTransforms() {
   const list = state.def?.attachments ?? [];
   for (let i = 0; i < list.length; i++) applyAttachTransform(state.attachList[i], list[i]);
+  syncAttachCarveHelper();
+  applyCarve();
 }
 
 function pickAttachment(e) {
@@ -3205,6 +3363,7 @@ async function importAttachment(filePath) {
     rotation_deg: [0, 0, 0],
     scale: [round(scale, 5), round(scale, 5), round(scale, 5)],
     visibility: 'always',
+    carve: { enabled: false, dir: [0, 0, 1], length_m: 3000, padding_m: 0 },
   };
   state.def.attachments.push(att);
   state.attachPending.set(att, { sourcePath, binary, fileName, buffer, object: obj });
@@ -3255,7 +3414,8 @@ function interiorIsBuiltIn() {
 /** 主舰体是否显示：临时隐藏开关，或本页正在看挖空效果（内饰页）时才收起原舰体 */
 function refreshHullVisibility() {
   if (!state.modelGroup) return;
-  const showCarved = !!state.carvedHull && state.page === 'interior' && !interiorIsBuiltIn();
+  // 挖空结果在内饰页和附加模型页都直接显示（自带内饰船也可能按附加模型推子挖空）
+  const showCarved = !!state.carvedHull && (state.page === 'interior' || state.page === 'attach');
   if (state.carvedHull) state.carvedHull.visible = showCarved;
   state.modelGroup.visible = !(state.hideHull || showCarved);
 }
@@ -3335,20 +3495,29 @@ async function loadInteriorModel() {
   }
 }
 
-/** 自动挖空：内饰最大包围矩形 → 沿 +Z 延伸柱体 → 与主舰体布尔相减 */
+/** 自动挖空：内饰最大包围矩形沿 +Z 推的柱体 + 各附加模型启用的“推子”柱体，一起与舰体布尔相减 */
 function applyCarve() {
   disposeCarved();
-  const it = state.def?.interior;
-  if (interiorIsBuiltIn()) { refreshHullVisibility(); return null; }   // 自带内饰不挖空
-  if (!it || !state.interiorGroup || !state.modelGroup) { refreshHullVisibility(); return null; }
-  if (it.carve?.enabled === false) { refreshHullVisibility(); return null; }
-  const box = interiorBox(state.interiorGroup);
-  if (box.isEmpty()) { refreshHullVisibility(); return null; }
-  const prism = carvePrism(box, state.def);
+  if (!state.modelGroup || !state.def) { refreshHullVisibility(); return null; }
+  const it = state.def.interior;
+  const prisms = [];
+  // 舰桥内饰柱体（自带内饰不挖）
+  if (!interiorIsBuiltIn() && it && it.carve?.enabled !== false && state.interiorGroup) {
+    const box = interiorBox(state.interiorGroup);
+    if (!box.isEmpty()) {
+      const p = carvePrism(box, state.def);
+      if (p) prisms.push(p);
+    }
+  }
+  // 附加模型推子柱体（每个启用的附件沿自己的方向推，截面宽度取该方向下的自身投影）
+  if (state.attachGroup && state.def.attachments?.length) {
+    prisms.push(...attachmentCarvePrisms(state.modelGroup, state.attachGroup, state.def));
+  }
+  if (!prisms.length) { refreshHullVisibility(); return null; }
   const t0 = performance.now();
   let r = null;
   try {
-    r = carveHull(state.modelGroup, prism);
+    r = carveHull(state.modelGroup, prisms);
   } catch (e) {
     setStatus(L('挖空失败：', 'Cutout failed: ') + (e?.message || e), false);
     refreshHullVisibility();
@@ -3361,43 +3530,297 @@ function applyCarve() {
   state.carvedHull = mesh;
   refreshHullVisibility();
   setStatus(L(
-    `已挖空：柱体 ${prism.size.map((v) => v.toFixed(1)).join(' × ')} m（${(performance.now() - t0).toFixed(0)} ms）`,
-    `Cut out: prism ${prism.size.map((v) => v.toFixed(1)).join(' × ')} m (${(performance.now() - t0).toFixed(0)} ms)`,
+    `已挖空：${prisms.length} 个柱体（${(performance.now() - t0).toFixed(0)} ms）`,
+    `Cut out: ${prisms.length} prism(s) (${(performance.now() - t0).toFixed(0)} ms)`,
   ));
-  return prism;
+  return prisms[0];
 }
 
-/* -------- 相机微调：方向键 + P/L（按相机朝向的前后/左右/上下微移） -------- */
-function nudgeInteriorCamera(which, fast) {
+/* -------- 附加模型“推子挖空”辅助：方向手柄（橙色箭头，可拖动）+ 柱体半透明预览 -------- */
+function selectedAttachIndex() {
+  const k = state.selected?.kind;
+  return (k === 'attach' || k === 'attachCarveDir') ? state.selected.index : -1;
+}
+
+function disposeAttachCarveHelper() {
+  const h = state.attachCarveHelper;
+  if (!h) return;
+  h.group?.parent?.remove(h.group);
+  if (h.group) disposeObject(h.group);
+  state.attachCarveHelper = null;
+}
+
+/** 按当前选中的附加模型重建推子方向手柄与柱体预览（启用挖空后才显示柱体） */
+function syncAttachCarveHelper() {
+  disposeAttachCarveHelper();
+  const idx = selectedAttachIndex();
+  const a = idx >= 0 ? state.def?.attachments?.[idx] : null;
+  const holder = idx >= 0 ? state.attachList?.[idx] : null;
+  if (!a || !holder || !state.shipRoot) { refreshSelectables(); applyPageVisibility(); return; }
+  if (!a.carve) a.carve = { enabled: false, dir: [0, 0, 1], length_m: 3000, padding_m: 0 };
+  state.shipRoot.updateMatrixWorld(true);
+  const box = interiorBox(holder);
+  if (box.isEmpty()) { refreshSelectables(); applyPageVisibility(); return; }
+  const group = new THREE.Group();
+  group.name = 'attachCarveHelper';
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const arrowLen = Math.max(1.5, Math.max(size.x, size.y, size.z) * 0.75);
+  const dir = new THREE.Vector3().fromArray(a.carve.dir ?? [0, 0, 1]);
+  if (dir.lengthSq() < 1e-10) dir.set(0, 0, 1);
+  dir.normalize();
+  // 方向手柄：橙色圆锥箭头 + 球形抓手，本地 +Z 指向推进方向
+  const handle = new THREE.Group();
+  handle.name = 'attachCarveDirHandle';
+  handle.position.copy(center).addScaledVector(dir, arrowLen);
+  handle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+  const hMat = new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.95 });
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(arrowLen * 0.16, 16, 12), hMat);
+  knob.userData.sel = { kind: 'attachCarveDir', index: idx };
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(arrowLen * 0.13, arrowLen * 0.34, 14), hMat);
+  cone.rotation.x = Math.PI / 2;   // 锥尖朝本地 +Z（即推进方向）
+  cone.userData.sel = { kind: 'attachCarveDir', index: idx };
+  handle.add(knob, cone);
+  group.add(handle);
+  group.visible = state.page === 'attach';
+  state.shipRoot.add(group);
+  const h = { group, handle, prismMesh: null, center, box, arrowLen, index: idx };
+  state.attachCarveHelper = h;
+  updateAttachCarvePreview(h, a);
+  refreshSelectables();
+  applyPageVisibility();
+}
+
+/** 刷新/重建推子柱体半透明预览（仅当该附件启用了挖空） */
+function updateAttachCarvePreview(h, a) {
+  if (!h) return;
+  if (h.prismMesh) {
+    h.group.remove(h.prismMesh);
+    h.prismMesh.geometry?.dispose?.();
+    h.prismMesh.material?.dispose?.();
+    h.prismMesh = null;
+  }
+  if (!a?.carve?.enabled) return;
+  const prism = attachmentCarvePrism(h.box, a);
+  if (!prism) return;
+  const geo = buildPrismGeometry(prism);
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0xffa53a, transparent: true, opacity: 0.15, depthWrite: false, side: THREE.DoubleSide,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'attachCarvePrism';
+  mesh.renderOrder = 1;
+  h.prismMesh = mesh;
+  h.group.add(mesh);
+}
+
+/* -------- 室内预设相机：列表 / 别名同步 / 3D 标记 -------- */
+function interiorCamList() {
+  const it = state.def?.interior;
+  if (!it) return [];
+  if (!Array.isArray(it.cameras) || !it.cameras.length) {
+    const c = it.camera && typeof it.camera === 'object' ? it.camera : {};
+    it.cameras = [{
+      position: Array.isArray(c.position) ? c.position.slice(0, 3) : [0, 1.6, -2.4],
+      yaw_deg: Number(c.yaw_deg) || 0,
+      pitch_deg: Number(c.pitch_deg) || 0,
+    }];
+  }
+  return it.cameras;
+}
+
+function activeInteriorCam() {
+  const list = interiorCamList();
+  if (!list.length) return null;
+  state.interiorCamIdx = (((state.interiorCamIdx | 0) % list.length) + list.length) % list.length;
+  return list[state.interiorCamIdx];
+}
+
+/** 兼容旧读法：def.interior.camera 始终等于第 1 个预设 */
+function syncInteriorCameraAlias() {
   const it = state.def?.interior;
   if (!it) return;
+  const list = interiorCamList();
+  if (!list.length) return;
+  const c = list[0];
+  it.camera = { position: c.position.slice(0, 3), yaw_deg: c.yaw_deg, pitch_deg: c.pitch_deg };
+}
+
+function refreshInteriorCamMarkers() {
+  const g = state.interiorCamGroup;
+  if (!g) return;
+  g.children.forEach((p, i) => {
+    const mat = p.userData.mat;
+    if (!mat) return;
+    const active = i === state.interiorCamIdx;
+    mat.color.setHex(active ? 0xffa53a : 0x4cc3ff);
+    mat.emissive.setHex(active ? 0x5a2f00 : 0x123a4d);
+  });
+  renderInteriorCamPresets();
+}
+
+function renderInteriorCamPresets() {
+  const box = $('it-cam-list');
+  if (!box || !state.def?.interior) return;
+  const list = interiorCamList();
+  box.innerHTML = '';
+  list.forEach((c, i) => {
+    const b = document.createElement('button');
+    b.textContent = i === 0 ? L(`相机 ${i + 1}（默认）`, `Camera ${i + 1} (default)`) : L(`相机 ${i + 1}`, `Camera ${i + 1}`);
+    b.classList.toggle('on', i === state.interiorCamIdx);
+    b.addEventListener('click', () => setActiveInteriorCam(i));
+    box.appendChild(b);
+  });
+}
+
+/** 按当前内饰摆放/来源，把每个相机标记同步到真实位姿 */
+function refreshInteriorCamPose() {
+  const g = state.interiorCamGroup;
+  const list = interiorCamList();
+  if (!g || !state.def) return;
+  for (let i = 0; i < g.children.length && i < list.length; i++) {
+    if (tc.dragging && state.selected?.kind === 'interiorCam' && state.selected.index === i) continue;
+    const pose = interiorCameraPose(state.def, i);
+    g.children[i].position.copy(pose.position);
+    g.children[i].quaternion.copy(pose.quaternion);
+  }
+}
+
+/** 重新生成预设相机标记：每个预设一个相机造型（机身 + 朝前的镜头锥），橙色 = 当前，青蓝 = 其它 */
+function buildInteriorCameras() {
+  if (state.interiorCamGroup) {
+    state.shipRoot?.remove(state.interiorCamGroup);
+    disposeObject(state.interiorCamGroup);
+    state.interiorCamGroup = null;
+  }
+  const it = state.def?.interior;
+  const list = interiorCamList();
+  if (!it || !list.length || !state.shipRoot) { refreshSelectables(); return; }
+  const g = new THREE.Group();
+  g.name = 'interiorCameras';
+  const s = clamp((state.def.length_m || 100) * 0.01, 1.5, 6);   // 标记尺寸随舰体长度缩放（米）
+  const bodyGeo = new THREE.BoxGeometry(s, s * 0.65, s * 1.3);
+  const lensGeo = new THREE.ConeGeometry(s * 0.6, s * 1.4, 16);
+  list.forEach((c, i) => {
+    const pose = interiorCameraPose(state.def, i);
+    const proxy = new THREE.Object3D();
+    proxy.name = `interiorCam_${i}`;
+    proxy.position.copy(pose.position);
+    proxy.quaternion.copy(pose.quaternion);
+    proxy.userData.camIndex = i;
+    const mat = new THREE.MeshPhongMaterial({
+      color: 0x4cc3ff, emissive: 0x123a4d, transparent: true, opacity: 0.92,
+      depthTest: true, side: THREE.DoubleSide,      // 真实遮挡：被舰体/内饰挡住就看不到，方便判断相机在模型里的真实位置
+    });
+    proxy.userData.mat = mat;
+    const body = new THREE.Mesh(bodyGeo, mat);
+    body.userData.sel = { kind: 'interiorCam', index: i };
+    const lens = new THREE.Mesh(lensGeo, mat);
+    lens.rotation.x = -Math.PI / 2;        // 锥尖朝相机前方（-Z）
+    lens.position.z = -(s * 0.65 + s * 0.7);
+    lens.userData.sel = { kind: 'interiorCam', index: i };
+    proxy.add(body, lens);
+    g.add(proxy);
+  });
+  g.visible = state.page === 'interior';
+  state.interiorCamGroup = g;
+  state.shipRoot.add(g);
+  refreshSelectables();
+  refreshInteriorCamMarkers();
+  applyPageVisibility();
+}
+
+function setActiveInteriorCam(i, { select = true } = {}) {
+  const list = interiorCamList();
+  if (!list.length) return;
+  state.interiorCamIdx = (((i | 0) % list.length) + list.length) % list.length;
+  pvYaw = 0;
+  pvPitch = 0;
+  refreshInteriorCamMarkers();
+  renderInteriorCamFields();
+  if (select) selectSel({ kind: 'interiorCam', index: state.interiorCamIdx });
+}
+
+function addInteriorCamera() {
+  const list = interiorCamList();
+  if (!state.def?.interior || !list.length) return;
+  const src = activeInteriorCam();
+  // 复制当前相机，沿其右侧偏 1.5 米，避免两个标记重叠不好点
+  const yaw = src.yaw_deg * D2R;
+  const nc = {
+    position: [
+      round(src.position[0] - Math.cos(yaw) * 1.5, 3),
+      round(src.position[1], 3),
+      round(src.position[2] + Math.sin(yaw) * 1.5, 3),
+    ],
+    yaw_deg: src.yaw_deg,
+    pitch_deg: src.pitch_deg,
+  };
+  list.push(nc);
+  state.interiorCamIdx = list.length - 1;
+  syncInteriorCameraAlias();
+  markDirty();
+  buildInteriorCameras();
+  renderInteriorCamFields();
+  selectSel({ kind: 'interiorCam', index: state.interiorCamIdx });
+  setStatus(L(`已添加预设相机 ${list.length}（拖动标记或方向键微调到想要的位置）`, `Preset camera ${list.length} added (drag the marker or use the arrow keys to position it)`));
+}
+
+function deleteInteriorCamera() {
+  const list = interiorCamList();
+  if (!state.def?.interior || !list.length) return;
+  if (list.length <= 1) {
+    setStatus(L('至少保留 1 个预设相机（第 1 个是默认相机）', 'At least one preset camera must remain (preset 1 is the default)'), false);
+    return;
+  }
+  const i = state.interiorCamIdx;
+  list.splice(i, 1);
+  state.interiorCamIdx = Math.min(i, list.length - 1);
+  syncInteriorCameraAlias();
+  markDirty();
+  buildInteriorCameras();
+  renderInteriorCamFields();
+  selectSel({ kind: 'interiorCam', index: state.interiorCamIdx });
+  setStatus(L(`已删除预设相机，剩余 ${list.length} 个`, `Preset camera deleted, ${list.length} remaining`));
+}
+
+/* -------- 相机微调：方向键 + P/L（按当前预设相机朝向的前后/左右/上下微移） -------- */
+function nudgeInteriorCamera(which, fast) {
+  const it = state.def?.interior;
+  const cam = activeInteriorCam();
+  if (!it || !cam) return;
   const step = fast ? 1 : 0.1;
-  const yaw = it.camera.yaw_deg * D2R;
-  const pitch = it.camera.pitch_deg * D2R;
+  const yaw = cam.yaw_deg * D2R;
+  const pitch = cam.pitch_deg * D2R;
   const fwd = new THREE.Vector3(
     Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch),
   ).normalize();
   const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
-  const p = new THREE.Vector3().fromArray(it.camera.position);
+  const p = new THREE.Vector3().fromArray(cam.position);
   if (which === 'fwd') p.addScaledVector(fwd, step);
   else if (which === 'back') p.addScaledVector(fwd, -step);
   else if (which === 'left') p.addScaledVector(right, -step);
   else if (which === 'right') p.addScaledVector(right, step);
   else if (which === 'up') p.y += step;
   else if (which === 'down') p.y -= step;
-  it.camera.position = [round(p.x, 3), round(p.y, 3), round(p.z, 3)];
+  cam.position = [round(p.x, 3), round(p.y, 3), round(p.z, 3)];
+  syncInteriorCameraAlias();
   markDirty();
   renderInteriorCamFields();
+  refreshInteriorCamPose();
 }
 
 function renderInteriorCamFields() {
   const box = $('it-cam-fields');
   if (!box || !state.def) return;
+  renderInteriorCamPresets();
   box.innerHTML = '';
-  const c = state.def.interior.camera;
-  addVecRow(box, L('偏移 m', 'Offset m'), c.position, () => markDirty(), 0.1);
-  addRow(box, L('左右 yaw°', 'Yaw°'), c.yaw_deg, (v) => { c.yaw_deg = v; markDirty(); }, 1);
-  addRow(box, L('上下 pitch°', 'Pitch°'), c.pitch_deg, (v) => { c.pitch_deg = v; markDirty(); }, 1);
+  const c = activeInteriorCam();
+  if (!c) return;
+  const touch = () => { syncInteriorCameraAlias(); refreshInteriorCamPose(); markDirty(); };
+  addVecRow(box, L('偏移 m', 'Offset m'), c.position, touch, 0.1);
+  addRow(box, L('左右 yaw°', 'Yaw°'), c.yaw_deg, (v) => { c.yaw_deg = v; touch(); }, 1);
+  addRow(box, L('上下 pitch°', 'Pitch°'), c.pitch_deg, (v) => { c.pitch_deg = v; touch(); }, 1);
 }
 
 function syncInteriorFields() {
@@ -3438,6 +3861,7 @@ function syncInteriorFields() {
     $('it-preview').textContent = L(`预览窗：${pvOn ? '开' : '关'}`, `Preview window: ${pvOn ? 'On' : 'Off'}`);
     $('it-preview').classList.toggle('on', pvOn);
   }
+  refreshInteriorCamPose();
   renderInteriorCamFields();
 }
 
@@ -3458,7 +3882,8 @@ function setPreview(on) {
 }
 
 function previewPose() {
-  const pose = interiorCameraPose(state.def);
+  activeInteriorCam();
+  const pose = interiorCameraPose(state.def, state.interiorCamIdx);
   if (!pvYaw && !pvPitch) return pose;
   const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(pvPitch, pvYaw, 0, 'YXZ'));
   return { position: pose.position, quaternion: pose.quaternion.clone().multiply(q) };
@@ -3488,6 +3913,7 @@ function renderPreview() {
   const hideList = [
     state.markerGroup, state.ringProxy, state.ringPreviewGroup, state.shieldProxy,
     state.bowGroup, state.navGroup, grid, tc.getHelper(),
+    state.interiorCamGroup, state.attachCarveHelper?.group,
   ];
   for (const o of hideList) if (o) { hidden.push([o, o.visible]); o.visible = false; }
   const bg = scene.background;
@@ -3651,6 +4077,13 @@ function bindInteriorUI() {
   });
 
   $('it-hide-hull')?.addEventListener('click', () => setHideHull(!state.hideHull));
+
+  $('it-cam-add')?.addEventListener('click', () => addInteriorCamera());
+  $('it-cam-del')?.addEventListener('click', () => deleteInteriorCamera());
+  $('it-sel-model')?.addEventListener('click', () => {
+    if (state.interiorGroup) selectSel({ kind: 'interior', index: 0 });
+    else setStatus(L('当前没有独立内饰模型（自带内饰直接拖相机标记即可）', 'No separate interior model (built-in interior: just drag the camera markers)'), false);
+  });
 
   $('it-reset-transform')?.addEventListener('click', () => {
     const it = state.def?.interior;
@@ -3822,6 +4255,9 @@ window.__shipEditor = {
   openInteriorPage() { setPage('interior'); return state.page; },
   get interiorGroup() { return state.interiorGroup; },
   nudgeInteriorCamera,
+  addInteriorCamera,
+  deleteInteriorCamera,
+  setActiveInteriorCam,
   applyCarve,
   setHideHullState: (on) => setHideHull(on),
   setPreviewState: (on) => setPreview(on),

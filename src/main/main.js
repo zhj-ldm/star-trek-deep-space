@@ -3822,6 +3822,7 @@ async function createWindow() {
   });
 
   const logs = [];
+  if (RENDER_INTRO) win.webContents.setAudioMuted(true);   // 离线逐帧渲染静音，避免后台放声
   // 排查"窗口被压到后面"：记录焦点/可见性变化
   win.on('focus', () => console.log('WIN_FOCUS ' + Date.now()));
   win.on('blur', () => console.log('WIN_BLUR ' + Date.now()));
